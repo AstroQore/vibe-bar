@@ -972,7 +972,7 @@ public actor SyncStore {
             """, [.int(Phase.visible.rawValue), .text(SyncCollection.usageSummary), .text(owner)]) { row in
             guard let head = row[0].int, let bytes = row[1].bytes, let value = try? SyncJSON.parse(bytes),
                   let id = value["id"]?.text,
-                  id.hasPrefix("authority/") || id.hasPrefix("subject/") else { return }
+                  id.hasPrefix("authority/") || id.hasPrefix("subject/") || id.hasPrefix("withdraw/") else { return }
             result[id] = head
         }
         return result

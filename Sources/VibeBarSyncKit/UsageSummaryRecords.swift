@@ -95,7 +95,11 @@ public struct UsageSummaryState: Sendable, Equatable {
     /// Recovery context when the subject revision and its handoffs are unavailable.
     public var legacyVia: String?
     public var grant: String?
-    public var bindingEvidence: SyncUsageSummary.BindingEvidence?
+    public var bindings: [BindingEvidence]
+    public var bindingEvidence: BindingEvidence? {
+        get { bindings.first(where: { $0.binding == "bind" }) ?? bindings.first }
+        set { bindings = newValue.map { [$0] } ?? [] }
+    }
 
     public init(subject: String, revision: Revision? = nil, timeZone: String? = nil, handoffs: [String] = [],
                 history: String? = nil, historyReason: String? = nil, earlierMissing: Bool = false,
@@ -117,7 +121,7 @@ public struct UsageSummaryState: Sendable, Equatable {
         self.forwardedThrough = forwardedThrough
         self.legacyVia = legacyVia
         self.grant = grant
-        self.bindingEvidence = bindingEvidence
+        self.bindings = bindingEvidence.map { [$0] } ?? []
     }
 
     public var id: String { "state/\(subject)" }
@@ -144,6 +148,9 @@ public struct UsageSummaryState: Sendable, Equatable {
             "request_detail": .string(requestDetail),
             "forwarded_through": forwardedThrough.map { .string(Self.hourText($0)) } ?? .null
         ]).setting("legacy_via", legacyVia.map(SyncJSON.string))
-            .setting("grant", grant.map(SyncJSON.string)).setting("binding_evidence", bindingEvidence?.payload)
+            .setting("grant", grant.map(SyncJSON.string)).setting("binding_evidence", bindings.isEmpty ? nil : .array(bindings.map { evidence in
+                evidence.payload.setting("decision", evidence.decisionDepth.map(SyncJSON.int))
+                    .setting("resolves", evidence.superseded.map { .array($0.map(SyncJSON.string)) })
+            }))
     }
 }

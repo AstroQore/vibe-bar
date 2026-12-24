@@ -9,6 +9,7 @@ extension SyncUsageSummary {
         public let action: String
         public let withdrawal: String?
         public let digest: String
+        public var streamHead: Int64? = nil
 
         public init(_ wire: SyncJSON, owner: String) throws {
             let fields = Fields(wire)
@@ -40,6 +41,17 @@ extension SyncUsageSummary {
         public let status: Status
         public let verifiedWithdrawals: Set<String>
         public var previousGenerations: Set<String> = []
+    }
+
+    package static func legacyRevisionOrdered(_ revision: UsageSummaryInput.SubjectRevision,
+                                               root: UsageSummaryInput.SubjectRevision, records: [Consent]) -> Bool {
+        guard revision.owner == root.importer, revision.subject == root.subject else { return false }
+        guard let head = revision.streamHead else { return true }
+        return !records.contains { record in
+            guard let previous = record.streamHead else { return false }
+            return record.action == "withdraw" && record.owner == revision.owner && record.root == root.digest &&
+                record.subject == root.subject && record.grant == revision.grant && previous >= 1 && previous < head
+        }
     }
 
     public static func resolveGrant(root: UsageSummaryInput.SubjectRevision, records: [Consent],

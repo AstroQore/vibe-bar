@@ -246,12 +246,14 @@ extension DeviceSyncEngine {
             case .reconfirm:
                 guard authority.current?.publisher == current.device, let claim = authority.current?.digest,
                       let evidence = state.input.reference.states.first(where: { $0.subject == subject })?.bindingEvidence,
+                      let depth = evidence.decisionDepth, let refs = evidence.superseded,
                       state.resolved.vias[evidence.via]?.awaitingEvidence == true else {
                     throw SyncProtocolError("usage_decision_binding_recovery")
                 }
                 relevantWriters.insert(evidence.writer)
                 payload = evidence.payload.setting("schema", .int(1)).setting("kind", .string("usage_summary_binding"))
                     .setting("id", .string("binding/\(subject)/\(evidence.decisionDigest)")).setting("attested_claim", .string(claim))
+                    .setting("decision", .int(depth)).setting("resolves", .array(refs.map(SyncJSON.string)))
             case .bind, .reject, .resolve:
                 guard let claim = authority.current, claim.publisher == current.device else {
                     throw SyncProtocolError("usage_decision_not_projector")
@@ -343,10 +345,21 @@ extension DeviceSyncEngine {
             writer = chosen.writer
             binding = chosen.binding
             decision = (tips.compactMap { valid[$0]?.decision }.max() ?? 0) + 1
+            let rawDecisions = Set(state.input.handoffs.map(\.digest))
+            tips = try tips.map { digest in
+                if rawDecisions.contains(digest) { return digest }
+                guard let receipt = state.input.bindingReceipts.filter({
+                    $0.evidence.decisionDigest == digest &&
+                    state.input.validClaims[$0.owner]?.contains($0.attestedClaim) == true
+                }).sorted(by: { $0.digest < $1.digest }).first else { throw SyncProtocolError("usage_decision_resolution") }
+                return receipt.digest
+            }
             let time = Date(timeIntervalSince1970: Double(chosen.hour))
             let formatter = ISO8601DateFormatter()
-            marker = .object(["hour": .string(formatter.string(from: time)), "head": .int(chosen.markerHead),
-                              "hash": .string(chosen.markerHash)])
+            marker = .object(["hour": .string(formatter.string(from: time))])
+            if chosen.markerHead > 0 {
+                marker = marker.setting("head", .int(chosen.markerHead)).setting("hash", .string(chosen.markerHash))
+            }
         default: throw SyncProtocolError("usage_decision_payload")
         }
         if decision == 1 {
@@ -361,7 +374,7 @@ extension DeviceSyncEngine {
             }
             marker = observed
         }
-        guard let hour = marker["hour"], let head = marker["head"], let hash = marker["hash"] else {
+        guard let hour = marker["hour"] else {
             throw SyncProtocolError("usage_decision_marker")
         }
         return .object([
@@ -369,8 +382,8 @@ extension DeviceSyncEngine {
             "authority_claim": .string(claim), "via": .string(via), "subject": .string(subject), "writer": .string(writer),
             "binding": .string(binding), "hour": hour, "start": hour, "sequence": .int(1), "previous_writer": .null,
             "decision": .int(decision), "resolves": .array(tips.map(SyncJSON.string)),
-            "marker_head": head, "marker_hash": hash, "recorded_at": .int(now)
-        ])
+            "recorded_at": .int(now)
+        ]).setting("marker_head", marker["head"]).setting("marker_hash", marker["hash"])
     }
 }
 #endif

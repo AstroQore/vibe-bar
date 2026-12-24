@@ -1701,7 +1701,7 @@ private final class Pass {
                     binding = UsageSummaryState.BindingEvidence(record)
                 }
             }
-            out.append(UsageSummaryState(
+            var projected = UsageSummaryState(
                 subject: id, revision: revision,
                 timeZone: pinned?.timeZone ?? (contributes ? s.revision?.timeZone : nil),
                 handoffs: pinned?.handoffs ?? Array((vstate?.applied ?? []).sorted(by: before).prefix(16)),
@@ -1710,7 +1710,27 @@ private final class Pass {
                     ?? Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
                 requestDetail: plans.contains { $0.value.link == "bound" } && s.on ? "partial" : "none",
                 forwardedThrough: s.on ? s.forwarded : nil,
-                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via), grant: grant, bindingEvidence: binding))
+                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via), grant: grant, bindingEvidence: binding)
+            if let pinned {
+                projected.bindings = pinned.bindings
+            } else if s.revision?.operationID != nil, let vstate {
+                var writersSeen = Set(projected.bindings.map(\.writer))
+                for writer in vstate.rejected.sorted() where writersSeen.contains(writer) || writersSeen.count < 8 {
+                    if let record = input.handoffs.filter({ candidate in
+                        candidate.writer == writer && candidate.via == via && candidate.binding == "reject" &&
+                            candidate.hour == vstate.rejectHour[writer] && handoffValid(candidate)
+                    }).sorted(by: { before($0.digest, $1.digest) }).first {
+                        projected.bindings.append(.init(record))
+                        writersSeen.insert(writer)
+                    } else if let previous = input.reference.states.first(where: { $0.subject == id })?
+                        .bindings.first(where: { $0.writer == writer && $0.binding == "reject" && $0.hour == vstate.rejectHour[writer] }) {
+                        projected.bindings.append(previous)
+                        writersSeen.insert(writer)
+                    }
+                }
+                projected.bindings.sort { ($0.writer, $0.binding) < ($1.writer, $1.binding) }
+            }
+            out.append(projected)
         }
         for (id, plan) in writerPlans {
             if missingSubjectPins.contains(id), let prior = input.reference.states.first(where: { $0.subject == id }) {

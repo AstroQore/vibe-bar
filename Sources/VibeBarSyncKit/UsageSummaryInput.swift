@@ -324,6 +324,7 @@ public struct UsageSummaryInput: Sendable {
         public var grant: String? = nil
         public var authorityClaim: String? = nil
         public var operationID: String? = nil
+        public var streamHead: Int64? = nil
     }
 
     /// `usage_summary_handoff` (§ 4.7) with its owner and digest.
@@ -746,9 +747,11 @@ extension UsageSummaryInput {
               let decision = try? value["decision"]?.integer(1),
               value["id"] == .string("handoff/\(via)/\(writer)/\(decision)"),
               let resolves = value["resolves"]?.items,
-              let markerHead = try? value["marker_head"]?.integer(1),
-              let markerHash = value["marker_hash"]?.text, isDigest(markerHash),
               value["recorded_at"]?.number != nil, let digest = digest(handoffLabel, value) else { return nil }
+        if let markerHead = value["marker_head"], (try? markerHead.integer(1)) == nil { return nil }
+        if let markerHash = value["marker_hash"], markerHash.text.map(isDigest) != true { return nil }
+        let markerHead = value["marker_head"]?.number ?? 0
+        let markerHash = value["marker_hash"]?.text ?? ""
         var previous: String?
         switch value["previous_writer"] {
         case .null?: previous = nil

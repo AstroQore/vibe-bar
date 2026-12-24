@@ -40,11 +40,15 @@ extension SyncUsageSummary {
                 "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
                 "revision": state.payload["revision"] ?? .null,
                 "continues_revision": .bool(continues && root != nil && root == oldBySubject[state.subject]?.root)])
-            if let previous = old?.bindingEvidence, let evidence = state.bindingEvidence,
-               let resolution = validResolutions[evidence.decisionDigest], resolution.resolves.contains(previous.decisionDigest),
-               BindingEvidence(resolution) == evidence {
-                proofRow = proofRow.setting("binding", evidence.payload).setting("resolved_binding", .string(previous.decisionDigest))
+            var replacements: [SyncJSONKey: SyncJSON] = [:]
+            for previous in old?.bindings ?? [] where !state.bindings.contains(previous) {
+                if let evidence = state.bindings.first(where: { candidate in
+                    validResolutions[candidate.decisionDigest].map {
+                        $0.resolves.contains(previous.decisionDigest) && BindingEvidence($0) == candidate
+                    } == true
+                }) { replacements[SyncJSONKey(previous.decisionDigest)] = evidence.payload }
             }
+            proofRow = proofRow.setting("resolved_bindings", .object(replacements))
             if let oldGrant = old?.grant, let grant = grants[state.subject],
                grant.status == .open, grant.previousGenerations.contains(oldGrant) {
                 proofRow = proofRow.setting("grant", .string(grant.generation)).setting("restored_from", .string(oldGrant))
@@ -98,16 +102,23 @@ extension SyncUsageSummary {
                 let moved = Set(checked?["moved_writers"]?.items?.compactMap(\.text) ?? [])
                 if old.subtracting(moved) != Set(after["writers"]?.items?.compactMap(\.text) ?? []) { return "continuity" }
             }
-            if let binding = before["binding_evidence"], binding != .null, binding != after["binding_evidence"] {
-                guard let new = after["binding_evidence"], checked?["binding"] == new,
-                      checked?["resolved_binding"] == binding["decision_digest"] else { return "continuity" }
+            let previousBindings = before["binding_evidence"]?.items ?? before["binding_evidence"].map { [$0] } ?? []
+            let currentBindings = after["binding_evidence"]?.items ?? after["binding_evidence"].map { [$0] } ?? []
+            func sameBinding(_ left: SyncJSON, _ right: SyncJSON) -> Bool {
+                guard let lhs = try? BindingEvidence(left), let rhs = try? BindingEvidence(right) else { return false }
+                return lhs == rhs
+            }
+            for binding in previousBindings where !currentBindings.contains(where: { sameBinding(binding, $0) }) {
+                guard let digest = binding["decision_digest"]?.text,
+                      let replacement = checked?["resolved_bindings"]?[digest],
+                      currentBindings.contains(where: { sameBinding(replacement, $0) }) else { return "continuity" }
             }
             if let old = before["grant"], old != .null, old != after["grant"], !restores(after, evidence: checked, old: old) {
                 return "continuity"
             }
             if let closed = pin["closed_grant"] {
                 if after["grant"] == closed {
-                    if after["history"] != .string("withdrawn") || after["revision"] != before["revision"] { return "continuity" }
+                    if after["history"] != .string("withdrawn") { return "continuity" }
                 } else if !restores(after, evidence: checked, old: closed) { return "continuity" }
             }
         }

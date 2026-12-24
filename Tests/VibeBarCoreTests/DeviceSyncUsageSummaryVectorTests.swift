@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 209)
+        XCTAssertEqual(cases.count, 237)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -105,13 +105,11 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             return .object(["paused": result["paused"] ?? .bool(false), "selected": result["selected"] ?? .null])
         case "control_payload", "subject_payload":
             return Summary.validate(input, collection: collection) ?? .null
-        case "resolve_consent", "revision_policy":
+        case "resolve_consent", "revision_policy", "revision_write_policy":
             let root = try XCTUnwrap(input["root"])
             let importer = try text(root["importer"])
             let revision = try XCTUnwrap(UsageSummaryInput.subjectRevision(root, owner: importer))
-            let records = try items(input["records"]).compactMap {
-                try? Summary.Consent(XCTUnwrap($0["payload"]), owner: text($0["owner"]))
-            }
+            let records = try consentEntries(input["records"])
             let roster = try owners(input["owners"])
             let full = Set((input["owners"]?.dictionary ?? [:]).compactMap { key, value in
                 value["kind"] == .string("full") && (roster[key.text]?.revoked != true || roster[key.text]?.complete == true)
@@ -119,9 +117,15 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             })
             let closed = Set(input["closed_grant"]?.text.map { [$0] } ?? [])
             let grant = Summary.resolveGrant(root: revision, records: records, fullOwners: full, closed: closed)
-            if operation == "revision_policy" {
-                return .bool(input["entry"]?["owner"]?.text == importer && grant.status == .open &&
-                    input["entry"]?["payload"]?["grant"]?.text == grant.generation)
+            if operation != "resolve_consent" {
+                let entry = try XCTUnwrap(input["entry"])
+                guard var edit = UsageSummaryInput.subjectRevision(try XCTUnwrap(entry["payload"]), owner: try text(entry["owner"])) else {
+                    return .bool(false)
+                }
+                edit.streamHead = entry["head"]?.number
+                let eligible = Summary.legacyRevisionOrdered(edit, root: revision, records: records)
+                return .bool(eligible && (operation == "revision_policy" ||
+                    (grant.status == .open && edit.grant == grant.generation)))
             }
             return .object(["grant": .string(grant.generation), "status": .string(grant.status.rawValue)])
         case "writer_root":
@@ -286,6 +290,14 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         return .object(["binding": evidence?.payload ?? .null, "status": .string(status)])
     }
 
+    private func consentEntries(_ value: SyncJSON?) throws -> [Summary.Consent] {
+        try (value?.items ?? []).compactMap { entry in
+            guard var consent = try? Summary.Consent(XCTUnwrap(entry["payload"]), owner: text(entry["owner"])) else { return nil }
+            consent.streamHead = entry["head"]?.number
+            return consent
+        }
+    }
+
     private func selectRevision(_ input: SyncJSON) throws -> SyncJSON {
         let subject = try text(input["subject"])
         let roster = try XCTUnwrap(input["owners"]?.dictionary)
@@ -307,7 +319,8 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
         let revisions = try items(input["revisions"]).compactMap { record -> UsageSummaryInput.SubjectRevision? in
             let owner = try text(record["owner"])
-            guard let revision = UsageSummaryInput.subjectRevision(try XCTUnwrap(record["payload"]), owner: owner) else { return nil }
+            guard var revision = UsageSummaryInput.subjectRevision(try XCTUnwrap(record["payload"]), owner: owner) else { return nil }
+            revision.streamHead = record["head"]?.number
             if revision.origin == "writer", revision.operationID != nil, revision.revision == 1,
                !Summary.writerRootAuthorized(revision, head: record["head"]?.number ?? 0,
                     claimHeads: claimHeadsByOwner[owner] ?? [:], validClaims: claimsByOwner) { return nil }
@@ -317,9 +330,11 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let withdrawal = input["observed_withdrawal"]?.text
         let state = UsageSummaryState(subject: subject, revision: applied.map { .init(number: 1, digest: $0) },
                                       requestDetail: "none")
-        let selected = Summary.selectSubjects(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
+        var projection = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: revisions, validClaims: claimsByOwner, reference: .init(states: [state]),
-            unavailableSummaryOwners: unavailable, observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:]))
+            unavailableSummaryOwners: unavailable, observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:])
+        projection.consents = try consentEntries(input["consents"])
+        let selected = Summary.selectSubjects(projection)
         let tip = selected.selected[subject]
         return .object(["chain": strings(selected.chains[subject, default: []].map(\.digest)),
                         "selected": tip.map { .string($0.digest) } ?? .null, "owner": tip.map { .string($0.owner) } ?? .null,

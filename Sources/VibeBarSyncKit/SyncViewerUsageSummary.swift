@@ -406,8 +406,8 @@ extension SyncViewer {
         let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
             manifests: predecessors, roster: pin,
             unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory)
-        let writerRootOwners = Set(revisions.filter { $0.origin == "writer" && $0.revision == 1 && $0.operationID != nil }.map(\.owner))
-        for owner in writerRootOwners {
+        let evidenceOwners = Set(revisions.filter { $0.operationID != nil }.map(\.owner)).union(consents.map(\.owner))
+        for owner in evidenceOwners {
             let heads: [String: Int64]
             if let connection {
                 heads = try connection.read { try SyncStore.summaryControlHeads($0, owner: owner) }
@@ -417,6 +417,16 @@ extension SyncViewer {
             let claimHeads = Dictionary(uniqueKeysWithValues: claims.filter { $0.publisher == owner }.compactMap { claim in
                 heads["authority/\(claim.epoch)/\(owner)"].map { (claim.digest, $0) }
             })
+            for index in revisions.indices where revisions[index].owner == owner {
+                let revision = revisions[index]
+                if let operation = revision.operationID {
+                    revisions[index].streamHead = heads["subject/\(revision.subject)/\(revision.revision)/\(operation)"]
+                }
+            }
+            for index in consents.indices where consents[index].owner == owner && consents[index].action == "withdraw" {
+                let consent = consents[index]
+                consents[index].streamHead = heads["withdraw/\(consent.subject)/\(consent.grant)"]
+            }
             revisions.removeAll { root in
                 guard root.owner == owner, root.origin == "writer", root.revision == 1, let op = root.operationID else { return false }
                 let head = heads["subject/\(root.subject)/1/\(op)"] ?? 0

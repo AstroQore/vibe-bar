@@ -10,6 +10,8 @@ extension SyncUsageSummary {
         public let binding: String
         public let decisionDigest: String
         public let authorityClaim: String
+        public let decisionDepth: Int64?
+        public let superseded: [String]?
 
         public init(_ wire: SyncJSON) throws {
             let f = Fields(wire)
@@ -21,6 +23,8 @@ extension SyncUsageSummary {
             binding = try f.text("binding") { $0 == "bind" || $0 == "reject" }
             decisionDigest = try f.text("decision_digest", digestText)
             authorityClaim = try f.text("authority_claim", digestText)
+            decisionDepth = wire["decision"]?.number
+            superseded = wire["resolves"]?.items?.compactMap(\.text)
             try syncRequire(start == hour, "usage_binding_start")
         }
 
@@ -33,7 +37,11 @@ extension SyncUsageSummary {
             binding = decision.binding
             decisionDigest = decision.digest
             authorityClaim = decision.authorityClaim
+            decisionDepth = decision.decision
+            superseded = decision.resolves
         }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool { lhs.payload == rhs.payload }
 
         public var payload: SyncJSON {
             .object(["via": .string(via), "subject": .string(subject), "writer": .string(writer),
@@ -46,13 +54,28 @@ extension SyncUsageSummary {
         public let owner: String
         public let attestedClaim: String
         public let evidence: BindingEvidence
+        public let digest: String
+        public let decision: Int64
+        public let resolves: [String]
 
         public init(_ wire: SyncJSON, owner: String) throws {
             evidence = try BindingEvidence(wire)
             attestedClaim = try Fields(wire).text("attested_claim", digestText)
             self.owner = owner
+            decision = try Fields(wire).number("decision", 1...SyncJSON.limit)
+            resolves = try Fields(wire).texts("resolves", max: 16, sorted: false, digestText)
+            try syncRequire((decision == 1 ? resolves.isEmpty : resolves.count >= 2) &&
+                Set(resolves).count == resolves.count && !resolves.contains(evidence.decisionDigest), "usage_binding_references")
+            digest = try SyncUsageSummary.digest(Kind.binding.label, wire)
             try syncRequire(wire["schema"] == .int(1) && wire["kind"] == .string(Kind.binding.rawValue) &&
                 wire["id"] == .string("binding/\(evidence.subject)/\(evidence.decisionDigest)"), "invalid_identifier")
+        }
+
+        var proxy: UsageSummaryInput.HandoffRecord {
+            .init(owner: owner, authorityClaim: evidence.authorityClaim, via: evidence.via,
+                  subject: evidence.subject, writer: evidence.writer, binding: evidence.binding,
+                  hour: evidence.hour, start: evidence.start, sequence: 1, previousWriter: nil,
+                  decision: decision, resolves: resolves, markerHead: 0, markerHash: "", digest: evidence.decisionDigest)
         }
     }
 

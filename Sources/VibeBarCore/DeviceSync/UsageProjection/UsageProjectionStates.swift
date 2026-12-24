@@ -52,7 +52,7 @@ extension UsageProjectionContext {
             let bound = plans.contains { $0.link == "bound" }
             // Keep the adopted pin while sharing is paused, so the next
             // publication still cannot adopt a different revision 1.
-            states.append(UsageSummaryState(
+            var approval = UsageSummaryState(
                 subject: id,
                 revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) } ?? pinned?.revision,
                 // § 4.11: null when the subject contributes nothing.
@@ -67,7 +67,29 @@ extension UsageProjectionContext {
                 forwardedThrough: subject.sharing ? subject.forwardedThrough : nil,
                 legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via),
                 grant: subject.revision?.operationID != nil ? selectedGrants[id]?.generation : pinned?.grant,
-                bindingEvidence: subject.revision?.operationID != nil ? state?.evidence : pinned?.bindingEvidence))
+                bindingEvidence: subject.revision?.operationID != nil ? state?.evidence : pinned?.bindingEvidence)
+            if let pinned {
+                approval.bindings = pinned.bindings
+            } else if subject.revision?.operationID != nil, let state {
+                let decisions = SyncUsageSummary.validHandoffs(input)
+                var clauses = approval.bindings
+                var represented = Set(clauses.map(\.writer))
+                for writer in state.rejected.sorted() where represented.contains(writer) || represented.count < 8 {
+                    let candidates = decisions.values.filter {
+                        $0.via == subject.via && $0.writer == writer && $0.hour == state.rejectHours[writer]
+                    }.sorted { $0.digest < $1.digest }
+                    if let reject = candidates.first(where: { $0.binding == "reject" }) {
+                        represented.insert(writer)
+                        clauses.append(.init(reject))
+                    } else if let previous = input.reference.states.first(where: { $0.subject == id })?
+                        .bindings.first(where: { $0.writer == writer && $0.binding == "reject" && $0.hour == state.rejectHours[writer] }) {
+                        represented.insert(writer)
+                        clauses.append(previous)
+                    }
+                }
+                approval.bindings = Array(clauses.sorted { ($0.writer, $0.binding) < ($1.writer, $1.binding) }.prefix(16))
+            }
+            states.append(approval)
         }
         for id in writers.keys.sorted(by: Self.less) {
             guard let plan = writers[id] else { continue }

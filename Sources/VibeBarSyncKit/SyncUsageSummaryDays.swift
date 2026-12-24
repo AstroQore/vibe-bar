@@ -91,8 +91,15 @@ extension SyncUsageSummary {
         } else {
             legacyVia = nil
         }
-        let bindingEvidence = try value["binding_evidence"].map(BindingEvidence.init)
-        try syncRequire(bindingEvidence == nil || bindingEvidence?.subject == id, "usage_binding_subject")
+        var bindings: [BindingEvidence] = []
+        if let raw = value["binding_evidence"] {
+            let items = raw.items ?? [raw] // read the earlier single-evidence draft
+            bindings = try items.map(BindingEvidence.init)
+            let keys = bindings.map { "\($0.writer)/\($0.binding)" }
+            try syncRequire(bindings.count <= 16 && Set(bindings.map(\.writer)).count <= 8 &&
+                keys == Array(Set(keys)).sorted() &&
+                bindings.allSatisfy { $0.subject == id && (legacyVia == nil || $0.via == legacyVia) }, "usage_binding_subject")
+        }
         let grant: String?
         if let raw = value["grant"], raw != .null {
             guard let digest = raw.text, digestText(digest) else { throw SyncProtocolError("grant") }
@@ -100,8 +107,10 @@ extension SyncUsageSummary {
         } else {
             grant = nil
         }
-        return .init(subject: id, revision: revision, timeZone: timeZone, handoffs: handoffs, history: history,
+        var state = UsageSummaryState(subject: id, revision: revision, timeZone: timeZone, handoffs: handoffs, history: history,
                      historyReason: historyReason, earlierMissing: earlierMissing, link: link, writers: writers,
-                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded, legacyVia: legacyVia, grant: grant, bindingEvidence: bindingEvidence)
+                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded, legacyVia: legacyVia, grant: grant)
+        state.bindings = bindings
+        return state
     }
 }
