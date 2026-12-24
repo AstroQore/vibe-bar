@@ -890,7 +890,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         settings: AppSettings
     ) {
         let strip = composedStrip(composition, itemSettings: itemSettings, settings: settings)
-        guard !strip.plan.columns.isEmpty else {
+        // Saved separators and spaces can outlive the quota blocks they
+        // were arranged around. Keep their layout, but draw the icon instead.
+        let hasOnlyQuotaDecoration = strip.plan.spokenDescription.isEmpty
+            && composition.tokens.contains { $0.quotaFieldId != nil }
+        guard !strip.plan.columns.isEmpty, !hasOnlyQuotaDecoration else {
             installIconOnlyContent(in: button, item: item, kind: kind)
             return
         }
