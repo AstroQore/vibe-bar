@@ -9,6 +9,8 @@ public enum SyncUsageSummary {
         case day = "usage_summary_day"
         case state = "usage_summary_state"
         case subject = "usage_summary_subject"
+        case binding = "usage_summary_binding"
+        case consent = "usage_summary_consent"
         case handoff = "usage_summary_handoff"
 
         public var label: String {
@@ -90,6 +92,8 @@ public enum SyncUsageSummary {
             guard let revision = UsageSummaryInput.subjectRevision(value, owner: owner ?? ""),
                   owner == nil || revision.origin != "legacy" || revision.revision != 1 || revision.importer == owner
             else { return nil }
+        case .binding: guard (try? BindingReceipt(value, owner: owner ?? "")) != nil else { return nil }
+        case .consent: guard (try? Consent(value, owner: owner ?? "")) != nil else { return nil }
         case .handoff: guard UsageSummaryInput.handoff(value, owner: owner ?? "") != nil else { return nil }
         }
         return value

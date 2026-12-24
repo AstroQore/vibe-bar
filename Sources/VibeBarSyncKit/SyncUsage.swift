@@ -20,7 +20,15 @@ public enum SyncUsage {
 
     public static func validModel(_ text: String) -> Bool {
         !text.isEmpty && text.utf8.count <= 256 && !text.hasPrefix("/") && !text.contains("\\")
-            && text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+            && text.unicodeScalars.contains(where: { scalar in
+                switch scalar.properties.generalCategory {
+                case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                     .decimalNumber, .letterNumber, .otherNumber:
+                    return true
+                default:
+                    return false
+                }
+            })
             && !text.unicodeScalars.contains(where: {
                 CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
             })

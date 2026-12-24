@@ -135,22 +135,27 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
         XCTAssertEqual(bound.group()?.tokens, 109)
         let lost = project(linked([writer], events: events, reference: UPF.published(bound)))
         XCTAssertEqual(lost.state(UPF.w1)?.link, "confirm_again")
-        // No contract is readable: v1 unbounded (100 + 30), the writer held.
-        XCTAssertEqual(lost.group()?.tokens, 130)
+        // The adopted contract still bounds both sources while evidence is unavailable.
+        XCTAssertEqual(lost.group()?.tokens, 109)
         var previous = lost
         for round in 2...3 {
             let next = project(linked([writer], events: events, reference: UPF.published(previous)))
             XCTAssertEqual(next.state(UPF.w1)?.link, "confirm_again", "round \(round)")
             XCTAssertEqual(next.state(UPF.subject)?.link, "confirm_again", "round \(round)")
             XCTAssertEqual(next.state(UPF.subject)?.writers, [UPF.w1], "round \(round)")
-            XCTAssertEqual(next.state(UPF.subject)?.partialFrom, "2026-12-20", "round \(round)")
-            XCTAssertEqual(next.group()?.tokens, 130, "round \(round)")
-            XCTAssertEqual(next.group()?.partial, true, "round \(round)")
+            XCTAssertNil(next.state(UPF.subject)?.partialFrom, "round \(round)")
+            XCTAssertEqual(next.group()?.tokens, 109, "round \(round)")
+            XCTAssertEqual(next.group()?.partial, false, "round \(round)")
             XCTAssertNil(next.device(UPF.w1), "round \(round)")
             previous = next
         }
-        let confirmed = UPF.handoff(writer: UPF.w1, hour: h, markerHead: 2)
-        let rebound = project(linked([writer], events: events, handoffs: [confirmed], reference: UPF.published(previous)))
+        let evidence = UsageSummaryState.BindingEvidence(bind)
+        let receipt = evidence.payload.setting("schema", .int(1)).setting("kind", .string("usage_summary_binding"))
+            .setting("id", .string("binding/\(bind.subject)/\(bind.digest)"))
+            .setting("attested_claim", .string(bind.authorityClaim)).setting("decision", .int(1)).setting("resolves", .array([]))
+        var reconfirmed = linked([writer], events: events, reference: UPF.published(previous))
+        reconfirmed.bindingReceipts = [try! SyncUsageSummary.BindingReceipt(receipt, owner: UPF.macA)]
+        let rebound = project(reconfirmed)
         XCTAssertEqual(rebound.state(UPF.w1)?.link, "bound")
         XCTAssertEqual(rebound.group()?.tokens, 109)
     }
@@ -166,8 +171,8 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
         XCTAssertEqual(lost.state(UPF.w1)?.link, "confirm_again")
         XCTAssertNil(lost.device(UPF.w1))
         XCTAssertFalse(lost.writerRevisionDrafts.contains { $0.subject == UPF.w1 })
-        XCTAssertEqual(lost.group()?.tokens, 130)
-        XCTAssertEqual(lost.group()?.partial, true)
+        XCTAssertEqual(lost.group()?.tokens, 109)
+        XCTAssertEqual(lost.group()?.partial, false)
     }
 
     // MARK: C4
@@ -194,7 +199,7 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
 
     private func withdrawnCarry(day: String, inherited: Bool) -> UsageProjectionResult {
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
+        let withdraw = UPF.consent(root)
         let models = [In.ModelRow(name: "model-a", tokens: 50, micros: 500)]
         let group = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: day, micros: 500, tokens: 57,
                                     ledgerTokens: 57, unpricedTokens: 7,
@@ -207,7 +212,7 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
                                       ledgerTokens: 50, models: models, sources: ["full_snapshot"])
         let full = In.Full(costCoverage: true, tokenCoverage: true, costDays: [UPF.cost(day, tokens: 50, micros: 500)],
                            tokenDays: [UPF.ledger(day, tokens: 50)])
-        return project(UPF.input(devices: legacyDevices, full: [UPF.macA: full], subjects: [root, withdraw],
+        return project(UPF.input(devices: legacyDevices, full: [UPF.macA: full], subjects: [root], consents: [withdraw],
                                  reference: In.Reference(days: [group, subjectDay, macADay], inherited: inherited),
                                  term: inherited ? .init(startedAt: UPF.now, inheritanceVerified: true) : nil))
     }
@@ -278,10 +283,8 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
         XCTAssertEqual(expired.device(UPF.w1, .codex, frozenDay)?.final, "frozen")
     }
 
-    /// The applied bind of a frozen day becomes unreadable: the writer is
-    /// held (`confirm_again`), so its counted events leave the day and the
-    /// handoff decision covering it changed — a scope change, not frozen.
-    func testC6FrozenDayLosingItsAppliedHandoffIsScopeChange() {
+    /// Loss of a decision record leaves the adopted contract and frozen days intact.
+    func testC6FrozenDayRetainsItsConfirmedHandoffWhenRecordIsUnreadable() {
         let h0 = UPF.at("2025-11-20T05")
         let writer = UPF.writer(UPF.w1, marker: marker(h0))
         let events = [UPF.w1: [writerCopy(t: UPF.at("2025-11-20T10"), tokens: 5, id: "w-1", cost: 50)]]
@@ -292,8 +295,8 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
         let lost = project(linked([writer], events: events, reference: UPF.published(bound), facts: facts))
         XCTAssertEqual(lost.state(UPF.w1)?.link, "confirm_again")
         for record in [lost.group(.codex, frozenDay), lost.device(UPF.subject, .codex, frozenDay)] {
-            XCTAssertEqual(record?.final, "regenerate")
-            XCTAssertEqual(record?.finalReason, "scope_change")
+            XCTAssertEqual(record?.final, "frozen")
+            XCTAssertNil(record?.finalReason)
             XCTAssertEqual(record?.tokens, 12)
         }
     }
@@ -385,34 +388,14 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
 
     // MARK: C10
 
-    private func withdrawal(owner: String, parent: In.SubjectRevision, createdAt: Int64) -> In.SubjectRevision {
-        let json: SyncJSON = .object([
-            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string("subject/\(UPF.subject)/2"),
-            "subject": .string(UPF.subject), "revision": .int(2), "previous": .string(parent.digest),
-            "origin": .string("legacy"),
-            "legacy": .object(["workspace": .string(UPF.workspace), "producer": .string(UPF.producer)]),
-            "importer": .string(UPF.macA), "writer": .null, "name": .string("Build server"),
-            "time_zone": .string("UTC"), "sharing": .bool(false), "created_at": .int(createdAt)
-        ])
-        guard let value = In.subjectRevision(json, owner: owner) else { fatalError("bad withdrawal") }
-        return value
-    }
-
-    /// § 4.6: among withdrawals the lowest owner wins. macA's withdrawal is
-    /// selected over macB's; macC republishing macA's record byte for byte
-    /// changes nothing.
-    func testC10VerbatimReplayKeepsTheSelectedChild() {
+    func testC10VerbatimConsentReplayKeepsTheSameGrantClosed() {
         let root = UPF.revision()
-        let byB = withdrawal(owner: UPF.macB, parent: root, createdAt: 100)
-        let byA = withdrawal(owner: UPF.macA, parent: root, createdAt: 200)
-        let replay = withdrawal(owner: UPF.macC, parent: root, createdAt: 200)
+        let byA = UPF.consent(root)
+        let replay = UPF.consent(root, owner: UPF.macB)
         XCTAssertEqual(replay.digest, byA.digest)
-        XCTAssertNotEqual(byA.digest, byB.digest)
-        let devices = legacyDevices + [UPF.full(UPF.macC)]
-        let before = project(UPF.input(devices: devices, subjects: [root, byB, byA]))
-        XCTAssertEqual(before.state(UPF.subject)?.revision, .init(number: 2, digest: byA.digest))
-        let after = project(UPF.input(devices: devices, subjects: [root, byB, byA, replay]))
-        XCTAssertEqual(after.state(UPF.subject)?.revision, .init(number: 2, digest: byA.digest))
+        let input = UPF.input(devices: legacyDevices, subjects: [root], consents: [byA, replay])
+        XCTAssertEqual(project(input).state(UPF.subject)?.grant, root.digest)
+        XCTAssertEqual(project(input).state(UPF.subject)?.history, "withdrawn")
     }
 
     // MARK: C11
@@ -421,7 +404,7 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
     /// (§ 4.6), orphaned or not: it cannot pause the subject.
     func testC11OrphanFromAWriterIsIgnored() {
         let orphan = UPF.revision(owner: UPF.w1, revision: 2, previous: SyncCrypto.b64(Data(repeating: 4, count: 32)),
-                                  importer: UPF.macA, sharing: false)
+                                  importer: UPF.macA, name: "Orphan")
         let result = project(UPF.input(devices: legacyDevices + [UPF.writer(UPF.w1)], feeds: [UPF.feed([fact20])],
                                        subjects: [UPF.revision(), orphan]))
         XCTAssertEqual(result.state(UPF.subject)?.history, "complete")

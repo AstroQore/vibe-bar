@@ -150,9 +150,7 @@ extension DeviceSyncEngine {
         let omittable = snapshot.controls.omittable
         var predecessor: SyncUsageSummary.PublishedResult?
         let needsRestart = parent == nil && (orphanOnly || snapshot.previouslyAdopted ||
-            snapshot.controls.unavailableSummaryOwners.contains {
-                (snapshot.roster.latest?.devices[$0]?.last?[SyncCollection.usageSummary]?.number ?? 0) > 0
-            })
+            !snapshot.controls.unavailableSummaryOwners.isEmpty)
         let candidateStatus = candidate.map {
             SyncUsageSummary.acceptance($0.manifest, owner: $0.owner, authority: authority,
                 days: $0.days, states: $0.states, omittable: omittable)
