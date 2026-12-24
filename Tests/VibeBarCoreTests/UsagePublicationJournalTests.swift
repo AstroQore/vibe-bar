@@ -442,6 +442,8 @@ extension UsagePublicationJournalTests {
         let old = try plan()
         let next = try plan(term: 2)
         try await store.installUsagePublicationPlan(old, fingerprints: fingerprints(old))
+        let db = try await store.db()
+        try db.run("DELETE FROM usage_publication_journal WHERE category='current-claim'")
         func rejectInstall() async throws {
             do {
                 try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
@@ -462,7 +464,6 @@ extension UsagePublicationJournalTests {
         try await store.saveUsagePublicationRun(resumed, replacing: retired, explicitlyResumingStorage: true)
         try await store.save(.init(collection: SyncCollection.usageSummary, body: Data([1]), plaintext: Data([2])))
         try await rejectInstall()
-        let db = try await store.db()
         try db.run("DELETE FROM outbox")
         try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
         do {
@@ -485,6 +486,84 @@ extension UsagePublicationJournalTests {
             try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
             XCTFail("Orphaned evidence must be recovered before installation")
         } catch UsagePublicationRecovery.damagedJournal {}
+    }
+
+    func testSupersededClaimCannotSetStorageStop() async throws {
+        let store = try await fixtureStore()
+        let old = try plan()
+        let next = try plan(term: 2)
+        try await store.installUsagePublicationPlan(old, fingerprints: fingerprints(old))
+        let (planned, _) = try await loaded(store)
+        var retired = planned
+        retired.phase = .retired
+        try await store.saveUsagePublicationRun(retired, replacing: planned)
+        try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
+        await store.close()
+
+        var stopped = retired
+        stopped.storageStop = .init(plan: old.key, batchIndex: 0, operation: .records, refusedHead: 1, reason: "507")
+        do {
+            try await store.saveUsagePublicationRun(stopped, replacing: retired)
+            XCTFail("A superseded claim must not stop the owner stream")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        let stop = try await store.usagePublicationStorageStop(for: next.key)
+        XCTAssertNil(stop)
+        let (saved, _) = try await loaded(store)
+        XCTAssertEqual(saved, retired)
+
+        let (current, _) = try await loaded(store, term: 2)
+        var currentStopped = current
+        currentStopped.phase = .retired
+        currentStopped.storageStop = .init(plan: next.key, batchIndex: 0, operation: .records, refusedHead: 2, reason: "507")
+        try await store.saveUsagePublicationRun(currentStopped, replacing: current)
+        let currentStop = try await store.usagePublicationStorageStop(for: next.key)
+        XCTAssertEqual(currentStop, currentStopped.storageStop)
+        var resumed = currentStopped
+        resumed.storageStop = nil
+        try await store.saveUsagePublicationRun(resumed, replacing: currentStopped, explicitlyResumingStorage: true)
+
+        let oldReplacement = try old.resplit(mirror: empty, budget: 6500)
+        do {
+            try await store.installUsagePublicationPlan(oldReplacement, fingerprints: fingerprints(oldReplacement))
+            XCTFail("A replacement plan must not reactivate a superseded claim")
+        } catch UsagePublicationJournalError.invalidTransition {}
+    }
+
+    func testSupersededClaimCanOnlyRetireAndPreservesStorageStop() async throws {
+        let store = try await fixtureStore()
+        let old = try plan()
+        let next = try plan(term: 2)
+        try await store.installUsagePublicationPlan(old, fingerprints: fingerprints(old))
+        let (planned, _) = try await loaded(store)
+        var retired = planned
+        retired.phase = .retired
+        try await store.saveUsagePublicationRun(retired, replacing: planned)
+        try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
+
+        // Installation normally requires a settled old run. Seed an unfinished
+        // historical row to exercise retirement directly at the journal boundary.
+        var unfinished = planned
+        unfinished.storageStop = .init(plan: old.key, batchIndex: 0, operation: .records, refusedHead: 1, reason: "507")
+        let body = try JSONEncoder().encode(unfinished)
+        let db = try await store.db()
+        try db.run("UPDATE usage_publication_journal SET body=?,digest=? WHERE category='run' AND id=?",
+                   [.bytes(body), .text(SyncCrypto.b64(SyncCrypto.sha(body))), .text("\(workspace)/\(device)/\(old.key.claimDigest)")])
+
+        var advanced = unfinished
+        advanced.phase = .writingRecords
+        do {
+            try await store.saveUsagePublicationRun(advanced, replacing: unfinished)
+            XCTFail("A superseded run must not advance publication")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        do {
+            try await store.saveUsagePublicationRun(retired, replacing: unfinished, explicitlyResumingStorage: true)
+            XCTFail("Retirement must preserve the superseded run's storage stop")
+        } catch UsagePublicationJournalError.invalidTransition {}
+
+        retired.storageStop = unfinished.storageStop
+        try await store.saveUsagePublicationRun(retired, replacing: unfinished)
+        let (saved, _) = try await loaded(store)
+        XCTAssertEqual(saved, retired)
     }
 
     func testFirstInstallChecksOutboxAndTerminalPreventsReinstallAfterReclamation() async throws {

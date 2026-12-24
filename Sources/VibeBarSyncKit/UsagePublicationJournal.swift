@@ -86,6 +86,11 @@ extension SyncStore {
 
     private struct PublicationJournalVersion: Decodable { let journalVersion: Int }
 
+    private struct PublicationClaim: Codable {
+        let journalVersion: Int
+        let digest: String
+    }
+
     private struct PublicationTarget: Codable {
         let journalVersion: Int
         let records: [UsagePublicationRecord]
@@ -184,6 +189,17 @@ extension SyncStore {
             }
     }
 
+    private static func isCurrentPublicationClaim(_ db: SyncDatabase, run: UsagePublicationRun) throws -> Bool {
+        let key = run.plan
+        if let claim = try journalRead(db, category: "current-claim", id: ownerPublicationStreamID(key), as: PublicationClaim.self) {
+            return claim.digest == key.claimDigest
+        }
+        // A journal written before the claim marker can identify its current
+        // run only if there is one run or this run is still unfinished.
+        if run.phase != .adopted && run.phase != .retired { return true }
+        return try ownerPublicationRuns(db, key: key).count == 1
+    }
+
     /// Storage pressure belongs to the owner stream even across claim changes.
     package func usagePublicationStorageStop(for key: UsagePublicationKey) throws -> UsagePublicationStorageStop? {
         try checkPublicationIdentity(key)
@@ -244,6 +260,9 @@ extension SyncStore {
             }
             let runs = try Self.ownerPublicationRuns(db, key: plan.key)
             let current = runs.first { $0.plan.runID == plan.key.runID }
+            if let current, try !Self.isCurrentPublicationClaim(db, run: current) {
+                throw UsagePublicationJournalError.invalidTransition
+            }
             if let current, current.plan == plan.key {
                 guard current.phase != .retired, current.phase != .adopted,
                       try Self.journalPlan(db, key: current.plan) == plan,
@@ -270,6 +289,8 @@ extension SyncStore {
                                   value: PublicationTarget(journalVersion: plan.journalVersion, records: plan.target))
             try Self.journalWrite(db, category: "fingerprints", id: plan.key.storageID, value: fingerprints)
             try Self.journalWrite(db, category: "run", id: plan.key.runID, value: UsagePublicationRun(plan: plan.key))
+            try Self.journalWrite(db, category: "current-claim", id: Self.ownerPublicationStreamID(plan.key),
+                                  value: PublicationClaim(journalVersion: plan.journalVersion, digest: plan.key.claimDigest))
         }
     }
 
@@ -286,6 +307,10 @@ extension SyncStore {
                   previous.storageStop == nil || updated.storageStop == previous.storageStop || (explicitlyResumingStorage && updated.storageStop == nil),
                   try Self.journalRead(db, category: "run", id: updated.plan.runID, as: UsagePublicationRun.self) == previous
             else { throw UsagePublicationJournalError.invalidTransition }
+            if try !Self.isCurrentPublicationClaim(db, run: previous) {
+                guard previous.phase != .retired, updated.phase == .retired, updated.storageStop == previous.storageStop
+                else { throw UsagePublicationJournalError.invalidTransition }
+            }
             if updated.phase != previous.phase {
                 switch (previous.phase, updated.phase) {
                 case (.planned, .writingRecords), (.planned, .manifestPending),
@@ -338,11 +363,13 @@ extension SyncStore {
         try journalWrite(db, category: "receipt", id: "\(plan.key.storageID)/\(index)", value: receipt)
     }
 
-    private static func mirrorID(_ key: UsagePublicationKey) -> String { "\(key.workspace)/\(key.device)/usage-summary" }
+    private static func ownerPublicationStreamID(_ key: UsagePublicationKey) -> String {
+        "\(key.workspace)/\(key.device)/usage-summary"
+    }
 
     package func usagePublicationOwnerMirror(for key: UsagePublicationKey) throws -> UsagePublicationOwnerMirror? {
         try checkPublicationIdentity(key)
-        return try Self.journalRead(db(), category: "mirror", id: Self.mirrorID(key), as: UsagePublicationOwnerMirror.self)
+        return try Self.journalRead(db(), category: "mirror", id: Self.ownerPublicationStreamID(key), as: UsagePublicationOwnerMirror.self)
     }
 
     /// D2 supplies the complete day/state mirror rebuilt from the verified
@@ -356,12 +383,13 @@ extension SyncStore {
         else { throw UsagePublicationJournalError.invalidTarget }
         let db = try db()
         try db.transaction {
-            if let prior = try Self.journalRead(db, category: "mirror", id: Self.mirrorID(key), as: UsagePublicationOwnerMirror.self) {
+            if let prior = try Self.journalRead(db, category: "mirror", id: Self.ownerPublicationStreamID(key),
+                                                as: UsagePublicationOwnerMirror.self) {
                 guard mirror.verifiedHead >= prior.verifiedHead,
                       mirror.verifiedHead != prior.verifiedHead || mirror.verifiedHash == prior.verifiedHash
                 else { throw UsagePublicationJournalError.invalidTarget }
             }
-            try Self.journalWrite(db, category: "mirror", id: Self.mirrorID(key), value: mirror)
+            try Self.journalWrite(db, category: "mirror", id: Self.ownerPublicationStreamID(key), value: mirror)
         }
     }
 
