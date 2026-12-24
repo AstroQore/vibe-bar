@@ -2990,6 +2990,35 @@ normative until folded into its section.
    the adoption mark and the pins in one transaction; every business
    signature compares the adopted manifest too.
 
+25. **Stage 4D shape (refines item 17).** The publisher is a persisted plan
+   that can be interrupted and continued; each run advances one verified
+   transition, and every remote write goes through the common settlement of
+   item 22. Phases kept on disk: planned, writing records, manifest pending,
+   verifying, adopted, retired (idle is the absence of a plan; retired is
+   final, and a new term gets a new claim digest and plan id). The transport
+   dimension is derived: clear, unresolved (a pending envelope, which must be
+   told apart by owner: this plan, a retired plan, another control operation,
+   unknown), or refused for storage, which needs its own persisted stop
+   because a definite refusal empties the outbox. A run and a plan are
+   separate records; the plan persists its target payloads, so a restart
+   resumes the same target without recomputing, and re-splitting batches after
+   a `507` never changes the target. The acknowledgement transaction that
+   clears the outbox also stores the batch receipt for the plan. Retry
+   eligibility for a projection envelope is judged from the evidence that
+   plan depends on, not from equality of the whole `usage-summary` head, and
+   missing evidence is kept apart from evidence that definitely lapsed. A new
+   term rebuilds the owner's real day and state mirror before its first
+   publication and removes business records outside the target, never
+   immutable control evidence. A published but not yet adopted result keeps
+   its own fingerprints; the next round waits for it to be verified, adopted
+   or retired. A manifest already in flight cannot be recalled: the publisher
+   stops resending and signing, settles the real outcome, and readers that
+   saw the newer authority or the withdrawal refuse the old result. It lands
+   as three parts: D1 the reference model, plan format and journal, with no
+   business write entry; D2 transport, progress and eligibility behind a
+   test-only entry; D3 the publishing loop, adoption and invalidation. No
+   merged state may write statistics while withdrawal, adoption or plan
+   recovery is still missing.
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
