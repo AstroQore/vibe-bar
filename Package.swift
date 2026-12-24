@@ -75,6 +75,9 @@ let package = Package(
             dependencies: [
                 .product(name: "VibeBarLocalization", package: "vibe-bar-i18n")
             ],
+            // This directory carries its own licence (Apache-2.0); the file
+            // is not a build input.
+            exclude: ["LICENSE"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

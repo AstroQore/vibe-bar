@@ -116,7 +116,7 @@ Single SwiftPM package, two product targets and one test target:
 ├── AGENTS.md / AGENT-DEPLOY.md / AGENT-PR.md
 ├── CONTRIBUTING.md / SECURITY.md
 ├── README.md / README.zh-CN.md
-├── LICENSE                        # AGPL-3.0-only
+├── LICENSE                        # AGPL-3.0-only (Sources/VibeBarSyncKit/LICENSE: Apache-2.0)
 └── CLAUDE.md
 ```
 
@@ -3362,7 +3362,11 @@ more than one human or agent shaped a commit.
 ## 9. Pull Request Workflow
 
 The repository is `AstroQore/vibe-bar` on GitHub. Default branch is
-`main`. Any contribution is licensed under AGPL-3.0.
+`main`. A contribution is licensed under the licence of the directory it
+changes: Apache-2.0 for `Sources/VibeBarSyncKit/` (the sync kernel shared
+with other clients, see its `LICENSE`), AGPL-3.0 everywhere else. Keep code
+moving between the two in mind: only move code into the kernel that may be
+offered under Apache-2.0.
 
 ### 9.1 Branch and worktree rules
 
@@ -4115,8 +4119,8 @@ because each one passed its first round of tests.
   writing the machine-managed `updates` branch at
   `https://raw.githubusercontent.com/AstroQore/vibe-bar/updates/appcast.xml`.
   Never hand-edit that shared appcast.
-- The license is AGPL-3.0-only; don't relicense without an explicit
-  board decision.
+- The license is AGPL-3.0-only, with `Sources/VibeBarSyncKit/` under
+  Apache-2.0; don't relicense either without an explicit board decision.
 - Releases remain ad-hoc signed when Apple credentials are absent. With the
   documented Developer ID secrets, the same workflow signs with hardened
   runtime, notarizes, and staples the unsandboxed app. There is no Homebrew
@@ -4124,8 +4128,8 @@ because each one passed its first round of tests.
 
 ## 13. What You Should Not Change Without Explicit Instruction
 
-- The license. AGPL-3.0-only is a board decision, not a code style
-  choice.
+- The license. AGPL-3.0-only, and Apache-2.0 for `Sources/VibeBarSyncKit/`,
+  are board decisions, not a code style choice.
 - The bundle ID `com.astroqore.VibeBar`.
 - The sandbox state in `Resources/VibeBar.entitlements`. The plist is
   intentionally empty (see § 6) so the misc-providers feature can read

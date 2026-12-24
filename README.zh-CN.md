@@ -310,6 +310,10 @@ App Bundle 一并提供。上述项目均与 Vibe Bar 相互独立；本致谢�
 Vibe Bar 采用
 [GNU Affero General Public License v3.0 only](LICENSE) 许可。
 
+同步内核 [`Sources/VibeBarSyncKit`](Sources/VibeBarSyncKit) 是唯一的例外：该目录按
+[Apache License 2.0](Sources/VibeBarSyncKit/LICENSE) 许可，便于其他客户端共用协议层。
+向该目录提交的贡献按 Apache-2.0 许可，其余位置的贡献按 AGPL-3.0 许可。
+
 ## Star 历史
 
 <p align="center">
