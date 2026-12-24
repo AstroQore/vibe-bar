@@ -125,6 +125,25 @@ public enum AppLocale {
         )
     }
 
+    /// An allowance figure: grouped with at most two decimals, and the
+    /// language's own short form ("4.1B" / "41亿") from a million up, where
+    /// every digit of a token budget no longer fits a card.
+    public static func quantity(_ value: Double) -> String {
+        if abs(value) >= 1_000_000 {
+            return value.formatted(
+                .number.notation(.compactName).precision(.fractionLength(0...2)).locale(current)
+            )
+        }
+        return value.formatted(
+            .number.precision(.fractionLength(0...2)).grouping(.automatic).locale(current)
+        )
+    }
+
+    /// Money in `code`, spelled the way the app's language spells it.
+    public static func currency(_ value: Double, code: String) -> String {
+        value.formatted(.currency(code: code).locale(current))
+    }
+
     /// A percentage with `fractionDigits` decimals.
     public static func percent(_ fraction: Double, fractionDigits: Int = 0) -> String {
         fraction.formatted(

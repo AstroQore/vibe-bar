@@ -388,6 +388,7 @@ public enum DeviceSyncQuotaOverlay {
             next.usedPercent = used
             next.resetAt = theirs.resetAt
             next.notStarted = theirs.notStarted
+            next.reconcileAmount(with: bucket)
             return next
         }
     }

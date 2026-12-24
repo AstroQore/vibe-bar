@@ -26,6 +26,9 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     public var rawWindowSeconds: Int?
     public var groupTitle: String?
     public var quantity: QuotaQuantity?
+    /// The absolute figures behind `usedPercent`, when the provider reports
+    /// them. Read `absoluteAmount`, which also covers a counted `quantity`.
+    public var amount: QuotaAmount?
     /// True when `resetAt` is the moment this bucket's count next *falls*
     /// rather than the moment its cycle ends.
     ///
@@ -75,8 +78,10 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         quantity: QuotaQuantity? = nil,
         hasRollingReset: Bool = false,
         shares: [QuotaBucketShare]? = nil,
-        notStarted: Bool = false
+        notStarted: Bool = false,
+        amount: QuotaAmount? = nil
     ) {
+        self.amount = amount
         self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
         self.shares = shares.flatMap { $0.isEmpty ? nil : $0 }
@@ -109,6 +114,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         case rawWindowSeconds
         case groupTitle
         case quantity
+        case amount
         case hasRollingReset
         case shares
         case notStarted
@@ -127,7 +133,8 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
             quantity: try container.decodeIfPresent(QuotaQuantity.self, forKey: .quantity),
             hasRollingReset: try container.decodeIfPresent(Bool.self, forKey: .hasRollingReset) ?? false,
             shares: try container.decodeIfPresent([QuotaBucketShare].self, forKey: .shares),
-            notStarted: try container.decodeIfPresent(Bool.self, forKey: .notStarted) ?? false
+            notStarted: try container.decodeIfPresent(Bool.self, forKey: .notStarted) ?? false,
+            amount: try container.decodeIfPresent(QuotaAmount.self, forKey: .amount)
         )
         grantExpiresAt = try container.decodeIfPresent(Date.self, forKey: .grantExpiresAt)
     }
@@ -143,6 +150,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         try container.encodeIfPresent(rawWindowSeconds, forKey: .rawWindowSeconds)
         try container.encodeIfPresent(groupTitle, forKey: .groupTitle)
         try container.encodeIfPresent(quantity, forKey: .quantity)
+        try container.encodeIfPresent(amount, forKey: .amount)
         // Absent means false, which is what every bucket written before this
         // was; only the buckets that carry one pay a key.
         if hasRollingReset { try container.encode(true, forKey: .hasRollingReset) }

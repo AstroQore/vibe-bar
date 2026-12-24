@@ -160,6 +160,16 @@ private func remainingPercent(_ entry: MiniEntry) -> Double {
     max(0, 100 - entry.bucket.usedPercent)
 }
 
+/// The absolute figures for a layout with no room to print them; its rows
+/// carry them in the tooltip.
+@MainActor
+private func entryAmount(_ entry: MiniEntry, _ store: SettingsStore) -> String? {
+    QuotaAmountText.caption(
+        for: entry.bucket, mode: store.displayMode,
+        hidesMoney: store.settings.costData.privacyModeEnabled
+    )
+}
+
 private struct MiniEmptyHint: View {
     var body: some View {
         Text(L10n.Quota.Mini.noLiveData)
@@ -331,7 +341,7 @@ struct MiniLedgerLayout: View {
         }
         .padding(.leading, MiniLedgerMetrics.rowIndent)
         .frame(height: MiniLedgerMetrics.rowHeight)
-        .help(miniEntryHelp(entry))
+        .help(miniEntryHelp(entry, amount: entryAmount(entry, settingsStore)))
         .surfaceItem(entry.id)
     }
 }
@@ -657,7 +667,7 @@ struct MiniTileLayout: View {
             .padding(.leading, 4)
         }
         .frame(width: MiniTileMetrics.tileWidth, height: MiniTileMetrics.tileHeight)
-        .help(miniTileHelp(entry))
+        .help(miniTileHelp(entry, amount: entryAmount(entry, settingsStore)))
         .surfaceItem(entry.id)
     }
 }
@@ -741,6 +751,8 @@ struct MiniFocusLayout: View {
                         .foregroundStyle(color)
                 }
                 .padding(.top, 2)
+                QuotaAmountCaption(bucket: headline.bucket, mode: mode, fontSize: 9)
+                    .frame(maxWidth: 224)
                 otherBucketsLine(page: page, headline: headline, mode: mode)
                 Text(forecast.map { miniForecastLine($0, now: now) } ?? resetLine(headline, now: now))
                     .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
@@ -943,20 +955,22 @@ private extension Array {
 
 /// Provider · group · bucket for a mini entry's tooltip, with the generic
 /// window words translated and every name left as its owner spells it.
-private func miniEntryHelp(_ entry: MiniEntry) -> String {
+private func miniEntryHelp(_ entry: MiniEntry, amount: String?) -> String {
     let group = QuotaGroupLabelLocalizer.displayComposed(
         entry.bucket.groupTitle ?? entry.subProviderDisplayName
     )
     let title = QuotaGroupLabelLocalizer.displayComposed(entry.bucket.title)
-    return "\(providerTitle(for: entry.tool)) · \(group) · \(title)"
+    let path = "\(providerTitle(for: entry.tool)) · \(group) · \(title)"
+    return amount.map { "\(path)\n\($0)" } ?? path
 }
 
 /// Provider · row · bucket for a tile's tooltip. A named helper rather than an
 /// interpolation at the call site: the join happens once, and every part that
 /// can be a generic window word goes through the localizer on the way.
-private func miniTileHelp(_ entry: MiniEntry) -> String {
+private func miniTileHelp(_ entry: MiniEntry, amount: String?) -> String {
     let title = QuotaGroupLabelLocalizer.displayComposed(entry.bucket.title)
-    return "\(providerTitle(for: entry.tool)) · \(entry.rowLabel) · \(title)"
+    let path = "\(providerTitle(for: entry.tool)) · \(entry.rowLabel) · \(title)"
+    return amount.map { "\(path)\n\($0)" } ?? path
 }
 
 /// SubProvider · row, upper-cased, for the focus layout's path line. The

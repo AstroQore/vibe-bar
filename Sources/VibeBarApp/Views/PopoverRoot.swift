@@ -2887,6 +2887,7 @@ struct ProviderBucketRow: View {
             } else if let pace {
                 UsagePaceRow(pace: pace, now: now, fontSize: density.resetCountdownFontSize)
             }
+            QuotaAmountCaption(bucket: bucket, mode: mode, fontSize: density.resetCountdownFontSize)
             if tool == .claude {
                 QuotaCreditCaption(accountId: accountId, bucket: bucket, mode: mode, now: now,
                                    fontSize: density.resetCountdownFontSize)

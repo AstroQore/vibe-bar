@@ -207,7 +207,10 @@ enum KiloResponseParser {
                 title: "Credits",
                 shortLabel: "Credits",
                 usedPercent: total > 0 ? used / total * 100 : 100,
-                groupTitle: "\(compact(used))/\(compact(total)) credits"
+                groupTitle: "\(compact(used))/\(compact(total)) credits",
+                amount: QuotaAmount(
+                    used: credits.used ?? credits.remaining.map { total - $0 }, limit: total
+                )
             ))
         }
         if let total = pass.total ?? pass.used.flatMap({ used in pass.remaining.map { used + $0 } }) {
@@ -223,7 +226,10 @@ enum KiloResponseParser {
                 shortLabel: "Pass",
                 usedPercent: total > 0 ? used / total * 100 : 100,
                 resetAt: pass.resetsAt,
-                groupTitle: group
+                groupTitle: group,
+                amount: QuotaAmount(
+                    used: pass.used ?? pass.remaining.map { total - $0 }, limit: total, currencyCode: "USD"
+                )
             ))
         }
 

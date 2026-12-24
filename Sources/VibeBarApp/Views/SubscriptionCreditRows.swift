@@ -59,6 +59,29 @@ struct SubscriptionCreditRows: View {
     }
 }
 
+/// "Remaining / total" under a quota bar, for a bucket whose provider reports
+/// absolute figures; nothing for a percentage-only one. The sentence is
+/// prepared when the reading is stored (`QuotaAmountText`).
+struct QuotaAmountCaption: View {
+    let bucket: QuotaBucket
+    let mode: DisplayMode
+    let fontSize: CGFloat
+    @EnvironmentObject private var settingsStore: SettingsStore
+
+    var body: some View {
+        if let caption = QuotaAmountText.caption(
+            for: bucket, mode: mode,
+            hidesMoney: settingsStore.settings.costData.privacyModeEnabled
+        ) {
+            Text(caption)
+                .font(.system(size: fontSize).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+}
+
 /// The provider's actual dollar figures occupy the usual secondary caption.
 struct QuotaCreditCaption: View {
     let accountId: String?
@@ -74,12 +97,10 @@ struct QuotaCreditCaption: View {
            case let .claude(_, promotions) = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits,
            let credit = SubscriptionCredits.currentPromotions(promotions, at: now)
                .first(where: { $0.matches(bucket) }) {
-            let remaining = mode == .remaining
-            let figure = remaining ? credit.remainingUSD : credit.limitUSD - credit.remainingUSD
-            let label = remaining ? L10n.Quota.Mode.remaining : L10n.Quota.Mode.used
             HStack(spacing: 4) {
-                Text(usd(figure) + " / " + usd(credit.limitUSD))
-                Text(label)
+                if let amount = QuotaAmount(remaining: credit.remainingUSD, limit: credit.limitUSD, currencyCode: "USD") {
+                    Text(QuotaAmountText.text(amount, mode: mode))
+                }
                 if bucket.resetAt == nil, let expiry = credit.expiresAt {
                     Text(L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "MMMdHHmm")))
                 }
@@ -91,5 +112,5 @@ struct QuotaCreditCaption: View {
 }
 
 private func usd(_ value: Double) -> String {
-    value.formatted(.currency(code: "USD").locale(AppLocale.current))
+    AppLocale.currency(value, code: "USD")
 }

@@ -471,14 +471,11 @@ private struct MiscQuotaBody: View {
                     fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
                 )
             }
-            if tool == .mimo, let quantity = bucket.quantity, let limit = quantity.limit,
-               let used = quantity.used {
-                Text(verbatim: "\(used.formatted(.number.locale(AppLocale.current))) / \(limit.formatted(.number.locale(AppLocale.current)))")
-                    .font(.system(size: density.resetCountdownFontSize))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            if let group = bucket.groupTitle, !group.isEmpty, group != bucket.title {
+            QuotaAmountCaption(
+                bucket: bucket, mode: mode,
+                fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
+            )
+            if let group = QuotaAmountText.groupDetail(for: bucket), !group.isEmpty, group != bucket.title {
                 Text(QuotaGroupLabelLocalizer.displayComposed(group))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

@@ -169,7 +169,8 @@ enum OpenRouterResponseParser {
                 title: "Key Limit",
                 shortLabel: "Key",
                 usedPercent: usage / limit * 100,
-                groupTitle: "\(money(usage)) / \(money(limit))"
+                groupTitle: "\(money(usage)) / \(money(limit))",
+                amount: QuotaAmount(used: keyStats.usage, limit: limit, currencyCode: "USD")
             ))
         }
 
@@ -181,7 +182,8 @@ enum OpenRouterResponseParser {
                 title: "Credits",
                 shortLabel: "Credits",
                 usedPercent: used / credits.totalCredits * 100,
-                groupTitle: "\(money(remaining)) left"
+                groupTitle: "\(money(remaining)) left",
+                amount: QuotaAmount(used: used, limit: credits.totalCredits, currencyCode: "USD")
             ))
         }
 
