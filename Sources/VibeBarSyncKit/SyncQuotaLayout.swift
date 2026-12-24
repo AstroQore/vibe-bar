@@ -125,6 +125,9 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                 SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: .empty, activity: activity,
                                                 now: now, allowsPostResetGrace: allowsPostResetGrace)
             }
+            // A displayed window that has not started has no forecast, whatever
+            // an older identity reading still says about the previous window.
+            if displayed.notStarted { return coldStart(displayed).withoutPrediction() }
             if foldedAccount.identityReading.isDeviceLocal {
                 // The newest reading supplies the quota value. A shared pool's
                 // percentFrom adjustment is display-only on this path.
@@ -694,11 +697,11 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         let interval = older.addingTimeInterval(-resetAgreement)...newer.addingTimeInterval(resetAgreement)
         if let end = before.resetAt, !interval.contains(end) { return false }
         guard let reset = after.resetAt else { return before.resetAt != nil }
-        if let end = before.resetAt,
-           (before.windowSeconds == nil || after.windowSeconds == nil), (older...newer).contains(end) {
-            return true
-        }
-        guard let length = after.windowSeconds, length > 0 else { return false }
+        // Either reading's length describes the bucket. With neither, a reset that
+        // fell between the reads is skipped; with one, the new window is still checked.
+        let known = after.windowSeconds ?? before.windowSeconds
+        if let end = before.resetAt, known == nil, (older...newer).contains(end) { return true }
+        guard let length = known, length > 0 else { return false }
         let start = reset.addingTimeInterval(-TimeInterval(length))
         guard interval.contains(start) else { return false }
         guard let end = before.resetAt else { return true }

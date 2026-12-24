@@ -341,6 +341,30 @@ final class SyncQuotaLayoutFoldTests: XCTestCase {
         }
     }
 
+    func testKnownWindowLengthStillExposesAConflictWhenTheOtherReadingOmitsIt() {
+        // The older reset fell between the reads, but the newer window began long
+        // before it: not a rollover, so the weekly agreement must not fold the pair.
+        for (beforeLength, afterLength) in [(nil, 18_000), (18_000, nil)] as [(Int?, Int?)] {
+            let a = reading("a", on: "A", at: -91, buckets: [bucket("short", reset: -90, window: beforeLength), bucket()])
+            let b = reading("b", on: "B", at: -89, buckets: [bucket("short", reset: 9_000, window: afterLength), bucket()])
+            XCTAssertEqual(SyncQuotaLayout.folded([a, b]).count, 2)
+        }
+    }
+
+    func testDisplayedNotStartedWindowHasNoForecastDespiteTheIdentityReading() throws {
+        let portable = reading("portable", on: "A", at: -200, local: false,
+                               buckets: [bucket("short", reset: -100, window: fiveHours, used: 60), bucket()])
+        let local = reading("local", on: "B", at: -10,
+                            buckets: [bucket("short", reset: nil, window: fiveHours, notStarted: true, used: 0), bucket()])
+        let primaryLane = try lane(for: portable)
+        let layout = SyncQuotaLayout.make(snapshot([local, portable], annotatingDevices: ["A"]), now: now)
+        let member = try XCTUnwrap(layout.primary.first?.members.first)
+        XCTAssertEqual(member.collapsedCopies, 1)
+        let result = try XCTUnwrap(member.forecast(forBucketID: "short",
+            lanes: .init(byDevice: ["A": [primaryLane.id: primaryLane]]), now: now, allowsPostResetGrace: true))
+        XCTAssertNil(result.forecast)
+    }
+
     func testLocalFoldForecastUsesNewestDisplayedReadingWithoutLanes() throws {
         let a = reading("a", on: "A", at: -3600, buckets: [bucket(window: 604_800, used: 20)])
         let b = reading("b", on: "B", at: -10, buckets: [bucket(window: 604_800, used: 85)])
