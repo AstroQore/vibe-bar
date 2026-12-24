@@ -2898,16 +2898,16 @@ struct ProviderBucketRow: View {
                let capacity = QuotaCapacityCaption.text(
                    environment: environment,
                    accountId: accountId ?? environment.account(for: tool)?.id,
-                   bucketId: bucket.id
+                   bucket: bucket
                ) {
-                Text(capacity)
+                Text(capacity.text)
                     .font(.system(size: max(8, density.resetCountdownFontSize - 1)))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .minimumScaleFactor(0.85)
                     .padding(.top, -2)
-                    .help(L10n.Quota.Capacity.help)
+                    .help(capacity.help)
             }
         }
     }

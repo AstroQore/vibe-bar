@@ -7,6 +7,93 @@ final class DeviceSyncQueryTests: XCTestCase {
     private let local = "00000000-0000-4000-8000-000000000010"
     private let peer = "00000000-0000-4000-8000-000000000011"
 
+    func testQuotaWindowMergesSameAccountAndDeduplicatesLaggingPeer() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("SyncedCapacity")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+
+        let bucketStart = Date(timeIntervalSince1970: 1_767_225_600)
+        let start = bucketStart.addingTimeInterval(1_800)
+        let end = start.addingTimeInterval(9_000)
+        let native = try XCTUnwrap(UsageNativeIdentity("response", "synthetic-response"))
+        let shared = try XCTUnwrap(SyncUsage.id(harness: .codex, native: native))
+        let event = UsageLedgerFixtures.event(date: start.addingTimeInterval(120),
+                                               input: 30, output: 10, harness: .codex)
+            .withNativeIdentity(native)
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: [UsageLedgerFixtures.priced(event)]))
+
+        func insert(_ device: String, id: String, at time: Date, tokens: Int64, micros: Int64, winner: Int64 = 1) throws {
+            try db.run(
+                """
+                INSERT INTO usage_remote_events (
+                    device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,day,model,
+                    fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+                ) VALUES (?,X'A1','fixture',0,1,0,?,'codex','codex',?,'2026-01-01','gpt-5',?,0,0,0,0,?,?)
+                """,
+                [.text(device), .text(id), .int(Int64(time.timeIntervalSince1970)), .int(tokens), .int(micros), .int(winner)]
+            )
+        }
+        try insert(peer, id: shared, at: event.date, tokens: 400, micros: 100) // A winner can be the peer.
+        try insert(local, id: shared, at: event.date, tokens: 400, micros: 100, winner: 0)
+        try insert(peer, id: "only-on-peer", at: start.addingTimeInterval(300), tokens: 60, micros: 500_000)
+        try insert(peer, id: "before-refill", at: bucketStart, tokens: 1_000, micros: 9_000_000)
+        try insert(peer, id: "after-reading", at: end.addingTimeInterval(1), tokens: 1_000, micros: 9_000_000)
+        // A legacy day overlaps the refill and cannot be split or deduplicated.
+        try db.run(
+            """
+            INSERT INTO usage_legacy VALUES
+            (?,X'A2','2026-01-01','codex','codex','gpt-5',1,9000,0,0,0,9000000,0,0,0)
+            """, [.text(peer)]
+        )
+
+        let singleAccount = DeviceSyncQuotaSelection(hasCapacityAccountRoster: true)
+        let devices = singleAccount.capacityUsageDevices(tool: .codex, localAccountCount: 1)
+        XCTAssertEqual(devices, .all)
+        for published in [false, true] {
+            try await ledger.attachSyncedUsage(.init(url: url, localDevice: local, devices: [peer], published: published))
+            let total = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
+                                                          from: start, to: end, devices: devices)
+            XCTAssertEqual(total.requests, 2)
+            XCTAssertEqual(total.syncedRequests, 1)
+            XCTAssertEqual(total.tokens, 100)
+            XCTAssertEqual(total.costMicros, 750_000)
+            XCTAssertEqual(total.nextEventAt, end.addingTimeInterval(1))
+        }
+
+        let foreignAccount = DeviceSyncQuotaSnapshot(accountHash: "synthetic-other-account", tool: .codex, plan: nil,
+                                                      buckets: [], fetchedAt: end,
+                                                      source: .init(deviceID: peer, isRemote: true))
+        let multiple = DeviceSyncQuotaSelection(remoteOnly: [foreignAccount], hasCapacityAccountRoster: true)
+        let localOnly = multiple.capacityUsageDevices(tool: .codex, localAccountCount: 1)
+        XCTAssertEqual(localOnly, .local)
+        XCTAssertEqual(singleAccount.capacityUsageDevices(tool: .codex, localAccountCount: 2), .local)
+        XCTAssertEqual(DeviceSyncQuotaSelection().capacityUsageDevices(tool: .codex, localAccountCount: 1), .local)
+        let total = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
+                                                      from: start, to: end, devices: localOnly)
+        XCTAssertEqual(total.requests, 1)
+        XCTAssertEqual(total.syncedRequests, 0)
+        XCTAssertEqual(total.tokens, 40)
+        XCTAssertEqual(total.costMicros, 250_000)
+    }
+
+    func testQuotaWindowReadinessRequiresSuccessfulScanAndResetsAfterErase() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("CapacityScan")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let beforeScan = try await ledger.quotaCapacityReady(for: .codex)
+        XCTAssertFalse(beforeScan)
+        await ledger.scanPassFinished(tool: .codex, complete: false)
+        let afterPartialScan = try await ledger.quotaCapacityReady(for: .codex)
+        XCTAssertFalse(afterPartialScan)
+        await ledger.scanPassFinished(tool: .codex, complete: true)
+        let afterCompleteScan = try await ledger.quotaCapacityReady(for: .codex)
+        XCTAssertTrue(afterCompleteScan)
+        try await ledger.eraseAll()
+        let afterErase = try await ledger.quotaCapacityReady(for: .codex)
+        XCTAssertFalse(afterErase)
+    }
+
     func testDisabledLedgerMatchesBaselineAndMeasuresHundredThousandRemoteRows() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

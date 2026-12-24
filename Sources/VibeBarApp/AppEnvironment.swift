@@ -107,6 +107,7 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var capacityEstimates: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
     /// The ledger answers the estimates were computed from, keyed by account
     /// and bucket and stamped with the window start and ledger revision.
+    private var capacityLedgerTask: Task<Void, Never>?
     private var capacityUsageCache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
     /// What this Mac logged, in the current window, for each product of a
     /// shared pool that is exactly one local harness
@@ -594,8 +595,31 @@ final class AppEnvironment: ObservableObject {
             .store(in: &cancellables)
         deviceSync.$presentation.map(\.quota)
             .removeDuplicates()
-            .sink { [weak service] in service?.applyDeviceSyncQuota($0) }
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak service] selection in
+                service?.applyDeviceSyncQuota(selection)
+                self?.scheduleCapacityEstimates()
+            }
             .store(in: &cancellables)
+        accounts.$accounts
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
+            .store(in: &cancellables)
+        costService.$isRefreshing
+            .removeDuplicates()
+            .filter { !$0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
+            .store(in: &cancellables)
+        if let ledger {
+            capacityLedgerTask = Task { @MainActor [weak self] in
+                for await _ in await ledger.capacityUsageChanges() {
+                    guard let self else { break }
+                    if !self.costService.isRefreshing { self.scheduleCapacityEstimates() }
+                }
+            }
+        }
         deviceSync.startWhenConfigured()
         eink.start()
         skillUpdateCheckDriver = SkillUpdateCheckDriver(service: skillsService, settings: settings)
@@ -665,6 +689,7 @@ final class AppEnvironment: ObservableObject {
     deinit {
         pricingRefreshTask?.cancel()
         costScanTask?.cancel()
+        capacityLedgerTask?.cancel()
     }
 
     /// Local cost scans on their own slow cadence, decoupled from the quota
@@ -1711,6 +1736,7 @@ struct CapacityUsageEntry: Equatable {
     let windowStart: Date
     let cutoff: Date
     let revision: UInt64
+    var devices: UsageDeviceSelection = .local
     let usage: QuotaWindowLedgerUsage?
 }
 
@@ -1779,14 +1805,20 @@ extension AppEnvironment {
 
     private func recomputeCapacityEstimates() async {
         let privacy = settingsStore.settings.costData.privacyModeEnabled
+        if !privacy, costService.isRefreshing { return }
         let ledger = usageLedger
         let revision = await ledger?.contentRevision() ?? 0
+        let selection = deviceSync.presentation.quota
+        let evidenceRevision = quotaService.capacityEvidenceRevision
+        let configuredCounts = Dictionary(grouping: accountStore.accounts, by: \.tool).mapValues(\.count)
+        var readyTools: [ToolType: Bool] = [:]
         var next: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
         var nextProducts: [QuotaProductUsageKey: QuotaProductLocalUsage] = [:]
         var productCache: [QuotaProductUsageKey: CapacityUsageEntry] = [:]
         let quotas = accountStore.accounts.compactMap { quotaService.localCachedQuota(for: $0.id) }
         for quota in quotas {
+            guard privacy || quotaService.capacityEvidenceIsSettled(for: quota) else { continue }
             for bucket in quota.buckets {
                 let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)
                 if !products.isEmpty {
@@ -1819,17 +1851,22 @@ extension AppEnvironment {
                     // moves where counting starts, from what is already
                     // recorded: the bucket's reads, its cycles, the account's
                     // credit events.
+                    let sample = FillTimelinePoint(accountId: quota.accountId, tool: quota.tool, bucketId: bucket.id,
+                                                   slotStart: quota.queriedAt, usedPercent: bucket.usedPercent,
+                                                   sampledAt: quota.queriedAt)
+                    let observations = quotaService.observationsByAccountBucket[key] ?? []
                     let counting = QuotaCapacityEstimator.countingStart(
+                        accountId: quota.accountId,
                         bucketId: bucket.id,
                         windowStart: windowStart,
-                        now: Date(),
-                        observations: quotaService.observationsByAccountBucket[key] ?? [],
+                        now: quota.queriedAt,
+                        observations: observations.filter { $0.sampledAt != sample.sampledAt } + [sample],
                         cycles: quotaService.historyByAccountBucket[key] ?? [],
                         redemptions: quotaService.resetRedemptions
                             .filter { $0.accountId == quota.accountId }
                             .map(\.credit)
                     )
-                    guard case .from(let countFrom) = counting else {
+                    guard case .from(let countFrom, _) = counting else {
                         next[key] = QuotaCapacityEstimator.estimate(
                             tool: quota.tool, bucket: bucket, usage: nil, privacyMode: privacy,
                             sharedWithOtherAccount: shared, countingStart: counting
@@ -1841,16 +1878,40 @@ extension AppEnvironment {
                     let cutoff = QuotaCapacityEstimator.usageQueryEnd(
                         bucket: bucket, readingAt: quota.queriedAt, countingFrom: countFrom
                     )
+                    let ready: Bool
+                    if let previous = readyTools[attribution.ledgerTool] {
+                        ready = previous
+                    } else {
+                        if DemoMode.isEnabled {
+                            ready = true
+                        } else {
+                            ready = (try? await ledger?.quotaCapacityReady(for: attribution.ledgerTool)) == true
+                        }
+                        readyTools[attribution.ledgerTool] = ready
+                    }
+                    guard ready else {
+                        next[key] = .unreliable(.ledgerUnavailable, usedPercent: bucket.usedPercent, windowStart: windowStart)
+                        continue
+                    }
+                    let devices = selection.capacityUsageDevices(
+                        tool: quota.tool, localAccountCount: configuredCounts[quota.tool, default: 0]
+                    )
                     var entry = capacityUsageCache[key]
-                    if entry?.windowStart != countFrom || entry?.cutoff != cutoff || entry?.revision != revision {
+                    let canReuse = entry.map { cached in
+                        cached.windowStart == countFrom && cached.revision == revision && cached.devices == devices
+                            && cutoff >= cached.cutoff && cutoff <= (cached.usage?.nextEventAt ?? .distantPast)
+                    } ?? false
+                    if !canReuse {
                         let usage = try? await ledger?.quotaWindowUsage(
                             tool: attribution.ledgerTool,
                             harnesses: attribution.harnesses,
                             modelSubstrings: attribution.modelSubstrings,
                             from: countFrom,
-                            to: cutoff
+                            to: cutoff,
+                            devices: devices
                         )
-                        entry = CapacityUsageEntry(windowStart: countFrom, cutoff: cutoff, revision: revision, usage: usage)
+                        entry = CapacityUsageEntry(windowStart: countFrom, cutoff: cutoff, revision: revision,
+                                                   devices: devices, usage: usage)
                     }
                     cache[key] = entry
                     next[key] = QuotaCapacityEstimator.estimate(
@@ -1859,6 +1920,12 @@ extension AppEnvironment {
                     )
                 }
             }
+        }
+        if (await ledger?.contentRevision() ?? 0) != revision
+            || evidenceRevision != quotaService.capacityEvidenceRevision
+            || privacy != settingsStore.settings.costData.privacyModeEnabled {
+            capacityPending = true
+            return
         }
         capacityUsageCache = cache
         productUsageCache = productCache
@@ -1890,9 +1957,10 @@ extension AppEnvironment {
         )
         let historyKey = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
         let counting = QuotaCapacityEstimator.countingStart(
+            accountId: quota.accountId,
             bucketId: bucket.id,
             windowStart: windowStart,
-            now: Date(),
+            now: quota.queriedAt,
             observations: quotaService.observationsByAccountBucket[historyKey] ?? [],
             cycles: quotaService.historyByAccountBucket[historyKey] ?? [],
             redemptions: quotaService.resetRedemptions

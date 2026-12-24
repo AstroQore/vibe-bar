@@ -42,6 +42,11 @@ public final class QuotaService: ObservableObject {
     /// window-capacity estimate recomputes on this, never on the quota alone,
     /// so a refill that only the new evidence shows is never missed.
     @Published public private(set) var capacityEvidenceRevision: UInt64 = 0
+    private var settledCapacityReadings: [String: Date] = [:]
+
+    public func capacityEvidenceIsSettled(for quota: AccountQuota) -> Bool {
+        settledCapacityReadings[quota.accountId] == quota.queriedAt
+    }
     /// Invalidates presentation consumers when the synchronized read model
     /// changes, independently of this Mac's refresh and alert publishers.
     @Published public private(set) var deviceSyncQuotaRevision: UInt64 = 0
@@ -169,6 +174,7 @@ public final class QuotaService: ObservableObject {
             self?.applyInitialSubscriptionHistory(samples)
             await self?.reloadResetCredits()
             self?.featureResetHistory = await history.allFeatureResets()
+            self?.settledCapacityReadings = cached.mapValues(\.queriedAt)
             self?.capacityEvidenceRevision &+= 1
         }
     }
@@ -424,6 +430,7 @@ public final class QuotaService: ObservableObject {
     public func clear(accountId: String) {
         clearedSyncAccounts.insert(accountId)
         lastSuccessByAccount.removeValue(forKey: accountId)
+        settledCapacityReadings.removeValue(forKey: accountId)
         if selectedSyncSnapshot(for: accountId) != nil { updateVisibleSyncQuota() }
         lastErrorByAccount.removeValue(forKey: accountId)
         lastUpdatedByAccount.removeValue(forKey: accountId)
@@ -683,6 +690,7 @@ public final class QuotaService: ObservableObject {
             await (isolatedPersistence?.history ?? .shared).observe(quota, retentionDays: retention)
             await self?.refreshObservations(for: quota)
             await self?.refreshSubscriptionHistory(for: quota)
+            self?.settledCapacityReadings[quota.accountId] = quota.queriedAt
             self?.capacityEvidenceRevision &+= 1
             // Runs last so the forecast sees the observation this very refresh
             // just recorded. Refresh-time only — the history chart must never

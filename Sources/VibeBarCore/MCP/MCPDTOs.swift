@@ -125,7 +125,7 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
 
 /// `buckets[].capacityEstimate`: `tokens` and `costUSD` (API list prices)
 /// the whole window is estimated to hold, `basis` naming what it counts
-/// (`localLedgerLowerBound`), and, when no figure is given, why
+/// (`localLedgerLowerBound` or `syncedLedgerLowerBound`), and, when no figure is given, why
 /// (`unreliableReason`: `lowUsage`, `limitReached`, `windowStartUnknown`,
 /// `notStarted`, `attributionUnknown`, `ledgerCoverage`, `noAttributedUsage`,
 /// `multipleAccounts`, `refilledMidWindow`, `privacyMode`, `ledgerUnavailable`).
@@ -139,7 +139,7 @@ public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
     public init(_ estimate: QuotaCapacityEstimate) {
         tokens = estimate.tokens
         costUSD = estimate.costUSD
-        basis = QuotaCapacityEstimate.basis
+        basis = estimate.usageBasis
         windowStart = estimate.windowStart
         unreliableReason = estimate.unreliableReason?.rawValue
     }

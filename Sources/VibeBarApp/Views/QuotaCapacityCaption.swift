@@ -9,25 +9,39 @@ import VibeBarCore
 enum QuotaCapacityCaption {
     /// `nil` unless the estimate is reliable — an unreliable one says
     /// nothing on screen (MCP's `capacityEstimate` carries the reason).
+    struct Caption {
+        let text: String
+        let help: String
+    }
+
     static func text(
         environment: AppEnvironment,
         accountId: String?,
-        bucketId: String
-    ) -> String? {
+        bucket: QuotaBucket
+    ) -> Caption? {
         guard let accountId,
               let estimate = environment.capacityEstimates[
-                  SubscriptionHistoryKey(accountId: accountId, bucketId: bucketId)
+                  SubscriptionHistoryKey(accountId: accountId, bucketId: bucket.id)
               ],
               estimate.isReliable,
+              estimate.usedPercent == bucket.usedPercent,
+              estimate.windowStart == QuotaCapacityEstimator.windowStart(for: bucket),
               let tokens = estimate.tokens
         else { return nil }
         let tokenText = UsageFormatting.compactTokens(tokens)
-        guard let cost = estimate.costUSD else {
-            return L10n.Quota.Capacity.estimateTokensOnly(tokens: tokenText)
+        let costText = estimate.costUSD.map { UsageFormatting.compactUSD(Int64(($0 * 1_000_000).rounded())) }
+        if estimate.includesSyncedUsage {
+            // The current quota strings expressly describe a local-only
+            // estimate. Reuse the catalog's unit and lower-bound format.
+            let tokenBound = L10n.Workbench.Sessions.Meta.costLowerBound(
+                cost: L10n.Usage.Activity.tokensShort(tokens: tokenText)
+            )
+            let parts = [tokenBound] + (costText.map { [L10n.Workbench.Sessions.Meta.costLowerBound(cost: $0)] } ?? [])
+            return Caption(text: ListFormatter.localizedString(byJoining: parts),
+                           help: L10n.Workbench.Sessions.Meta.costHelp)
         }
-        return L10n.Quota.Capacity.estimate(
-            tokens: tokenText,
-            cost: UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))
-        )
+        let localText = costText.map { L10n.Quota.Capacity.estimate(tokens: tokenText, cost: $0) }
+            ?? L10n.Quota.Capacity.estimateTokensOnly(tokens: tokenText)
+        return Caption(text: localText, help: L10n.Quota.Capacity.help)
     }
 }

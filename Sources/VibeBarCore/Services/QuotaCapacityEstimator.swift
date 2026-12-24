@@ -67,6 +67,9 @@ public enum QuotaCapacityAttributionTable {
 /// coverage. Produced by `UsageEventLedger.quotaWindowUsage`.
 public struct QuotaWindowLedgerUsage: Sendable, Equatable {
     public var requests: Int
+    public var syncedRequests: Int = 0
+    /// A cached sum at a fixed ledger revision stays valid up to this instant.
+    public var nextEventAt: Date = .distantFuture
     public var unpricedRequests: Int
     public var tokens: Int64
     public var costMicros: Int64
@@ -135,10 +138,12 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
         case ledgerUnavailable
     }
 
-    /// Every estimate counts this Mac's ledger only. Other machines, the
-    /// provider's web and desktop apps and cloud tasks draw on the same pool
-    /// unseen, so the figure is a lower bound of the window's real size.
+    /// Local and synchronized requests can both be incomplete. Use on other
+    /// surfaces and events still waiting to sync keep the estimate a lower bound.
     public static let basis = "localLedgerLowerBound"
+    public var usageBasis: String {
+        includesSyncedUsage ? "syncedLedgerLowerBound" : Self.basis
+    }
 
     public var tokens: Int64?
     /// At API list prices; nil when any attributed request was unpriced.
@@ -146,6 +151,7 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
     public var usedPercent: Double
     public var windowStart: Date?
     public var unreliableReason: UnreliableReason?
+    public var includesSyncedUsage: Bool = false
 
     public var isReliable: Bool { unreliableReason == nil }
 
@@ -216,7 +222,7 @@ public enum QuotaCapacityEstimator {
     public enum CountingStart: Sendable, Equatable {
         /// Count from this moment: the window start, or the first read that
         /// saw the latest mid-window refill.
-        case from(Date)
+        case from(Date, baselineUsedPercent: Double = 0)
         /// A refill happened (or cannot be ruled out) and its time is not
         /// known closely enough.
         case refillTimeUnknown
@@ -254,6 +260,7 @@ public enum QuotaCapacityEstimator {
     /// further apart than `maximumObservationGap` after the counting start,
     /// is `.refillTimeUnknown`.
     public static func countingStart(
+        accountId: String,
         bucketId: String,
         windowStart: Date,
         now: Date,
@@ -261,43 +268,64 @@ public enum QuotaCapacityEstimator {
         cycles: [SubscriptionWindowSample],
         redemptions: [ResetCreditEvent]
     ) -> CountingStart {
-        struct Refill { let lower: Date?; let upper: Date }
+        struct Refill {
+            let lower: Date?
+            let upper: Date
+            let baseline: Double?
+        }
         var refills: [Refill] = []
 
         let points = observations
-            .filter { $0.bucketId == bucketId && $0.sampledAt <= now }
+            .filter { $0.accountId == accountId && $0.bucketId == bucketId && $0.sampledAt <= now }
             .sorted { $0.sampledAt < $1.sampledAt }
         for (previous, next) in zip(points, points.dropFirst())
         where previous.usedPercent - next.usedPercent >= refillDropPoints {
-            refills.append(Refill(lower: previous.sampledAt, upper: next.sampledAt))
+            refills.append(Refill(lower: previous.sampledAt, upper: next.sampledAt, baseline: next.usedPercent))
         }
-        for cycle in cycles where cycle.bucketId == bucketId {
+        for cycle in cycles where cycle.accountId == accountId && cycle.bucketId == bucketId {
             guard let completedAt = cycle.completedAt else { continue }
             if let credit = cycle.creditRedemptionDate, !cycle.creditRedemptionInferred {
-                refills.append(Refill(lower: credit, upper: credit))
+                refills.append(Refill(lower: credit, upper: credit, baseline: 0))
             } else if let details = cycle.resetDetails {
-                refills.append(Refill(lower: details.observedAfter, upper: details.observedBefore))
+                refills.append(Refill(lower: details.observedAfter, upper: details.observedBefore, baseline: details.nextUsedPercent))
             } else {
                 // The cycle's last read before it closed brackets the refill.
-                refills.append(Refill(lower: cycle.lastSeenAt < completedAt ? cycle.lastSeenAt : nil, upper: completedAt))
+                refills.append(Refill(lower: cycle.lastSeenAt < completedAt ? cycle.lastSeenAt : nil, upper: completedAt, baseline: nil))
             }
         }
         for credit in redemptions where credit.clears?.contains(bucketId) ?? true {
             refills.append(credit.isInferred
-                ? Refill(lower: credit.observedAfter, upper: credit.occurredAt)
-                : Refill(lower: credit.occurredAt, upper: credit.occurredAt))
+                ? Refill(lower: credit.observedAfter, upper: credit.occurredAt, baseline: nil)
+                : Refill(lower: credit.occurredAt, upper: credit.occurredAt, baseline: 0))
         }
 
         let boundary = windowStart.addingTimeInterval(boundaryTolerance)
         let inside = refills.filter { refill in
-            refill.upper <= now && (refill.lower ?? refill.upper) > boundary
+            guard refill.upper <= now else { return false }
+            if refill.lower == refill.upper { return refill.upper > windowStart }
+            return (refill.lower ?? refill.upper) > boundary
         }
         var start = windowStart
-        if let latest = inside.max(by: { $0.upper < $1.upper }) {
-            guard let lower = latest.lower,
+        var baseline = 0.0
+        if let latest = inside.max(by: { lhs, rhs in
+            if lhs.upper != rhs.upper { return lhs.upper < rhs.upper }
+            return (lhs.lower ?? .distantPast) < (rhs.lower ?? .distantPast)
+        }) {
+            guard let lower = latest.lower, latest.upper >= lower,
                   latest.upper.timeIntervalSince(lower) <= refillTimeTolerance
             else { return .refillTimeUnknown }
             start = latest.upper
+            // A sparse timeline and a reset receipt can bracket the same
+            // drop differently. Use the tighter time evidence and the actual
+            // post-reset reading when the timeline retained it.
+            let observed = points.last(where: { $0.sampledAt == latest.upper })?.usedPercent
+            let exact = latest.lower == latest.upper
+            guard let measured = (exact ? latest.baseline : observed)
+                ?? latest.baseline
+                ?? inside.first(where: { $0.upper == latest.upper && $0.baseline != nil })?.baseline,
+                  (0..<100).contains(measured)
+            else { return .refillTimeUnknown }
+            baseline = measured
         }
 
         // A refill could hide in a long silence; past the counting start,
@@ -308,7 +336,7 @@ public enum QuotaCapacityEstimator {
             last = point.sampledAt
         }
         if now.timeIntervalSince(last) > maximumObservationGap { return .refillTimeUnknown }
-        return .from(start)
+        return .from(start, baselineUsedPercent: baseline)
     }
 
     public static func preflight(
@@ -352,10 +380,13 @@ public enum QuotaCapacityEstimator {
         // The ledger was asked from the counting start, so coverage is judged
         // there too; `windowStart` stays the window's own for the caller.
         let start: Date
+        let baseline: Double
         switch countingStart ?? .from(windowStart) {
         case .refillTimeUnknown:
             return .unreliable(.refilledMidWindow, usedPercent: bucket.usedPercent, windowStart: windowStart)
-        case .from(let date): start = max(date, windowStart)
+        case .from(let date, let usedAtStart):
+            start = max(date, windowStart)
+            baseline = usedAtStart
         }
         let used = bucket.usedPercent
         guard let usage else { return .unreliable(.ledgerUnavailable, usedPercent: used, windowStart: windowStart) }
@@ -370,12 +401,17 @@ public enum QuotaCapacityEstimator {
         guard usage.requests > 0, usage.tokens > 0 else {
             return .unreliable(.noAttributedUsage, usedPercent: used, windowStart: windowStart)
         }
-        let scale = 100 / used
+        let increase = used - baseline
+        guard (0..<100).contains(baseline), increase >= minimumUsedPercent else {
+            return .unreliable(.lowUsage, usedPercent: used, windowStart: windowStart)
+        }
+        let scale = 100 / increase
         let tokens = Int64((Double(usage.tokens) * scale).rounded())
         let cost: Double? = usage.unpricedRequests == 0
             ? Double(usage.costMicros) / 1_000_000 * scale
             : nil
         return QuotaCapacityEstimate(tokens: tokens, costUSD: cost, usedPercent: used,
-                                     windowStart: windowStart, unreliableReason: nil)
+                                     windowStart: windowStart, unreliableReason: nil,
+                                     includesSyncedUsage: usage.syncedRequests > 0)
     }
 }

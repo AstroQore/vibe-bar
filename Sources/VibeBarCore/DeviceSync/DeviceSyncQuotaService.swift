@@ -31,7 +31,11 @@ public actor DeviceSyncQuotaService {
     private var nextReadChange = Int64.max
     private var peers: [String: Peer] = [:]
     private var readRevision: UInt64?
-    private var readMembers: [DeviceSyncOrigin] = []
+    private struct QuotaMember: Equatable {
+        let origin: DeviceSyncOrigin
+        let role: SyncDeviceRole?
+    }
+    private var readMembers: [QuotaMember] = []
     private var readLocal: [DeviceSyncLocalQuota] = []
     private var previousSelection = DeviceSyncQuotaSelection()
     private var pending = false
@@ -75,7 +79,9 @@ public actor DeviceSyncQuotaService {
     public func read(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date()) async throws -> DeviceSyncQuotaSelection {
         guard enabled, let group = await group(), let time = SyncQuota.seconds(now) else { return .init() }
         let revision = await engine.collectionRevision(SyncQuota.collection)
-        let members = ([group.local] + group.peers).map(DeviceSyncOrigin.init)
+        let members = ([group.local] + group.peers).map {
+            QuotaMember(origin: DeviceSyncOrigin($0), role: $0.role)
+        }
         let forecastRevision = await engine.collectionRevision(SyncQuotaForecast.collection)
         let day = time / SyncQuotaForecast.day
         if readRevision == revision, readForecastRevision == forecastRevision,
@@ -150,9 +156,17 @@ public actor DeviceSyncQuotaService {
         readRevision = revision
         readMembers = members
         readLocal = local
+        let hasCapacityAccountRoster = group.peers
+            .filter { $0.role != .writer && $0.role != .viewer }
+            .allSatisfy { peer in
+                peers[peer.id]?.entries.contains {
+                    $0.fetchedAt <= time && SyncQuota.isRecent($0.fetchedAt, now: time)
+                } == true
+            }
         previousSelection = .init(localDevice: DeviceSyncOrigin(group.local), preferredRemoteByLocalAccountID: matches,
             remoteOnly: winners.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) },
-            sharedSnapshots: shared, forecastEvidence: evidence)
+            sharedSnapshots: shared, forecastEvidence: evidence,
+            hasCapacityAccountRoster: hasCapacityAccountRoster)
         return previousSelection
     }
 

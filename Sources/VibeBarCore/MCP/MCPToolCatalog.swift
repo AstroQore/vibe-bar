@@ -217,7 +217,7 @@ public enum MCPToolCatalog {
             "includeForecast": boolean(
                 "Include Vibe Bar's pace forecast per bucket (projected use at reset, run-out time) and, for "
                     + "buckets with a known local attribution, capacityEstimate: the whole window's estimated "
-                    + "tokens and list-price cost from this Mac's usage only (a lower bound), or why none is "
+                    + "tokens and list-price cost from attributable local and synced usage (a lower bound), or why none is "
                     + "given. Default false."
             )
         ])
