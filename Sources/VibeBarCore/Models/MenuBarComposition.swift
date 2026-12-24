@@ -2247,12 +2247,23 @@ public struct MenuBarRenderPlan: Equatable, Sendable {
     public var isTwoRow: Bool { columns.contains { $0.bottom != nil } }
 
     public func needsIconFallback(for composition: MenuBarComposition) -> Bool {
-        if columns.isEmpty { return true }
         guard spokenDescription.isEmpty else { return false }
-        return composition.tokens.contains { token in
-            if case let .logo(tool) = token.kind { return RetiredQuotaProviders.contains(tool) }
-            return token.quotaFieldId != nil
+        var hasRetiredContent = false
+        for token in composition.tokens {
+            switch token.kind {
+            case let .logo(tool) where RetiredQuotaProviders.contains(tool):
+                hasRetiredContent = true
+            case let .quota(fieldId, _):
+                // A live field can be absent from the plan while its data is unavailable.
+                // Keep the renderer's normal placeholder in that case.
+                guard let tool = EInkDataAssembler.selector(fieldID: fieldId)?.tool,
+                      RetiredQuotaProviders.contains(tool) else { return false }
+                hasRetiredContent = true
+            default:
+                break
+            }
         }
+        return hasRetiredContent
     }
 
     /// The strip as rows, columns flattened left to right.

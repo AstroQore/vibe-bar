@@ -23,6 +23,41 @@ final class RetiredChatQuotaTests: XCTestCase {
         XCTAssertFalse(plan.needsIconFallback(for: intentionalSpace))
     }
 
+    func testTemporarilyUnavailableActiveQuotaKeepsNormalRendering() {
+        let active = MenuBarToken(kind: .quota(fieldId: "codex.weekly", metric: .displayPercent))
+        let separator = MenuBarToken(kind: .separator("·"))
+        let available = MenuBarQuotaSnapshot(
+            fieldId: "codex.five_hour", tool: .codex, label: "5 Hours", usedPercent: 10, displayPercent: 90
+        )
+        for tokens in [[active], [active, separator]] {
+            let composition = MenuBarComposition(isEnabled: true, tokens: tokens)
+            let plan = composition.plan(quotas: [available], displayMode: .remaining, colorBasis: .actual)
+            XCTAssertEqual(plan.rows.flatMap(\.tokens).compactMap(\.text), tokens.count == 1 ? [] : ["·"])
+            XCTAssertFalse(plan.needsIconFallback(for: composition))
+        }
+    }
+
+    func testStartupWithoutQuotaDataKeepsDashPlaceholder() {
+        let composition = MenuBarComposition(isEnabled: true, tokens: [
+            .init(kind: .quota(fieldId: "codex.five_hour", metric: .displayPercent)),
+            .init(kind: .quota(fieldId: "claude.weekly", metric: .displayPercent))
+        ])
+        let plan = composition.plan(quotas: [], displayMode: .remaining, colorBasis: .actual)
+        XCTAssertTrue(plan.isEmpty) // The native renderer draws “—” for an empty plan.
+        XCTAssertFalse(plan.needsIconFallback(for: composition))
+    }
+
+    func testRetiredQuotaMixedWithUnavailableActiveQuotaKeepsDashPlaceholder() {
+        let active = MenuBarToken(kind: .quota(fieldId: "codex.weekly", metric: .displayPercent))
+        let retired = MenuBarToken(kind: .quota(fieldId: "chatgptChat.image_gen", metric: .displayCount))
+        let composition = MenuBarComposition(isEnabled: true, tokens: [retired, active])
+        let activeOnly = MenuBarComposition(isEnabled: true, tokens: [active])
+        let plan = composition.plan(quotas: [], displayMode: .remaining, colorBasis: .actual)
+        XCTAssertEqual(plan, activeOnly.plan(quotas: [], displayMode: .remaining, colorBasis: .actual))
+        XCTAssertTrue(plan.isEmpty)
+        XCTAssertFalse(plan.needsIconFallback(for: composition))
+    }
+
     func testEInkKeepsOneActiveFieldAndPreservesRetiredSlots() {
         let retired = "chatgptChat.image_gen"
         let weekly = "codex.weekly"
@@ -128,6 +163,7 @@ final class RetiredChatQuotaTests: XCTestCase {
         XCTAssertEqual(composition.quotaRequirements.map(\.fieldId), saved)
         let plan = composition.plan(quotas: [], displayMode: .remaining, colorBasis: .actual)
         XCTAssertTrue(plan.columns.isEmpty)
+        XCTAssertTrue(plan.needsIconFallback(for: composition))
     }
 }
 
