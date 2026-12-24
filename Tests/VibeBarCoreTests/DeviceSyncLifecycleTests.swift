@@ -679,13 +679,14 @@ extension DeviceSyncLifecycleTests {
         let time: ManualDeviceSyncTime
     }
 
-    private func approvedJoin(grants: [String: SyncGrant]? = nil, includeEmptyCollection: Bool = false) async throws -> JoinFixture {
+    private func approvedJoin(grants: [String: SyncGrant]? = nil, includeEmptyCollection: Bool = false,
+                              extraCollections: Set<String> = []) async throws -> JoinFixture {
         let root = try root()
         let time = ManualDeviceSyncTime()
         let relay = InMemoryDeviceSyncRelay(now: { time.wall }, pageSize: 1)
         let owner = engine(root.appendingPathComponent("owner"), vault: DeviceSyncTestVault(), relay: relay, time: time)
         let collections: Set<String> = includeEmptyCollection ? ["device", "quota", "session"] : ["device", "quota"]
-        let ownerID = try await bootstrap(owner, collections: collections)
+        let ownerID = try await bootstrap(owner, collections: collections.union(extraCollections))
         try await owner.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
         try await owner.submit(collection: "quota", changes: [
             .init(identifier: "synthetic", payload: .object(["schema": .int(1), "kind": .string("quota_snapshot")]))
@@ -1489,6 +1490,45 @@ extension DeviceSyncLifecycleTests {
         await assertOneJoinReplay(fixture)
         let marker = try await fixture.joiner.store.metadata("join_drain_replayed")
         XCTAssertNil(marker)
+    }
+
+    private static func rejectJoinReplayWrite(_ store: isolated SyncStore) throws {
+        try store.db().exec("""
+            CREATE TEMP TRIGGER reject_join_replay BEFORE INSERT ON metadata
+            WHEN NEW.key = 'join_drain_replayed'
+            BEGIN SELECT RAISE(FAIL, 'verified incomplete head must not replay'); END;
+            """)
+    }
+
+    func testJoinDownloadsOnceWhenVerifiedUsageHeadIsSignedIncomplete() async throws {
+        let fixture = try await approvedJoin(extraCollections: ["usage"])
+        let id = "-/codex/2030-01-02T03/0"
+        let payload = SyncJSON.object([
+            "schema": .int(1), "kind": .string("usage_hour"), "id": .string(id),
+            "harness": .string("codex"), "hour": .string("2030-01-02T03:00:00Z"),
+            "parser": .int(1), "via": .null, "events": .array([
+                .object(["id": .null, "t": .int(1_893_553_200), "m": .string("example"),
+                         "s": .string("example-session"), "in": .int(1), "out": .int(0),
+                         "cr": .int(0), "cw": .int(0), "cw1h": .int(0)])
+            ])
+        ])
+        try await fixture.owner.submit(collection: "usage", changes: [.init(identifier: id, payload: payload)], complete: false)
+        try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall + 1, sleep: false))
+        try await Self.rejectJoinReplayWrite(fixture.joiner.store)
+
+        try await fixture.joiner.completeJoin()
+        await assertSinglePass(fixture)
+        let store = await fixture.joiner.store
+        let scope = SyncScope(workspace: fixture.invitation.workspace, collection: "usage", owner: fixture.ownerID)
+        let verified = try await store.head(scope, phase: .staged)
+        let candidates = try await store.checkpoints(candidate: true)
+        let states = try await store.streamStates()
+        let replayed = try await store.metadata("join_drain_replayed")
+        XCTAssertEqual(verified?.complete, false)
+        XCTAssertEqual(verified?.count, 1)
+        XCTAssertEqual(verified?.checkpoint, candidates[fixture.ownerID]?["usage"])
+        XCTAssertEqual(states[fixture.ownerID]?["usage"], "incomplete")
+        XCTAssertNil(replayed)
     }
 
     func testIncompleteReadableJoinStreamReplaysOnceAndRecovers() async throws {

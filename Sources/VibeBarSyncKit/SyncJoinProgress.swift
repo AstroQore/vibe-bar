@@ -47,7 +47,10 @@ extension SyncStore {
     }
 
     private func hasIncompleteJoinStream(for reader: SyncRoster.Device, in db: SyncDatabase) throws -> Bool {
-        let incomplete = try db.all("SELECT DISTINCT collection FROM streams WHERE state = 'incomplete'")
+        let incomplete = try db.all("""
+            SELECT DISTINCT collection FROM streams
+            WHERE state = 'incomplete' AND (verified IS NULL OR candidate IS NOT verified)
+            """)
         if incomplete.contains(where: { $0.first?.text.map(reader.reads) == true }) { return true }
 
         // Like refreshStates, compare advertised heads from visible heartbeats
