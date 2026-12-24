@@ -74,9 +74,14 @@ struct UsageAuthorityPriceComparison: Sendable {
     static func report(snapshot: UsageAuthoritySnapshot, predecessor: SyncUsageSummary.PublishedResult,
                        proposed: UsageSummaryInput.Pricing, table: PricingDataSet, history: URL) async throws
         -> UsageAuthorityPriceDifference {
+        let incomplete = snapshot.mark.usage.contains { owner, verified in
+            !snapshot.controls.omittable.contains(owner) && snapshot.mark.visibleUsage[owner] != verified
+        }
+        try syncRequire(!incomplete, "usage_price_report_incomplete")
         var input = try await snapshot.materialize()
         let previous = try predecessor.days.map { try SyncUsageSummary.day($0) }
-        input.reference = .init(days: previous, states: try predecessor.states.map { try SyncUsageSummary.state($0) },
+        let predecessorStates = try predecessor.states.map { try SyncUsageSummary.state($0) }
+        input.reference = .init(days: previous, states: predecessorStates,
                                 unrecoverableThrough: predecessor.manifest.payload["unrecoverable_through"]?.text,
                                 inherited: true)
         let retention = snapshot.metadata.retentionStart ?? UsageProjection.retention(input.now)
@@ -85,18 +90,19 @@ struct UsageAuthorityPriceComparison: Sendable {
             days.filter { $0.scope == "group" && !frozen.contains($0.day) && $0.final == nil &&
                 !UsageProjection.isFinal($0.day, retention: retention) }
         }
-        func project(_ pricing: UsageSummaryInput.Pricing, _ table: PricingDataSet) throws -> [UsageSummaryDay] {
+        func project(_ pricing: UsageSummaryInput.Pricing, _ table: PricingDataSet) throws
+            -> (days: [UsageSummaryDay], states: [UsageSummaryState]) {
             var pricedInput = input
             pricedInput.pricing = pricing
             let result = try PricingResolver.$authorityProjectionTable.withValue(table) {
                 try UsageProjection.run(pricedInput).get()
             }
-            return openGroup(result.days)
+            return (openGroup(result.days), result.states)
         }
 
         let oldTable = try UsageAuthorityPriceHistory.table(for: predecessor.manifest, at: history)
         let a = openGroup(previous)
-        let c = try project(proposed, table)
+        let c = try project(proposed, table).days
         try syncRequire(!a.contains(where: \.partial) && !c.contains(where: \.partial), "usage_price_report_incomplete")
         let oldAmount = try total(a.map(\.micros))
         let newAmount = try total(c.map(\.micros))
@@ -109,7 +115,8 @@ struct UsageAuthorityPriceComparison: Sendable {
         if let oldTable {
             let oldIdentity = UsageSummaryInput.Pricing(revision: predecessor.manifest.pricingRevision,
                                                         digest: predecessor.manifest.pricingDigest)
-            let b = try project(oldIdentity, oldTable)
+            let baseline = try project(oldIdentity, oldTable)
+            let b = baseline.days
             try syncRequire(!b.contains(where: \.partial), "usage_price_report_incomplete")
             let repriced = try total(b.map(\.micros))
             effect = newAmount - repriced
@@ -119,7 +126,7 @@ struct UsageAuthorityPriceComparison: Sendable {
             // that there is no fact or attribution remainder. A single
             // priced source then identifies the full repricing class.
             let sources = Set((b + c).flatMap(\.sources)).subtracting(["full_snapshot"])
-            if snapshot.inputs == predecessor.manifest.inputs && a == b && sources.count <= 1 {
+            if snapshot.inputs == predecessor.manifest.inputs && a == b && predecessorStates == baseline.states && sources.count <= 1 {
                 if sources == ["writer_hour"] { writerRepricing = newAmount - repriced }
                 if sources == ["legacy_hour"] { legacyRepricing = newAmount - repriced }
                 if !sources.isEmpty || newAmount == repriced { attribution = .complete }

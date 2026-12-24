@@ -691,7 +691,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
         if let current = context, current.pin?.latest?.devices[current.device]?.active == false {
             try await settleRevokedUsageAuthorityEnvelopes()
-            return true
         }
         try await catchUp()
         if snapshot.local == .revoked {

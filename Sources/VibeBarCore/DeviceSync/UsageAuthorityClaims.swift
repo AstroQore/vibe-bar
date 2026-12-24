@@ -234,8 +234,14 @@ extension DeviceSyncEngine {
             let date = Date(timeIntervalSince1970: Double(UsageProjection.retention(now) + 62 * 3600))
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withFullDate]
+            let lostThrough: String?
+            if let predecessor {
+                lostThrough = predecessor.manifest.payload["unrecoverable_through"]?.text
+            } else {
+                lostThrough = formatter.string(from: date)
+            }
             return .needsRecovery(.init(parentClaim: nil, requiredInputs: floor, waitingFor: [], restart: plan,
-                missingParents: missing.sorted(), finalResultsUnverifiableThrough: formatter.string(from: date),
+                missingParents: missing.sorted(), finalResultsUnverifiableThrough: lostThrough,
                 regenerableOwners: snapshot.inputs.map(\.owner)))
         }
         if priceChange != nil { return .confirmPrice(plan) }
