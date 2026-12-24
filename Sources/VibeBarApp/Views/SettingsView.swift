@@ -551,6 +551,7 @@ struct SettingsView: View {
                         )
                         Divider()
                             .padding(.vertical, 2)
+                        GrokDesktopHookRow(controller: environment.grokDesktopHook)
                         Text(L10n.Settings.spaceXAIIntro)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1625,4 +1626,25 @@ struct MiniWindowFieldProviderSection: Identifiable {
         .init(tool: .devin,       title: ToolType.devin.productName,       fields: MenuBarFieldCatalog.devinFields),
         .init(tool: .mistralVibe, title: ToolType.mistralVibe.productName, fields: MenuBarFieldCatalog.mistralVibeFields)
     ]
+}
+
+private struct GrokDesktopHookRow: View {
+    @ObservedObject var controller: GrokDesktopHookController
+    @EnvironmentObject var store: SettingsStore
+
+    var body: some View {
+        HStack {
+            Toggle(Harness.grokBuild.displayName + " · " + L10n.Workbench.Library.hooks,
+                   isOn: Binding(get: { store.settings.grokDesktopHookEnabled },
+                                 set: { controller.refresh(request: $0) }))
+                .disabled(controller.busy || DemoMode.isEnabled || !store.settings.isCoreProviderVisible(.grok))
+            Spacer()
+            switch controller.status {
+            case .absent: Text(L10n.Common.off)
+            case .registered: Text(L10n.Common.on)
+            case .invalid: Text(L10n.Workbench.Library.Hook.outdated).foregroundStyle(.orange)
+            }
+        }
+        .onAppear { controller.refresh() }
+    }
 }

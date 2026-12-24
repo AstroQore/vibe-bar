@@ -61,6 +61,9 @@ public struct UsageEventFileBatch: Sendable {
     /// replaces a source's rows as a set (see `UsageEventLedger.ingest`), so
     /// this must survive the renames a harness performs on its own files.
     public let sourceKey: String?
+    /// Sources positively superseded since the last pass, e.g. a CLI
+    /// usage file appearing after a hook was already scanned.
+    var supersededSources: Set<String> = []
     /// The scanner's retention cutoff for this pass: events before it were
     /// left out on purpose, not because the source lost them. Source
     /// replacement never deletes a stored row older than this.

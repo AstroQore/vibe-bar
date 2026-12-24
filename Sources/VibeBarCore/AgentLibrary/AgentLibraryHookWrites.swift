@@ -330,6 +330,7 @@ extension AgentLibraryService {
     /// confirmed share, so an edit never rewrites a command an agent runs.
     public func saveHook(_ input: AgentHookDefinition, expectedStoreRevision: String,
                          isNew: Bool) throws -> AgentLibraryMutationResult {
+        guard input.name != Self.desktopName else { throw AgentLibraryError.sameNameConflict }
         var definition = input
         definition.matcher = definition.matcher.flatMap { $0.isEmpty ? nil : $0 }
         try Self.validateHook(definition)
@@ -363,7 +364,7 @@ extension AgentLibraryService {
     /// Nothing is written here.
     public func planHookShare(id: String, targets: [AgentLibraryTarget]) throws -> AgentHookPlan {
         let loaded = try hookStore()
-        guard let definition = loaded.store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(id, in: loaded.store)
         try Self.validateHook(definition)
         let receipts = try hookReceipts()
         var items: [AgentHookPlanItem] = []
@@ -403,7 +404,7 @@ extension AgentLibraryService {
     /// still exactly as the Library wrote it.
     public func planHookWithdrawal(id: String, target: AgentLibraryTarget) throws -> AgentHookPlan {
         let loaded = try hookStore()
-        guard let definition = loaded.store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(id, in: loaded.store)
         guard let format = AgentHookFormat.format(target) else { throw AgentLibraryError.unsupportedTarget }
         guard let receipt = try hookReceipts()[AgentHookReceipt.key(target, definition.name)] else {
             throw AgentLibraryError.notOwnedProjection
@@ -449,7 +450,7 @@ extension AgentLibraryService {
         }
         guard fresh.digest == confirmed.digest else { throw AgentLibraryError.confirmationMismatch }
         let store = try hookStore(expectedRevision: confirmed.storeRevision).store
-        guard let definition = store.definitions.first(where: { $0.id == confirmed.hookID }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(confirmed.hookID, in: store)
         var result = AgentLibraryMutationResult(problems: confirmed.problems)
         for item in confirmed.items {
             if item.action == .release {
@@ -677,5 +678,52 @@ extension AgentLibraryService {
         let receipts = try hookReceipts()
         let remaining = receipts.filter { $0.value.target != target }
         if remaining.count != receipts.count { try saveHookReceipts(remaining) }
+    }
+}
+
+extension AgentLibraryService {
+    // A machine-local definition. Never publish an executable path as a
+    // reusable library hook. The regular projection receipt owns the entry.
+    private static let desktopName = "vibebar-grok-desktop-usage"
+    private static let desktopID = "builtin:grok-desktop-usage"
+
+    private func hookDefinition(_ id: String, in store: AgentHookStore) throws -> AgentHookDefinition {
+        if id == Self.desktopID {
+            guard !store.definitions.contains(where: { $0.name == Self.desktopName }),
+                  let path = desktopExecutable, path.hasPrefix("/"),
+                  !path.contains("\n"), !path.contains("\t") else { throw AgentLibraryError.invalidDefinition }
+            let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            return .init(name: Self.desktopName, event: .native(.cursor, "stop"),
+                         command: quoted + " --cursor-hook", timeout: 1)
+        }
+        guard let definition = store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        return definition
+    }
+
+    public func desktopPlan() throws -> AgentHookPlan {
+        try planHookShare(id: Self.desktopID, targets: [.cursor])
+    }
+
+    public enum DesktopStatus: Sendable { case registered, absent, invalid }
+
+    /// Consent covers executable relocation and withdrawal only. Never
+    /// recreate a missing entry, take ownership by equality, or repair edits.
+    public func reconcileDesktopHook(enabled: Bool) throws -> DesktopStatus {
+        let key = AgentHookReceipt.key(.cursor, Self.desktopName)
+        guard try hookReceipts()[key] != nil else { return enabled ? .invalid : .absent }
+        if !enabled {
+            let plan = try planHookWithdrawal(id: Self.desktopID, target: .cursor)
+            // Preserve the receipt on a transient read failure.
+            if plan.items.first?.action == .release { _ = try hookFile(.cursor) }
+            return try applyHookPlan(plan).problems.isEmpty ? .absent : .invalid
+        }
+        let plan = try desktopPlan()
+        switch plan.items.first?.action {
+        case .unchanged: return .registered
+        case .update:
+            guard try applyHookPlan(plan).problems.isEmpty else { return .invalid }
+            return try desktopPlan().items.first?.action == .unchanged ? .registered : .invalid
+        default: return .invalid
+        }
     }
 }

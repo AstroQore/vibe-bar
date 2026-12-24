@@ -180,6 +180,13 @@ audit metadata only. Derived state stays under:
 - The Skills manager writes to `~/.agents/skills/`, six managed harness skill
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
+- **Grok Build desktop usage** starts when you approve the Cursor `stop`
+  command in Settings → SpaceXAI. Vibe Bar records completed turns locally
+  in a bounded log, including token counts, model, turn and session IDs,
+  timing and status. It discards message text and workspace paths. Unknown
+  models count toward tokens only. Turning off the hook or SpaceXAI removes
+  the unchanged entry from `~/.cursor/hooks.json`. CLI collection continues
+  through `usage.json`. Earlier desktop turns are not backfilled.
 - The Library writes only the selected MCP entries in its supported native
   config files, selected global instruction files or owned links, and
   subagent or slash-command files in the agents' own folders that it created or

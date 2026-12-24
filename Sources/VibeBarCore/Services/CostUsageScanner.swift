@@ -1853,6 +1853,35 @@ public enum CostUsageScanner {
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
+        // A rotating log is not a replaceable session. Each generation owns
+        // its own ledger source so eviction cannot retract older detail.
+        let desktop = GrokDesktopHook.records(home: homeDirectory)
+        var rows: [PricedUsageEvent] = []
+        var superseded = Set<String>()
+        for record in desktop where isRetained(record.date, cutoff: cutoff) {
+            // The unified CLI may opt into Cursor hooks. Its own usage file
+            // wins for the entire conversation, including multi-model turns.
+            let event = record.turn.event(at: record.date)
+            if migrated.contains(record.turn.conversation_id) {
+                if let key = event.sourceKey { superseded.insert(key) }
+                continue
+            }
+            let cost = costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)
+            rows.append(.init(event: event, costUSD: cost))
+            aggregator.add(at: event.date, model: event.model, input: event.input,
+                           output: event.output, cache: event.cache, costUSD: cost ?? 0)
+        }
+        if let eventSink, let last = desktop.last {
+            let log = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+                .appendingPathComponent(GrokDesktopHook.file)
+            let signature = rows.compactMap { $0.event.sourceKey }.joined() + "|" + superseded.sorted().joined()
+            let digest = PrivacyPreservingHash.fileComponent(prefix: "desktop-batch", rawValue: signature)
+            let size = Int64(digest.suffix(15), radix: 16) ?? Int64(rows.count)
+            var batch = UsageEventFileBatch(tool: .grok, filePath: log.path, mtime: last.date, size: size,
+                                            events: rows, retainedSince: cutoff, usageParserVersion: projection.version)
+            batch.supersededSources = superseded
+            await eventSink.consume(batch)
+        }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = grokParserVersion
@@ -1860,7 +1889,7 @@ public enum CostUsageScanner {
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (rows.isEmpty ? 0 : 1))
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         return snapshot
     }

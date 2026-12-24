@@ -81,8 +81,10 @@ public enum SyncUsage {
     ]
 
     public static func id(harness: String, native: UsageNativeIdentity?) -> String? {
-        guard let native, nativeIdentityKinds[harness] == native.kind,
-              native.ids.count == (native.kind == "response" ? 1 : 2),
+        guard let native else { return nil }
+        let desktop = harness == "grokBuild" && native.kind == "desktop-generation"
+        guard desktop || nativeIdentityKinds[harness] == native.kind,
+              native.ids.count == (desktop || native.kind == "response" ? 1 : 2),
               native.ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 4096 })
         else { return nil }
         let fields = [harness, native.kind] + native.ids

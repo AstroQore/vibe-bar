@@ -1356,6 +1356,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         // instead of being dropped.
         let stagesRollups = try !metadataOnly && replacesSourceRows && isRollupRebuildPending(batch.tool)
         var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
+        if replacesSourceRows { coveredSources.formUnion(batch.supersededSources) }
         var writtenKeys: Set<String> = []
         var staged: [StagedRollupKey: StagedRollup] = [:]
         // A source of a tool whose sources still change after their day was
@@ -1818,6 +1819,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 prefix: "cursor-ledger-v1",
                 rawValue: sourceKey
             )
+        }
+        if tool == .grok, let sourceKey, sourceKey.hasPrefix("grok-desktop-v1-") {
+            return "f:" + sourceKey
         }
         if tool == .grok || tool == .devin || tool == .noQuotaHarness, let eventID = event.messageId, let sourceKey {
             // A Grok turn has an id of its own (`_meta.eventId`), unique per

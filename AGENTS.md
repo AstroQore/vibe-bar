@@ -1954,7 +1954,25 @@ capture against § 8 before committing it — a screenshot is source content.
   the user's click on that sheet applies it, and `applyHookPlan` re-plans
   from the files as they are and refuses the whole plan
   (`confirmationMismatch`) on any difference. There is no standing
-  permission and no MCP tool that writes a hook. Only the entry the Library
+  permission for ordinary library definitions and no MCP tool that writes a hook.
+
+  The built-in Grok Build desktop usage hook is a machine-local use of
+  this same write path. With SpaceXAI visible, offer the full plan once.
+  After confirmation, project one Cursor `stop` command (the shell-quoted
+  Vibe Bar executable plus `--cursor-hook`, timeout one second) into
+  `~/.cursor/hooks.json`. Derive the definition locally, keep its receipt
+  as `vibebar-grok-desktop-usage`, and use `applyHookPlan` with the same
+  backup and revision checks for relocation at launch and withdrawal on
+  disable. Never adopt, recreate or overwrite a changed entry. Leave
+  `~/.grok/config.toml` alone. Before AppKit the receiver checks
+  `grokDesktopHookEnabled`, accepts completed turns only and returns
+  `{}` even on error. Keep only counts, model identifiers, conversation
+  and generation IDs, status, loop count, event and receipt time in
+  `~/.vibebar/grok_desktop.jsonl` (0600, 1 MiB plus one rotated `.1`).
+  Never log stdin. The Grok scanner owns desktop generations separately
+  from CLI sessions under the same Grok Build harness.
+
+  Only the entry the Library
   wrote is added, replaced in place or removed; the user's entries and every
   other key stay, and an entry no longer equal to its receipt is the user's
   and is never touched — withdrawing it only drops the receipt (`release`),

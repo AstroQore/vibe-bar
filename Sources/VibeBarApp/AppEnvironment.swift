@@ -5,6 +5,7 @@ import VibeBarCore
 
 @MainActor
 final class AppEnvironment: ObservableObject {
+    let grokDesktopHook = GrokDesktopHookController()
     let accountStore: AccountStore
     let settingsStore: SettingsStore
     let quotaService: QuotaService
@@ -353,6 +354,7 @@ final class AppEnvironment: ObservableObject {
             // own fixed cadence — see `scheduleCostScanLoop`.
         )
         self.scheduler = scheduler
+        grokDesktopHook.start(settings)
 
         // Re-schedule + reload accounts when interval / mock / usage mode
         // changes. Quota refresh is cheap (in-memory + a couple of HTTPS

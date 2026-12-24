@@ -172,6 +172,11 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 - Skills 管理器只写 `~/.agents/skills/`、六个受管 harness 的 skills 根目录，以及
   Codex/Claude/Gemini/Grok/Muse Code/Mistral Vibe 用户配置里明确的 Skill 启停字段；每次配置 patch 都先备份到
   `~/.vibebar/skill_backups/`。
+- **Grok Build 桌面用量**从你在「设置 → SpaceXAI」确认 Cursor 的 `stop` 命令后开始记录。
+  本地日志按大小轮转，只保留已完成回合的用量、模型、回合和会话标识、时间与状态等元数据，
+  丢弃消息正文和工作区路径。未知模型只统计 token。关闭开关或停用 SpaceXAI 时，
+  Vibe Bar 从 `~/.cursor/hooks.json` 撤销自己写入且未经修改的条目。
+  CLI 继续读取 `usage.json`，桌面端历史回合暂不补录。
 - 资源库只修改选定的原生 MCP 配置条目、全局指令文件或自己创建的链接，以及它在
   Agent 目录里创建或经你认领的子 Agent / 斜杠命令文件（你改过的文件不再碰）、经你确认
   完整命令后写入的 hook 条目，以及它自己在指令文件中的标记块，保留无关
