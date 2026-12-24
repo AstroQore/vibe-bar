@@ -309,7 +309,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let before = await f.transport.usageEnvelopes
         try await f.publisher.publish()
         let progress = try await f.engine.store.metadata("usage_legacy_forwarding")
-        XCTAssertEqual(progress?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"],
+        XCTAssertEqual(progress?["progress"]?[subjectID(producer: producer)]?["diagnostic"],
                        SyncJSON.string("legacy_index_duplicate"))
         try await f.publisher.publish()
         let after = await f.transport.usageEnvelopes
@@ -546,23 +546,29 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertEqual(withdrawn?.state, "withdrawn")
     }
 
-    func testProducerCollisionStillAllowsWithdrawalOfPublishedSubject() async throws {
+    func testSameProducerInTwoWorkspacesForwardsAndWithdrawsSubjectsIndependently() async throws {
         let f = try await fixture()
+        let otherWorkspace = UUID(uuidString: "00000000-0000-4000-8000-000000000020")!
+        let first = subjectID(producer: producer)
+        let second = UsageSummaryInput.subjectID(workspace: otherWorkspace.uuidString, producer: producer.uuidString)
         try await seed(f.remote, sequence: 1)
+        let batch = try Self.body(workspace: otherWorkspace, producer: producer, sequence: 1)
+        _ = try await f.remote.importBatch(batch, sequence: 1, receivedAt: now)
         try await enable(f)
-        try await f.publisher.publish()
-        try await f.publisher.debugShareLegacyHistory(workspace: UUID(), producer: producer,
+        try await f.publisher.debugShareLegacyHistory(workspace: otherWorkspace, producer: producer,
             name: "Other workspace", timeZone: "UTC", enabled: true)
         try await f.publisher.publish()
-        let diagnostic = try await f.engine.store.metadata("usage_legacy_forwarding")?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"]
-        XCTAssertEqual(diagnostic, .string("producer_collision"))
+        let before = try await f.records()
+        XCTAssertEqual(Set(before.compactMap(UsageSummaryInput.legacyHour).map(\.subject)), [first, second])
+        XCTAssertEqual(Set(before.compactMap(UsageSummaryInput.coverage).map(\.subject)), [first, second])
+
         try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         try await f.publisher.publish()
-        let parts = try await f.parts()
-        let coverage = try await f.coverage()
-        XCTAssertTrue(parts.isEmpty)
-        XCTAssertEqual(coverage?.state, "withdrawn")
+        let after = try await f.records()
+        XCTAssertEqual(after.compactMap(UsageSummaryInput.legacyHour).map(\.subject), [second])
+        let coverage = Dictionary(uniqueKeysWithValues: after.compactMap(UsageSummaryInput.coverage).map { ($0.subject, $0.state) })
+        XCTAssertEqual(coverage, [first: "withdrawn", second: "complete"])
     }
 
     func testFirstHeadWaitsForNativePublisherWhenPricingIsUnready() async throws {
@@ -878,7 +884,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
             rounds.append(round.duration(to: clock.now))
             forwarded = 0
             for id in producers {
-                forwarded += try await f.engine.store.legacyForwardingIndexedCount(via: id.uuidString.lowercased())
+                forwarded += try await f.engine.store.legacyForwardingIndexedCount(subject: subjectID(producer: id))
             }
             if forwarded == count { break }
         }
@@ -991,7 +997,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await f.publisher.publish()
         let state = try await f.engine.store.metadata("usage_legacy_forwarding")
         let journal = try await f.engine.store.legacyUsageJournal()
-        XCTAssertEqual(state?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"], .string("legacy_ledger"))
+        XCTAssertEqual(state?["progress"]?[subjectID(producer: producer)]?["diagnostic"], .string("legacy_ledger"))
         XCTAssertNil(journal)
     }
 
@@ -1022,7 +1028,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await f.publisher.publish()
         let parts = try await f.parts()
         let coverage = try await f.coverage()
-        let indexed = try await f.engine.store.projectedLegacyEvidence(via: producer.uuidString.lowercased(), changes: [])
+        let indexed = try await f.engine.store.projectedLegacyEvidence(subject: subjectID(producer: producer), changes: [])
         XCTAssertEqual(parts.flatMap(\.facts).count, 8)
         XCTAssertEqual(indexed.digest, UsageSummaryInput.factsDigest(parts.flatMap(\.facts)))
         XCTAssertEqual(coverage?.factsDigest, indexed.digest)
@@ -1381,6 +1387,10 @@ final class LegacyUsageForwardingTests: XCTestCase {
         return .init(engine: engine, publisher: SyncUsagePublisher(ledger: local, engine: engine, homeDirectory: home,
                                                                   clock: { [now] in now }),
                      remote: remote, local: local, transport: transport, home: home, owner: owner, vault: vault)
+    }
+
+    private func subjectID(producer: UUID) -> String {
+        UsageSummaryInput.subjectID(workspace: remoteWorkspace.uuidString, producer: producer.uuidString)
     }
 
     private func restoreSharing(_ f: Fixture) async throws {

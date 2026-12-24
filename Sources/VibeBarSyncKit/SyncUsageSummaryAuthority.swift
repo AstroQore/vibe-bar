@@ -72,6 +72,7 @@ extension SyncUsageSummary {
             let f = Fields(value)
             try syncRequire(value["schema"] == .int(1) && value["kind"] == .string(Kind.manifest.rawValue) &&
                             value["id"] == .string("manifest"), "invalid_identifier")
+            try syncRequire(try value.encoded().count <= SyncCollection.usageDayPayloadLimit, "payload_size")
             claim = try f.text("authority_claim", digestText)
             inputs = try InputHead.list(f, "inputs", manifest: true)
             projectionVersion = try f.number("projection_version", 1...SyncJSON.limit)
@@ -109,6 +110,7 @@ extension SyncUsageSummary {
                 throw SyncProtocolError("invalid_identifier")
             }
             self.epoch = epoch
+            try syncRequire(try value.encoded().count <= SyncCollection.usageDayPayloadLimit, "payload_size")
             claim = try f.text("authority_claim", digestText)
             predecessorClaim = try f.nullable("predecessor_claim", digestText)
             predecessorManifest = try f.nullable("predecessor_manifest", digestText)
@@ -124,7 +126,7 @@ extension SyncUsageSummary {
             let copies = [projectionVersion != nil, pricingRevision != nil, pricingDigest != nil,
                           summaryDigest != nil, dayCount != nil, stateCount != nil]
             try syncRequire(copies.allSatisfy { $0 == (predecessorManifest != nil) } &&
-                            (predecessorManifest != nil || predecessorInputs.isEmpty), "checkpoint_predecessor")
+                            (predecessorManifest != nil ? predecessorClaim != nil : predecessorInputs.isEmpty), "checkpoint_predecessor")
         }
 
         public func verifies(claim: Claim, predecessor: Manifest?, omittable: Set<String> = []) -> Bool {
@@ -194,7 +196,8 @@ extension SyncUsageSummary {
     public static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]],
                                  manifests: [Manifest] = [], roster: SyncRosterPin,
                                  unavailableOwners: Set<String> = [], omittableInputs: Set<String> = [],
-                                 unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = []) -> Authority {
+                                 unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = [],
+                                 usageOwners: [String: InputOwner] = [:]) -> Authority {
         var revoked: [String: Int64] = [:]
         for (version, snapshot) in roster.history {
             for entry in snapshot.devices.values where !entry.active {
@@ -203,7 +206,7 @@ extension SyncUsageSummary {
         }
         return authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
                          unavailableOwners: unavailableOwners, omittableInputs: omittableInputs, revokedAt: revoked,
-                         unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory) {
+                         unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory, usageOwners: usageOwners) {
             roster.latest?.devices[$0.publisher]?.kind == .full &&
                 roster.history[$0.rosterVersion]?.devices[$0.publisher].map { $0.kind == .full && $0.active } == true
         }
@@ -211,7 +214,12 @@ extension SyncUsageSummary {
 
     package static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]], manifests: [Manifest] = [],
                                   unavailableOwners: Set<String>, omittableInputs: Set<String> = [],
-                                  revokedAt: [String: Int64], unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = [], activeFullAtClaim: (Claim) -> Bool) -> Authority {
+                                  revokedAt: [String: Int64], unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = [],
+                                  usageOwners: [String: InputOwner] = [:], activeFullAtClaim: (Claim) -> Bool) -> Authority {
+        // An unread revoked input can defer the floor without invalidating A1.
+        let deferredInputs = omittableInputs.union(usageOwners.compactMap {
+            $0.value.canOmit || ($0.value.revoked && !$0.value.verified) ? $0.key : nil
+        })
         var valid: [String: Claim] = [:]
         var floors: [String: Checkpoint] = [:]
         var orphans = Set<String>()
@@ -227,7 +235,7 @@ extension SyncUsageSummary {
             if claim.reason == "takeover" || claim.predecessorManifest != nil {
                 let matching = checkpoints[claim.publisher, default: []].filter {
                     $0.verifies(claim: claim, predecessor: $0.predecessorManifest.flatMap { manifestsByDigest[$0] },
-                                omittable: omittableInputs)
+                                omittable: deferredInputs)
                 }
                 if matching.count == 1, let checkpoint = matching.first {
                     floors[claim.digest] = checkpoint
@@ -270,7 +278,7 @@ extension SyncUsageSummary {
     }
 
     public enum Acceptance: Sendable, Equatable {
-        case accepted, wrongAuthority, resultMismatch, watermark, checkpointFloor, awaitingFloor, inputHashConflict, unsupportedVersion
+        case accepted, wrongAuthority, resultMismatch, watermark, checkpointFloor, awaitingFloor, inputHashConflict, unsupportedVersion, missingInputOwner
     }
 
     /// A8 and the reader's A7 watermark. Pass an empty watermark to verify an
@@ -278,10 +286,16 @@ extension SyncUsageSummary {
     public static func acceptance(_ manifest: Manifest, owner: String, authority: Authority,
                                   days: [SyncJSON], states: [SyncJSON], previousInputs: [InputHead] = [],
                                   omittable: Set<String> = [], supportedVersion: Int64 = 1,
-                                  revokedInputsPending: Bool = false) -> Acceptance {
+                                  revokedInputsPending: Bool = false, usageOwners: [String: InputOwner] = [:]) -> Acceptance {
         guard let claim = authority.current, owner == claim.publisher, manifest.claim == claim.digest else { return .wrongAuthority }
         guard manifest.projectionVersion <= supportedVersion else { return .unsupportedVersion }
+        let omittable = omittable.union(usageOwners.compactMap { $0.value.canOmit ? $0.key : nil })
+        guard manifest.dayCount == days.count, manifest.stateCount == states.count,
+              days.allSatisfy({ (try? day($0)) != nil }), states.allSatisfy({ (try? state($0)) != nil }),
+              (try? summaryDigest(days: days, states: states)) == manifest.summaryDigest else { return .resultMismatch }
         if revokedInputsPending { return .awaitingFloor }
+        let present = Set(manifest.inputs.map(\.owner))
+        let unread = Set(usageOwners.compactMap { $0.value.revoked && !$0.value.verified ? $0.key : nil })
         var seen: [String: [Int64: String]] = [:]
         var floors: [[InputHead]] = []
         for term in authority.chain {
@@ -290,17 +304,21 @@ extension SyncUsageSummary {
                 return .awaitingFloor
             }
             let required = checkpoint?.requiredInputs ?? []
+            if (required + (checkpoint?.predecessorInputs ?? [])).contains(where: { unread.contains($0.owner) }) {
+                return .awaitingFloor
+            }
             floors.append(required)
-            for input in required where !omittable.contains(input.owner) {
+            for input in required {
                 if let hash = seen[input.owner]?[input.number], hash != input.hash { return .inputHashConflict }
                 seen[input.owner, default: [:]][input.number] = input.hash
             }
         }
         guard floors.allSatisfy({ dominates(manifest.inputs, floor: $0, omittable: omittable) }) else { return .checkpointFloor }
+        if previousInputs.contains(where: { !present.contains($0.owner) && unread.contains($0.owner) }) {
+            return .awaitingFloor
+        }
         guard dominates(manifest.inputs, floor: previousInputs, omittable: omittable) else { return .watermark }
-        guard manifest.dayCount == days.count, manifest.stateCount == states.count,
-              days.allSatisfy({ (try? day($0)) != nil }), states.allSatisfy({ (try? state($0)) != nil }),
-              (try? summaryDigest(days: days, states: states)) == manifest.summaryDigest else { return .resultMismatch }
+        guard usageOwners.allSatisfy({ !$0.value.isInput || present.contains($0.key) }) else { return .missingInputOwner }
         return .accepted
     }
 }

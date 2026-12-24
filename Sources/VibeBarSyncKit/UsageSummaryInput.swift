@@ -601,7 +601,7 @@ extension UsageSummaryInput {
               let hourText = value["hour"]?.text, let hour = hourValue(hourText),
               let items = value["facts"]?.items else { return nil }
         let parts = id.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 5, parts[0] == "v1", parts[1] == via, parts[2] == tool,
+        guard parts.count == 5, parts[0] == "v1", parts[1] == subject, parts[2] == tool,
               parts[3] == String(hourText.prefix(13)), let part = Int64(parts[4]), part >= 0,
               part <= SyncJSON.limit, String(part) == parts[4] else { return nil }
         var facts: [LegacyFact] = []
@@ -626,7 +626,7 @@ extension UsageSummaryInput {
         let reasons: Set<String> = ["before_first_sequence", "out_of_bounds", "v1_stuck", "storage_limit"]
         guard value["schema"] == .int(1), value["kind"] == .string("usage_legacy_coverage"),
               let subject = value["subject"]?.text, subject.hasPrefix("s-"), isSubjectID(subject),
-              let via = value["via"]?.text, isUUID(via), value["id"] == .string("v1cov/\(via)"),
+              let via = value["via"]?.text, isUUID(via), value["id"] == .string("v1cov/\(subject)"),
               let state = value["state"]?.text, states.contains(state),
               let firstSequence = optionalInt("first_sequence", 1...SyncJSON.limit),
               let snapshot = optionalInt("snapshot_sequence"), let imported = optionalInt("imported_through"),

@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 264)
+        XCTAssertEqual(cases.count, 272)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -220,7 +220,8 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let unavailable = Set(roster.filter { $0.value["revoked_at"]?.number != nil && $0.value["last_complete"] == .bool(false) }
             .keys.map(\.text))
         let selected = Summary.authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
-            unavailableOwners: unavailable, revokedAt: revoked, unreadCheckpoints: unread) { claim in
+            unavailableOwners: unavailable, revokedAt: revoked, unreadCheckpoints: unread,
+            usageOwners: try input["usage_owners"].map(owners) ?? [:]) { claim in
                 guard let owner = roster[SyncJSONKey(claim.publisher)], owner["kind"] == .string("full"),
                       let first = owner["active_from"]?.number else { return false }
                 return claim.rosterVersion >= first && claim.rosterVersion <= current &&
@@ -243,12 +244,11 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
         let authority = Summary.Authority(chain: ancestors + [claim], validClaims: [claim.publisher: [claim.digest]],
                                           checkpoints: checkpoints, orphaned: [])
-        let pending = try owners(input["usage_owners"]).values.contains { $0.revoked && !$0.verified }
         let accepted = try Summary.acceptance(Summary.Manifest(XCTUnwrap(input["manifest"])),
             owner: text(input["owner"]), authority: authority, days: items(input["days"]), states: items(input["states"]),
             previousInputs: heads(input["previous_inputs"]), omittable: omittable(input["usage_owners"]),
             supportedVersion: items(input["supported_versions"]).compactMap(\.number).max() ?? 0,
-            revokedInputsPending: pending)
+            usageOwners: owners(input["usage_owners"]))
         switch accepted {
         case .accepted:
             if let context = input["continuity"] { return try continuity(context, states: items(input["states"])) }
@@ -260,6 +260,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         case .awaitingFloor: return .string("checkpoint_pending")
         case .inputHashConflict: return .string("input_hash_conflict")
         case .resultMismatch: return .string("result_mismatch")
+        case .missingInputOwner: return .string("missing_input_owner")
         }
     }
 
@@ -689,6 +690,39 @@ extension DeviceSyncUsageSummaryVectorTests {
         let resolved = SyncUsageSummary.resolve(cold)
         XCTAssertFalse(resolved.vias[UPF.producer]?.conflict ?? true)
         XCTAssertEqual(resolved.vias[UPF.producer]?.contractWriter, UPF.w2)
+    }
+
+    func testBindingReceiptCannotProxyPresentResolutionWithWrongMarker() throws {
+        let hour = UPF.at("2026-12-20T17")
+        let first = UPF.handoff(writer: UPF.w1, hour: hour)
+        let second = UPF.handoff(writer: UPF.w2, hour: hour + 3600)
+        let resolution = UPF.handoff(writer: UPF.w1, hour: hour, decision: 2,
+                                     resolves: [first.digest, second.digest], markerHead: first.markerHead + 1)
+        let evidence = SyncUsageSummary.BindingEvidence(resolution)
+        let wire = evidence.payload.setting("schema", .int(1)).setting("kind", .string("usage_summary_binding"))
+            .setting("id", .string("binding/\(resolution.subject)/\(resolution.digest)"))
+            .setting("attested_claim", .string(resolution.authorityClaim)).setting("decision", .int(resolution.decision))
+            .setting("resolves", .array(resolution.resolves.map(SyncJSON.string)))
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                              subjects: [UPF.revision()], handoffs: [first, second, resolution])
+        input.bindingReceipts = [try SyncUsageSummary.BindingReceipt(wire, owner: resolution.owner)]
+
+        let present = try XCTUnwrap(SyncUsageSummary.resolve(input).vias[UPF.producer])
+        XCTAssertTrue(present.conflict)
+        XCTAssertEqual(Set(present.tips), [first.digest, second.digest])
+
+        var pinned = input
+        pinned.handoffs = [first, resolution]
+        pinned.reference = .init(states: [
+            UsageSummaryState(subject: resolution.subject, handoffs: [resolution.digest], link: "bound",
+                              writers: [resolution.writer], requestDetail: "partial", bindingEvidence: evidence)
+        ])
+        XCTAssertEqual(SyncUsageSummary.resolve(pinned).vias[UPF.producer]?.awaitingEvidence, true)
+
+        input.handoffs.removeLast()
+        let absent = try XCTUnwrap(SyncUsageSummary.resolve(input).vias[UPF.producer])
+        XCTAssertFalse(absent.conflict)
+        XCTAssertEqual(absent.tips, [resolution.digest])
     }
 
     func testOnlyLettersAndNumbersSatisfyModelIdentity() {

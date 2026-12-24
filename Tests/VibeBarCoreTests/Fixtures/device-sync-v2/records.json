@@ -868,6 +868,44 @@
         }
       ],
       "revoked": true
+    },
+    {
+      "name": "revoked-at-incomplete-reset",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "reset",
+          "reason": null,
+          "records": [
+            "reset"
+          ],
+          "state": "incomplete",
+          "verified": 4,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": null,
+          "reason": null,
+          "records": [],
+          "roster": "revoked-at-reset",
+          "state": "incomplete",
+          "verified": 4,
+          "visible": null
+        }
+      ]
     }
   ],
   "record_secret_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",

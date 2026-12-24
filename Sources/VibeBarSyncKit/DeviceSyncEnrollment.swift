@@ -713,10 +713,11 @@ extension DeviceSyncEngine {
     package func confirmRoster(_ roster: SyncRoster, current: Context) async throws {
         guard var pin = current.pin else { throw SyncProtocolError("broken_chain") }
         _ = try pin.observe(roster.wire)
-        try await store.persist(roster)
+        let removed = try await store.persist(roster)
         var next = current
         next.pin = pin
         context = next
+        notifyCollectionChanges(removed)
     }
 
     package func saveIdentityWithNewKeys(_ keys: [SyncCollectionKey: Data]) async throws {
