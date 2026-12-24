@@ -28,7 +28,7 @@ public struct UsageSummaryInput: Sendable {
     public enum DeviceKind: String, Sendable { case full, writer }
 
     /// A writer's `replaces` marker from its verified `device` record.
-    public struct Marker: Sendable, Equatable {
+    public struct Marker: Sendable, Equatable, Codable {
         public var via: String
         public var hour: Int64
         public init(via: String, hour: Int64) {
