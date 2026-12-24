@@ -3,6 +3,7 @@
 public enum SyncCollection {
     public static let device = "device"
     public static let usage = "usage"
+    public static let usageSummary = "usage-summary"
     public static let quota = "quota"
     public static let session = "session"
     public static let transcript = "transcript"

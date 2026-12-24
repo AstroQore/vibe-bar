@@ -336,7 +336,8 @@ public struct SyncRelayClient: Sendable {
         case (413, "record_too_large"): return .recordTooLarge
         case (413, "roster_too_large"): return .rosterTooLarge
         case (413, _): return .requestTooLarge
-        case (507, _): return .storagePressure
+        case (507, "storage_pressure"): return .storagePressure
+        case (507, _): return .httpStatus(507)
         case (500...599, _): return .unavailable
         default: return .httpStatus(status)
         }

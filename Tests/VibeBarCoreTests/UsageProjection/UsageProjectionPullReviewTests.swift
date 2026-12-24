@@ -119,7 +119,7 @@ final class UsageProjectionPullReviewTests: UsageProjectionTestCase {
 
     // MARK: 3 — coverage ranges
 
-    private let lastInstant: Int64 = 253_402_214_399
+    private let lastInstant = SyncJSON.limit
 
     private func coverageJSON(gaps: [SyncJSON] = [], pending: [SyncJSON] = [], firstT: SyncJSON = .null,
                               lastT: SyncJSON = .null) -> SyncJSON {
@@ -128,14 +128,14 @@ final class UsageProjectionPullReviewTests: UsageProjectionTestCase {
             "subject": .string(UPF.subject), "via": .string(UPF.producer), "state": .string("gap"),
             "first_sequence": .int(1), "snapshot_sequence": .int(1), "imported_through": .int(1),
             "forwarded_through": .string("2026-12-23T04:00:00Z"), "pending": .array(pending), "first_t": firstT,
-            "last_t": lastT, "fact_count": .int(0), "facts_digest": .string(In.factsDigest([])),
+            "last_t": lastT, "fact_count": .int(firstT == .null && lastT == .null ? 0 : 1), "facts_digest": .string(In.factsDigest([])),
             "excluded": .object(["out_of_bounds": .int(0)]), "gaps": .array(gaps), "updated_at": .int(1)
         ])
     }
 
     /// § 4.9: `from` and `to` are Unix seconds, inclusive and exclusive, so a
     /// range with both ends is `from < to`, inside the timestamp domain of
-    /// every other decoder.
+    /// the canonical JSON integer domain.
     func testCoverageDecoderRejectsImpossibleRanges() {
         func range(_ from: Int64?, _ to: Int64?, _ reason: String? = nil) -> SyncJSON {
             var fields: [SyncJSONKey: SyncJSON] = ["from": from.map(SyncJSON.int) ?? .null, "to": to.map(SyncJSON.int) ?? .null]
@@ -143,17 +143,19 @@ final class UsageProjectionPullReviewTests: UsageProjectionTestCase {
             return .object(fields)
         }
         let first = "before_first_sequence"
-        for good in [range(0, 1, "v1_stuck"), range(0, lastInstant, "v1_stuck"), range(5, nil, "storage_limit"),
+        for good in [range(0, 1, "v1_stuck"), range(0, lastInstant, "v1_stuck"), range(-1, 100, "v1_stuck"),
+                     range(-1, nil, "v1_stuck"), range(5, nil, "storage_limit"),
                      range(nil, 100, first), range(nil, nil, first)] {
             XCTAssertNotNil(In.coverage(coverageJSON(gaps: [good])), "\(good)")
         }
         for bad in [range(0, .min, "v1_stuck"), range(100, 100, "v1_stuck"), range(200, 100, "out_of_bounds"),
-                    range(-1, 100, "v1_stuck"), range(-1, nil, "v1_stuck"), range(0, lastInstant + 1, "v1_stuck"),
+                    range(0, lastInstant + 1, "v1_stuck"),
                     range(.max, nil, "storage_limit"), range(nil, .min, first), range(nil, .max, first)] {
             XCTAssertNil(In.coverage(coverageJSON(gaps: [bad])), "\(bad)")
         }
         XCTAssertNotNil(In.coverage(coverageJSON(pending: [range(0, 3600)])))
-        for bad in [range(-3600, 3600), range(0, lastInstant + 1), range(.min, .max)] {
+        XCTAssertNotNil(In.coverage(coverageJSON(pending: [range(-3600, 3600)])))
+        for bad in [ range(0, lastInstant + 1), range(.min, .max)] {
             XCTAssertNil(In.coverage(coverageJSON(pending: [bad])), "\(bad)")
         }
         XCTAssertNotNil(In.coverage(coverageJSON(firstT: .int(0), lastT: .int(lastInstant))))

@@ -60,6 +60,7 @@ public actor DeviceSyncUsageService {
     }
 
     public func hasPendingPublication() async -> Bool { await publisher.hasPendingPublication() }
+    public func hasPendingLegacyBackfill() async -> Bool { await publisher.hasPendingLegacyBackfill() }
 
     public func publish(preferences: DeviceSyncPreferences = .default, localCost: DeviceSyncLocalCost? = nil) async throws {
         if preferences.syncUsage {

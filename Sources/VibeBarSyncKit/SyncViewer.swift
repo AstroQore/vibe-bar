@@ -16,6 +16,7 @@ public actor SyncViewer {
     private let wallSeconds: @Sendable () -> Int64
     private var requests: [String: (nonce: String, target: String, expires: Int64)] = [:]
     private var clearedRequests = false
+    package var usageSummaryMismatch: (workspace: String, head: Data, since: Duration)?
     private var forecastLanes: (revision: UInt64, devices: [String], lanes: SyncViewQuotaForecastLanes)?
 
     public init(engine: DeviceSyncEngine,
@@ -68,7 +69,7 @@ public actor SyncViewer {
     /// It holds only verified records — every page reads the visible phase —
     /// and the next reload replaces it.
     package static func consistent<Mark: Equatable, Result>(
-        rescans: Int = SyncViewer.rescans, mark: () async throws -> Mark?, scan: () async throws -> Result?
+        rescans: Int = SyncViewer.rescans, requireStable: Bool = false, mark: () async throws -> Mark?, scan: () async throws -> Result?
     ) async throws -> Result? {
         var last: Result?
         for _ in 0...max(0, rescans) {
@@ -77,7 +78,7 @@ public actor SyncViewer {
             guard let after = try await mark() else { return nil }
             if after == before { return result }
         }
-        return last
+        return requireStable ? nil : last
     }
 
     /// `consistent`, marked by the collection's verified revision and every

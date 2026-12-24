@@ -100,6 +100,23 @@ public actor SyncStore {
               id TEXT PRIMARY KEY, body BLOB NOT NULL
             ) WITHOUT ROWID
             """)
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS usage_summary_accepted (
+              workspace TEXT PRIMARY KEY, body BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_runs (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(workspace,device,claim)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_publications (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(workspace,device,claim)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_acknowledged (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL,
+              record_id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(workspace,device,claim,record_id)
+            ) WITHOUT ROWID
+            """)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
@@ -117,7 +134,23 @@ public actor SyncStore {
         guard fchmod(descriptor, mode) == 0 else { throw SyncStoreError.sqlite(errno) }
     }
 
+    private var usageReadConnections: [WeakUsageRead] = []
+
+    package func openUsageReadConnection(disabled readerDisabled: @escaping @Sendable () -> Bool) throws -> SyncUsageReadConnection {
+        let storeDisabled = disabled
+        let connection = try SyncUsageReadConnection(url: databaseURL, disabled: { storeDisabled() || readerDisabled() })
+        usageReadConnections.removeAll { $0.value == nil }
+        usageReadConnections.append(WeakUsageRead(value: connection))
+        return connection
+    }
+
+    package func closeUsageReadConnections() {
+        for entry in usageReadConnections { entry.value?.close() }
+        usageReadConnections.removeAll()
+    }
+
     package func close() {
+        closeUsageReadConnections()
         database = nil
         lock = nil
     }
@@ -157,6 +190,34 @@ public actor SyncStore {
         CREATE TABLE writers (collection TEXT PRIMARY KEY, head BLOB NOT NULL) WITHOUT ROWID;
         CREATE TABLE outbox (collection TEXT PRIMARY KEY, body BLOB NOT NULL, plaintext BLOB NOT NULL) WITHOUT ROWID;
         """
+
+    package func hasLegacyUsageJournal() throws -> Bool {
+        let db = try db()
+        guard !(try db.all("SELECT 1 FROM sqlite_master WHERE name='usage_legacy_journal_plan'")).isEmpty else {
+            return false
+        }
+        return !(try db.all("SELECT 1 FROM usage_legacy_journal_plan WHERE id=1")).isEmpty
+    }
+
+    package func hasBlockingLegacyUsageJournal(in scope: SyncScope) throws -> Bool {
+        guard try hasLegacyUsageJournal() else { return false }
+        let db = try db()
+        let writer = try head(scope, phase: .writer)
+        guard let bytes = try db.all("SELECT body FROM usage_legacy_journal_plan WHERE id=1").first?.first?.bytes else {
+            return false
+        }
+        let plan = try SyncJSON.parse(bytes)
+        let binding: SyncJSON = .array([.string(scope.workspace), .string(scope.owner), .int(writer?.base ?? 0)])
+        if plan["binding"] != binding {
+            try db.transaction {
+                try db.exec("DELETE FROM usage_legacy_journal; DELETE FROM usage_legacy_journal_plan;")
+            }
+            return false
+        }
+        guard plan["parked"] == .bool(true), let parkedHead = plan["parked_head"]?.number,
+              let writer, writer.number >= parkedHead else { return true }
+        return false
+    }
 
     package func metadata(_ key: String) throws -> SyncJSON? {
         try Self.metadata(db(), key)
@@ -223,6 +284,7 @@ public actor SyncStore {
     /// The old account is unreachable from this store after a single
     /// transaction, even if the vault is locked or the process exits.
     package func leaveWorkspace() throws {
+        closeUsageReadConnections()
         let db = try db()
         try db.transaction {
             var retired = try Self.retiredAccounts(db)
@@ -241,6 +303,10 @@ public actor SyncStore {
                 DELETE FROM outbox;
                 DELETE FROM usage_published;
                 DELETE FROM usage_published_projects;
+                DELETE FROM usage_summary_accepted;
+                DELETE FROM usage_projector_runs;
+                DELETE FROM usage_projector_publications;
+                DELETE FROM usage_projector_acknowledged;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -297,7 +363,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 2
+    package static let payloadReaderFormat = 4
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
@@ -313,11 +379,12 @@ public actor SyncStore {
         var changed = Set<String>()
         do {
             try db.transaction {
-                for collection in ["usage", SyncCollection.session] {
+                for collection in [SyncCollection.usage, SyncCollection.usageSummary, SyncCollection.session] {
+                    let staged = collection == SyncCollection.session ? Phase.visible : .staged
                     let rows = try db.all("""
-                        SELECT owner,bucket,key,head,body FROM records
-                        WHERE phase=? AND collection=? AND owner<>? AND payload IS NULL
-                        """, [.int(Phase.visible.rawValue), .text(collection), .text(local)])
+                        SELECT owner,bucket,key,head,body,phase FROM records
+                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND payload IS NULL
+                        """, [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)])
                     var owners = Set<String>()
                     for row in rows {
                         try Task.checkCancellation()
@@ -332,12 +399,14 @@ public actor SyncStore {
                             continue
                         }
                         guard let payload else { continue }
+                        // Session keeps its existing visible-led repair:
+                        // update its corresponding staged copy as well.
+                        let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
                             WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), .int(Phase.staged.rawValue), .int(Phase.visible.rawValue),
-                                  .text(collection), row[0], row[1], row[2], row[3]])
-                        owners.insert(owner)
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
+                        if row[5].int == Phase.visible.rawValue { owners.insert(owner) }
                     }
                     for owner in owners {
                         guard let table = extras.rereadIndexes[collection] else { continue }
@@ -672,6 +741,13 @@ public actor SyncStore {
     /// back short or empty while `next` still points further on.
     package func visiblePage(owner: String, collection: String, kinds: [String], maximumPayloadBytes: Int,
                              after: VisibleCursor?, limit: Int, containing: Data? = nil) throws -> VisiblePage {
+        try Self.visiblePage(db(), owner: owner, collection: collection, kinds: kinds,
+                             maximumPayloadBytes: maximumPayloadBytes, after: after, limit: limit, containing: containing)
+    }
+
+    package static func visiblePage(_ db: SyncDatabase, owner: String, collection: String, kinds: [String],
+                                    maximumPayloadBytes: Int, after: VisibleCursor?, limit: Int,
+                                    containing: Data? = nil) throws -> VisiblePage {
         precondition(!kinds.isEmpty && limit > 0, "a paged read names its kinds and a positive page size")
         var sql = """
             SELECT bucket,key,payload FROM records
@@ -692,7 +768,7 @@ public actor SyncStore {
             sql += " AND (bucket,key)>(?,?)"
             values += [.int(after.bucket), .bytes(after.key)]
         }
-        let rows = try db().all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
+        let rows = try db.all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
         var payloads: [SyncJSON] = []
         for row in rows {
             guard let data = row[2].bytes else { continue }
@@ -705,6 +781,68 @@ public actor SyncStore {
             return VisibleCursor(bucket: bucket, key: key)
         } : nil
         return VisiblePage(payloads: payloads, next: next)
+    }
+
+    package func lastAcceptedUsageSummary() throws -> SyncUsageSummary.PublishedResult? {
+        guard exists() else { return nil }
+        let db = try db()
+        guard let workspace = try Self.metadata(db, "configuration")?["workspace"]?.text,
+              try Self.metadata(db, "usage_summary_adopted")?.text == workspace else { return nil }
+        return try acceptedUsageSummary(workspace: workspace)
+    }
+
+    package func acceptedUsageSummary(workspace: String) throws -> SyncUsageSummary.PublishedResult? {
+        let db = try db()
+        guard let bytes = try db.all("SELECT body FROM usage_summary_accepted WHERE workspace=?", [.text(workspace)])
+            .first?.first?.bytes else { return nil }
+        return try SyncUsageSummary.PublishedResult(SyncJSON.parse(bytes))
+    }
+
+    package func acceptUsageSummary(_ result: SyncUsageSummary.PublishedResult, mark: UsageSummaryReadMark,
+                                    workspace: String, previous: String?) throws -> Bool {
+        let db = try db()
+        // No suspension between final verification and the transaction. A
+        // concurrent viewer cannot overwrite a newer accepted watermark.
+        guard try usageSummaryReadMark() == mark,
+              try Self.metadata(db, "configuration")?["workspace"] == .string(workspace),
+              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
+        try db.transaction {
+            try db.run("INSERT OR REPLACE INTO usage_summary_accepted VALUES (?,?)",
+                       [.text(workspace), .bytes(result.payload.encoded())])
+            try Self.setMetadata(db, "usage_summary_adopted", .string(workspace))
+        }
+        return true
+    }
+
+    package struct UsageSummaryReadMark: Equatable, Sendable {
+        package let roster: Data?
+        // An upgrade can fill payloads at the same signed head.
+        let payloadReader: String?
+        package let summary: [String: Data]
+        package let usage: [String: Data]
+        package let device: [String: Data]
+        package let visibleSummary: [String: Data]
+        package let visibleUsage: [String: Data]
+        package let visibleDevice: [String: Data]
+    }
+
+    package func usageSummaryReadMark(includeDevice: Bool = false) throws -> UsageSummaryReadMark {
+        let db = try db()
+        func heads(_ collection: String) throws -> [String: Data] {
+            try Dictionary(uniqueKeysWithValues: db.all("""
+                SELECT owner,verified FROM streams WHERE collection=? AND verified IS NOT NULL
+                """, [.text(collection)]).compactMap { row in
+                    guard let owner = row[0].text, let bytes = row[1].bytes else { return nil }
+                    return (owner, bytes)
+                })
+        }
+        return try UsageSummaryReadMark(
+            roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
+            payloadReader: Self.metadata(db, "payload_reader")?.text,
+            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: includeDevice ? heads("device") : [:],
+            visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
+            visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: includeDevice ? visibleHeads(collection: "device") : [:]
+        )
     }
 
     package func libraryState(_ key: String) throws -> Data? {
@@ -752,6 +890,11 @@ public actor SyncStore {
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
     }
 
+    package func discardRefused(_ pending: Pending) throws {
+        try db().run("DELETE FROM outbox WHERE collection=? AND body=?",
+                     [.text(pending.collection), .bytes(pending.body)])
+    }
+
     package func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
         let db = try db()
         try db.run("DELETE FROM usage_published WHERE length(digest)=0 AND acknowledged_at<=?", [.int(now - 300)])
@@ -796,6 +939,11 @@ public actor SyncStore {
         }
     }
 
+    private static let receiptedUsageKinds: Set<String> = SyncUsageSummary.legacyKinds.union([
+        "usage_hour", "usage_legacy", "usage_coverage", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
+        SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
+    ])
+
     package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
         let db = try db()
         try db.transaction {
@@ -818,7 +966,7 @@ public actor SyncStore {
                         try db.run("UPDATE usage_published SET digest=X'',acknowledged_at=? WHERE id=?",
                                    [.int(at), .text(id)])
                         try Self.writeProjects(db, id: id, projects: nil)
-                    } else if let payload = change["payload"], ["usage_hour", "usage_legacy", "usage_coverage", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
+                    } else if let payload = change["payload"], Self.receiptedUsageKinds.contains(payload["kind"]?.text ?? "") {
                         let digest = try SyncCrypto.sha(payload.encoded())
                         try db.run("INSERT OR REPLACE INTO usage_published VALUES (?,?,?)",
                                    [.text(id), .bytes(digest), .int(at)])
@@ -860,4 +1008,35 @@ public actor SyncStore {
 package struct SyncUsageReceipt: Sendable {
     package let digest: Data
     package let acknowledgedAt: Int64
+}
+
+private struct WeakUsageRead {
+    weak var value: SyncUsageReadConnection?
+}
+
+/// A pinned WAL read registered with its owning store. Closing waits only
+/// for the current page and invalidates every later read.
+package final class SyncUsageReadConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var database: SyncDatabase?
+
+    private let disabled: @Sendable () -> Bool
+
+    fileprivate init(url: URL, disabled: @escaping @Sendable () -> Bool) throws {
+        self.disabled = disabled
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READONLY)
+        try db.exec("BEGIN")
+        _ = try db.all("SELECT 1 FROM streams LIMIT 1")
+        database = db
+    }
+
+    package func close() { lock.withLock { database = nil } }
+
+    package func read<T>(_ body: (SyncDatabase) throws -> T) throws -> T {
+        try lock.withLock {
+            if disabled() { database = nil }
+            guard let database else { throw SyncProtocolError("usage_snapshot_closed") }
+            return try body(database)
+        }
+    }
 }

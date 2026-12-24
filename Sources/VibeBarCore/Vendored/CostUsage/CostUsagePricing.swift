@@ -944,6 +944,37 @@ public enum CostUsagePricing {
         return nil
     }
 
+    /// The name an AntiGravity request is stored and priced under.
+    ///
+    /// A request carries up to three names: the label AntiGravity shows
+    /// ("Gemini 4 Neon (Medium)"), an internal id a learned label resolves,
+    /// and the id it was routed to (`gemini-4-neon`), which is the price
+    /// list's own key. The label is kept while it prices. When it does not —
+    /// AntiGravity began writing "Gemini Neon (Medium)", with no generation
+    /// — and the routed id does, the request is stored under the routed id
+    /// written the way AntiGravity writes a label ("Gemini 4 Neon"), with the
+    /// label's effort kept in parentheses. That is the name the same model
+    /// had before, so its rows stay together, and it prices exactly here and
+    /// wherever the row is priced again from its stored name. An unresolved
+    /// internal id falls back to the routed id as before.
+    static func antigravityStoredName(
+        label: String, routed: String?, dataSet: PricingDataSet = PricingResolver.active
+    ) -> String {
+        guard let routed, !routed.isEmpty, routed != label else { return label }
+        if label.hasPrefix("MODEL_") { return routed }
+        // Only a routed id that is itself a key of the price list is exact:
+        // a router alias such as `gemini-3-flash-a` normalises to a row and
+        // names a different model than the one that served the request.
+        let key = routed.lowercased()
+        guard antigravityPricing(for: label, dataSet: dataSet) == nil,
+              dataSet.providers.gemini.models[key] != nil || dataSet.providers.claude.models[key] != nil
+        else { return label }
+        let words = routed.split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+        var name = antigravityPricing(for: words, dataSet: dataSet) != nil ? words : routed
+        if let open = label.lastIndex(of: "("), label.hasSuffix(")") { name += " " + label[open...] }
+        return name
+    }
+
     /// `inputTokens` is the fresh prompt (no cache reads in it).
     static func antigravityCostUSD(
         model: String,
