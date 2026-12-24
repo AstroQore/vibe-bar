@@ -900,6 +900,7 @@ public actor SyncStore {
     }
 
     package func hasReturnedUsageClaim(in authority: SyncUsageSummary.Authority) throws -> Bool {
+        if authority.restartConflict { return true }
         let old = Set(try metadata("usage_orphan_restart")?.items?.compactMap(\.text) ?? [])
         return authority.validClaims.values.contains { !$0.isDisjoint(with: old) }
     }

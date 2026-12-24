@@ -177,14 +177,16 @@ extension SyncUsageSummary {
         public let validClaims: [String: Set<String>]
         public let checkpoints: [String: Checkpoint]
         public let orphaned: Set<String>
+        package let restartConflict: Bool
         public var current: Claim? { chain.last }
 
         package init(chain: [Claim], validClaims: [String: Set<String>], checkpoints: [String: Checkpoint],
-                     orphaned: Set<String>) {
+                     orphaned: Set<String>, restartConflict: Bool = false) {
             self.chain = chain
             self.validClaims = validClaims
             self.checkpoints = checkpoints
             self.orphaned = orphaned
+            self.restartConflict = restartConflict
         }
     }
 
@@ -247,7 +249,10 @@ extension SyncUsageSummary {
             chain.append(next)
         }
         let byOwner = Dictionary(grouping: valid.values, by: \.publisher).mapValues { Set($0.map(\.digest)) }
-        return Authority(chain: chain, validClaims: byOwner, checkpoints: floors, orphaned: orphans)
+        let roots = siblingsByParent[nil] ?? []
+        let restartConflict = roots.count > 1 && roots.contains { $0.reason == "restart" }
+        return Authority(chain: chain, validClaims: byOwner, checkpoints: floors, orphaned: orphans,
+                         restartConflict: restartConflict)
     }
 
     package enum CreationAction: String {

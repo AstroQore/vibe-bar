@@ -828,6 +828,9 @@ extension UsageAuthorityClaimTests {
         let conflict = try await reader.usageSummary()
         XCTAssertEqual(conflict?.status, .authorityConflict)
         XCTAssertEqual(conflict?.accepted?.manifest.claim, restarted.claimDigest)
+        try await nodes[0].pull()
+        let independent = try await SyncViewer(engine: nodes[0]).usageSummary()
+        XCTAssertEqual(independent?.status, .authorityConflict)
         try await expectProtocolError("usage_authority_conflict") { try await publish(nodes[1], key: restarted) }
     }
 }
