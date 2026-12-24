@@ -508,7 +508,7 @@ public actor SyncStore {
                         if scope.collection == SyncCollection.usageSummary,
                            let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
                                .first?.first?.bytes, visible != row[4].bytes,
-                           pin.latest?.devices[scope.owner]?.kind == .full {
+                           let publisher = pin.latest?.devices[scope.owner], publisher.kind == .full {
                             let head = try SyncHead(SyncJSON.parse(visible))
                             let prior = try row[4].bytes.map { try SyncHead(SyncJSON.parse($0)).number } ?? 0
                             let records = try db.all("""
@@ -516,6 +516,12 @@ public actor SyncStore {
                                     AND head>? AND head<=? AND payload IS NOT NULL
                                 """, [.int(Phase.visible.rawValue)] + Self.scope(scope) + [.int(prior), .int(head.number)])
                             consentSubjects.formUnion(records.compactMap { $0[0].bytes.flatMap(Self.consentControlSubject) })
+                            // Older retained consents from a revoked publisher
+                            // become eligible when its signed last turns visible,
+                            // even if this head changes no control records.
+                            if !publisher.active, publisher.last?[scope.collection] == head.checkpoint {
+                                try Self.collectVisibleConsentSubjects(db, owner: scope.owner, into: &consentSubjects)
+                            }
                         }
                         if scope.owner != device, let candidate = row[2].bytes, candidate != row[4].bytes,
                            receivedAt > 0,
@@ -836,6 +842,23 @@ public actor SyncStore {
               (wire["kind"] == .string(SyncUsageSummary.Kind.subject.rawValue) && wire["revision"] == .int(1)),
               let subject = wire["subject"]?.text, subject.hasPrefix("s-"), UsageSummaryInput.isSubjectID(subject) else { return nil }
         return subject
+    }
+
+    private static func collectVisibleConsentSubjects(_ db: SyncDatabase, owner: String,
+                                                      into subjects: inout Set<String>) throws {
+        var cursor: VisibleCursor?
+        repeat {
+            try Task.checkCancellation()
+            let page = try visiblePage(db, owner: owner, collection: SyncCollection.usageSummary,
+                                       kinds: [SyncUsageSummary.Kind.consent.rawValue],
+                                       maximumPayloadBytes: SyncCollection.usageDayPayloadLimit, after: cursor, limit: 32)
+            for payload in page.payloads {
+                if let consent = try? SyncUsageSummary.Consent(payload, owner: owner) {
+                    subjects.insert(consent.subject)
+                }
+            }
+            cursor = page.next
+        } while cursor != nil
     }
 
     private static func latchVerifiedUsageWithdrawals(_ db: SyncDatabase, roster: SyncRoster, device: String,
