@@ -36,10 +36,10 @@ extension ToolType {
     /// are compile-time switches over a fixed enum, so the answer cannot
     /// change at runtime.
     public static let dedicatedCardProviders: [ToolType] =
-        [.chatgptChat] + allCases.filter { $0.supportsDedicatedCard && $0 != .chatgptChat }
+        allCases.filter { $0.supportsDedicatedCard && !RetiredQuotaProviders.contains($0) }
 
     public static let partialPrimaryProviders: [ToolType] =
-        allCases.filter { $0.isPartialPrimary }
+        dedicatedCardProviders.filter(\.isPartialPrimary)
 
     /// Providers with a per-token cost card. `.noQuotaHarness` is scanned
     /// (`supportsTokenCost`) but is not a provider, so it has no card.

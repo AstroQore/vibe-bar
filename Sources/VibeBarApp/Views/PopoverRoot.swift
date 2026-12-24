@@ -230,7 +230,7 @@ struct PopoverRoot: View {
         switch overviewPage {
         case .overview:
             return settingsStore.settings.visibleCoreProviderList
-        case .openAI: return ToolType.codex.coreProviderMembers
+        case .openAI: return [.codex]
         case .claude: return [.claude]
         case .googleAI: return ToolType.googleAIPair
         case .grok: return ToolType.grokFamily
@@ -2198,7 +2198,7 @@ private struct ProviderPageModule: View {
                     // Only the provider-header card draws the refresh
                     // button, so only it needs the tools behind it.
                     refreshTools: group.showsProviderHeader
-                        ? PageModuleCatalog.quotaRefreshTools(for: context.pageTool, settings: settingsStore.settings)
+                        ? PageModuleCatalog.quotaRefreshTools(for: context.pageTool)
                         : [],
                     emptyMessage: group.rows.isEmpty && context.pageTool != .codex
                         ? (awaitingSetupHint ?? L10n.Quota.Group.noUtilization)

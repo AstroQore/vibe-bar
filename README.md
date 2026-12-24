@@ -91,7 +91,7 @@ To share context across agents, bind an Obsidian vault in **Workbench → Memory
 
 | Surface | Quota and status | Cost and activity |
 | --- | --- | --- |
-| ChatGPT | Codex subscription windows, Spark, Image Generation, Deep Research and estimated Chat-model counts in one card; OpenAI status; [setup](docs/chatgpt-chat.md) | `~/.codex/sessions/**/*.jsonl`; saved cloud Chat history for message counts (Work excluded) |
+| ChatGPT Agentic (Codex) | Codex subscription windows, Spark, credits and reset credits, plus OpenAI status | `~/.codex/sessions/**/*.jsonl` |
 | Claude Code / Cowork | 5 Hours, Weekly, per-model weekly, Anthropic status | `~/.claude/projects/**/*.jsonl`, Claude.app's Cowork transcripts |
 | Gemini + AntiGravity | Gemini Web quotas, local AntiGravity language-server quotas | Local Gemini / AntiGravity usage records |
 | Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXAI + Cursor status | Local Grok records, Cursor account usage events; Cursor sessions from `~/.cursor/chats` and the agent transcripts under `~/.cursor/projects/*/agent-transcripts`; Grok Bot sessions are read-only |
@@ -341,10 +341,7 @@ coding-agent community:
   model-pricing catalogs Vibe Bar refreshes and merges for cost attribution.
   [AstroQore VibeBar Model Pricing](https://github.com/AstroQore/vibebar-model-pricing)
   carries the small Vibe Bar-specific supplement layer, plus the few
-  corrections that outrank a wrong public price, and
-  [AstroQore VibeBar Quota Limits](https://github.com/AstroQore/vibebar-quota-limits)
-  the published per-plan allowances no provider reports itself (ChatGPT's
-  Pro-model limits), refreshed on the same schedule.
+  corrections that outrank a wrong public price.
 
 Vibe Bar also directly uses
 [SweetCookieKit](https://github.com/steipete/SweetCookieKit) for local browser

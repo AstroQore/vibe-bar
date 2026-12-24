@@ -976,8 +976,27 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             snapshot: .init(accountId: "first-local", tool: .codex, buckets: [bucket], queriedAt: now.addingTimeInterval(-20)),
             evidence: ["weekly": .init(observations: samples, cycles: cycles)])
         let firstQuota = DeviceSyncQuotaService(engine: first)
-        try await firstQuota.publish(local: [published], enabled: true, now: now)
-        try await firstQuota.publishForecast(local: [published], enabled: true, now: now)
+        let oldChat = DeviceSyncLocalQuota(
+            identity: .init(id: "web-chatgpt-chat", tool: .chatgptChat, source: .webCookie),
+            snapshot: .init(accountId: "web-chatgpt-chat", tool: .chatgptChat, buckets:
+                ["image_gen", "deep_research", "gpt6_pro_weekly", "sol_pro_daily", "pro_daily", "pro_weekly"].map {
+                    QuotaBucket(id: $0, title: $0, shortLabel: $0, usedPercent: 93)
+                }, queriedAt: now)
+        )
+        // Submit the older wire format directly. The current Mac publisher
+        // would remove this entry before serialization.
+        let epoch = Int64(now.timeIntervalSince1970)
+        let collectionKey = await first.collectionKey(SyncQuota.collection)
+        let scalar = try XCTUnwrap(collectionKey)
+        let context = await first.context
+        let device = try XCTUnwrap(context?.device)
+        let chatEntry = try XCTUnwrap(SyncQuota.entry(oldChat, scalar: scalar, device: device, now: epoch))
+        let codexEntry = try XCTUnwrap(SyncQuota.entry(published, scalar: scalar, device: device, now: epoch))
+        let record = SyncQuota.Record(publishedAt: epoch, entries: [chatEntry, codexEntry])
+        try await first.submit(collection: SyncQuota.collection, changes: [
+            .init(identifier: SyncQuota.identifier, payload: record.wire)
+        ])
+        try await firstQuota.publishForecast(local: [published, oldChat], enabled: true, now: now)
 
         // A second Mac signed in to the same account, with an older reading
         // and no history of its own, shows the first Mac's snapshot and lane.
@@ -989,6 +1008,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
         let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
         XCTAssertNotNil(selection.sharedSnapshots["second-local"])
+        XCTAssertTrue(selection.remoteOnly.isEmpty)
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: root)
         service.applyDeviceSyncQuota(selection)
         let expected = service.paceForecast(accountId: "second-local", bucket: older, now: now)
@@ -996,6 +1016,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await phone.pull()
         let viewer = SyncViewer(engine: phone, wallSeconds: { 1_800_000_000 })
         let accounts = try await viewer.quota()
+        XCTAssertEqual(accounts.map(\.tool), [.codex])
         let account = try XCTUnwrap(accounts.first)
         let shown = try await viewer.quotaForecast(account: account, bucket: try XCTUnwrap(account.buckets.first))
         XCTAssertNotNil(shown.forecast)
@@ -2307,6 +2328,97 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertLessThan(incremental, baseline)
         print("Usage publication, 100k seeded events: full pass \(baseline), one changed hour \(incremental)")
         await device.stop()
+    }
+
+    private func incompleteUsageResetGroup(readers: Int) async throws
+        -> (LocalDeviceSyncRelay, DeviceSyncEngine, [DeviceSyncEngine], String) {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        let host = engine(root, "host", vault: DeviceSyncTestVault())
+        let draft = try await host.prepareBootstrap()
+        try await host.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin,
+                                 recoverySaved: true, collections: ["device", "usage"])
+
+        func join(_ name: String, kind: SyncDeviceKind) async throws -> (DeviceSyncEngine, String) {
+            let peer = engine(root, name, vault: DeviceSyncTestVault())
+            let code = try await host.announcePairing()
+            let check = try await peer.join(code: code, name: name, kind: kind)
+            let id = try await host.approvePairing(code: code, matchingCheck: check)
+            try await peer.completeJoin()
+            return (peer, id)
+        }
+
+        var observers: [DeviceSyncEngine] = []
+        for index in 0..<readers {
+            let (observer, _) = try await join("Observer \(index)", kind: .full)
+            observers.append(observer)
+        }
+        let (source, id) = try await join("Source", kind: .source)
+        let payload = usage(8)
+        try await source.submit(collection: "usage", changes: [
+            .init(identifier: try XCTUnwrap(payload["id"]?.text), payload: payload)
+        ])
+        // Readers must first drain the complete head. A single drain of
+        // both commits sees only the in-progress reset.
+        for reader in [host] + observers {
+            try await reader.pull()
+        }
+        try await source.submit(collection: "usage", changes: [], reset: true, complete: false)
+        for reader in [host] + observers {
+            try await reader.pull()
+            let scope = SyncScope(workspace: relay.workspace, collection: "usage", owner: id)
+            let verified = try await reader.store.head(scope, phase: .staged)
+            let visible = try await reader.visibleRecords(owner: id, collection: "usage")
+            XCTAssertEqual(verified?.complete, false)
+            XCTAssertEqual(visible, [payload])
+        }
+        return (relay, host, observers, id)
+    }
+
+    func testRevokeClearsRevokerVisibleUsageAtIncompleteLast() async throws {
+        let (relay, host, _, source) = try await incompleteUsageResetGroup(readers: 0)
+        defer { relay.kill() }
+        let revision = await host.collectionRevision("usage")
+        try await host.revoke(device: source)
+        let visible = try await host.visibleRecords(owner: source, collection: "usage")
+        let nextRevision = await host.collectionRevision("usage")
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertEqual(nextRevision, revision + 1)
+    }
+
+    func testRevocationPullNotifiesUsageSubscriberAndClearsDerivedRows() async throws {
+        let (relay, host, observers, source) = try await incompleteUsageResetGroup(readers: 1)
+        defer { relay.kill() }
+        let reader = try XCTUnwrap(observers.first)
+        let now = Date(timeIntervalSince1970: 1_796_698_801)
+        _ = try await reader.indexVisibleUsage(identityBatch: [], floors: [:], now: now)
+        let db = try await reader.store.db()
+        let countRemoteRows = {
+            try db.all("SELECT COUNT(*) FROM usage_remote_events WHERE device=?", [.text(source)]).first?.first?.int
+        }
+        XCTAssertEqual(try countRemoteRows(), 1)
+
+        let notified = expectation(description: "Usage subscriber reindexed revoked stream")
+        let stream = await reader.collectionChanges(in: ["usage"])
+        let subscriber = Task {
+            var iterator = stream.makeAsyncIterator()
+            guard await iterator.next() != nil else { return false }
+            defer { notified.fulfill() }
+            let (_, changed) = try await reader.indexVisibleUsage(identityBatch: nil, floors: [:], now: now)
+            return changed
+        }
+        defer { subscriber.cancel() }
+        try await host.revoke(device: source)
+        try await reader.pull()
+        await fulfillment(of: [notified], timeout: 2)
+        subscriber.cancel()
+        let reindexed = try await subscriber.value
+        let visible = try await reader.visibleRecords(owner: source, collection: "usage")
+        XCTAssertTrue(reindexed)
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertEqual(try countRemoteRows(), 0)
+        XCTAssertTrue(try db.all("SELECT head FROM usage_index_heads WHERE owner=?", [.text(source)]).isEmpty)
     }
 
     func testRealRelayPairingWritesRestartRevocationAndRecovery() async throws {

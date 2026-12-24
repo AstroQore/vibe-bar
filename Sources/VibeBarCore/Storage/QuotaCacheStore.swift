@@ -80,11 +80,15 @@ public enum QuotaCacheStore {
     }
 
     public static func load(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) -> AccountQuota? {
-        if let stored = try? VibeBarLocalStore.readJSON(StoredQuota.self, from: url(for: accountId, base: base)) {
+        let currentURL = url(for: accountId, base: base)
+        if FileManager.default.fileExists(atPath: currentURL.path) {
+            guard let stored = try? VibeBarLocalStore.readJSON(StoredQuota.self, from: currentURL),
+                  !RetiredQuotaProviders.contains(stored.tool) else { return nil }
             return stored.quota(accountId: accountId)
         }
 
-        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId, base: base)) else {
+        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId, base: base)),
+              !RetiredQuotaProviders.contains(legacy.tool) else {
             return nil
         }
         let sanitized = AccountQuota(

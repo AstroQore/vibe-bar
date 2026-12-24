@@ -1,36 +1,25 @@
 import Foundation
 
 public struct ChatGPTChatSettings: Codable, Hashable, Sendable {
-    /// Bumped when a default changes for everyone. A file written under an
-    /// older version takes the new defaults once; a choice made after that
-    /// is kept. Version 1 (2026-09-07) turned both switches on.
+    /// Keep writing both flags for readers that default missing keys to true.
     public static let currentDefaultsVersion = 1
-    public var enabled = true
-    /// Count GPT-6 Astra Pro and GPT-5.6 Sol Pro messages in the account's
-    /// saved conversation history against the allowances OpenAI publishes
-    /// for the plan. It reads the model and time of every recent message;
-    /// no text is kept.
-    public var trackProModels = true
+    public var enabled = false
+    public var trackProModels = false
     public var defaultsVersion = ChatGPTChatSettings.currentDefaultsVersion
     public init() {}
     private enum CodingKeys: String, CodingKey { case enabled, trackProModels, defaultsVersion }
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let version = try c.decodeIfPresent(Int.self, forKey: .defaultsVersion) ?? 0
-        if version >= Self.currentDefaultsVersion {
-            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-            trackProModels = try c.decodeIfPresent(Bool.self, forKey: .trackProModels) ?? true
-        } else {
-            enabled = true
-            trackProModels = true
-        }
-        defaultsVersion = Self.currentDefaultsVersion
+        self.init()
     }
-    public var sanitized: Self {
-        var copy = self
-        copy.defaultsVersion = Self.currentDefaultsVersion
-        return copy
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(false, forKey: .enabled)
+        try container.encode(false, forKey: .trackProModels)
+        try container.encode(Self.currentDefaultsVersion, forKey: .defaultsVersion)
     }
+
+    public var sanitized: Self { Self() }
 }
 
 /// What one read of the saved history covered, so a count can say how much

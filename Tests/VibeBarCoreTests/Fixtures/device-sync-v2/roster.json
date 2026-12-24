@@ -1,4 +1,95 @@
 {
+  "alternate_revocations": {
+    "revoked-at-reset": {
+      "collections": [
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+            },
+            {
+              "generation": 2,
+              "public": "BJgH1pn82BNW-pqiW4nZ006gOwpTOqhy_WXBAPPLLNeTwqWc3MqxG_KGoBpNHQkbL__mMLlsWHhTL2v5JHljSvQ"
+            }
+          ],
+          "name": "device"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+            },
+            {
+              "generation": 2,
+              "public": "BCN3x9aQokLKbEUHTo6lvu-qVX_VtoNx2dFHW9UqftDhR6E_uYQTpDk_jZDpv5AbfmZYps3s9GcW58Bnsd240rI"
+            },
+            {
+              "generation": 3,
+              "public": "BC-ebr9xfe8RjRoJL86XEzkZzy0xt_i-bPt_2-FoIJmeeu6q2FMviCHjyxoU0PUk9haC0pUK7eoNdWuIAwa-Cy8"
+            }
+          ],
+          "name": "usage"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+            },
+            {
+              "generation": 2,
+              "public": "BJcVgb3RNW6hsxfXspBZYRF2eIFTtNOPjYEVXWBXbYxGhwzor98NWcGd1S8ehlQYaqroQ0YYPzJTgMeE4yvOxZI"
+            }
+          ],
+          "name": "future-collection"
+        }
+      ],
+      "devices": [
+        {
+          "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+          "grants": {
+            "device": "rw",
+            "future-collection": "rw",
+            "usage": "rw"
+          },
+          "id": "10000000-0000-4000-8000-000000000001",
+          "kind": "full",
+          "last": {
+            "usage": {
+              "hash": "5THXFRGmMQfhVSK7ZRummww11C4hT_YQBCQ0NnV0PSY",
+              "head": 4
+            }
+          },
+          "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+          "status": "revoked"
+        },
+        {
+          "agreement": "BMDdJBpQ1I-Z_MehhqbUTgdj7JBHjh3vjjb1xOlQ1nr7goZzLqllSLhBp83G6sBi2Np45XzgPqLWDLzRa9jK7Gw",
+          "grants": {
+            "device": "rw",
+            "future-collection": "rw",
+            "usage": "rw"
+          },
+          "id": "10000000-0000-4000-8000-000000000002",
+          "kind": "full",
+          "signing": "BDJQ_PaGY3x7LkrIbrRzvKU6WCE59CsVI_12Nk5nOZ6DQufDQmZ9NZOXswkNHX64jIl808M7VmqCFd4koHHUjAk",
+          "status": "active"
+        }
+      ],
+      "previous": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "recovery": {
+        "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+        "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+      },
+      "signature": "97dhkENpGgbiiYJfMrFkTCOjWlfE0M3pzVGL2I811xg6Mf2D6pvPa7MwIoEFtXKLwWh0PmyBwbsonXuK9okSGw",
+      "signer": "10000000-0000-4000-8000-000000000002",
+      "v": 2,
+      "version": 4,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    }
+  },
   "chain": {
     "admitted": {
       "collections": [
@@ -2044,6 +2135,10 @@
     },
     "revoked": {
       "k_hex": "000000000000000000000000000000000000000000000000000000000000008f",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
+    },
+    "revoked-at-reset": {
+      "k_hex": "00000000000000000000000000000000000000000000000000000000000027d8",
       "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
     },
     "revoked-grants": {

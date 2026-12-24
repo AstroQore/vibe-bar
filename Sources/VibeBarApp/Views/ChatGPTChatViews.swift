@@ -76,7 +76,7 @@ struct ChatGPTQuotaPresentation {
     let settings: AppSettings
 
     var refreshTools: [ToolType] {
-        ToolType.chatGPTQuotaSources(includeChat: settings.chatGPTChat.enabled)
+        [.codex]
     }
 
     var connectedTools: [ToolType] {
@@ -99,7 +99,7 @@ struct ChatGPTQuotaPresentation {
     }
 
     static func sourceLabel(for tool: ToolType) -> String {
-        tool == .chatgptChat ? "chatgpt.com" : ToolType.codex.toolName
+        tool.toolName
     }
 }
 
@@ -164,11 +164,7 @@ struct OpenAICombinedQuotaCard: View {
                 }
             }
             if tools.isEmpty {
-                if settingsStore.settings.chatGPTChat.enabled {
-                    ChatGPTQuotaSetupRow(density: density)
-                } else {
-                    ProviderQuotaCard(tool: .codex, density: density, embedded: true)
-                }
+                ProviderQuotaCard(tool: .codex, density: density, embedded: true)
             }
             VStack(alignment: .leading, spacing: density.bucketGroupSpacing) {
                 ForEach(tools, id: \.self) { tool in

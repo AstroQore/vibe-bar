@@ -72,7 +72,7 @@ enum LegacyForwardingWireTests {
         let t = UsageSummaryInput.hourValue(hour)!
         return .object([
             "schema": .int(1), "kind": .string("usage_legacy_hour"),
-            "id": .string("v1/\(via)/codex/2026-08-03T06/0"),
+            "id": .string("v1/\(subject)/codex/2026-08-03T06/0"),
             "via": .string(via), "subject": .string(subject), "hour": .string(hour), "tool": .string("codex"),
             "facts": .array([.object([
                 "lid": .string(UsageSummaryInput.legacyID(workspace: via, producer: via, eventKey: "synthetic")),

@@ -162,7 +162,7 @@ public enum QuotaAlertEvaluator {
             next.baselined = next.baselined.filter { !$0.hasPrefix(prefix) }
         }
 
-        for snapshot in snapshots {
+        for snapshot in snapshots where !RetiredQuotaProviders.contains(snapshot.tool) {
             let fresh = !snapshot.isRetainedAfterFailure
                 && now.timeIntervalSince(snapshot.queriedAt) <= maxReadingAge
                 && snapshot.queriedAt.timeIntervalSince(now) <= sameCycleTolerance
