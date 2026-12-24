@@ -291,7 +291,7 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         let wrong = UPF.factJSON(lid: UPF.lid("g"), tool: "grok", t: UPF.at("2026-12-20T04"), total: 500, ex: .null)
         let part: SyncJSON = .object([
             "schema": .int(1), "kind": .string("usage_legacy_hour"),
-            "id": .string("v1/\(UPF.producer)/grok/2026-12-20T04/0"), "subject": .string(UPF.subject),
+            "id": .string("v1/\(UPF.subject)/grok/2026-12-20T04/0"), "subject": .string(UPF.subject),
             "via": .string(UPF.producer), "tool": .string("grok"), "hour": .string("2026-12-20T04:00:00Z"),
             "facts": .array([wrong])
         ])
@@ -1033,7 +1033,7 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     func testF60MalformedLegacyHourFailsCheck() {
         func part(_ facts: [SyncJSON], hour: String) -> SyncJSON {
             .object(["schema": .int(1), "kind": .string("usage_legacy_hour"),
-                     "id": .string("v1/\(UPF.producer)/codex/\(hour)/0"), "subject": .string(UPF.subject),
+                     "id": .string("v1/\(UPF.subject)/codex/\(hour)/0"), "subject": .string(UPF.subject),
                      "via": .string(UPF.producer), "tool": .string("codex"), "hour": .string(hour + ":00:00Z"),
                      "facts": .array(facts)])
         }

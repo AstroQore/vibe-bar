@@ -412,7 +412,17 @@ extension SyncStore {
         let ownerValue = SyncDatabase.Value.text(owner)
         let old = try db.all("SELECT head FROM usage_index_heads WHERE owner=?", [ownerValue]).first?.first?.int ?? 0
         guard let wire = try db.all("SELECT visible FROM streams WHERE collection='usage' AND owner=?", [ownerValue])
-            .first?.first?.bytes else { return false }
+            .first?.first?.bytes else {
+            guard old > 0 else { return false }
+            try markSlots(db, where: "device=?", [ownerValue])
+            try db.run("""
+                INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events
+                WHERE device=? AND native_id IS NOT NULL
+                """, [ownerValue])
+            try clearRemoteUsageRows(db, owner: ownerValue)
+            try db.run("DELETE FROM usage_index_heads WHERE owner=?", [ownerValue])
+            return true
+        }
         let head = try SyncHead(SyncJSON.parse(wire))
         guard head.number > old else { return false }
         if old == 0 || head.base > old {
