@@ -124,11 +124,11 @@ final class UsageProjectionRecheckTests: UsageProjectionTestCase {
     /// w1 is still `rejected` and counts only from 12:00 (9 of 9 + 9).
     func testR5RejectOutlivesWithdrawnSharing() {
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
+        let withdraw = UPF.consent(root)
         let reject = UPF.handoff(writer: UPF.w1, hour: h, binding: "reject")
         let events = [UPF.w1: [copy(t: h11, tokens: 9, id: "w-0"), copy(t: h13, tokens: 9, id: "w-1", position: 1)]]
         let result = project(UPF.input(devices: legacyDevices + [UPF.writer(UPF.w1)], writers: events,
-                                       subjects: [root, withdraw], handoffs: [reject]))
+                                       subjects: [root], handoffs: [reject], consents: [withdraw]))
         XCTAssertEqual(result.state(UPF.w1)?.link, "rejected")
         XCTAssertEqual(result.state(UPF.w1)?.handoffs, [reject.digest])
         XCTAssertEqual(result.device(UPF.w1)?.tokens, 9)

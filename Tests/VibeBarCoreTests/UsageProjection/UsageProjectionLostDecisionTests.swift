@@ -78,12 +78,8 @@ final class UsageProjectionLostDecisionTests: UsageProjectionTestCase {
 
     // MARK: N2 (L2)
 
-    /// Round 1: w1 bound by X at 12:00 (100 + 9). Round 2: w1 removed its
-    /// marker, X is unreadable and a valid reject for w1 at 12:00 is
-    /// present, with no conflict. L2: the readable reject wins over the lost
-    /// bind, so w1 is `rejected` and counts as its own device from 12:00
-    /// (9); v1 is unbounded (130).
-    func testN2ReadableRejectWinsOverALostBind() {
+    /// A competing reject leaves the confirmed binding in force until resolution.
+    func testN2ReadableRejectPreservesConfirmedBindUntilResolution() {
         let bind = UPF.handoff(writer: UPF.w1, hour: h)
         let bound = project(linked([UPF.writer(UPF.w1, marker: marker(h))], events: w1Events, handoffs: [bind]))
         XCTAssertEqual(bound.state(UPF.w1)?.link, "bound")
@@ -91,13 +87,13 @@ final class UsageProjectionLostDecisionTests: UsageProjectionTestCase {
         let reject = UPF.handoff(writer: UPF.w1, hour: h, binding: "reject")
         let result = project(linked([UPF.writer(UPF.w1)], events: w1Events, handoffs: [reject],
                                     reference: UPF.published(bound)))
-        XCTAssertEqual(result.state(UPF.w1)?.link, "rejected")
-        XCTAssertEqual(result.state(UPF.w1)?.handoffs, [reject.digest])
-        XCTAssertEqual(result.device(UPF.w1)?.tokens, 9)
-        XCTAssertEqual(result.state(UPF.subject)?.link, "rejected")
+        XCTAssertEqual(result.state(UPF.w1)?.link, "confirm_again")
+        XCTAssertEqual(result.state(UPF.w1)?.handoffs, [bind.digest])
+        XCTAssertNil(result.device(UPF.w1))
+        XCTAssertEqual(result.state(UPF.subject)?.link, "conflict")
         XCTAssertEqual(result.state(UPF.subject)?.writers, [UPF.w1])
         XCTAssertNil(result.state(UPF.subject)?.partialFrom)
-        XCTAssertEqual(result.group()?.tokens, 139)
+        XCTAssertEqual(result.group()?.tokens, 109)
         XCTAssertEqual(result.group()?.partial, false)
     }
 
@@ -184,13 +180,13 @@ final class UsageProjectionLostDecisionTests: UsageProjectionTestCase {
     func testL4ParentOnlyFromANonFullOwnerIsAnOrphan() {
         let root = UPF.revision()
         let renamed = UPF.revision(owner: UPF.w1, revision: 2, previous: root.digest, importer: UPF.macA, name: "Renamed")
-        let child = UPF.revision(revision: 3, previous: renamed.digest, name: "Renamed", sharing: false)
+        let child = UPF.revision(revision: 3, previous: renamed.digest, name: "Different", grant: root.digest)
         let result = project(UPF.input(devices: legacyDevices + [UPF.writer(UPF.w1)], feeds: [UPF.feed(legacyFacts())],
                                        subjects: [root, renamed, child]))
         XCTAssertEqual(result.state(UPF.subject)?.revision, .init(number: 1, digest: root.digest))
-        XCTAssertEqual(result.state(UPF.subject)?.history, "withdrawn")
-        XCTAssertEqual(result.state(UPF.subject)?.historyReason, "sharing_paused")
-        XCTAssertNil(result.group())
+        XCTAssertEqual(result.state(UPF.subject)?.history, "complete")
+        XCTAssertNil(result.state(UPF.subject)?.historyReason)
+        XCTAssertNotNil(result.group())
     }
 
     /// The parent exists as a full Mac's copy, but not a valid one: a legacy
@@ -198,13 +194,13 @@ final class UsageProjectionLostDecisionTests: UsageProjectionTestCase {
     func testL4ParentOnlyAsAnInvalidFullCopyIsAnOrphan() {
         let root = UPF.revision()
         let renamed = UPF.revision(owner: UPF.macB, revision: 2, previous: root.digest, importer: UPF.macA, name: "Renamed")
-        let child = UPF.revision(revision: 3, previous: renamed.digest, name: "Renamed", sharing: false)
+        let child = UPF.revision(revision: 3, previous: renamed.digest, name: "Different", grant: root.digest)
         let result = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed(legacyFacts())],
                                        subjects: [root, renamed, child]))
         XCTAssertEqual(result.state(UPF.subject)?.revision, .init(number: 1, digest: root.digest))
-        XCTAssertEqual(result.state(UPF.subject)?.history, "withdrawn")
-        XCTAssertEqual(result.state(UPF.subject)?.historyReason, "sharing_paused")
-        XCTAssertNil(result.group())
+        XCTAssertEqual(result.state(UPF.subject)?.history, "complete")
+        XCTAssertNil(result.state(UPF.subject)?.historyReason)
+        XCTAssertNotNil(result.group())
     }
 
     /// Control: with a valid full copy of the parent the child is no orphan.
