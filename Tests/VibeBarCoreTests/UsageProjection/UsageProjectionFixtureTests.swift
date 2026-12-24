@@ -291,7 +291,7 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         let wrong = UPF.factJSON(lid: UPF.lid("g"), tool: "grok", t: UPF.at("2026-12-20T04"), total: 500, ex: .null)
         let part: SyncJSON = .object([
             "schema": .int(1), "kind": .string("usage_legacy_hour"),
-            "id": .string("v1/\(UPF.producer)/grok/2026-12-20T04/0"), "subject": .string(UPF.subject),
+            "id": .string("v1/\(UPF.subject)/grok/2026-12-20T04/0"), "subject": .string(UPF.subject),
             "via": .string(UPF.producer), "tool": .string("grok"), "hour": .string("2026-12-20T04:00:00Z"),
             "facts": .array([wrong])
         ])
@@ -377,11 +377,11 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     func testF25WithdrawalBeatsRename() {
         let root = UPF.revision()
         let rename = UPF.revision(revision: 2, previous: root.digest, importer: UPF.macA, name: "Renamed")
-        let withdraw = UPF.revision(owner: UPF.macB, revision: 2, previous: root.digest, importer: UPF.macA, sharing: false)
+        let withdraw = UPF.consent(root, owner: UPF.macB)
         let result = project(UPF.input(devices: legacyDevices,
                                        feeds: [UPF.feed([UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)])],
-                                       subjects: [root, rename, withdraw]))
-        XCTAssertEqual(result.state(UPF.subject)?.revision?.digest, withdraw.digest)
+                                       subjects: [root, rename], consents: [withdraw]))
+        XCTAssertEqual(result.state(UPF.subject)?.revision?.digest, rename.digest)
         XCTAssertEqual(result.state(UPF.subject)?.history, "withdrawn")
         XCTAssertNil(result.state(UPF.subject)?.timeZone)
         XCTAssertNil(result.group())
@@ -390,14 +390,14 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // 26
     func testF26ForeignRestoreInvalid() {
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        let foreign = UPF.revision(owner: UPF.macB, revision: 3, previous: withdraw.digest, importer: UPF.macA)
+        let withdraw = UPF.consent(root)
+        let foreign = UPF.consent(root, owner: UPF.macB, restore: withdraw)
         let feeds = [UPF.feed([UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)])]
-        let invalid = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root, withdraw, foreign]))
+        let invalid = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root], consents: [withdraw, foreign]))
         XCTAssertEqual(invalid.state(UPF.subject)?.history, "withdrawn")
         XCTAssertNil(invalid.group())
-        let restore = UPF.revision(revision: 3, previous: withdraw.digest)
-        let valid = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root, withdraw, restore]))
+        let restore = UPF.consent(root, restore: withdraw)
+        let valid = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root], consents: [withdraw, restore]))
         XCTAssertEqual(valid.state(UPF.subject)?.history, "complete")
         XCTAssertEqual(valid.group()?.tokens, 100)
     }
@@ -405,12 +405,12 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // 27
     func testF27SharingPaused() {
         let root = UPF.revision()
-        let orphan = UPF.revision(revision: 2, previous: SyncCrypto.b64(Data(repeating: 4, count: 32)), sharing: false)
+        let orphan = UPF.revision(revision: 2, previous: SyncCrypto.b64(Data(repeating: 4, count: 32)), name: "Orphan")
         let feeds = [UPF.feed([UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)])]
         let paused = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root, orphan]))
-        XCTAssertEqual(paused.state(UPF.subject)?.history, "withdrawn")
-        XCTAssertEqual(paused.state(UPF.subject)?.historyReason, "sharing_paused")
-        XCTAssertNil(paused.group())
+        XCTAssertEqual(paused.state(UPF.subject)?.history, "complete")
+        XCTAssertNil(paused.state(UPF.subject)?.historyReason)
+        XCTAssertEqual(paused.group()?.tokens, 100)
         let withdrawnCoverage = UPF.coverage([], state: "withdrawn")
         let observed = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed([], coverage: withdrawnCoverage)],
                                          subjects: [root]))
@@ -520,10 +520,10 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     }
 
     private func linked(_ writers: [In.Device], events: [String: [In.Event]] = [:], handoffs: [In.HandoffRecord] = [],
-                        subjects: [In.SubjectRevision]? = nil, reference: In.Reference = .empty,
+                        subjects: [In.SubjectRevision]? = nil, consents: [SyncUsageSummary.Consent] = [], reference: In.Reference = .empty,
                         facts: [In.LegacyFact]? = nil) -> In {
         UPF.input(devices: legacyDevices + writers, writers: events, feeds: [UPF.feed(facts ?? legacyFacts())],
-                  subjects: subjects ?? [UPF.revision()], handoffs: handoffs, reference: reference)
+                  subjects: subjects ?? [UPF.revision()], handoffs: handoffs, consents: consents, reference: reference)
     }
 
     private func marker(_ hour: Int64, via: String = UPF.producer) -> In.Marker { .init(via: via, hour: hour) }
@@ -865,9 +865,9 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(held.state(UPF.w1)?.link, "confirm_again")
         XCTAssertEqual(held.state(UPF.subject)?.partialFrom, "2026-12-20")
         let again = UPF.handoff(writer: UPF.w1, hour: h)
-        let bound = project(linked([writer], events: events, handoffs: [again], reference: lost))
-        XCTAssertEqual(bound.state(UPF.w1)?.link, "bound")
-        XCTAssertEqual(bound.state(UPF.subject)?.handoffs, [again.digest])
+        let unproven = project(linked([writer], events: events, handoffs: [again], reference: lost))
+        XCTAssertEqual(unproven.state(UPF.w1)?.link, "confirm_again")
+        XCTAssertNil(unproven.device(UPF.w1))
     }
 
     // 56
@@ -989,11 +989,11 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // Mac's own, in either order (§ 4.6).
     func testF56eReplayedRevisionCopy() {
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        let replay = UPF.revision(owner: UPF.w1, revision: 2, previous: root.digest, importer: UPF.macA, sharing: false)
+        let withdraw = UPF.consent(root)
+        let replay = UPF.consent(root, owner: UPF.w1)
         XCTAssertEqual(replay.digest, withdraw.digest)
-        for subjects in [[root, replay, withdraw], [root, withdraw, replay]] {
-            let result = project(linked([UPF.writer(UPF.w1)], subjects: subjects))
+        for consents in [[replay, withdraw], [withdraw, replay]] {
+            let result = project(linked([UPF.writer(UPF.w1)], subjects: [root], consents: consents))
             XCTAssertEqual(result.state(UPF.subject)?.history, "withdrawn")
         }
     }
@@ -1001,11 +1001,11 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // 57
     func testF57WithdrawnAfterContract() {
         let root = UPF.revision(zone: "Asia/Tokyo")
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, zone: "Asia/Tokyo", sharing: false)
+        let withdraw = UPF.consent(root)
         let late = UPF.at("2026-12-20T20")
         let result = project(linked([UPF.writer(UPF.w1, marker: marker(h))],
                                     events: [UPF.w1: [writerCopy(t: late, tokens: 9, id: "w-1", cost: 90)]],
-                                    handoffs: [UPF.handoff(writer: UPF.w1, hour: h)], subjects: [root, withdraw]))
+                                    handoffs: [UPF.handoff(writer: UPF.w1, hour: h)], subjects: [root], consents: [withdraw]))
         XCTAssertNil(result.group(.codex, "2026-12-20"))
         XCTAssertEqual(result.group(.codex, "2026-12-21")?.tokens, 9)
         XCTAssertEqual(result.device(UPF.w1, .codex, "2026-12-21")?.tokens, 9)
@@ -1033,7 +1033,7 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     func testF60MalformedLegacyHourFailsCheck() {
         func part(_ facts: [SyncJSON], hour: String) -> SyncJSON {
             .object(["schema": .int(1), "kind": .string("usage_legacy_hour"),
-                     "id": .string("v1/\(UPF.producer)/codex/\(hour)/0"), "subject": .string(UPF.subject),
+                     "id": .string("v1/\(UPF.subject)/codex/\(hour)/0"), "subject": .string(UPF.subject),
                      "via": .string(UPF.producer), "tool": .string("codex"), "hour": .string(hour + ":00:00Z"),
                      "facts": .array(facts)])
         }
@@ -1167,11 +1167,11 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     }
 
     private func frozenLegacy(_ facts: [In.LegacyFact], rowTokens: Int64 = 50, subjects: [In.SubjectRevision]? = nil,
-                              reference: In.Reference = .empty) -> In {
+                              consents: [SyncUsageSummary.Consent] = [], reference: In.Reference = .empty) -> In {
         let full = In.Full(costCoverage: true, tokenCoverage: true, costDays: [UPF.cost(frozenDay, tokens: rowTokens, micros: 500)],
                            tokenDays: [UPF.ledger(frozenDay, tokens: rowTokens)])
         return UPF.input(devices: legacyDevices, full: [UPF.macA: full], feeds: [UPF.feed(facts)],
-                         subjects: subjects ?? [UPF.revision()], reference: reference)
+                         subjects: subjects ?? [UPF.revision()], consents: consents, reference: reference)
     }
 
     // 70
@@ -1303,8 +1303,8 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         let a = UPF.fact("old", t: UPF.at("2025-11-20T03"), input: 7)
         let first = project(frozenLegacy([a, fact20]))
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        let result = project(frozenLegacy([a, fact20], subjects: [root, withdraw],
+        let withdraw = UPF.consent(root)
+        let result = project(frozenLegacy([a, fact20], subjects: [root], consents: [withdraw],
                                           reference: In.Reference(days: first.days, states: first.states,
                                                                   fingerprints: first.fingerprints)))
         for record in [result.device(UPF.subject, .codex, frozenDay), result.group(.codex, frozenDay)] {
@@ -1447,16 +1447,17 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // 82
     func testF82RestoreImporting() {
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        let restore = UPF.revision(revision: 3, previous: withdraw.digest)
-        let subjects = [root, withdraw, restore]
+        let withdraw = UPF.consent(root)
+        let restore = UPF.consent(root, restore: withdraw)
+        let consents = [withdraw, restore]
         let fresh = UPF.coverage([], state: "backfilling", forwarded: nil)
-        let started = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed([], coverage: fresh)], subjects: subjects))
+        let started = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed([], coverage: fresh)], subjects: [root], consents: consents))
         XCTAssertEqual(started.state(UPF.subject)?.historyReason, "not_started")
         let batch = UPF.coverage([fact20], state: "backfilling", forwarded: UPF.at("2026-12-22T00"))
-        let importing = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed([fact20], coverage: batch)], subjects: subjects))
+        let importing = project(UPF.input(devices: legacyDevices, feeds: [UPF.feed([fact20], coverage: batch)], subjects: [root], consents: consents))
         XCTAssertEqual(importing.state(UPF.subject)?.history, "importing")
-        XCTAssertEqual(importing.state(UPF.subject)?.revision?.digest, restore.digest)
+        XCTAssertEqual(importing.state(UPF.subject)?.revision?.digest, root.digest)
+        XCTAssertEqual(importing.state(UPF.subject)?.grant, restore.digest)
         XCTAssertEqual(importing.group()?.tokens, 100)
         XCTAssertEqual(importing.state(UPF.subject)?.partialFrom, "2026-12-22")
     }

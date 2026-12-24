@@ -1,0 +1,1372 @@
+[
+  {
+    "count": 64,
+    "reason": null,
+    "roster": {
+      "collections": [
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+            }
+          ],
+          "name": "device"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+            }
+          ],
+          "name": "usage"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+            }
+          ],
+          "name": "future-collection"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDpTW9C-Rm_z2Fagd6rZUE8Wql1SKPzXwndIhe4hPzs0ZquoGFszQeDC49GzrmnkfQ8B1LvXBtlXiwtl1tPeHv4"
+            }
+          ],
+          "name": "example-0"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPcSCgGuPSdCU3GPbzgzYEaWV5PL6kBmH3u_oEIc1MDHv7foPklllYBPB7CYW8UmJfTdkOZU795DxEVNOisXa6Y"
+            }
+          ],
+          "name": "example-1"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BASQXnUXO6Zgy1T6Asb4zstfXxPrfDVO8nwWaKfbzgwac2PYjPujOf_HnJdT2-lNQPilZYlZ1XAjUw38GQHKZd0"
+            }
+          ],
+          "name": "example-2"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGSI6gTdggZLW7sPE1fYgPS4my1st_0b53f3jJnjcH8REYHNwIhIqtt0Gev4I7RE4RpZV3AafK2WT8dD1vEC5Gc"
+            }
+          ],
+          "name": "example-3"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BCHWq_YVSQh1ntu6UmsOf06uC7RDt0xdcNRWOgAcWaScN9PBRpAju9wBxvJRM6PSYx2mXBc9eD_TPPQlI9BdMes"
+            }
+          ],
+          "name": "example-4"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLqTUwyVJWgauWMp38uPzV3MqqU8IHxrPFipIEB5iRIMMVPzJatpqfPNt5FAPTWsAY3f39ZXX_YK8COqIyzftJ8"
+            }
+          ],
+          "name": "example-5"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BCoy_weq3ClQr77uZsPITEhdDwb5ZX-GpC3uhYTRplEZR8jUifxgDdjaAt1Wl58ofYmvQ4OehgF_p-nPZ8Auzc4"
+            }
+          ],
+          "name": "example-6"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJTERLG9IdUfTuD0J7glWxEkNUSJym7n9Ax5N9aCw4MYNhhqV8GHwFTzv5JKU_b7ulBmk-tGtso25lM92fmaUeU"
+            }
+          ],
+          "name": "example-7"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLKfdMnQ3-L9aXmNkYCD4LecDv6arjpd_VqjmLX5m4X-o85bw6bCl4XV0HEultfG2S3vY9ML9Z6A26ZCl22mBNw"
+            }
+          ],
+          "name": "example-8"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEXC7j3ZiKhu_GA2mKP08XHOgbbMsrakEX5XRt3k0aXVmMUqYGcyN9jshMTsSOAOkI4-Q66GTm0s_tV7OgdetNI"
+            }
+          ],
+          "name": "example-9"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BH1Qp0stIZZFaYH9Pi5UKrysdrqm_1ZH5qab2iIFHC1974T8UemYtAFdelGHzoV-XuWJYVSwlSF3cL9aOh7HU4w"
+            }
+          ],
+          "name": "example-10"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BO0HXIHqe8QueCYMy15w0Ghs4V0WjRrUXO7QSy7j_bhaFPOEM_PEwNpcX0FTZKc2tMfXwJjcVYVg1Z4HLx4lbTw"
+            }
+          ],
+          "name": "example-11"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEBu694vDkkwcZHlCa57rw0Wl_T8MqaiXgSTtQ6V7OOYNyru3GkzCmUhMpaTAS5oW6nWKAjzvzf0X1xGtVAvth4"
+            }
+          ],
+          "name": "example-12"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BMeJnEpW0yfged9wi8WGovGYKZEaHjxouKgDN_wlHlVRW7d5ZV7e8XEUeSW7gTcnkRBM-5zFMmDyL8tFNjN4Clo"
+            }
+          ],
+          "name": "example-13"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJxDTRnChrVKVwNv8YniLe3rt3RUgytGwBRB0Lb1r0dTCD3JG_Gadm2CLY9ny3QRVMFH_IhIikc2N0PeNVpgzLE"
+            }
+          ],
+          "name": "example-14"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BA8w507KIW__OVFzB3EeN8FtRfXkPhxaF9gxK_R0Hw2b5fE0CZ4WgqqeD8OaMF6VGaTFQE4oqwlP7CjgrSNj8Cg"
+            }
+          ],
+          "name": "example-15"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BD3m1tmgAUpg1rU7TYmv2Dq7j2zBcQs9am4hUhV3wJ46r3oPS3xxZ7jnK6oMHwXu2ZTRv4-mc94TMNixf1_zb-g"
+            }
+          ],
+          "name": "example-16"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHjcS1aelHkdPwbK79DciUKXlUzthdxo4ZnzdXILQmxLo7dsdgDt3l3QyP6XdqwAgx_G-QcLUUnkPLl8Qmfgazc"
+            }
+          ],
+          "name": "example-17"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGd44I45hctuyo7zl5Mb3VUC753NIMLbuufq30AIMA38kJ9bHX_e8QpsPGMog5woxIa9vGMCu-8lZNPEbYPTuB0"
+            }
+          ],
+          "name": "example-18"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BOKvkX-VyAMOnbo8L5vQzr3Yi-FtDbhBe2ChgWapnTvPQ5NBiBlLQwfyofE02EPu7-Jb2FElF3j9xGhW39Lr8gU"
+            }
+          ],
+          "name": "example-19"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBBnZ0dIwlkPozOrFnIDeXTICfQNP-yoflkTFCClc8bAZLrPfNZBdls6NZECjZ8bS2hKHS1xGYDrjZeaBHkv7To"
+            }
+          ],
+          "name": "example-20"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJtS8WDwGD_lZrRCs8Ak1jnvk-IbQXglL2rB-yf5y3N5hGBw_ozsHVOp4NOkfFl-h4YBCMeKNUm8xPPC-RKMgWw"
+            }
+          ],
+          "name": "example-21"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHRP1KXbiTFppbaZPJloGo0hHM4gbporyIlMPm0F52WDpPzTNCrSM0taIaN8SewYdEUMVjLCOSMrN7CCe3GiEts"
+            }
+          ],
+          "name": "example-22"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDIeP2IPWeC1Dk6TDks4MRPBmzJHmuYitnDF1mcyWhVpz_It7OnSNkROoLoQpeL6D-xeOFa59XJKhC4b71rfAN4"
+            }
+          ],
+          "name": "example-23"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHjGvnK5gsxg6zbdkLBfkuen3KbGKAz6CK36OBTrBAVNSRzoHLuu-EdLTQw8XOwjMAtnZCd-D4lRpynnowsN-i0"
+            }
+          ],
+          "name": "example-24"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPLfECvAUhoWYwQrpcR0c1XCEAMdxMqrl-khlNFiwbraDNjf3_lcsqnZKLQiNR-NrXaFc4DBeoMSaCPsXoetVyQ"
+            }
+          ],
+          "name": "example-25"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDpFPAhVlFzA05BnWdGjdUk8Y8p9dJ1r3w2WPdDAtP2DXpLS54a7NxbOCSNszl1VtoJ15U7pRlozERERz_q_ESs"
+            }
+          ],
+          "name": "example-26"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHYQ4e6S_vwJNtTSFSKNzKkA740CXVBCZi4T_9TGhx0D2niszQiWDxUst-djnYbComqoxsKYZA_B1yGsKi-JJSo"
+            }
+          ],
+          "name": "example-27"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEBYnKub_227wZ0kkbhffC9QAYscxwoO7oC9gUgM4o-q-5WMVO9Kyo6DehHqPuIXkBPntIjr_SCn5EYnyHf6GDw"
+            }
+          ],
+          "name": "example-28"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDrp-Kux0RmdQncb1TcP0IxUlM7Fjaxp8p0XUFJ_UY-8qMpzUccCed1QFVpaVko-HAHvWZWZu8OpLJ8qM8BBp74"
+            }
+          ],
+          "name": "example-29"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEzqdhVLKA3qIZoZTPTmSeWOQK4b6ovULAib6CzJvdownIi1wg7UTdwELXCSxPiLLQGdXzcWpfa5WowUHLD3n2Y"
+            }
+          ],
+          "name": "example-30"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFvdnB0A2S8b64RPAWA-jmK5i_sOS0giqC58A0Ov_iYvQJ7YfWA8fAqLB2VPITt67aXxAE76v76g2EQ3eI_ZGys"
+            }
+          ],
+          "name": "example-31"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BMK2PzAsNJrOXWBaLcFI-SN5yybzvo-_J_x8XooYMUhtmOtTjVlpHQshwxeDKwo0dkGZ3r1Ske7A1Ft_uTrnyCw"
+            }
+          ],
+          "name": "example-32"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGqmiLRIwR1y22vdZyr0QfLON86-GGa2Sb5Vy7_9M1qaehjwH1w-C-rH3XCJ04Thqpqoz66cr_7xNDJAUjCoRLQ"
+            }
+          ],
+          "name": "example-33"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BO2hZIvuPIfyrTTT_7wbZZPoNayxn4nsrK1_bulISkG7rUUX3cs8LbwD-o8Q8TBhxT2kjxdgy16yjBuOob9ODhs"
+            }
+          ],
+          "name": "example-34"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHudiBBCnClDAKXDivzyONB9Wn2mojbt3kW0k9gM9q0a8X_3Skbjd7WDpfs-qfTkEtgbef-k3JXJaGLAmId2UYQ"
+            }
+          ],
+          "name": "example-35"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BG_AkC1eXU6nnMKkLgFyHHV1z0uptPJVWsRtSsaD5V8e-02rhtN7nfSpd2ZvONZzdKL3uoCn_JK4NyXI9hYgVg0"
+            }
+          ],
+          "name": "example-36"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKWczWyRJaJxleo8RwUhM4p2im7aniJ9WOcNzY4lwl-A4rbp7-NEpOfdCANU3tvfWoJld4zeJthnTKUmeKkjprI"
+            }
+          ],
+          "name": "example-37"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBwmjuxOqOOsNWimth7G3VW9pjtla3i6-w763bAX-fqMnzO-ye23RtfxwpIW5xUAc6mviJrP0R38RGgWFi-eVGE"
+            }
+          ],
+          "name": "example-38"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJSwaD3BkRTF6jL_9ZBQZr1Bfo8iavEKTUPTkeYMqeloKl60OUlHvp-etlknoJRitgVfSYs8kJSDWea0esJd1cE"
+            }
+          ],
+          "name": "example-39"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJkpm6qLkbz1B2y_A_JIKwhXaysFfNUOlidnRW6H4DDvXMLj0zM_jhi_M4EBps6qeVfBLEmfQAhETY5rfdjZqpo"
+            }
+          ],
+          "name": "example-40"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFWaFBI43WpRzkHIppJDCvS4HXigS5ApCvsXO5futrrRyqcv1D0NMJLW4Ick44Q68Zq8mFNRogs_BVzXtJW8lrA"
+            }
+          ],
+          "name": "example-41"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGz6ZKANKOYUlVGwTwmiL_x8x0_UJwZ_FBE4Uf3_aEqcpuHVhx91KHoo9TnODly9uuwlzRXhTrYC23YR8YUUAR0"
+            }
+          ],
+          "name": "example-42"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKOSsmsFA6cfDOHgKsrfGdcqhNYhGyHJFO6LxY3-qSUpkLs8n58bWYtvl67SxI9MWfEhlNjrARRl_4jnVg0cVJM"
+            }
+          ],
+          "name": "example-43"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBs3EMEYqpUJ692BHff4UzCf5FKIktaPoosDchGVI0SlyO1MiWsdUY21pbc-LFIs7pgdF2mpgORE_d4wj43fb-0"
+            }
+          ],
+          "name": "example-44"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFpnnM8tQxm0gM8P8vZlQE_1_QnO2dw5h7AfdUmp_6CzUZyN4S76dtoVOZpGgrozVbANeGe4vAhLuEmAXgMOlP4"
+            }
+          ],
+          "name": "example-45"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BC1LqRZ3YuetsmGYnhIB5bFHsf6oE-kOSdC94EWn6x-G1WCW6q5a0A9UWTNSYpHywmeXMfvJO_8MsckdGuUqvHQ"
+            }
+          ],
+          "name": "example-46"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEPp-JAPXoFw3vwlWTlqz10WBpA_qKtKR3ny7X2bhUQK0134QoWG8C5u3HlQXlHZwvHuRStuHfUd1X1On0M_Zb4"
+            }
+          ],
+          "name": "example-47"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BICvNkBzg30dkhpOnUABLKe9YVBAmqQIcQ1d12mpgvSSQo67xIjrd49Tg6WAomtVSL5k_t5PJ-0jOFz7u_1WjJ8"
+            }
+          ],
+          "name": "example-48"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BME9zxWt4qc4PDVYkiyfE8N2eOUejYGTzL3KnIFqFQBPZKmG1J9fZ54fr3_0KiyKk2RD5njbK-vsd2CQbMzQ7w0"
+            }
+          ],
+          "name": "example-49"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BF6pZq_zUqoNe30r9EqBs_EUCkUiT7LI4WfEkIB_a5G5HNPiUXJ6p6ARoqa5uKk4D9Upd3LPxVYe81G6aAYaZmY"
+            }
+          ],
+          "name": "example-50"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDhx8v8TvmceN0DVGR3_ma8ZaxE4K14af8nYA2aOMwO7WOcityPNKG4C5jWruWGifWMmHlmOSgQY4nYGls5a7WI"
+            }
+          ],
+          "name": "example-51"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKi_cMsoz9LX77xmiTCU9ORvANk8Aqk0uitezm67bH6uY-h84GPs-PFxQ71bbtxVfd3UZyIQ29GQS0eke7lj4fc"
+            }
+          ],
+          "name": "example-52"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDq1cHg3wugM2paxVnucswWiQQubN4Oj_ykEjnt7IQPPJ498CXqbumKl4essDKACaz-PspYxSAunio99sA8RsLk"
+            }
+          ],
+          "name": "example-53"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BNVDSoo9DDxoSvt0iyrOBfKWThwSfhThgTPftfbLty3T6s_wkHHwRiJLwA4lFHZflEndg1o5De7HMR3DnacgVLw"
+            }
+          ],
+          "name": "example-54"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPRLOXWaLm23I6b5AkmXLf0I6VOA8fykcOrNHQPl7fIUvvr8zyI8oGXwoNtO6pP_BqIRb8qB96SpQ2qNkXoC3t4"
+            }
+          ],
+          "name": "example-55"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDSi1KOwCRZZh__RUoYD7WEZDQtxDWpWTC2y418S0EQbvqrtalOh48IrynEEbnd_wOfXZrne3dgdtCTnhF6TsUY"
+            }
+          ],
+          "name": "example-56"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BNndjiLi_64K4J4siulExLWDEiAy3aFmndUGy_nmVJLeJtL77n6fcTsOsZL-lFEheMFqkEbDG3WUEWVnNTw02aI"
+            }
+          ],
+          "name": "example-57"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLteo9sK9QIRCcfRlSLft6d0kGXU5ZCFmm7imLpIxFbSZrBIBJLIR3Ue3D-DYG-vqKBBDClRxrvOnu4WmUILNK8"
+            }
+          ],
+          "name": "example-58"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDsS8EjWIiyefSzpEm9DSi2nIPdfbIMv3fuEniceq8o4XlbhDke6UVEuPlO2K6to2bIDCpN8bYi6iQtKcVn4IVs"
+            }
+          ],
+          "name": "example-59"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BG9WApDaRhnfZZkvgImPLcc-Re5LueZWeqAqE2NpXKZFJmoKYl4s5MFPGC50-JKtt3mmUzIpD890Jq2sRAcG33s"
+            }
+          ],
+          "name": "example-60"
+        }
+      ],
+      "devices": [
+        {
+          "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+          "grants": {
+            "device": "rw",
+            "example-0": "rw",
+            "example-1": "rw",
+            "example-10": "rw",
+            "example-11": "rw",
+            "example-12": "rw",
+            "example-13": "rw",
+            "example-14": "rw",
+            "example-15": "rw",
+            "example-16": "rw",
+            "example-17": "rw",
+            "example-18": "rw",
+            "example-19": "rw",
+            "example-2": "rw",
+            "example-20": "rw",
+            "example-21": "rw",
+            "example-22": "rw",
+            "example-23": "rw",
+            "example-24": "rw",
+            "example-25": "rw",
+            "example-26": "rw",
+            "example-27": "rw",
+            "example-28": "rw",
+            "example-29": "rw",
+            "example-3": "rw",
+            "example-30": "rw",
+            "example-31": "rw",
+            "example-32": "rw",
+            "example-33": "rw",
+            "example-34": "rw",
+            "example-35": "rw",
+            "example-36": "rw",
+            "example-37": "rw",
+            "example-38": "rw",
+            "example-39": "rw",
+            "example-4": "rw",
+            "example-40": "rw",
+            "example-41": "rw",
+            "example-42": "rw",
+            "example-43": "rw",
+            "example-44": "rw",
+            "example-45": "rw",
+            "example-46": "rw",
+            "example-47": "rw",
+            "example-48": "rw",
+            "example-49": "rw",
+            "example-5": "rw",
+            "example-50": "rw",
+            "example-51": "rw",
+            "example-52": "rw",
+            "example-53": "rw",
+            "example-54": "rw",
+            "example-55": "rw",
+            "example-56": "rw",
+            "example-57": "rw",
+            "example-58": "rw",
+            "example-59": "rw",
+            "example-6": "rw",
+            "example-60": "rw",
+            "example-7": "rw",
+            "example-8": "rw",
+            "example-9": "rw",
+            "future-collection": "rw",
+            "usage": "rw"
+          },
+          "id": "10000000-0000-4000-8000-000000000001",
+          "kind": "full",
+          "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+          "status": "active"
+        }
+      ],
+      "previous": null,
+      "recovery": {
+        "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+        "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+      },
+      "recovery_signature": "SnYX6KxN9nm1bl9w-gx9Elt6FuNVzaFyMLz3eqnoIgFmyXFNehdPoDtcrH1u2MpDgeuW5ufU4QGhOznfbrQ2Xw",
+      "signature": "QizKv2GPC7bTcwtTSeqnzr5QQ9L5Sqsp1n_PS2PaDyoNPdExpk3p73qLImaYmfsutnRF_qg6RpCzGxR1DKZyHg",
+      "signer": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "version": 1,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "signing": {
+      "owner": {
+        "k_hex": "0000000000000000000000000000000000000000000000000000000000002750",
+        "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+      },
+      "recovery": {
+        "k_hex": "00000000000000000000000000000000000000000000000000000000000027b4",
+        "private_scalar_hex": "e56db8eae0ffda2d5d20e860fa758c29de57037c40fd3ab297e6aa399c671c5f"
+      }
+    }
+  },
+  {
+    "count": 65,
+    "reason": "invalid_collections",
+    "roster": {
+      "collections": [
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+            }
+          ],
+          "name": "device"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+            }
+          ],
+          "name": "usage"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+            }
+          ],
+          "name": "future-collection"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDpTW9C-Rm_z2Fagd6rZUE8Wql1SKPzXwndIhe4hPzs0ZquoGFszQeDC49GzrmnkfQ8B1LvXBtlXiwtl1tPeHv4"
+            }
+          ],
+          "name": "example-0"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPcSCgGuPSdCU3GPbzgzYEaWV5PL6kBmH3u_oEIc1MDHv7foPklllYBPB7CYW8UmJfTdkOZU795DxEVNOisXa6Y"
+            }
+          ],
+          "name": "example-1"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BASQXnUXO6Zgy1T6Asb4zstfXxPrfDVO8nwWaKfbzgwac2PYjPujOf_HnJdT2-lNQPilZYlZ1XAjUw38GQHKZd0"
+            }
+          ],
+          "name": "example-2"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGSI6gTdggZLW7sPE1fYgPS4my1st_0b53f3jJnjcH8REYHNwIhIqtt0Gev4I7RE4RpZV3AafK2WT8dD1vEC5Gc"
+            }
+          ],
+          "name": "example-3"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BCHWq_YVSQh1ntu6UmsOf06uC7RDt0xdcNRWOgAcWaScN9PBRpAju9wBxvJRM6PSYx2mXBc9eD_TPPQlI9BdMes"
+            }
+          ],
+          "name": "example-4"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLqTUwyVJWgauWMp38uPzV3MqqU8IHxrPFipIEB5iRIMMVPzJatpqfPNt5FAPTWsAY3f39ZXX_YK8COqIyzftJ8"
+            }
+          ],
+          "name": "example-5"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BCoy_weq3ClQr77uZsPITEhdDwb5ZX-GpC3uhYTRplEZR8jUifxgDdjaAt1Wl58ofYmvQ4OehgF_p-nPZ8Auzc4"
+            }
+          ],
+          "name": "example-6"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJTERLG9IdUfTuD0J7glWxEkNUSJym7n9Ax5N9aCw4MYNhhqV8GHwFTzv5JKU_b7ulBmk-tGtso25lM92fmaUeU"
+            }
+          ],
+          "name": "example-7"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLKfdMnQ3-L9aXmNkYCD4LecDv6arjpd_VqjmLX5m4X-o85bw6bCl4XV0HEultfG2S3vY9ML9Z6A26ZCl22mBNw"
+            }
+          ],
+          "name": "example-8"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEXC7j3ZiKhu_GA2mKP08XHOgbbMsrakEX5XRt3k0aXVmMUqYGcyN9jshMTsSOAOkI4-Q66GTm0s_tV7OgdetNI"
+            }
+          ],
+          "name": "example-9"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BH1Qp0stIZZFaYH9Pi5UKrysdrqm_1ZH5qab2iIFHC1974T8UemYtAFdelGHzoV-XuWJYVSwlSF3cL9aOh7HU4w"
+            }
+          ],
+          "name": "example-10"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BO0HXIHqe8QueCYMy15w0Ghs4V0WjRrUXO7QSy7j_bhaFPOEM_PEwNpcX0FTZKc2tMfXwJjcVYVg1Z4HLx4lbTw"
+            }
+          ],
+          "name": "example-11"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEBu694vDkkwcZHlCa57rw0Wl_T8MqaiXgSTtQ6V7OOYNyru3GkzCmUhMpaTAS5oW6nWKAjzvzf0X1xGtVAvth4"
+            }
+          ],
+          "name": "example-12"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BMeJnEpW0yfged9wi8WGovGYKZEaHjxouKgDN_wlHlVRW7d5ZV7e8XEUeSW7gTcnkRBM-5zFMmDyL8tFNjN4Clo"
+            }
+          ],
+          "name": "example-13"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJxDTRnChrVKVwNv8YniLe3rt3RUgytGwBRB0Lb1r0dTCD3JG_Gadm2CLY9ny3QRVMFH_IhIikc2N0PeNVpgzLE"
+            }
+          ],
+          "name": "example-14"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BA8w507KIW__OVFzB3EeN8FtRfXkPhxaF9gxK_R0Hw2b5fE0CZ4WgqqeD8OaMF6VGaTFQE4oqwlP7CjgrSNj8Cg"
+            }
+          ],
+          "name": "example-15"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BD3m1tmgAUpg1rU7TYmv2Dq7j2zBcQs9am4hUhV3wJ46r3oPS3xxZ7jnK6oMHwXu2ZTRv4-mc94TMNixf1_zb-g"
+            }
+          ],
+          "name": "example-16"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHjcS1aelHkdPwbK79DciUKXlUzthdxo4ZnzdXILQmxLo7dsdgDt3l3QyP6XdqwAgx_G-QcLUUnkPLl8Qmfgazc"
+            }
+          ],
+          "name": "example-17"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGd44I45hctuyo7zl5Mb3VUC753NIMLbuufq30AIMA38kJ9bHX_e8QpsPGMog5woxIa9vGMCu-8lZNPEbYPTuB0"
+            }
+          ],
+          "name": "example-18"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BOKvkX-VyAMOnbo8L5vQzr3Yi-FtDbhBe2ChgWapnTvPQ5NBiBlLQwfyofE02EPu7-Jb2FElF3j9xGhW39Lr8gU"
+            }
+          ],
+          "name": "example-19"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBBnZ0dIwlkPozOrFnIDeXTICfQNP-yoflkTFCClc8bAZLrPfNZBdls6NZECjZ8bS2hKHS1xGYDrjZeaBHkv7To"
+            }
+          ],
+          "name": "example-20"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJtS8WDwGD_lZrRCs8Ak1jnvk-IbQXglL2rB-yf5y3N5hGBw_ozsHVOp4NOkfFl-h4YBCMeKNUm8xPPC-RKMgWw"
+            }
+          ],
+          "name": "example-21"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHRP1KXbiTFppbaZPJloGo0hHM4gbporyIlMPm0F52WDpPzTNCrSM0taIaN8SewYdEUMVjLCOSMrN7CCe3GiEts"
+            }
+          ],
+          "name": "example-22"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDIeP2IPWeC1Dk6TDks4MRPBmzJHmuYitnDF1mcyWhVpz_It7OnSNkROoLoQpeL6D-xeOFa59XJKhC4b71rfAN4"
+            }
+          ],
+          "name": "example-23"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHjGvnK5gsxg6zbdkLBfkuen3KbGKAz6CK36OBTrBAVNSRzoHLuu-EdLTQw8XOwjMAtnZCd-D4lRpynnowsN-i0"
+            }
+          ],
+          "name": "example-24"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPLfECvAUhoWYwQrpcR0c1XCEAMdxMqrl-khlNFiwbraDNjf3_lcsqnZKLQiNR-NrXaFc4DBeoMSaCPsXoetVyQ"
+            }
+          ],
+          "name": "example-25"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDpFPAhVlFzA05BnWdGjdUk8Y8p9dJ1r3w2WPdDAtP2DXpLS54a7NxbOCSNszl1VtoJ15U7pRlozERERz_q_ESs"
+            }
+          ],
+          "name": "example-26"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHYQ4e6S_vwJNtTSFSKNzKkA740CXVBCZi4T_9TGhx0D2niszQiWDxUst-djnYbComqoxsKYZA_B1yGsKi-JJSo"
+            }
+          ],
+          "name": "example-27"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEBYnKub_227wZ0kkbhffC9QAYscxwoO7oC9gUgM4o-q-5WMVO9Kyo6DehHqPuIXkBPntIjr_SCn5EYnyHf6GDw"
+            }
+          ],
+          "name": "example-28"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDrp-Kux0RmdQncb1TcP0IxUlM7Fjaxp8p0XUFJ_UY-8qMpzUccCed1QFVpaVko-HAHvWZWZu8OpLJ8qM8BBp74"
+            }
+          ],
+          "name": "example-29"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEzqdhVLKA3qIZoZTPTmSeWOQK4b6ovULAib6CzJvdownIi1wg7UTdwELXCSxPiLLQGdXzcWpfa5WowUHLD3n2Y"
+            }
+          ],
+          "name": "example-30"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFvdnB0A2S8b64RPAWA-jmK5i_sOS0giqC58A0Ov_iYvQJ7YfWA8fAqLB2VPITt67aXxAE76v76g2EQ3eI_ZGys"
+            }
+          ],
+          "name": "example-31"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BMK2PzAsNJrOXWBaLcFI-SN5yybzvo-_J_x8XooYMUhtmOtTjVlpHQshwxeDKwo0dkGZ3r1Ske7A1Ft_uTrnyCw"
+            }
+          ],
+          "name": "example-32"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGqmiLRIwR1y22vdZyr0QfLON86-GGa2Sb5Vy7_9M1qaehjwH1w-C-rH3XCJ04Thqpqoz66cr_7xNDJAUjCoRLQ"
+            }
+          ],
+          "name": "example-33"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BO2hZIvuPIfyrTTT_7wbZZPoNayxn4nsrK1_bulISkG7rUUX3cs8LbwD-o8Q8TBhxT2kjxdgy16yjBuOob9ODhs"
+            }
+          ],
+          "name": "example-34"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BHudiBBCnClDAKXDivzyONB9Wn2mojbt3kW0k9gM9q0a8X_3Skbjd7WDpfs-qfTkEtgbef-k3JXJaGLAmId2UYQ"
+            }
+          ],
+          "name": "example-35"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BG_AkC1eXU6nnMKkLgFyHHV1z0uptPJVWsRtSsaD5V8e-02rhtN7nfSpd2ZvONZzdKL3uoCn_JK4NyXI9hYgVg0"
+            }
+          ],
+          "name": "example-36"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKWczWyRJaJxleo8RwUhM4p2im7aniJ9WOcNzY4lwl-A4rbp7-NEpOfdCANU3tvfWoJld4zeJthnTKUmeKkjprI"
+            }
+          ],
+          "name": "example-37"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBwmjuxOqOOsNWimth7G3VW9pjtla3i6-w763bAX-fqMnzO-ye23RtfxwpIW5xUAc6mviJrP0R38RGgWFi-eVGE"
+            }
+          ],
+          "name": "example-38"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJSwaD3BkRTF6jL_9ZBQZr1Bfo8iavEKTUPTkeYMqeloKl60OUlHvp-etlknoJRitgVfSYs8kJSDWea0esJd1cE"
+            }
+          ],
+          "name": "example-39"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BJkpm6qLkbz1B2y_A_JIKwhXaysFfNUOlidnRW6H4DDvXMLj0zM_jhi_M4EBps6qeVfBLEmfQAhETY5rfdjZqpo"
+            }
+          ],
+          "name": "example-40"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFWaFBI43WpRzkHIppJDCvS4HXigS5ApCvsXO5futrrRyqcv1D0NMJLW4Ick44Q68Zq8mFNRogs_BVzXtJW8lrA"
+            }
+          ],
+          "name": "example-41"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BGz6ZKANKOYUlVGwTwmiL_x8x0_UJwZ_FBE4Uf3_aEqcpuHVhx91KHoo9TnODly9uuwlzRXhTrYC23YR8YUUAR0"
+            }
+          ],
+          "name": "example-42"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKOSsmsFA6cfDOHgKsrfGdcqhNYhGyHJFO6LxY3-qSUpkLs8n58bWYtvl67SxI9MWfEhlNjrARRl_4jnVg0cVJM"
+            }
+          ],
+          "name": "example-43"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BBs3EMEYqpUJ692BHff4UzCf5FKIktaPoosDchGVI0SlyO1MiWsdUY21pbc-LFIs7pgdF2mpgORE_d4wj43fb-0"
+            }
+          ],
+          "name": "example-44"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BFpnnM8tQxm0gM8P8vZlQE_1_QnO2dw5h7AfdUmp_6CzUZyN4S76dtoVOZpGgrozVbANeGe4vAhLuEmAXgMOlP4"
+            }
+          ],
+          "name": "example-45"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BC1LqRZ3YuetsmGYnhIB5bFHsf6oE-kOSdC94EWn6x-G1WCW6q5a0A9UWTNSYpHywmeXMfvJO_8MsckdGuUqvHQ"
+            }
+          ],
+          "name": "example-46"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BEPp-JAPXoFw3vwlWTlqz10WBpA_qKtKR3ny7X2bhUQK0134QoWG8C5u3HlQXlHZwvHuRStuHfUd1X1On0M_Zb4"
+            }
+          ],
+          "name": "example-47"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BICvNkBzg30dkhpOnUABLKe9YVBAmqQIcQ1d12mpgvSSQo67xIjrd49Tg6WAomtVSL5k_t5PJ-0jOFz7u_1WjJ8"
+            }
+          ],
+          "name": "example-48"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BME9zxWt4qc4PDVYkiyfE8N2eOUejYGTzL3KnIFqFQBPZKmG1J9fZ54fr3_0KiyKk2RD5njbK-vsd2CQbMzQ7w0"
+            }
+          ],
+          "name": "example-49"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BF6pZq_zUqoNe30r9EqBs_EUCkUiT7LI4WfEkIB_a5G5HNPiUXJ6p6ARoqa5uKk4D9Upd3LPxVYe81G6aAYaZmY"
+            }
+          ],
+          "name": "example-50"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDhx8v8TvmceN0DVGR3_ma8ZaxE4K14af8nYA2aOMwO7WOcityPNKG4C5jWruWGifWMmHlmOSgQY4nYGls5a7WI"
+            }
+          ],
+          "name": "example-51"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BKi_cMsoz9LX77xmiTCU9ORvANk8Aqk0uitezm67bH6uY-h84GPs-PFxQ71bbtxVfd3UZyIQ29GQS0eke7lj4fc"
+            }
+          ],
+          "name": "example-52"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDq1cHg3wugM2paxVnucswWiQQubN4Oj_ykEjnt7IQPPJ498CXqbumKl4essDKACaz-PspYxSAunio99sA8RsLk"
+            }
+          ],
+          "name": "example-53"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BNVDSoo9DDxoSvt0iyrOBfKWThwSfhThgTPftfbLty3T6s_wkHHwRiJLwA4lFHZflEndg1o5De7HMR3DnacgVLw"
+            }
+          ],
+          "name": "example-54"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BPRLOXWaLm23I6b5AkmXLf0I6VOA8fykcOrNHQPl7fIUvvr8zyI8oGXwoNtO6pP_BqIRb8qB96SpQ2qNkXoC3t4"
+            }
+          ],
+          "name": "example-55"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDSi1KOwCRZZh__RUoYD7WEZDQtxDWpWTC2y418S0EQbvqrtalOh48IrynEEbnd_wOfXZrne3dgdtCTnhF6TsUY"
+            }
+          ],
+          "name": "example-56"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BNndjiLi_64K4J4siulExLWDEiAy3aFmndUGy_nmVJLeJtL77n6fcTsOsZL-lFEheMFqkEbDG3WUEWVnNTw02aI"
+            }
+          ],
+          "name": "example-57"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BLteo9sK9QIRCcfRlSLft6d0kGXU5ZCFmm7imLpIxFbSZrBIBJLIR3Ue3D-DYG-vqKBBDClRxrvOnu4WmUILNK8"
+            }
+          ],
+          "name": "example-58"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BDsS8EjWIiyefSzpEm9DSi2nIPdfbIMv3fuEniceq8o4XlbhDke6UVEuPlO2K6to2bIDCpN8bYi6iQtKcVn4IVs"
+            }
+          ],
+          "name": "example-59"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BG9WApDaRhnfZZkvgImPLcc-Re5LueZWeqAqE2NpXKZFJmoKYl4s5MFPGC50-JKtt3mmUzIpD890Jq2sRAcG33s"
+            }
+          ],
+          "name": "example-60"
+        },
+        {
+          "keys": [
+            {
+              "generation": 1,
+              "public": "BCMyiLebcvM_76BJA0nS4u79-_XNgeGGTTYtH--U9Yb9chGK8uctsctKcU-2sZmSbHNoCsrKof0CSnxdcAgiN2k"
+            }
+          ],
+          "name": "example-61"
+        }
+      ],
+      "devices": [
+        {
+          "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+          "grants": {
+            "device": "rw",
+            "example-0": "rw",
+            "example-1": "rw",
+            "example-10": "rw",
+            "example-11": "rw",
+            "example-12": "rw",
+            "example-13": "rw",
+            "example-14": "rw",
+            "example-15": "rw",
+            "example-16": "rw",
+            "example-17": "rw",
+            "example-18": "rw",
+            "example-19": "rw",
+            "example-2": "rw",
+            "example-20": "rw",
+            "example-21": "rw",
+            "example-22": "rw",
+            "example-23": "rw",
+            "example-24": "rw",
+            "example-25": "rw",
+            "example-26": "rw",
+            "example-27": "rw",
+            "example-28": "rw",
+            "example-29": "rw",
+            "example-3": "rw",
+            "example-30": "rw",
+            "example-31": "rw",
+            "example-32": "rw",
+            "example-33": "rw",
+            "example-34": "rw",
+            "example-35": "rw",
+            "example-36": "rw",
+            "example-37": "rw",
+            "example-38": "rw",
+            "example-39": "rw",
+            "example-4": "rw",
+            "example-40": "rw",
+            "example-41": "rw",
+            "example-42": "rw",
+            "example-43": "rw",
+            "example-44": "rw",
+            "example-45": "rw",
+            "example-46": "rw",
+            "example-47": "rw",
+            "example-48": "rw",
+            "example-49": "rw",
+            "example-5": "rw",
+            "example-50": "rw",
+            "example-51": "rw",
+            "example-52": "rw",
+            "example-53": "rw",
+            "example-54": "rw",
+            "example-55": "rw",
+            "example-56": "rw",
+            "example-57": "rw",
+            "example-58": "rw",
+            "example-59": "rw",
+            "example-6": "rw",
+            "example-60": "rw",
+            "example-61": "rw",
+            "example-7": "rw",
+            "example-8": "rw",
+            "example-9": "rw",
+            "future-collection": "rw",
+            "usage": "rw"
+          },
+          "id": "10000000-0000-4000-8000-000000000001",
+          "kind": "full",
+          "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+          "status": "active"
+        }
+      ],
+      "previous": null,
+      "recovery": {
+        "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+        "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+      },
+      "recovery_signature": "4uCuNZftN2_-evDceD-_cZ-VWAfkj5D1P3strn4tA_FuampJSTJwiQ7eOsBk1eiyckbu38wYwnGDrEgBM2Ovxg",
+      "signature": "CVJ5rFftuB05NOoBEyel7Ws2tOi906YJcpUIFqX2VZUw8fJcbf1fb68BF8GN2-Dg5Sp7rlYIumrTfYh0Gz6sRg",
+      "signer": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "version": 1,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "signing": {
+      "owner": {
+        "k_hex": "0000000000000000000000000000000000000000000000000000000000002751",
+        "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+      },
+      "recovery": {
+        "k_hex": "00000000000000000000000000000000000000000000000000000000000027b5",
+        "private_scalar_hex": "e56db8eae0ffda2d5d20e860fa758c29de57037c40fd3ab297e6aa399c671c5f"
+      }
+    }
+  }
+]

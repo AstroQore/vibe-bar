@@ -33,16 +33,19 @@ public actor SyncStore {
         package let leave: String
         /// Collection name to the index table whose row for an owner is
         /// dropped when records an older build could not read are decoded.
+        package let projectionReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool?
         package let claimReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool
         package let rereadIndexes: [String: String]
 
         public init(prepare: @escaping @Sendable (SyncDatabase) throws -> Void = { _ in }, leave: String = "",
                     rereadIndexes: [String: String] = [:],
-                    claimReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool = { _, _ in false }) {
+                    claimReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool = { _, _ in false },
+                    projectionReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool? = { _, _ in nil }) {
             self.prepare = prepare
             self.leave = leave
             self.rereadIndexes = rereadIndexes
             self.claimReplay = claimReplay
+            self.projectionReplay = projectionReplay
         }
     }
 
@@ -121,6 +124,7 @@ public actor SyncStore {
               record_id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(workspace,device,claim,record_id)
             ) WITHOUT ROWID
             """)
+        try db.exec(Self.usagePublicationJournalSchema)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
@@ -312,6 +316,7 @@ public actor SyncStore {
                 DELETE FROM usage_projector_runs;
                 DELETE FROM usage_projector_publications;
                 DELETE FROM usage_projector_acknowledged;
+                DELETE FROM usage_publication_journal;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -353,9 +358,45 @@ public actor SyncStore {
         }
     }
 
-    package func persist(_ roster: SyncRoster) throws {
+    @discardableResult
+    package func persist(_ roster: SyncRoster) throws -> Set<String> {
         let db = try db()
-        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
+        return try db.transaction {
+            try Self.insertRoster(db, roster)
+            return try Self.clearRevokedIncompleteStreams(db, roster: roster)
+        }
+    }
+
+    private static func insertRoster(_ db: SyncDatabase, _ roster: SyncRoster) throws {
+        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
+                   [.int(roster.version), .bytes(roster.wire.encoded())])
+    }
+
+    /// Check signed last checkpoints using indexed stream lookups.
+    private static func clearRevokedIncompleteStreams(_ db: SyncDatabase, roster: SyncRoster) throws -> Set<String> {
+        var removed = Set<String>()
+        for owner in roster.devices.values where !owner.active {
+            for (collection, last) in owner.last ?? [:] {
+                let scope = SyncScope(workspace: roster.workspace, collection: collection, owner: owner.id)
+                guard let bytes = try db.all("""
+                    SELECT verified FROM streams WHERE collection=? AND owner=? AND visible IS NOT NULL
+                    """, Self.scope(scope)).first?.first?.bytes else { continue }
+                let verified = try SyncHead(SyncJSON.parse(bytes))
+                if !verified.complete, verified.checkpoint == last {
+                    try clearVisibleStream(db, scope: scope)
+                    removed.insert(collection)
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func clearVisibleStream(_ db: SyncDatabase, scope: SyncScope) throws {
+        let keys = Self.scope(scope)
+        let prefix = [.int(Phase.visible.rawValue)] + keys
+        try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("UPDATE streams SET visible=NULL WHERE collection=? AND owner=?", keys)
     }
 
     package func packets(recipient: String) throws -> [SyncKeyPacket] {
@@ -368,7 +409,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 4
+    package static let payloadReaderFormat = 6
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
@@ -386,11 +427,25 @@ public actor SyncStore {
             try db.transaction {
                 for collection in [SyncCollection.usage, SyncCollection.usageSummary, SyncCollection.session] {
                     let staged = collection == SyncCollection.session ? Phase.visible : .staged
+                    // Older readers cached new subject-keyed hours as rejected.
+                    // Select the local marker by its canonical JSON prefix.
+                    let marker = Data(#"{"kind":"local_legacy_part_rejected","#.utf8)
+                    let recheck = collection == SyncCollection.usage ? " OR substr(payload,1,?)=?" : ""
+                    let bindings: [Value] = [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)]
+                        + (recheck.isEmpty ? [] : [.int(Int64(marker.count)), .bytes(marker)])
                     let rows = try db.all("""
-                        SELECT owner,bucket,key,head,body,phase FROM records
-                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND payload IS NULL
-                        """, [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)])
+                        SELECT owner,bucket,key,head,body,phase,payload FROM records
+                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND (payload IS NULL\(recheck))
+                        """, bindings)
                     var owners = Set<String>()
+                    let consentRoster: SyncRoster?
+                    if collection == SyncCollection.usageSummary, !rows.isEmpty {
+                        consentRoster = try db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1")
+                            .first?.first?.bytes.map { try SyncRoster(SyncJSON.parse($0)) }
+                    } else {
+                        consentRoster = nil
+                    }
+                    var consentSubjects = Set<String>()
                     for row in rows {
                         try Task.checkCancellation()
                         guard let owner = row[0].text, let body = row[4].bytes,
@@ -403,15 +458,23 @@ public actor SyncStore {
                         } catch {
                             continue
                         }
-                        guard let payload else { continue }
+                        guard let payload, payload != row[6].bytes else { continue }
                         // Session keeps its existing visible-led repair:
                         // update its corresponding staged copy as well.
                         let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
-                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
-                        if row[5].int == Phase.visible.rawValue { owners.insert(owner) }
+                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS ?
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3], row[6]])
+                        if row[5].int == Phase.visible.rawValue {
+                            owners.insert(owner)
+                            if consentRoster != nil, let subject = Self.consentControlSubject(payload) {
+                                consentSubjects.insert(subject)
+                            }
+                        }
+                    }
+                    if let consentRoster {
+                        try Self.latchVerifiedUsageWithdrawals(db, roster: consentRoster, device: local, subjects: consentSubjects)
                     }
                     for owner in owners {
                         guard let table = extras.rereadIndexes[collection] else { continue }
@@ -430,9 +493,17 @@ public actor SyncStore {
     package func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
                floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
+        try applyReportingChanges(page, workspace: workspace, device: device, pin: suppliedPin, floors: floors,
+                                  canRead: canRead, receivedAt: receivedAt, decode: decode).pin
+    }
+
+    package func applyReportingChanges(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
+               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
+               decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> (pin: SyncRosterPin, removed: Set<String>) {
         let db = try db()
         var pin = suppliedPin
         var rewinding = false
+        var removed = Set<String>()
         do {
             return try db.transaction {
                 for change in page.changes {
@@ -442,8 +513,8 @@ public actor SyncStore {
                         let roster = try SyncRoster(change.object)
                         try syncRequire(roster.workspace == workspace, "wrong_workspace")
                         if try pin.observe(change.object) == .pinned {
-                            try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
-                                       [.int(roster.version), .bytes(roster.wire.encoded())])
+                            try Self.insertRoster(db, roster)
+                            removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
                         }
                         if let before = previous?.devices[device], let after = pin.latest?.devices[device] {
                             rewinding = rewinding || after.grants.keys.contains { after.reads($0) && !before.reads($0) }
@@ -472,6 +543,13 @@ public actor SyncStore {
                     }
                 }
                 if page.drained && canRead {
+                    // Older readers may have pinned a revocation without
+                    // clearing the stream, even when the feed is now empty.
+                    let repair = "revoked_incomplete_visibility_v1"
+                    if let roster = pin.latest, try Self.metadata(db, repair) == nil {
+                        removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
+                        try Self.setMetadata(db, repair, .bool(true))
+                    }
                     for (owner, scopes) in floors {
                         for collection in scopes.keys where pin.latest?.devices[device]?.reads(collection) == true {
                             try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)",
@@ -479,12 +557,33 @@ public actor SyncStore {
                         }
                     }
                     let dirty = try db.all("SELECT collection,owner,candidate,verified,visible FROM streams WHERE dirty=1")
+                    var consentSubjects = Set<String>()
                     for row in dirty {
                         let scope = SyncScope(workspace: workspace, collection: row[0].text!, owner: row[1].text!)
                         guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
-                        try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
-                                       visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
-                                       pin: pin, decode: decode)
+                        if try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
+                                          visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
+                                          pin: pin, decode: decode) {
+                            removed.insert(scope.collection)
+                        }
+                        if scope.collection == SyncCollection.usageSummary,
+                           let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
+                               .first?.first?.bytes, visible != row[4].bytes,
+                           let publisher = pin.latest?.devices[scope.owner], publisher.kind == .full {
+                            let head = try SyncHead(SyncJSON.parse(visible))
+                            let prior = try row[4].bytes.map { try SyncHead(SyncJSON.parse($0)).number } ?? 0
+                            let records = try db.all("""
+                                SELECT payload FROM records WHERE phase=? AND collection=? AND owner=?
+                                    AND head>? AND head<=? AND payload IS NOT NULL
+                                """, [.int(Phase.visible.rawValue)] + Self.scope(scope) + [.int(prior), .int(head.number)])
+                            consentSubjects.formUnion(records.compactMap { $0[0].bytes.flatMap(Self.consentControlSubject) })
+                            // Older retained consents from a revoked publisher
+                            // become eligible when its signed last turns visible,
+                            // even if this head changes no control records.
+                            if !publisher.active, publisher.last?[scope.collection] == head.checkpoint {
+                                try Self.collectVisibleConsentSubjects(db, owner: scope.owner, into: &consentSubjects)
+                            }
+                        }
                         if scope.owner != device, let candidate = row[2].bytes, candidate != row[4].bytes,
                            receivedAt > 0,
                            try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
@@ -492,9 +591,15 @@ public actor SyncStore {
                             try Self.recordArrival(db, collection: scope.collection, at: receivedAt)
                         }
                     }
+                    // This is inbound verification state, including when
+                    // publishing is disabled. Reopening the feature must
+                    // see withdrawals already applied by the transport.
+                    if let roster = pin.latest {
+                        try Self.latchVerifiedUsageWithdrawals(db, roster: roster, device: device, subjects: consentSubjects)
+                    }
                 }
                 try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
-                return pin
+                return (pin, removed)
             }
         } catch let error as SyncProtocolError where error.code == "roster_fork" {
             try Self.setMetadata(db, "roster_fork", .bool(true))
@@ -545,7 +650,7 @@ public actor SyncStore {
 
     private static func drain(_ db: SyncDatabase, scope: SyncScope, candidate: Data?, verified: Data?, visible: Data?,
                               floor: SyncCheckpoint?, pin: SyncRosterPin,
-                              decode: (SyncRecord) throws -> SyncJSON?) throws {
+                              decode: (SyncRecord) throws -> SyncJSON?) throws -> Bool {
         let keys = Self.scope(scope)
         let staged: [Value] = [.int(Phase.staged.rawValue)] + keys
         let previous = try verified.map { try SyncHead(SyncJSON.parse($0)) }
@@ -618,7 +723,14 @@ public actor SyncStore {
             }
             try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
-            guard head.complete else { return }
+            guard head.complete else {
+                if visible != nil, let owner = pin.latest?.devices[scope.owner],
+                   !owner.active, owner.last?[scope.collection] == head.checkpoint {
+                    try clearVisibleStream(db, scope: scope)
+                    return true
+                }
+                return false
+            }
             if head.base > visibleBase {
                 try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
                            [.int(Phase.visible.rawValue)] + keys + [.int(head.base)])
@@ -634,11 +746,13 @@ public actor SyncStore {
                 WHERE phase=? AND collection=? AND owner=? AND dirty=1
                 """, staged)
             try db.run("UPDATE streams SET visible=? WHERE collection=? AND owner=?", [.bytes(candidate)] + keys)
+            return false
         } catch let error as SyncProtocolError {
-            if error.code == "keys_unavailable" { return }
+            if error.code == "keys_unavailable" { return false }
             let conflict = ["head_rollback", "head_fork", "roster_fork"].contains(error.code)
             try db.run("UPDATE streams SET state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.text(conflict ? "conflict" : "incomplete")] + keys)
+            return false
         }
     }
 
@@ -727,6 +841,8 @@ public actor SyncStore {
     package struct VisiblePage: Sendable {
         /// Payloads whose top-level `kind` is one of the kinds asked for.
         package let payloads: [SyncJSON]
+        /// The publishing head for each payload, in the same order.
+        package let headNumbers: [Int64]
         /// The next page's start, or nil when the scan reached the end.
         package let next: VisibleCursor?
     }
@@ -755,7 +871,7 @@ public actor SyncStore {
                                     containing: Data? = nil) throws -> VisiblePage {
         precondition(!kinds.isEmpty && limit > 0, "a paged read names its kinds and a positive page size")
         var sql = """
-            SELECT bucket,key,payload FROM records
+            SELECT bucket,key,payload,head FROM records
             WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=?
             """
         var values: [Value] = [.int(Phase.visible.rawValue), .text(collection), .text(owner), .int(Int64(maximumPayloadBytes))]
@@ -775,17 +891,127 @@ public actor SyncStore {
         }
         let rows = try db.all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
         var payloads: [SyncJSON] = []
+        var headNumbers: [Int64] = []
         for row in rows {
-            guard let data = row[2].bytes else { continue }
+            guard let data = row[2].bytes, let head = row[3].int else { continue }
             let value = try SyncJSON.parse(data)
             guard let kind = value["kind"]?.text, kinds.contains(kind) else { continue }
             payloads.append(value)
+            headNumbers.append(head)
         }
         let next = rows.count == limit ? rows.last.flatMap { row -> VisibleCursor? in
             guard let bucket = row[0].int, let key = row[1].bytes else { return nil }
             return VisibleCursor(bucket: bucket, key: key)
         } : nil
-        return VisiblePage(payloads: payloads, next: next)
+        return VisiblePage(payloads: payloads, headNumbers: headNumbers, next: next)
+    }
+
+    private static func consentControlSubject(_ bytes: Data) -> String? {
+        guard let wire = try? SyncJSON.parse(bytes),
+              wire["kind"] == .string(SyncUsageSummary.Kind.consent.rawValue) ||
+              (wire["kind"] == .string(SyncUsageSummary.Kind.subject.rawValue) && wire["revision"] == .int(1)),
+              let subject = wire["subject"]?.text, subject.hasPrefix("s-"), UsageSummaryInput.isSubjectID(subject) else { return nil }
+        return subject
+    }
+
+    private static func collectVisibleConsentSubjects(_ db: SyncDatabase, owner: String,
+                                                      into subjects: inout Set<String>) throws {
+        var cursor: VisibleCursor?
+        repeat {
+            try Task.checkCancellation()
+            let page = try visiblePage(db, owner: owner, collection: SyncCollection.usageSummary,
+                                       kinds: [SyncUsageSummary.Kind.consent.rawValue],
+                                       maximumPayloadBytes: SyncCollection.usageDayPayloadLimit, after: cursor, limit: 32)
+            for payload in page.payloads {
+                if let consent = try? SyncUsageSummary.Consent(payload, owner: owner) {
+                    subjects.insert(consent.subject)
+                }
+            }
+            cursor = page.next
+        } while cursor != nil
+    }
+
+    private static func latchVerifiedUsageWithdrawals(_ db: SyncDatabase, roster: SyncRoster, device: String,
+                                                      subjects: Set<String>) throws {
+        guard !subjects.isEmpty else { return }
+        var full = Set<String>()
+        for member in roster.devices.values where member.kind == .full {
+            if member.active {
+                full.insert(member.id)
+            } else if let final = member.last?[SyncCollection.usageSummary],
+                      let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?",
+                          [.text(SyncCollection.usageSummary), .text(member.id)]).first?.first?.bytes,
+                      try SyncHead(SyncJSON.parse(visible)).checkpoint == final {
+                full.insert(member.id)
+            }
+        }
+        for subject in subjects.sorted() {
+            let rows = try db.all("""
+                SELECT owner,payload FROM records WHERE phase=? AND collection=? AND payload IS NOT NULL
+                    AND instr(payload,?)>0 AND (instr(payload,'usage_summary_consent')>0 OR instr(payload,'usage_summary_subject')>0)
+                """, [.int(Phase.visible.rawValue), .text(SyncCollection.usageSummary), .text(subject)])
+            var roots: [UsageSummaryInput.SubjectRevision] = []
+            var records: [SyncUsageSummary.Consent] = []
+            for row in rows {
+                guard let owner = row[0].text, full.contains(owner),
+                      let bytes = row[1].bytes, let wire = try? SyncJSON.parse(bytes),
+                      wire["subject"] == .string(subject) else { continue }
+                if let consent = try? SyncUsageSummary.Consent(wire, owner: owner) {
+                    records.append(consent)
+                } else if let revision = UsageSummaryInput.subjectRevision(wire, owner: owner),
+                          revision.revision == 1, revision.origin == "legacy", revision.importer == owner {
+                    roots.append(revision)
+                }
+            }
+            for root in roots {
+                let grant = SyncUsageSummary.resolveGrant(root: root, records: records, fullOwners: full, closed: [])
+                let generations = grant.previousGenerations.union([grant.generation])
+                for consent in records where consent.root == root.digest && consent.action == "withdraw" &&
+                    generations.contains(consent.grant) {
+                    try latchUsageGrant(db, workspace: roster.workspace, device: device, consent: consent, intent: nil)
+                }
+            }
+        }
+    }
+
+    package func closedUsageGrants(workspace: String) throws -> Set<String> {
+        let ledger = try metadata("usage_consent_ledger")
+        guard ledger?["workspace"] == .string(workspace),
+              ledger?["device"] == (try metadata("configuration"))?["device"] else { return [] }
+        return Set(ledger?["grants"]?.dictionary?.values.compactMap { $0["grant"]?.text } ?? [])
+    }
+
+    package func localUsageGrantIntents(workspace: String, device: String) throws -> [SyncJSON] {
+        let ledger = try metadata("usage_consent_ledger")
+        guard ledger?["workspace"] == .string(workspace), ledger?["device"] == .string(device) else { return [] }
+        return (ledger?["grants"]?.dictionary ?? [:]).sorted { $0.key.text < $1.key.text }.compactMap { _, row in
+            row["operation"]?.text != nil ? row : nil
+        }
+    }
+
+    private static func latchUsageGrant(_ db: SyncDatabase, workspace: String, device: String,
+                                        consent: SyncUsageSummary.Consent, intent: String?) throws {
+        var ledger = try metadata(db, "usage_consent_ledger") ?? .object([:])
+        if ledger["workspace"] != .string(workspace) || ledger["device"] != .string(device) {
+            ledger = .object(["workspace": .string(workspace), "device": .string(device)])
+        }
+        let grants = ledger["grants"] ?? .object([:])
+        let tuple = "\(consent.subject)/\(consent.root)/\(consent.grant)"
+        let key = SyncJSONKey(tuple)
+        let row: SyncJSON = .object(["subject": .string(consent.subject), "root": .string(consent.root),
+            "grant": .string(consent.grant), "operation": intent.map(SyncJSON.string) ?? .null])
+        if intent == nil || grants[tuple] == nil {
+            try setMetadata(db, "usage_consent_ledger", ledger.setting("grants", grants.setting(key, row)))
+        }
+    }
+
+    package func latchLocalUsageWithdrawal(workspace: String, device: String, wire: SyncJSON, operation: String) throws {
+        let db = try db()
+        let config = try Self.metadata(db, "configuration")
+        try syncRequire(config?["workspace"] == .string(workspace) && config?["device"] == .string(device), "usage_decision_changed")
+        let consent = try SyncUsageSummary.Consent(wire, owner: device)
+        try syncRequire(consent.action == "withdraw", "usage_decision_withdrawal")
+        try db.transaction { try Self.latchUsageGrant(db, workspace: workspace, device: device, consent: consent, intent: operation) }
     }
 
     package func lastAcceptedUsageSummary() throws -> SyncUsageSummary.PublishedResult? {
@@ -803,18 +1029,46 @@ public actor SyncStore {
         return try SyncUsageSummary.PublishedResult(SyncJSON.parse(bytes))
     }
 
+    package func usageAdoptionPins(workspace: String) throws -> [SyncUsageSummary.AdoptionPin] {
+        let pins = try metadata("usage_summary_pins")
+        guard pins?["workspace"] == .string(workspace),
+              pins?["device"] == (try metadata("configuration"))?["device"] else { return [] }
+        return try (pins?["pins"]?.items ?? []).map(SyncUsageSummary.AdoptionPin.init)
+    }
+
+    package func usageAdoptionRecoveryRequired(workspace: String, result: SyncUsageSummary.PublishedResult?) throws -> Bool {
+        guard result == nil else { return false }
+        return try metadata("usage_summary_adopted") == .string(workspace) || !usageAdoptionPins(workspace: workspace).isEmpty
+    }
+
+    package func matchesUsageAdoption(mark: UsageSummaryReadMark, workspace: String, previous: String?,
+                                      priorPins: [SyncJSON]?, closedGrants: Set<String>?) throws -> Bool {
+        guard try usageSummaryReadMark(includeDevice: true) == mark,
+              try metadata("configuration")?["workspace"] == .string(workspace),
+              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
+        if let priorPins, try usageAdoptionPins(workspace: workspace).map(\.wire) != priorPins { return false }
+        if let closedGrants, try closedUsageGrants(workspace: workspace) != closedGrants { return false }
+        return true
+    }
+
     package func acceptUsageSummary(_ result: SyncUsageSummary.PublishedResult, mark: UsageSummaryReadMark,
-                                    workspace: String, previous: String?) throws -> Bool {
+                                    workspace: String, previous: String?, continuity: [SyncUsageSummary.AdoptionPin]? = nil,
+                                    priorPins: [SyncJSON]? = nil, closedGrants: Set<String>? = nil) throws -> Bool {
         let db = try db()
         // No suspension between final verification and the transaction. A
         // concurrent viewer cannot overwrite a newer accepted watermark.
-        guard try usageSummaryReadMark() == mark,
-              try Self.metadata(db, "configuration")?["workspace"] == .string(workspace),
-              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
+        guard try matchesUsageAdoption(mark: mark, workspace: workspace, previous: previous,
+                                       priorPins: priorPins, closedGrants: closedGrants) else { return false }
         try db.transaction {
             try db.run("INSERT OR REPLACE INTO usage_summary_accepted VALUES (?,?)",
                        [.text(workspace), .bytes(result.payload.encoded())])
             try Self.setMetadata(db, "usage_summary_adopted", .string(workspace))
+            if let continuity {
+                let device = try Self.metadata(db, "configuration")?["device"] ?? .null
+                try Self.setMetadata(db, "usage_summary_pins", .object([
+                    "workspace": .string(workspace), "device": device, "pins": .array(continuity.map(\.wire))
+                ]))
+            }
         }
         return true
     }
@@ -918,17 +1172,23 @@ public actor SyncStore {
         lastUsageSummaryDrain = nil
     }
 
-    package func usageSummaryDrainExhausted(roster: SyncRoster, mark: UsageSummaryReadMark) throws -> Bool? {
-        guard try usageSummaryReadMark() == mark else { return nil }
+    package func usageSummaryDrainExhausted(roster: SyncRoster, mark: UsageSummaryReadMark, includeDevice: Bool = false) throws -> Bool? {
+        guard try usageSummaryReadMark(includeDevice: includeDevice) == mark else { return nil }
         let cursor = try self.cursor()
         return lastUsageSummaryDrain?.roster == roster.hash && lastUsageSummaryDrain?.cursor == cursor
+    }
+
+    /// D validates its persisted plan through this hook. Reconciliation
+    /// always runs first and does not depend on the plan remaining eligible.
+    package func validatePersistedUsageProjection(_ evidence: SyncJSON) throws -> Bool? {
+        try extras.projectionReplay(self, evidence)
     }
 
     package func validatePersistedClaim(_ evidence: SyncJSON) throws -> Bool {
         try extras.claimReplay(self, evidence)
     }
 
-    package func finishClaimSignature<T: Sendable>(_ body: @Sendable (isolated SyncStore) throws -> T) rethrows -> T {
+    package func withUsageEvidence<T: Sendable>(_ body: @Sendable (isolated SyncStore) throws -> T) rethrows -> T {
         try body(self)
     }
 

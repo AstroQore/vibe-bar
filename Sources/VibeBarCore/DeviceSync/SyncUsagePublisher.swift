@@ -95,7 +95,8 @@ public actor SyncUsagePublisher {
                                           name: String, timeZone: String) async throws -> UsageSummaryInput.Coverage? {
         try await debugConfigureLegacyForwarding(ledger: ledger)
         try await debugShareLegacyHistory(workspace: workspace, producer: producer, name: name, timeZone: timeZone, enabled: true)
-        let id = "v1cov/\(producer.uuidString.lowercased())"
+        let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString, producer: producer.uuidString)
+        let id = "v1cov/\(subject)"
         var last: UsageSummaryInput.Coverage?
         while true {
             try await publish()
@@ -116,10 +117,10 @@ public actor SyncUsagePublisher {
     }
 
     func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
-                                 enabled: Bool) async throws {
+                                 enabled: Bool, restoring withdrawal: String? = nil) async throws {
         guard !running, legacyForwarding != nil else { throw SyncProtocolError("legacy_forwarding_disabled") }
         try await engine.debugShareLegacyHistory(workspace: workspace, producer: producer,
-            name: name, timeZone: timeZone, enabled: enabled, now: Int64(clock().timeIntervalSince1970))
+            name: name, timeZone: timeZone, enabled: enabled, now: Int64(clock().timeIntervalSince1970), restoring: withdrawal)
     }
 
     func debugLegacyDifferenceReport(producer: UUID) async throws -> SyncJSON? {

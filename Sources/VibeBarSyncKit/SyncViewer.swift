@@ -40,12 +40,22 @@ public actor SyncViewer {
         fetch: (_ owner: String, _ after: SyncStore.VisibleCursor?, _ limit: Int) async throws -> SyncStore.VisiblePage?,
         consume: (_ owner: String, _ payload: SyncJSON) -> Void
     ) async throws -> Bool {
+        try await readPages(owners: owners, kinds: kinds, pageSize: pageSize, fetch: fetch) {
+            owner, payload, _ in consume(owner, payload)
+        }
+    }
+
+    static func readPages(
+        owners: [String], kinds: [String], pageSize: Int,
+        fetch: (_ owner: String, _ after: SyncStore.VisibleCursor?, _ limit: Int) async throws -> SyncStore.VisiblePage?,
+        consume: (_ owner: String, _ payload: SyncJSON, _ head: Int64) -> Void
+    ) async throws -> Bool {
         for owner in owners.sorted() {
             var cursor: SyncStore.VisibleCursor?
             repeat {
                 try Task.checkCancellation()
                 guard let page = try await fetch(owner, cursor, pageSize) else { return false }
-                for payload in page.payloads { consume(owner, payload) }
+                for (payload, head) in zip(page.payloads, page.headNumbers) { consume(owner, payload, head) }
                 cursor = page.next
             } while cursor != nil
         }
