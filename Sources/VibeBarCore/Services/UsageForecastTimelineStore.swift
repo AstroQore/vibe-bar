@@ -33,6 +33,7 @@ public actor UsageForecastTimelineStore {
 
     private let fileURL: URL
     private let legacyJSONURL: URL?
+    private let executeSchema: @Sendable (TimelineSQLite, String) -> Int32
     private var database: TimelineSQLite?
     private var openAttempted = false
     private var sidecarPermissionsSet = false
@@ -45,6 +46,8 @@ public actor UsageForecastTimelineStore {
     private static let pruneInterval: TimeInterval = 60 * 60
 
     private static let databaseSchemaVersion: Int32 = 1
+    // SQLITE_READONLY_ROLLBACK is a C expression macro unavailable in Swift.
+    private static let readOnlyRollback = SQLITE_READONLY | (3 << 8)
     private static let databaseSidecars = ["-wal", "-shm", "-journal"]
     /// Highest legacy JSON schema this build can import.
     private static let legacyJSONSchemaVersion = 1
@@ -57,8 +60,15 @@ public actor UsageForecastTimelineStore {
     private static let supportedTools = Set(ToolType.dedicatedCardProviders)
 
     public init(fileURL: URL = UsageForecastTimelineStore.defaultFileURL(), legacyJSONURL: URL? = nil) {
+        self.init(fileURL: fileURL, legacyJSONURL: legacyJSONURL) { db, sql in
+            sqlite3_exec(db.handle, sql, nil, nil, nil)
+        }
+    }
+
+    init(fileURL: URL, legacyJSONURL: URL? = nil, executeSchema: @escaping @Sendable (TimelineSQLite, String) -> Int32) {
         self.fileURL = fileURL
         self.legacyJSONURL = legacyJSONURL
+        self.executeSchema = executeSchema
     }
 
     public static func defaultFileURL() -> URL {
@@ -202,19 +212,22 @@ public actor UsageForecastTimelineStore {
             // connection could checkpoint a newer database's WAL.
             guard let probe = TimelineSQLite(url: fileURL, readOnly: true) else { return nil }
             let version = probe.readUserVersion()
-            let error = sqlite3_errcode(probe.handle)
+            let error = sqlite3_extended_errcode(probe.handle)
             probe.close()
             if let version {
                 guard supportsSchema(version) else { return nil }
-            } else {
-                // A failed probe can also mean a lock or an inaccessible WAL.
-                guard error == SQLITE_CORRUPT || error == SQLITE_NOTADB,
-                      quarantineDatabase(error: error) else { return nil }
+            } else if error != Self.readOnlyRollback {
+                guard Self.isCorruption(error) else {
+                    SafeLog.warn("Could not read forecast timeline schema (SQLite code \(error))")
+                    return nil
+                }
+                guard quarantineDatabase(reason: "SQLite code \(error)") else { return nil }
             }
+            // READONLY_ROLLBACK permits one writable open. Its version read
+            // triggers journal recovery before any schema initialization.
         }
 
         guard let opened = openDatabase() else { return nil }
-        opened.userVersion = Self.databaseSchemaVersion
         database = opened
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
@@ -233,23 +246,53 @@ public actor UsageForecastTimelineStore {
     }
 
     private func openDatabase() -> TimelineSQLite? {
-        guard let opened = TimelineSQLite(url: fileURL) else { return nil }
-        guard let version = opened.readUserVersion(), supportsSchema(version) else {
+        guard let opened = TimelineSQLite(url: fileURL) else {
+            SafeLog.warn("Could not open forecast timeline database")
+            return nil
+        }
+        guard let version = opened.readUserVersion() else {
+            let error = sqlite3_extended_errcode(opened.handle)
+            opened.close()
+            if Self.isCorruption(error) { return rebuildDatabase(reason: "SQLite code \(error)") }
+            SafeLog.warn("Could not read writable forecast timeline schema (SQLite code \(error))")
+            return nil
+        }
+        guard supportsSchema(version) else {
             opened.close()
             return nil
         }
-        if Self.initializeSchema(opened) { return opened }
+        let error = initializeSchema(opened, version: version)
+        guard error != SQLITE_OK else { return opened }
 
-        let error = sqlite3_errcode(opened.handle)
+        let hasIndexConflict = error == SQLITE_ERROR && Self.hasConflictingIndex(opened)
         opened.close()
-        guard error != SQLITE_BUSY, error != SQLITE_LOCKED else {
-            SafeLog.warn("Forecast timeline schema initialization blocked by a lock (SQLite code \(error))")
-            return nil
+        if Self.isCorruption(error) { return rebuildDatabase(reason: "SQLite code \(error)") }
+        if hasIndexConflict {
+            return rebuildDatabase(reason: "an index occupies the forecast_points table name")
         }
-        guard quarantineDatabase(error: error),
+        SafeLog.warn("Could not initialize forecast timeline schema (SQLite code \(error))")
+        return nil
+    }
+
+    private static func isCorruption(_ error: Int32) -> Bool {
+        let primary = error & 0xff
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB
+    }
+
+    private static func hasConflictingIndex(_ db: TimelineSQLite) -> Bool {
+        guard let statement = db.prepare("""
+            SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'forecast_points' COLLATE NOCASE
+            """) else { return false }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW
+    }
+
+    private func rebuildDatabase(reason: String) -> TimelineSQLite? {
+        guard quarantineDatabase(reason: reason),
               let fresh = TimelineSQLite(url: fileURL) else { return nil }
-        guard Self.initializeSchema(fresh) else {
-            SafeLog.warn("Could not initialize rebuilt forecast timeline (SQLite code \(sqlite3_errcode(fresh.handle)))")
+        let error = initializeSchema(fresh, version: 0)
+        guard error == SQLITE_OK else {
+            SafeLog.warn("Could not initialize rebuilt forecast timeline (SQLite code \(error))")
             fresh.close()
             return nil
         }
@@ -258,7 +301,7 @@ public actor UsageForecastTimelineStore {
 
     /// Park the database and its sidecars together. Move the main file last
     /// so a failed sidecar move leaves no opening for a fresh database.
-    private func quarantineDatabase(error: Int32) -> Bool {
+    private func quarantineDatabase(reason: String) -> Bool {
         let fm = FileManager.default
         let quarantine = LastGoodStateFile(url: fileURL, maxBytes: .max)
         let previous = quarantine.quarantinedNames()
@@ -286,12 +329,12 @@ public actor UsageForecastTimelineStore {
             return false
         }
         quarantine.trimQuarantine(previous: previous)
-        SafeLog.warn("Quarantined forecast timeline before rebuilding (SQLite code \(error))")
+        SafeLog.warn("Quarantined forecast timeline before rebuilding (\(reason))")
         return true
     }
 
-    private static func initializeSchema(_ db: TimelineSQLite) -> Bool {
-        db.exec("""
+    private func initializeSchema(_ db: TimelineSQLite, version: Int32) -> Int32 {
+        let result = executeSchema(db, """
             CREATE TABLE IF NOT EXISTS forecast_points (
                 account_id TEXT NOT NULL,
                 tool TEXT NOT NULL,
@@ -308,6 +351,8 @@ public actor UsageForecastTimelineStore {
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             """)
+        guard result == SQLITE_OK, version != Self.databaseSchemaVersion else { return result }
+        return executeSchema(db, "PRAGMA user_version = \(Self.databaseSchemaVersion)")
     }
 
     private func importLegacyJSONIfPresent() {

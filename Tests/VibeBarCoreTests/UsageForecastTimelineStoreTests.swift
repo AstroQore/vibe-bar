@@ -303,6 +303,31 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         await store.close()
     }
 
+    func testTransientSchemaErrorsPreserveHistoryAndRetryOnReopen() async throws {
+        let seed = UsageForecastTimelineStore(fileURL: tempURL)
+        await seed.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        let originalPoints = await seed.allPoints()
+        XCTAssertEqual(originalPoints.count, 1)
+        await seed.close()
+        let originalBytes = try Data(contentsOf: tempURL)
+
+        for code in [SQLITE_IOERR, SQLITE_FULL, SQLITE_ERROR] {
+            let failing = UsageForecastTimelineStore(fileURL: tempURL) { _, _ in code }
+            let disabled = await failing.allPoints()
+            XCTAssertTrue(disabled.isEmpty, "SQLite code \(code)")
+            await failing.observe([observation(bucketId: "weekly", projected: 90)],
+                                  accountId: "acct", tool: .claude)
+            await failing.close()
+            XCTAssertEqual(try Data(contentsOf: tempURL), originalBytes, "SQLite code \(code)")
+            XCTAssertTrue(LastGoodStateFile(url: tempURL, maxBytes: .max).quarantinedNames().isEmpty)
+        }
+
+        let reopened = UsageForecastTimelineStore(fileURL: tempURL)
+        let recovered = await reopened.allPoints()
+        XCTAssertEqual(recovered, originalPoints)
+        await reopened.close()
+    }
+
     func testOversizedFileIsIgnored() async throws {
         // Garbage past the defensive cap at the database path is corrupt, not
         // history: the store must recover to a small fresh database and keep
@@ -478,6 +503,77 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         let readback = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
         defer { readback.close() }
         XCTAssertEqual(readback.userVersion, 99)
+    }
+
+    func testHotRollbackJournalRecoversCommittedForecastHistory() async throws {
+        let seed = UsageForecastTimelineStore(fileURL: tempURL)
+        await seed.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        let committed = await seed.allPoints()
+        XCTAssertEqual(committed.count, 1)
+        await seed.close()
+
+        let journalURL = try leaveHotRollbackJournal(
+            changes: "UPDATE forecast_points SET projected_used_percent = 90; PRAGMA user_version = 99"
+        )
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        let recovered = await store.allPoints()
+        XCTAssertEqual(recovered, committed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+        await store.close()
+    }
+
+    func testHotRollbackJournalPreservesNewerCommittedSchema() async throws {
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("""
+            PRAGMA user_version = 99;
+            CREATE TABLE future_points (value TEXT NOT NULL);
+            INSERT INTO future_points VALUES ('synthetic marker');
+            """))
+        fixture.close()
+        let original = try Data(contentsOf: tempURL)
+
+        let journalURL = try leaveHotRollbackJournal(
+            changes: "UPDATE future_points SET value = 'uncommitted marker'; PRAGMA user_version = 1"
+        )
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        let disabled = await store.allPoints()
+        XCTAssertTrue(disabled.isEmpty)
+        await store.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        await store.close()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+        XCTAssertEqual(try Data(contentsOf: tempURL), original)
+        XCTAssertTrue(LastGoodStateFile(url: tempURL, maxBytes: .max).quarantinedNames().isEmpty)
+        let readback = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
+        defer { readback.close() }
+        XCTAssertEqual(readback.readUserVersion(), 99)
+    }
+
+    private func leaveHotRollbackJournal(changes: String) throws -> URL {
+        let journalURL = URL(fileURLWithPath: tempURL.path + "-journal")
+        let (mainBytes, journalBytes) = try captureUncommittedDatabase(journalURL: journalURL, changes: changes)
+        // Restore both snapshots after closing the writer to model a crash
+        // after dirty pages reached disk and before the transaction committed.
+        try mainBytes.write(to: tempURL)
+        try journalBytes.write(to: journalURL)
+        let readOnly = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
+        defer { readOnly.close() }
+        XCTAssertNil(readOnly.readUserVersion())
+        XCTAssertEqual(sqlite3_extended_errcode(readOnly.handle), SQLITE_READONLY | (3 << 8))
+        return journalURL
+    }
+
+    private func captureUncommittedDatabase(journalURL: URL, changes: String) throws -> (Data, Data) {
+        let writer = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        defer { writer.close() }
+        XCTAssertTrue(writer.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL"))
+        let committed = try Data(contentsOf: tempURL)
+        XCTAssertTrue(writer.exec("BEGIN IMMEDIATE"))
+        XCTAssertTrue(writer.exec(changes))
+        XCTAssertEqual(sqlite3_db_cacheflush(writer.handle), SQLITE_OK)
+        let uncommitted = try Data(contentsOf: tempURL)
+        XCTAssertNotEqual(uncommitted, committed)
+        return (uncommitted, try Data(contentsOf: journalURL))
     }
 
     func testNewerSQLiteSchemaInUncheckpointedWALPreservesBothFiles() async throws {
