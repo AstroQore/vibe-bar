@@ -157,10 +157,10 @@ struct CursorCostUsageFetcher: Sendable {
         sourceID: String,
         includeEventBatch: Bool
     ) async throws -> PreparedSnapshot {
+        var unusedResponse: CursorDiagnosticBody?
         let events = try await fetchAllEvents(
-            cookieHeader: cookieHeader,
-            since: since,
-            until: until
+            cookieHeader: cookieHeader, since: since, until: until,
+            diagnostic: false, responseBody: &unusedResponse
         )
         var accumulator = CostUsageScanner.CostAggregator(tool: .cursor, now: now)
         var includedEvents = 0
@@ -288,9 +288,11 @@ struct CursorCostUsageFetcher: Sendable {
     }
 
     func diagnose(cookieHeader: String, since: Date, until: Date) async -> CursorAccountEventsDiagnostic {
+        var responseBody: CursorDiagnosticBody?
         do {
             let events = try await fetchAllEvents(
-                cookieHeader: cookieHeader, since: since, until: until, diagnostic: true
+                cookieHeader: cookieHeader, since: since, until: until,
+                diagnostic: true, responseBody: &responseBody
             )
             typealias Coverage = CursorAccountEventsDiagnostic.SourceCoverage
             var bySource: [Coverage.Source: Coverage] = [:]
@@ -304,11 +306,17 @@ struct CursorCostUsageFetcher: Sendable {
                 bySource[source] = row
             }
             let coverage = Coverage.Source.allCases.compactMap { bySource[$0] }
-            return .init(events.isEmpty ? .empty : .events, coverage: coverage)
+            if events.isEmpty {
+                return responseBody?.diagnostic(.empty, coverage: coverage) ?? .init(.empty, coverage: coverage)
+            }
+            return .init(.events, coverage: coverage)
         } catch let error as CursorDiagnosticHTTPError {
             return .init(.httpError, httpStatus: error.status)
         } catch let error as CursorAccountEventsDiagnostic.State {
+            if error == .truncated, let responseBody { return responseBody.diagnostic(.truncated) }
             return .init(error)
+        } catch let error as DecodingError {
+            return responseBody?.diagnostic(.decodeError, decodingError: error) ?? .init(.decodeError)
         } catch let error as URLError where error.code == .timedOut {
             return .init(.timedOut)
         } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
@@ -322,7 +330,8 @@ struct CursorCostUsageFetcher: Sendable {
         cookieHeader: String,
         since: Date?,
         until: Date?,
-        diagnostic: Bool = false
+        diagnostic: Bool,
+        responseBody: inout CursorDiagnosticBody?
     ) async throws -> [CursorUsageEvent] {
         func incomplete(_ message: String) -> any Error {
             if diagnostic { return CursorAccountEventsDiagnostic.State.truncated }
@@ -339,7 +348,8 @@ struct CursorCostUsageFetcher: Sendable {
                 page: page,
                 since: since,
                 until: until,
-                diagnostic: diagnostic
+                diagnostic: diagnostic,
+                responseBody: &responseBody
             )
             if let total = response.totalUsageEventsCount {
                 guard total >= 0 else { throw QuotaError.parseFailure("Cursor event count is negative") }
@@ -395,7 +405,8 @@ struct CursorCostUsageFetcher: Sendable {
         page: Int,
         since: Date?,
         until: Date?,
-        diagnostic: Bool
+        diagnostic: Bool,
+        responseBody: inout CursorDiagnosticBody?
     ) async throws -> CursorUsageEventsPage {
         var request = URLRequest(
             url: baseURL.appendingPathComponent("/api/dashboard/get-filtered-usage-events")
@@ -416,19 +427,13 @@ struct CursorCostUsageFetcher: Sendable {
         let data: Data
         let response: URLResponse
         if diagnostic {
-            (data, response) = try await boundedDiagnosticPage(request)
+            responseBody = nil
+            (data, response) = try await boundedDiagnosticPage(request, responseBody: &responseBody)
         } else {
             (data, response) = try await session.data(for: request)
         }
         guard let http = response as? HTTPURLResponse else {
             throw QuotaError.network("Cursor usage returned an invalid response")
-        }
-        if diagnostic {
-            if http.value(forHTTPHeaderField: "Content-Encoding") == nil,
-               let length = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init),
-               data.count < length {
-                throw CursorAccountEventsDiagnostic.State.truncated
-            }
         }
         if http.statusCode == 401 || http.statusCode == 403 { throw QuotaError.needsLogin }
         guard http.statusCode == 200 else {
@@ -439,29 +444,45 @@ struct CursorCostUsageFetcher: Sendable {
             if diagnostic { decoder.userInfo[.cursorFieldCoverage] = true }
             return try decoder.decode(CursorUsageEventsPage.self, from: data)
         } catch {
-            if diagnostic { throw CursorAccountEventsDiagnostic.State.decodeError }
+            if diagnostic { throw error }
             throw QuotaError.parseFailure("Cursor usage events are not parseable: \(error.localizedDescription)")
         }
     }
 
-    private func boundedDiagnosticPage(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    private func boundedDiagnosticPage(
+        _ request: URLRequest,
+        responseBody: inout CursorDiagnosticBody?
+    ) async throws -> (Data, URLResponse) {
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {
             throw CursorAccountEventsDiagnostic.State.transportError
         }
-        if http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
-        guard http.statusCode == 200 else { throw CursorDiagnosticHTTPError(status: http.statusCode) }
-        guard response.expectedContentLength <= Int64(diagnosticPageByteLimit) else {
-            throw CursorAccountEventsDiagnostic.State.truncated
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw CursorDiagnosticHTTPError(status: http.statusCode)
         }
         var data = Data()
-        for try await byte in bytes {
-            guard data.count < diagnosticPageByteLimit else {
-                throw CursorAccountEventsDiagnostic.State.truncated
-            }
-            data.append(byte)
+        guard http.expectedContentLength <= Int64(diagnosticPageByteLimit) else {
+            responseBody = .init(http: http, data: data, complete: false)
+            throw CursorAccountEventsDiagnostic.State.truncated
         }
+        do {
+            for try await byte in bytes {
+                guard data.count < diagnosticPageByteLimit else {
+                    responseBody = .init(http: http, data: data, complete: false, observedBytes: data.count + 1)
+                    throw CursorAccountEventsDiagnostic.State.truncated
+                }
+                data.append(byte)
+            }
+        } catch let error as URLError where error.code == .dataLengthExceedsMaximum
+                || (error.code == .networkConnectionLost && !data.isEmpty) {
+            responseBody = .init(http: http, data: data, complete: false)
+            throw CursorAccountEventsDiagnostic.State.truncated
+        }
+        let length = http.expectedContentLength
+        let complete = http.value(forHTTPHeaderField: "Content-Encoding") != nil || length < 0 || data.count >= length
+        responseBody = .init(http: http, data: data, complete: complete)
+        if !complete || http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
         return (data, response)
     }
 
@@ -515,7 +536,8 @@ private struct CursorUsageEventsPage: Decodable {
             if container.contains(.totalUsageEventsCount),
                try !container.decodeNil(forKey: .totalUsageEventsCount),
                totalUsageEventsCount == nil {
-                throw CursorAccountEventsDiagnostic.State.decodeError
+                throw DecodingError.dataCorruptedError(forKey: .totalUsageEventsCount, in: container,
+                                                       debugDescription: "Invalid Cursor event count")
             }
         } else {
             self.totalUsageEventsCount = rawCount?.nonnegativeInt

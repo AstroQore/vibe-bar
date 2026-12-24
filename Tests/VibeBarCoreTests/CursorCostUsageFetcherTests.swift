@@ -4,6 +4,7 @@ import XCTest
 final class CursorCostUsageFetcherTests: XCTestCase {
     override func tearDown() {
         CursorCostStubURLProtocol.handler = nil
+        CursorCostStubURLProtocol.contentType = "application/json"
         super.tearDown()
     }
 
@@ -82,7 +83,12 @@ final class CursorCostUsageFetcherTests: XCTestCase {
             CursorCostStubURLProtocol.handler = { _ in (status, Data(body.utf8)) }
             let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
             XCTAssertEqual(result.state, expected)
-            XCTAssertEqual(result.httpStatus, expected == .httpError ? status : nil)
+            XCTAssertEqual(result.httpStatus, status)
+            if expected == .httpError {
+                XCTAssertNil(result.responseShape)
+            } else {
+                XCTAssertNotNil(result.responseShape)
+            }
             if expected == .empty {
                 XCTAssertEqual(result.coverage, [])
             } else {
@@ -92,6 +98,107 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         CursorCostStubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
         let transportFailure = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
         XCTAssertEqual(transportFailure.state, .transportError)
+    }
+
+    func testDecodeShapeReportsRenamedAndNestedKeysWithoutPayloadValues() async throws {
+        let raw = """
+        {"wrapped":{"usageEventsDisplay":[{"model":"private-model"}],"count":91234567},
+         "items":[{"timestamp":"fixture-token-secret","body":"private-event-body",
+                   "fixture-email@example.invalid":true}],
+         "root-private@example.invalid":"private-account","flag":true}
+        """
+        let result = await shapeProbe(raw)
+        XCTAssertEqual(result.state, .decodeError)
+        let shape = try XCTUnwrap(result.responseShape)
+        XCTAssertEqual(result.httpStatus, 200)
+        XCTAssertEqual(shape.contentType, "application/json")
+        XCTAssertEqual(shape.responseBytes, raw.utf8.count)
+        XCTAssertEqual(shape.isJSON, true)
+        XCTAssertEqual(shape.topLevelType, .object)
+        XCTAssertEqual(shape.topLevelKeys?.map(\.name), ["flag", "items", "wrapped"])
+        XCTAssertEqual(shape.topLevelRedactedKeyCount, 1)
+        let item = try XCTUnwrap(shape.topLevelKeys?.first { $0.name == "items" })
+        XCTAssertEqual(item.arrayLength, 1)
+        XCTAssertEqual(item.firstElementType, .object)
+        XCTAssertEqual(item.firstElementKeys?.keys, [
+            .init(name: "body", type: .string), .init(name: "timestamp", type: .string)
+        ])
+        XCTAssertEqual(item.firstElementKeys?.redactedKeyCount, 1)
+        XCTAssertEqual(shape.topLevelKeys?.last?.objectKeys?.keys, [
+            .init(name: "count", type: .number), .init(name: "usageEventsDisplay", type: .array)
+        ])
+        XCTAssertEqual(result.decodeFailure, .init(
+            layer: .topLevel, field: "usageEventsDisplay", expected: [.array], actual: .missing
+        ))
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        XCTAssertTrue(output.contains("<redacted-key>"))
+        for secret in ["fixture-token-secret", "fixture-email@example.invalid", "root-private@example.invalid",
+                       "private-event-body", "private-account", "private-model", "91234567",
+                       CursorAppAuthTests.fixtureToken] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testDecodeFailureIdentifiesLaterElementFieldAndAcceptsKnownNumericStrings() async {
+        let malformed = await shapeProbe("""
+        {"usageEventsDisplay":[{"model":"fixture"},{"tokenUsage":{"inputTokens":"private-invalid-number"}}]}
+        """)
+        XCTAssertEqual(malformed.state, .decodeError)
+        XCTAssertEqual(malformed.decodeFailure, .init(
+            layer: .eventElement, field: "inputTokens", expected: [.number, .string], actual: .string
+        ))
+        let valid = await shapeProbe("""
+        {"usageEventsDisplay":[{"timestamp":"1900000000000","tokenUsage":{"inputTokens":"42"},"futureField":{}}]}
+        """)
+        XCTAssertEqual(valid.state, .events)
+        XCTAssertNil(valid.responseShape)
+        let arrayRoot = await shapeProbe("[{}]")
+        XCTAssertEqual(arrayRoot.decodeFailure, .init(
+            layer: .topLevel, field: nil, expected: [.object], actual: .array
+        ))
+    }
+
+    func testShapeOnlyClassifiesHTMLAndEmptyBodyAndDropsHeaderParameters() async throws {
+        CursorCostStubURLProtocol.contentType = "text/html; charset=utf-8; account=private-header-value"
+        let html = "<html>fixture-login-secret</html>"
+        let result = await shapeProbe(html)
+        XCTAssertEqual(result.responseShape?.contentType, "text/html")
+        XCTAssertEqual(result.responseShape?.firstByteCategory, .html)
+        XCTAssertEqual(result.responseShape?.isJSON, false)
+        XCTAssertEqual(result.responseShape?.responseBytes, html.utf8.count)
+        XCTAssertEqual(result.decodeFailure?.layer, .invalidJSON)
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        XCTAssertFalse(output.contains("fixture-login-secret"))
+        XCTAssertFalse(output.contains("private-header-value"))
+        let empty = await shapeProbe("")
+        XCTAssertEqual(empty.state, .decodeError)
+        XCTAssertEqual(empty.responseShape?.responseBytes, 0)
+        XCTAssertEqual(empty.responseShape?.isJSON, false)
+        XCTAssertNil(empty.responseShape?.firstByteCategory)
+    }
+
+    func testShapeLimitsEveryKeyListAndDescribesEmptyAndTruncatedPages() async throws {
+        let fields = (0..<45).reversed().map { String(format: "\"key%02d\":null", $0) }.joined(separator: ",")
+        let capped = await shapeProbe("{\"bundle\":{\(fields)},\"items\":[{\(fields)}],\(fields)}")
+        let fieldsShown = try XCTUnwrap(capped.responseShape?.topLevelKeys)
+        XCTAssertEqual(fieldsShown.count, 40)
+        XCTAssertEqual(fieldsShown.last?.name, "key37")
+        XCTAssertEqual(fieldsShown.first?.objectKeys?.keys.last?.name, "key39")
+        XCTAssertEqual(fieldsShown.dropFirst().first?.firstElementKeys?.keys.count, 40)
+
+        let empty = await shapeProbe("{\"usageEventsDisplay\":[]}")
+        XCTAssertEqual(empty.state, .empty)
+        XCTAssertEqual(empty.responseShape?.topLevelKeys?.first?.arrayLength, 0)
+        let partial = await shapeProbe("{\"usageEventsDisplay\":[]}", status: 206)
+        XCTAssertEqual(partial.state, .truncated)
+        XCTAssertEqual(partial.httpStatus, 206)
+        XCTAssertEqual(partial.responseShape?.isJSON, true)
+    }
+
+    private func shapeProbe(_ body: String, status: Int = 200) async -> CursorAccountEventsDiagnostic {
+        let probe = makeProbe { CursorAppAuthTests.fixtureToken }
+        CursorCostStubURLProtocol.handler = { _ in (status, Data(body.utf8)) }
+        return await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
     }
 
     func testDisabledOrMissingCredentialProbeDoesNotUseTransportOrKeychain() async {
@@ -181,6 +288,9 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         let now = CursorAppAuthTests.fixtureNow
         let oversized = await fetcher.diagnose(cookieHeader: "fixture", since: now, until: now)
         XCTAssertEqual(oversized.state, .truncated)
+        XCTAssertEqual(oversized.responseShape?.responseBytes, 129)
+        XCTAssertEqual(oversized.responseShape?.bodyComplete, false)
+        XCTAssertNil(oversized.responseShape?.isJSON)
         var pages = 0
         CursorCostStubURLProtocol.handler = { _ in
             pages += 1
@@ -664,6 +774,7 @@ final class CursorCostUsageFetcherTests: XCTestCase {
 
 private final class CursorCostStubURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (Int, Data))?
+    static var contentType = "application/json"
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -676,7 +787,7 @@ private final class CursorCostStubURLProtocol: URLProtocol {
                 url: request.url!,
                 statusCode: status,
                 httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": Self.contentType]
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)

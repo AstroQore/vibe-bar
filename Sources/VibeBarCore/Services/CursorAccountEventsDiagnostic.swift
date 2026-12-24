@@ -23,11 +23,21 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
     public let state: State
     public let httpStatus: Int?
     public let coverage: [SourceCoverage]?
+    public let responseShape: CursorResponseShape?
+    public let decodeFailure: CursorDecodeFailure?
 
-    init(_ state: State, httpStatus: Int? = nil, coverage: [SourceCoverage]? = nil) {
+    init(
+        _ state: State,
+        httpStatus: Int? = nil,
+        coverage: [SourceCoverage]? = nil,
+        responseShape: CursorResponseShape? = nil,
+        decodeFailure: CursorDecodeFailure? = nil
+    ) {
         self.state = state
         self.httpStatus = httpStatus
         self.coverage = coverage
+        self.responseShape = responseShape
+        self.decodeFailure = decodeFailure
     }
 }
 
