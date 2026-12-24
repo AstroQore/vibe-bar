@@ -196,6 +196,7 @@ struct ResetLaneView: View {
             ))
                 .font(.system(size: 9, design: .rounded).monospacedDigit())
                 .foregroundStyle(Theme.barColor(percent: event.remainingPercent, mode: .remaining))
+                .saturation(staleTools.contains(event.tool) ? 0 : 1)
             if let projected = event.forecastRemainingAtResetPercent {
                 Text(L10n.Quota.Forecast.Reset.enough(percent: Int(projected.rounded())))
                     .font(.system(size: 9, design: .rounded).monospacedDigit())
@@ -315,17 +316,18 @@ struct UpcomingResetsCard: View {
                     .padding(.vertical, 12)
                     .frame(maxWidth: .infinity)
             } else {
-                ResetLaneView(events: events, now: now)
+                let staleTools = environment.staleTools(in: events, now: now)
+                ResetLaneView(events: events, now: now, staleTools: staleTools)
                 VStack(spacing: 0) {
                     ForEach(Array(events.prefix(3))) { event in
-                        row(event, now: now)
+                        row(event, isStale: staleTools.contains(event.tool), now: now)
                     }
                 }
             }
         }
     }
 
-    private func row(_ event: UpcomingResetEvent, now: Date) -> some View {
+    private func row(_ event: UpcomingResetEvent, isStale: Bool, now: Date) -> some View {
         HStack(spacing: 8) {
             Circle()
                 .fill(Theme.providerAccent(for: event.tool))
@@ -339,6 +341,7 @@ struct UpcomingResetsCard: View {
             Text(L10n.Quota.Upcoming.gain(gain: Int(event.gainPercent.rounded())))
                 .font(.system(size: density.subtitleFontSize, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Theme.barColor(percent: event.remainingPercent, mode: .remaining))
+                .saturation(isStale ? 0 : 1)
             Text(ResetCountdownFormatter.string(from: event.resetAt, now: now) ?? "—")
                 .font(.system(size: density.resetCountdownFontSize, design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)

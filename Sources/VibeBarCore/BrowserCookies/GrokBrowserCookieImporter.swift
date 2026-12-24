@@ -18,6 +18,7 @@ public enum GrokBrowserCookieImporter {
     }
 
     public static let cookieDomains = ["grok.com"]
+    static let loginCookies = BrowserLoginCookies(names: GrokWebCookieStore.authCookieNames)
 
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
@@ -86,7 +87,8 @@ public enum GrokBrowserCookieImporter {
             }
             report?.recordNoSession(
                 in: browser,
-                foundCookies: !stores.isEmpty,
+                read: stores,
+                login: loginCookies,
                 domains: cookieDomains,
                 client: client
             )

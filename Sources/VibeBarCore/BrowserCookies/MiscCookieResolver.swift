@@ -114,6 +114,14 @@ public enum MiscCookieResolver {
             return normalized
         }
 
+        /// The cookies that decide whether a browser is signed in: the
+        /// credential names, or the kept ones for a spec that names none.
+        var loginCookies: BrowserLoginCookies {
+            credentialNames.isEmpty && credentialNamePrefixes.isEmpty
+                ? BrowserLoginCookies(names: requiredNames, prefixes: requiredNamePrefixes)
+                : BrowserLoginCookies(names: credentialNames, prefixes: credentialNamePrefixes)
+        }
+
         /// Without prefixes, any one credential name is enough. With them,
         /// every credential name and one cookie per prefix must be present.
         /// An empty rule set accepts any header.
@@ -657,7 +665,7 @@ public enum MiscCookieResolver {
                 switch failure {
                 case let failure?:
                     switch failure {
-                    case .storeUnreadable, .dataUnusable: return .browserUnreadable(failure)
+                    case .keychainItemMissing, .storeUnreadable, .dataUnusable: return .browserUnreadable(failure)
                     default: return .noSessionFound
                     }
                 case nil:
@@ -908,7 +916,8 @@ public enum MiscCookieResolver {
             }
             attempt.report?.recordNoSession(
                 in: browser,
-                foundCookies: !records.isEmpty,
+                read: records,
+                login: spec.loginCookies,
                 domains: spec.domains,
                 client: context.client,
                 now: now

@@ -23,6 +23,7 @@ public enum GeminiBrowserCookieImporter {
     }
 
     public static let cookieDomains = ["gemini.google.com", ".google.com"]
+    static let loginCookies = BrowserLoginCookies(names: ["__Secure-1PSID"])
 
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
@@ -117,7 +118,8 @@ public enum GeminiBrowserCookieImporter {
             }
             report?.recordNoSession(
                 in: browser,
-                foundCookies: !stores.isEmpty,
+                read: stores,
+                login: loginCookies,
                 domains: cookieDomains,
                 client: client
             )

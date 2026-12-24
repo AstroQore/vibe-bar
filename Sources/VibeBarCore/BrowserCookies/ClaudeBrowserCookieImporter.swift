@@ -13,6 +13,7 @@ public enum ClaudeBrowserCookieImporter {
     }
 
     public static let cookieDomains = ["claude.ai"]
+    static let loginCookies = BrowserLoginCookies(names: ["sessionKey"])
 
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
@@ -80,7 +81,8 @@ public enum ClaudeBrowserCookieImporter {
             }
             report?.recordNoSession(
                 in: browser,
-                foundCookies: !stores.isEmpty,
+                read: stores,
+                login: loginCookies,
                 domains: cookieDomains,
                 client: client
             )

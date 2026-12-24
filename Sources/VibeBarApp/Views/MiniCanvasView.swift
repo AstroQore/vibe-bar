@@ -42,7 +42,7 @@ struct MiniCanvasView: View {
     var body: some View {
         let layout = layout.normalized()
         TimelineView(QuotaClockSchedule(
-            isActive: layout.elements.contains { $0.kind.presetMode != nil || ($0.kind == .text && ($0.textContent == .countdown || $0.textContent == .pace)) },
+            isActive: layout.elements.contains { $0.kind.presetMode != nil || Self.showsReading($0) },
             interval: 30
         )) { clock in
             ZStack(alignment: .topLeading) {
@@ -75,12 +75,8 @@ struct MiniCanvasView: View {
         let color = elementColor(element, field: field, percent: percent)
         let stroke = min(element.thickness, min(element.width, element.height) / 4)
         let label = field.map(MenuBarTokenNaming.fieldTitle) ?? L10n.Settings.MiniCanvas.unavailable
-        // Preset widgets style their own reading; a label or custom text shows
-        // no reading at all.
-        let showsReading = element.kind.presetMode == nil
-            && !(element.kind == .text && (element.textContent == .custom || element.textContent == .label))
-        let reading = showsReading
-            ? environment.quotaReading(accountId: field.flatMap { environment.account(for: $0.tool)?.id })
+        let reading = Self.showsReading(element)
+            ? environment.quotaReading(accountId: field.flatMap { environment.account(for: $0.tool)?.id }, now: now)
             : .current
         return Group {
             switch element.kind {
@@ -141,6 +137,13 @@ struct MiniCanvasView: View {
                             : "\(element.kind.title) · \(label)")
         .accessibilityValue(percent.map { L10n.Common.percent(value: Int($0.rounded())) } ?? L10n.Settings.MiniCanvas.unavailable)
         .help(reading.note.map { "\(label) · \($0)" } ?? label)
+    }
+
+    /// Preset widgets style their own reading; a label or custom text shows
+    /// no reading at all.
+    private static func showsReading(_ element: MiniCanvasElement) -> Bool {
+        element.kind.presetMode == nil
+            && !(element.kind == .text && (element.textContent == .custom || element.textContent == .label))
     }
 
     static func resolvedText(_ element: MiniCanvasElement, label: String, percent: Double?, bucket: QuotaBucket?, now: Date) -> String {

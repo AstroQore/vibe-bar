@@ -8,10 +8,27 @@ final class BrowserCookieImportStatusTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
     private let secretPath = "/Users/example/Library/Cookies/Cookies.binarycookies"
 
+    private let originalPreflight = BrowserCookieAccessGate.preflight
+
+    /// No test here may look at the login keychain: every Safe Storage item
+    /// is present and would prompt unless a test says otherwise.
+    override func setUp() {
+        super.setUp()
+        BrowserCookieAccessGate.reset()
+        BrowserCookieAccessGate.preflight = { _, _ in .interactionRequired }
+        KeychainAccessGate.isDisabled = false
+    }
+
+    override func tearDown() {
+        BrowserCookieAccessGate.preflight = originalPreflight
+        BrowserCookieAccessGate.reset()
+        super.tearDown()
+    }
+
     private func classify(
-        _ error: Error, _ browser: Browser, _ access: BrowserDataAccessProbe.Status = .readable
+        _ error: Error, _ browser: Browser, _ access: BrowserDataAccessProbe.Status = .readable, keyIsMissing: Bool = false
     ) -> BrowserCookieImportFailure {
-        .classify(error, browser: browser, access: access)
+        .classify(error, browser: browser, access: access, keyIsMissing: keyIsMissing)
     }
 
     func testLibraryErrorsMapToCategories() {
@@ -30,7 +47,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
             XCTAssertTrue(failure.message.hasPrefix(Browser.chrome.displayName), failure.message)
         }
         let messages = ([
-            .keychainDenied(.chrome), .storeUnreadable(.chrome), .dataUnusable(.chrome), .storeMissing(.chrome),
+            .keychainDenied(.chrome), .keychainItemMissing(.chrome), .storeUnreadable(.chrome), .dataUnusable(.chrome), .storeMissing(.chrome),
             .noSession, .noBrowser, .saveFailed
         ] as [BrowserCookieImportFailure]).map(\.message)
         XCTAssertEqual(Set(messages).count, messages.count, "Two reasons must not read the same.")
@@ -47,7 +64,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         let status = BrowserCookieImportStatus.failure(site: "claude.ai", report: report)
         XCTAssertEqual(status.tone, .attention)
         XCTAssertEqual(status.message, BrowserCookieImportFailure.keychainDenied(.chrome).message)
-        XCTAssertTrue(status.help.contains(BrowserCookieImportFailure.noSession.message))
+        XCTAssertTrue(status.help.contains("claude.ai · " + BrowserCookieImportFailure.noSession.message))
         XCTAssertFalse(status.help.contains("example"))
         XCTAssertFalse(status.help.contains("/Users"))
     }
@@ -83,28 +100,139 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         XCTAssertEqual(report.failures, [.storeUnreadable(.chrome)])
     }
 
-    func testUndecryptableCookiesAreToldApartFromASignedOutBrowser() throws {
+    func testASignedOutMessageNamesItsSite() {
+        let status = BrowserCookieImportStatus.failed(site: "grok.com", [.noSession])
+        XCTAssertEqual(status.message, "grok.com · " + BrowserCookieImportFailure.noSession.message)
+        XCTAssertEqual(status.help, status.message)
+    }
+
+    func testAMissingSafeStorageKeyIsNotARefusal() {
+        let refusal = BrowserCookieError.accessDenied(browser: .chrome, details: "")
+        BrowserCookieAccessGate.preflight = { _, _ in .notFound }
+        let report = BrowserCookieImportReport(access: { _ in .readable })
+        report.recordError(refusal, browser: .chrome)
+        XCTAssertEqual(report.failures, [.keychainItemMissing(.chrome)])
+        XCTAssertFalse(report.failures[0].message.contains(L10n.Settings.Muse.keychainAccessDenied))
+        XCTAssertNil(BrowserCookieAccessGate.recordIfNeeded(refusal, now: now))
+        XCTAssertNil(BrowserCookieAccessGate.blockedUntil(.chrome, now: now), "Nothing was refused.")
+
+        BrowserCookieAccessGate.preflight = { _, _ in .interactionRequired }
+        XCTAssertEqual(classify(refusal, .chrome), .keychainDenied(.chrome))
+        XCTAssertNotNil(BrowserCookieAccessGate.recordIfNeeded(refusal, now: now))
+    }
+
+    // MARK: - Login cookies the library could not decrypt
+
+    private let sessionKey = BrowserLoginCookies(names: ["sessionKey"])
+
+    private func temporaryDirectory() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let url = root.appendingPathComponent("Synthetic Cookies")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    private func run(_ sql: String, on db: OpaquePointer?) {
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+    }
+
+    private let table = "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER);"
+
+    private func store(_ rows: String...) throws -> URL {
+        let url = try temporaryDirectory().appendingPathComponent("Synthetic Cookies")
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
-        XCTAssertEqual(sqlite3_exec(db, """
-        CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER);
-        INSERT INTO cookies VALUES ('.claude.ai', '', x'763130AA', 0);
-        INSERT INTO cookies VALUES ('.grok.com', '', x'763130AA', 1);
-        INSERT INTO cookies VALUES ('.chatgpt.com', 'plain', x'', 0);
-        """, nil, nil, nil), SQLITE_OK)
+        run(table + rows.map { "INSERT INTO cookies VALUES (\($0));" }.joined(), on: db)
         sqlite3_close(db)
+        return url
+    }
 
-        func encrypted(_ domain: String) -> Bool {
-            BrowserCookieImportReport.hasEncryptedCookies(at: url, domains: [domain], now: now)
+    private func locked(
+        _ url: URL, _ login: BrowserLoginCookies, _ domain: String, decrypted: Set<String> = []
+    ) -> BrowserCookieImportReport.LockedLogin {
+        BrowserCookieImportReport.lockedLogin(at: url, login: login, decrypted: decrypted, domains: [domain], now: now)
+    }
+
+    func testOnlyALiveEncryptedLoginCookieCountsAsUndecryptable() throws {
+        let url = try store(
+            "'.claude.ai', 'sessionKey', '', x'763130AA', 0",
+            "'.grok.com', 'sso', '', x'763130AA', 1",
+            "'.chatgpt.com', 'token.0', 'plain', x'', 0",
+            "'gemini.google.com', 'theme', '', x'763130AA', 0",
+            "'auth.example.com', 'token.1', '', x'763130AA', 0"
+        )
+        XCTAssertEqual(locked(url, sessionKey, "claude.ai"), .present)
+        XCTAssertEqual(locked(url, sessionKey, "claude.ai", decrypted: ["sessionKey"]), .absent, "It was read; it is just no use.")
+        XCTAssertEqual(locked(url, sessionKey, "claude.ai", decrypted: ["theme"]), .present, "Another cookie being readable changes nothing.")
+        XCTAssertEqual(locked(url, .init(names: ["sso"]), "grok.com"), .absent, "Expired cookies are no session.")
+        XCTAssertEqual(locked(url, .init(prefixes: ["token."]), "chatgpt.com"), .absent)
+        XCTAssertEqual(locked(url, .init(names: ["__Secure-1PSID"]), "gemini.google.com"), .absent, "Not a login cookie.")
+        XCTAssertEqual(locked(url, .init(names: ["x"], prefixes: ["token."]), ".example.com"), .present)
+        XCTAssertEqual(locked(url, .init(), "gemini.google.com"), .present, "A provider without named cookies accepts any.")
+    }
+
+    func testAHostOnlyMatchesItselfAndItsSubdomains() throws {
+        for (host, expected) in [
+            ("claude.ai", .present), (".claude.ai", .present), ("www.Claude.ai", .present),
+            ("claude.ai.example.org", .absent), ("notclaude.ai", .absent), ("ai", .absent)
+        ] as [(String, BrowserCookieImportReport.LockedLogin)] {
+            let url = try store("'\(host)', 'sessionKey', '', x'763130AA', 0")
+            XCTAssertEqual(locked(url, sessionKey, "claude.ai"), expected, host)
         }
-        XCTAssertTrue(encrypted("claude.ai"))
-        XCTAssertFalse(encrypted("grok.com"), "Expired cookies are no session.")
-        XCTAssertFalse(encrypted("chatgpt.com"))
-        XCTAssertFalse(encrypted("gemini.google.com"))
+    }
+
+    func testALoginStillInTheWriteAheadLogIsFound() throws {
+        let url = try temporaryDirectory().appendingPathComponent("Cookies")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        run("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" + table + "PRAGMA wal_checkpoint(TRUNCATE);", on: db)
+        let checkpointed = try Data(contentsOf: url)
+        run("INSERT INTO cookies VALUES ('.claude.ai', 'sessionKey', '', x'763130AA', 0);", on: db)
+        XCTAssertEqual(try Data(contentsOf: url), checkpointed, "The row must be in the log only.")
+        XCTAssertEqual(locked(url, sessionKey, "claude.ai"), .present)
+    }
+
+    func testAStoreThatCannotBeQueriedIsNotSignedOut() throws {
+        let root = try temporaryDirectory()
+        XCTAssertEqual(locked(root.appendingPathComponent("Missing"), sessionKey, "claude.ai"), .unreadable)
+        let garbage = root.appendingPathComponent("Garbage")
+        try Data(repeating: 0x41, count: 4096).write(to: garbage)
+        XCTAssertEqual(locked(garbage, sessionKey, "claude.ai"), .unreadable)
+
+        let url = try store("'.claude.ai', 'sessionKey', '', x'763130AA', 0")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        run("BEGIN EXCLUSIVE;", on: db)
+        XCTAssertEqual(locked(url, sessionKey, "claude.ai"), .unreadable, "Locked by the browser.")
+    }
+
+    /// The whole path with a synthetic Chrome profile whose readable cookies
+    /// do not include the login.
+    func testAReadableSiblingCookieDoesNotHideALockedLogin() throws {
+        let home = try temporaryDirectory()
+        let profile = home.appendingPathComponent("Library/Application Support/Google/Chrome/Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let url = profile.appendingPathComponent("Cookies")
+        try FileManager.default.moveItem(at: try store("'.claude.ai', 'sessionKey', '', x'763130AA', 0"), to: url)
+        let client = BrowserCookieClient(configuration: .init(homeDirectories: [home]))
+        let found = try XCTUnwrap(client.stores(for: .chrome).first { $0.databaseURL != nil })
+
+        func failures(_ name: String) -> [BrowserCookieImportFailure] {
+            let report = BrowserCookieImportReport(access: { _ in .readable })
+            let cookie = BrowserCookieRecord(
+                domain: "claude.ai", name: name, path: "/", value: "synthetic", expires: nil, isSecure: true, isHTTPOnly: true
+            )
+            report.recordNoSession(
+                in: .chrome, read: [BrowserCookieStoreRecords(store: found, records: [cookie])],
+                login: ClaudeBrowserCookieImporter.loginCookies,
+                domains: ClaudeBrowserCookieImporter.cookieDomains, client: client, now: now
+            )
+            return report.failures
+        }
+        XCTAssertEqual(failures("theme"), [.dataUnusable(.chrome)])
+        XCTAssertEqual(failures("sessionKey"), [.noSession])
     }
 
     func testAMiscImportReportsAnUnreadableBrowser() {
@@ -113,6 +241,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         }
         XCTAssertEqual(outcome(.storeUnreadable(.safari)), .browserUnreadable(.storeUnreadable(.safari)))
         XCTAssertEqual(outcome(.dataUnusable(.chrome)), .browserUnreadable(.dataUnusable(.chrome)))
+        XCTAssertEqual(outcome(.keychainItemMissing(.chrome)), .browserUnreadable(.keychainItemMissing(.chrome)))
         XCTAssertEqual(outcome(.noSession), .noSessionFound)
         XCTAssertEqual(outcome(nil), .noSessionFound)
     }

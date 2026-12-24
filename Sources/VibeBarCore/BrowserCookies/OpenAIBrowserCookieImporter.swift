@@ -9,6 +9,11 @@ public enum OpenAIBrowserCookieImporter {
     }
 
     public static let cookieDomains = ["chatgpt.com", "chat.openai.com", "openai.com"]
+    static let loginCookies = BrowserLoginCookies(
+        names: ["__Secure-next-auth.session-token"],
+        // A long token is split into numbered cookies.
+        prefixes: ["__Secure-next-auth.session-token."]
+    )
 
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
@@ -65,6 +70,16 @@ public enum OpenAIBrowserCookieImporter {
                 continue
             }
 
+            // Any useful cookie makes a header here, so a login cookie that
+            // could not be decrypted would otherwise pass for a good import.
+            if let report, !stores.contains(where: { $0.records.contains { isLoginCookie($0.name) } }),
+               BrowserCookieImportReport.lockedLogin(
+                   in: browser, read: stores, login: loginCookies, domains: cookieDomains, client: client
+               ) == .present {
+                report.record(.dataUnusable(browser))
+                continue
+            }
+
             for store in stores {
                 let pairs = store.records.map { record in
                     (name: record.name, value: record.value)
@@ -75,12 +90,17 @@ public enum OpenAIBrowserCookieImporter {
             }
             report?.recordNoSession(
                 in: browser,
-                foundCookies: !stores.isEmpty,
+                read: stores,
+                login: loginCookies,
                 domains: cookieDomains,
                 client: client
             )
         }
 
         return nil
+    }
+
+    private static func isLoginCookie(_ name: String) -> Bool {
+        loginCookies.names.contains(name) || loginCookies.prefixes.contains { name.hasPrefix($0) }
     }
 }

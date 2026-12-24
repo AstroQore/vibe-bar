@@ -7,6 +7,9 @@ import SweetCookieKit
 public enum BrowserCookieImportFailure: Equatable, Sendable {
     /// macOS refused the browser's Safe Storage key.
     case keychainDenied(Browser)
+    /// The browser has no Safe Storage key at all, so no prompt was shown
+    /// and there is nothing to allow.
+    case keychainItemMissing(Browser)
     /// The cookie store exists but this app may not read the file.
     case storeUnreadable(Browser)
     /// The store was opened but its cookies could not be parsed or decrypted.
@@ -27,7 +30,7 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
         case .saveFailed: 0
         case .keychainDenied: 1
         case let .storeUnreadable(browser): browser == .safari ? 5 : 2
-        case .dataUnusable: 3
+        case .keychainItemMissing, .dataUnusable: 3
         case .noSession: 4
         case .storeMissing: 6
         case .noBrowser: 7
@@ -38,6 +41,8 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
         switch self {
         case let .keychainDenied(browser):
             "\(browser.displayName) · \(L10n.Settings.Muse.keychainAccessDenied)"
+        case let .keychainItemMissing(browser):
+            "\(browser.displayName) · \(L10n.Platform.Macos.Permissions.keychain) · \(L10n.Platform.Macos.Permissions.itemMissing)"
         case let .storeUnreadable(browser):
             "\(browser.displayName) · \(L10n.Settings.Browsers.cookieStoreUnavailable)"
         case let .dataUnusable(browser):
@@ -54,6 +59,7 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
     var logName: String {
         switch self {
         case let .keychainDenied(browser): "\(browser.displayName) keychain-denied"
+        case let .keychainItemMissing(browser): "\(browser.displayName) keychain-item-missing"
         case let .storeUnreadable(browser): "\(browser.displayName) store-unreadable"
         case let .dataUnusable(browser): "\(browser.displayName) data-unusable"
         case let .storeMissing(browser): "\(browser.displayName) store-missing"
@@ -63,22 +69,39 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
         }
     }
 
-    /// - Parameter access: the file-level read check for the same browser.
-    ///   The library folds a permission error on a Chromium store into
-    ///   `loadFailed`, so its own case cannot tell the two apart.
+    /// The message with the site it is about, for the one reason that asks
+    /// the person to go somewhere.
+    func message(site: String) -> String {
+        self == .noSession ? "\(site) · \(message)" : message
+    }
+
+    /// - Parameters:
+    ///   - access: the file-level read check for the same browser. The library
+    ///     folds a permission error on a Chromium store into `loadFailed`, so
+    ///     its own case cannot tell the two apart.
+    ///   - keyIsMissing: whether the browser has no Safe Storage item. The
+    ///     library reports that as a refusal too.
     static func classify(
         _ error: Error,
         browser: Browser,
-        access: @autoclosure () -> BrowserDataAccessProbe.Status
+        access: @autoclosure () -> BrowserDataAccessProbe.Status,
+        keyIsMissing: @autoclosure () -> Bool
     ) -> BrowserCookieImportFailure {
         if case .accessDenied? = error as? BrowserCookieError {
-            return browser.usesKeychainForCookieDecryption ? .keychainDenied(browser) : .storeUnreadable(browser)
+            guard browser.usesKeychainForCookieDecryption else { return .storeUnreadable(browser) }
+            return keyIsMissing() ? .keychainItemMissing(browser) : .keychainDenied(browser)
         }
         let access = access()
         if access == .denied || access == .partial { return .storeUnreadable(browser) }
         if case .notFound? = error as? BrowserCookieError { return .storeMissing(browser) }
         return .dataUnusable(browser)
     }
+}
+
+/// The cookies that carry a provider's login, by name.
+struct BrowserLoginCookies: Equatable, Sendable {
+    var names: Set<String> = []
+    var prefixes: Set<String> = []
 }
 
 /// Collects what went wrong during one import the user asked for. Background
@@ -112,7 +135,12 @@ public final class BrowserCookieImportReport: @unchecked Sendable {
     }
 
     func recordError(_ error: Error, browser: Browser) {
-        record(.classify(error, browser: browser, access: access(browser)))
+        record(.classify(
+            error,
+            browser: browser,
+            access: access(browser),
+            keyIsMissing: BrowserCookieAccessGate.isSafeStorageKeyMissing(for: browser)
+        ))
     }
 
     /// Browsers the walk never reached because macOS hides their data: the
@@ -126,44 +154,110 @@ public final class BrowserCookieImportReport: @unchecked Sendable {
     /// The browser was read but yielded no usable session.
     func recordNoSession(
         in browser: Browser,
-        foundCookies: Bool,
+        read: [BrowserCookieStoreRecords],
+        login: BrowserLoginCookies,
         domains: [String],
         client: BrowserCookieClient,
         now: Date = Date()
     ) {
-        // The library skips a cookie it cannot decrypt, so a store whose
-        // cookies are all undecryptable reads as an empty one.
-        let undecryptable = !foundCookies && client.stores(for: browser).contains {
-            guard browser.usesKeychainForCookieDecryption, let url = $0.databaseURL else { return false }
-            return Self.hasEncryptedCookies(at: url, domains: domains, now: now)
+        switch Self.lockedLogin(in: browser, read: read, login: login, domains: domains, client: client, now: now) {
+        case .present: record(.dataUnusable(browser))
+        case .unreadable: record(.storeUnreadable(browser))
+        case .absent: record(.noSession)
         }
-        record(undecryptable ? .dataUnusable(browser) : .noSession)
     }
 
-    /// Whether a Chromium store holds an unexpired encrypted cookie for
-    /// `domains`. Reads a count and nothing else; opened read-only and
-    /// immutable, so the browser's files are neither locked nor written.
-    static func hasEncryptedCookies(at url: URL, domains: [String], now: Date) -> Bool {
-        guard !domains.isEmpty else { return false }
+    enum LockedLogin: Equatable { case present, absent, unreadable }
+
+    /// Whether `browser` holds a login cookie the library could not decrypt.
+    /// It skips such a cookie silently, so its result reads as signed out
+    /// even when other cookies of the site came through.
+    static func lockedLogin(
+        in browser: Browser,
+        read: [BrowserCookieStoreRecords],
+        login: BrowserLoginCookies,
+        domains: [String],
+        client: BrowserCookieClient,
+        now: Date = Date()
+    ) -> LockedLogin {
+        guard browser.usesKeychainForCookieDecryption else { return .absent }
+        let hosts = domains.map(normalizedHost)
+        var result = LockedLogin.absent
+        for url in client.stores(for: browser).compactMap(\.databaseURL) {
+            let decrypted = read.filter { $0.store.databaseURL == url }.flatMap(\.records)
+                .filter { record in
+                    let host = normalizedHost(record.domain)
+                    return hosts.contains { host == $0 || host.hasSuffix("." + $0) }
+                }
+                .map(\.name)
+            switch lockedLogin(at: url, login: login, decrypted: Set(decrypted), domains: domains, now: now) {
+            case .present: return .present
+            case .unreadable: result = .unreadable
+            case .absent: break
+            }
+        }
+        return result
+    }
+
+    private static func normalizedHost(_ domain: String) -> String {
+        domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    /// Whether a Chromium store holds an unexpired encrypted login cookie for
+    /// `domains` other than those already `decrypted`. Selects a constant, so
+    /// no cookie value leaves SQLite. Opened read-only but not immutable: a
+    /// login the browser just wrote may still be only in the write-ahead log.
+    static func lockedLogin(
+        at url: URL,
+        login: BrowserLoginCookies,
+        decrypted: Set<String> = [],
+        domains: [String],
+        now: Date
+    ) -> LockedLogin {
+        let hosts = domains.map(normalizedHost).filter { !$0.isEmpty }
+        guard !hosts.isEmpty else { return .absent }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        let uri = url.absoluteString + "?immutable=1"
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return false }
-        let hosts = domains.map { _ in "instr(host_key, ?) > 0" }.joined(separator: " OR ")
+        guard sqlite3_open_v2(
+            url.absoluteString + "?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil
+        ) == SQLITE_OK else { return .unreadable }
+        sqlite3_busy_timeout(db, 250)
+
+        var bindings: [String] = []
+        func any(_ clause: String, _ values: [String], uses: Int = 1) -> [String] {
+            values.map { value in
+                bindings += Array(repeating: value, count: uses)
+                return clause
+            }
+        }
+        let host = "ltrim(lower(host_key), '.')"
+        let hostClause = any("(\(host) = ? OR substr(\(host), -length(?) - 1) = '.' || ?)", hosts, uses: 3)
+            .joined(separator: " OR ")
+        // A provider that names no login cookie accepts any cookie of its site.
+        let nameClause = (any("name = ?", login.names.sorted())
+            + any("substr(name, 1, length(?)) = ?", login.prefixes.sorted(), uses: 2)).joined(separator: " OR ")
+        let known = any("?", decrypted.sorted()).joined(separator: ", ")
+        // Chromium counts microseconds from 1601.
+        let expiry = Int64((now.timeIntervalSince1970 + 11_644_473_600) * 1_000_000)
         let sql = """
         SELECT 1 FROM cookies WHERE length(encrypted_value) > 0 AND length(value) = 0
-        AND (expires_utc = 0 OR expires_utc > ?) AND (\(hosts)) LIMIT 1
+        AND (expires_utc = 0 OR expires_utc > \(expiry)) AND (\(hostClause))
+        AND (\(nameClause.isEmpty ? "1" : nameClause)) AND name NOT IN (\(known)) LIMIT 1
         """
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
-        // Chromium counts microseconds from 1601.
-        sqlite3_bind_int64(statement, 1, Int64((now.timeIntervalSince1970 + 11_644_473_600) * 1_000_000))
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return .unreadable }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        for (index, domain) in domains.enumerated() {
-            sqlite3_bind_text(statement, Int32(index + 2), domain, -1, transient)
+        for (index, value) in bindings.enumerated() {
+            guard sqlite3_bind_text(statement, Int32(index + 1), value, -1, transient) == SQLITE_OK else {
+                return .unreadable
+            }
         }
-        return sqlite3_step(statement) == SQLITE_ROW
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return .present
+        case SQLITE_DONE: return .absent
+        default: return .unreadable
+        }
     }
 }
 
@@ -176,7 +270,7 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
     case imported(site: String, sourceLabel: String)
     /// Stored, but the provider's live check of the session failed.
     case importedUnverified(site: String, sourceLabel: String, reason: String)
-    case failed([BrowserCookieImportFailure])
+    case failed(site: String, [BrowserCookieImportFailure])
 
     public var tone: Tone {
         switch self {
@@ -193,16 +287,16 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
             "\(site) · \(Self.safe(source)) · \(L10n.Onboarding.Cookies.saved)"
         case let .importedUnverified(site, source, reason):
             "\(site) · \(Self.safe(source)) · \(Self.safe(reason))"
-        case let .failed(failures):
-            (failures.first ?? .noSession).message
+        case let .failed(site, failures):
+            (failures.first ?? .noSession).message(site: site)
         }
     }
 
     /// Every reason when browsers failed differently; the message alone names
     /// only the leading one.
     public var help: String {
-        guard case let .failed(failures) = self, failures.count > 1 else { return message }
-        return failures.map(\.message).joined(separator: "\n")
+        guard case let .failed(site, failures) = self, failures.count > 1 else { return message }
+        return failures.map { $0.message(site: site) }.joined(separator: "\n")
     }
 
     /// Browser profile names and provider messages come from outside: tokens,
@@ -223,6 +317,6 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
         let failures = report.failures
         SafeLog.warn("Browser cookie import for \(site) stored nothing: "
             + SafeLog.sanitize(failures.map(\.logName).joined(separator: ", ")))
-        return .failed(failures)
+        return .failed(site: site, failures)
     }
 }

@@ -8,7 +8,7 @@ extension AppEnvironment {
     func quotaReading(
         accountId: String?,
         needsAction: Bool = false,
-        now: Date = Date()
+        now: Date
     ) -> QuotaReadingAppearance {
         guard let accountId else { return .current }
         let staleAfter = TimeInterval(settingsStore.settings.quotaStaleAfterSeconds)
@@ -22,6 +22,13 @@ extension AppEnvironment {
         else { return reading }
         return resolve(synced)
     }
+
+    /// The providers in `events` whose reading is past the stale threshold.
+    func staleTools(in events: [UpcomingResetEvent], now: Date) -> Set<ToolType> {
+        Set(events.map(\.tool)).filter {
+            quotaReading(accountId: account(for: $0)?.id, now: now).isStale
+        }
+    }
 }
 
 extension View {
@@ -31,21 +38,24 @@ extension View {
 
     /// A mini window's reading: neutral once stale, with the age in the
     /// tooltip because a cell has no room for a freshness line.
-    func miniQuotaReading(tool: ToolType, help: String) -> some View {
-        modifier(MiniQuotaReadingModifier(tool: tool, help: help))
+    func miniQuotaReading(tool: ToolType, help: String, now: Date) -> some View {
+        modifier(MiniQuotaReadingModifier(tool: tool, help: help, now: now))
     }
 }
 
 private struct MiniQuotaReadingModifier: ViewModifier {
     let tool: ToolType
     let help: String
+    /// The layout's clock tick: a new date is what makes an ageing reading
+    /// turn neutral without waiting for the next quota update.
+    let now: Date
 
     @EnvironmentObject private var environment: AppEnvironment
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var quotaService: QuotaService
 
     func body(content: Content) -> some View {
-        let reading = environment.quotaReading(accountId: environment.account(for: tool)?.id)
+        let reading = environment.quotaReading(accountId: environment.account(for: tool)?.id, now: now)
         content
             .quotaReading(reading)
             .help(reading.note.map { "\(help) · \($0)" } ?? help)
