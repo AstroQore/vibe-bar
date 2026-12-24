@@ -1458,6 +1458,64 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    func testGrokHostMetadataAndBodyEditsReachPeerThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let sender = engine(root, "host-sender", vault: DeviceSyncTestVault())
+        let receiver = engine(root, "host-receiver", vault: DeviceSyncTestVault())
+        let draft = try await sender.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await sender.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await sender.announcePairing()
+        let check = try await receiver.join(code: code, name: "Host receiver")
+        _ = try await sender.approvePairing(code: code, matchingCheck: check)
+        try await receiver.completeJoin()
+        try await sender.ensureCollections(["session", "transcript", "request"])
+        try await receiver.pull()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let home = root.appendingPathComponent("fixture-home")
+        let id = "host-fixture"
+        let card = home.appendingPathComponent(".grok/agent-host/sessions/\(id)/meta.json")
+        let body = home.appendingPathComponent(".grok/agent-host/projects/example/agent-transcripts/\(id)/\(id).jsonl")
+        for file in [card, body] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try """
+        {"schemaVersion":1,"sessionId":"host-fixture","origin":"host-native","createdAtMs":1799999900000,
+        "title":"Synthetic host session","isArchived":false,"latestRootBlobIdHex":"abcd"}
+        """.write(to: card, atomically: true, encoding: .utf8)
+
+        let store = try SessionIndexStore(url: root.appendingPathComponent("host-fixture.sqlite3"))
+        let registry = SessionIndexingBounds.boundedRegistry(.standard(homeDirectory: home.path))
+        let index = SessionIndexService(homeDirectory: home.path, store: store, registry: registry, bodyIndexing: { true })
+        let share = DeviceSyncTranscriptService(engine: sender, homeDirectory: home.path, clock: { now })
+        let read = DeviceSyncTranscriptService(engine: receiver, homeDirectory: home.path, clock: { now })
+        let metadata = DeviceSyncSessionService(engine: sender, homeDirectory: home.path)
+        let peer = DeviceSyncSessionService(engine: receiver, homeDirectory: home.path)
+        let policy = DeviceSyncPreferences(syncSessions: true, shareTranscripts: true, prepushTranscripts: true)
+
+        for (generation, text) in [(UInt64(1), "first quokka excerpt"), (UInt64(2), "updated quokka excerpt")] {
+            try (#"{"role":"assistant","message":{"content":[{"type":"text","text":"\#(text)"}]}}"# + "\n")
+                .write(to: body, atomically: true, encoding: .utf8)
+            let refreshed = await index.refreshIndexFully()
+            XCTAssertEqual(refreshed.written, 1)
+            try await metadata.publish(index: store, generation: generation, preferences: policy, shareTranscripts: true, now: now)
+            try await share.synchronize(index: store, generation: generation, preferences: policy)
+            try await receiver.pull()
+            _ = try await peer.indexRemote(enabled: true)
+            let summary = try await peer.remoteSummary(sessionID: id, provider: .grok, device: credential.device, now: now)
+            XCTAssertEqual(summary?.effectiveHarness, .grokBuild)
+            let received = await read.remoteTranscript(sessionID: id, device: credential.device, waitUpTo: .zero, provider: .grok)
+            guard case let .available(transcript) = received else { return XCTFail("Expected peer transcript") }
+            XCTAssertEqual(transcript.messages.map(\.text), [text])
+        }
+        await sender.stop()
+        await receiver.stop()
+    }
+
     func testUncachedTranscriptWakesBothLoopsWithoutWaitingForIdleMaintenance() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)
