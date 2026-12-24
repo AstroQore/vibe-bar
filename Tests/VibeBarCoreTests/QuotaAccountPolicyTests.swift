@@ -1,0 +1,83 @@
+import XCTest
+@testable import VibeBarCore
+
+final class QuotaAccountPolicyTests: XCTestCase {
+    private let now: Int64 = 1_800_000_000
+    private let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)
+
+    func testVisibleMiscAndHiddenPollingCoreQualifyRegardlessOfCredentialSource() {
+        var settings = AppSettings.default
+        settings.setCoreProviderVisible(false, for: .grok)
+        settings.miscProviderInstances = [
+            .init(id: "visible", tool: .openRouter),
+            .init(id: "hidden", tool: .openRouter, isVisible: false),
+            .init(id: "key", tool: .vercelTokenPass),
+            .init(id: "no-key", tool: .vercelTokenPass)
+        ]
+        let accounts: [AccountIdentity] = [
+            .init(id: "grok", tool: .grok, source: .oauthCLI),
+            .init(id: "misc-visible", tool: .openRouter, source: .notConfigured),
+            .init(id: "misc-hidden", tool: .openRouter, source: .apiToken),
+            .init(id: "misc-key", tool: .vercelTokenPass, source: .apiToken),
+            .init(id: "misc-no-key", tool: .vercelTokenPass, source: .notConfigured),
+            .init(id: "signed-out", tool: .museAgent, source: .notConfigured)
+        ]
+        XCTAssertEqual(QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: nil),
+                       ["grok", "misc-visible", "misc-key", "misc-no-key", "signed-out"])
+        let polled = QuotaAccountPolicy.automaticallyPolled(
+            QuotaAccountPolicy.candidates(accounts, settings: settings), grok: nil)
+        XCTAssertFalse(polled.contains { $0.id == "misc-hidden" })
+        XCTAssertTrue(polled.contains { $0.id == "grok" })
+    }
+
+    func testUnifiedGrokKeepsPollingWhileCursorLeavesOnlyAutomaticSelection() {
+        let grok = AccountIdentity(id: "grok", tool: .grok, source: .oauthCLI)
+        let cursor = AccountIdentity(id: "misc-cursor", tool: .cursor, source: .browserCookie)
+        let accounts = [grok, cursor]
+        let settings = AppSettings.default
+        var quota = AccountQuota(accountId: grok.id, tool: .grok, buckets: [bucket])
+        quota.xSubscription = true
+        let candidates = QuotaAccountPolicy.candidates(accounts, settings: settings)
+        XCTAssertTrue(candidates.contains(cursor))
+        XCTAssertEqual(QuotaAccountPolicy.automaticallyPolled(candidates, grok: quota), [grok])
+        XCTAssertEqual(QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: quota), [grok.id])
+        quota.xSubscription = false
+        XCTAssertEqual(QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: quota),
+                       [grok.id, cursor.id])
+    }
+
+    func testThirtyDayBoundaryUsesObservation() {
+        let identity = AccountIdentity(id: "synthetic", tool: .codex, source: .oauthCLI)
+        let boundary = Date(timeIntervalSince1970: Double(now - SyncQuota.longestPublishedAge))
+        var quota = AccountQuota(accountId: identity.id, tool: identity.tool, buckets: [bucket], queriedAt: boundary)
+        XCTAssertNotNil(entry(.init(identity: identity, snapshot: quota, state: .refreshFailed)))
+        quota.queriedAt = boundary.addingTimeInterval(-1)
+        XCTAssertNil(entry(.init(identity: identity, snapshot: quota, state: .needsSignIn,
+                                 lastAttemptAt: Date(timeIntervalSince1970: Double(now)))))
+
+    }
+
+    @MainActor
+    func testPartialBucketReplacementRenewsTheSnapshotIncludingUntouchedBuckets() throws {
+        let home = try makeTemporaryVibeBarHome()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let identity = AccountIdentity(id: "synthetic-partial", tool: .codex, source: .oauthCLI)
+        var untouched = bucket
+        untouched.id = "untouched"
+        let old = Date().addingTimeInterval(-31 * 86_400)
+        try QuotaCacheStore.save(.init(accountId: identity.id, tool: .codex, buckets: [bucket, untouched], queriedAt: old),
+                                 base: base)
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
+                                           homeDirectory: home)
+        XCTAssertNil(entry(service.localQuotaForSync(identity), at: try XCTUnwrap(SyncQuota.seconds(Date()))))
+        service.replaceBucket(bucket, for: identity.id)
+        let updated = service.localQuotaForSync(identity)
+        let time = try XCTUnwrap(SyncQuota.seconds(Date()))
+        XCTAssertEqual(entry(updated, at: time)?.buckets.map(\.id).sorted(), ["untouched", "weekly"])
+    }
+
+    private func entry(_ local: DeviceSyncLocalQuota, at time: Int64? = nil) -> SyncQuota.Entry? {
+        SyncQuota.publishableEntry(local, scalar: Data(repeating: 1, count: 32), device: "synthetic-device",
+                                   now: time ?? now)
+    }
+}

@@ -37,19 +37,3 @@ extension AppEnvironment {
         XSubscriptionPolicy.isUnified(grok: grokQuotaForXSubscription)
     }
 }
-
-extension AppEnvironment {
-    /// The SpaceXAI card's pool decision for device sync, from the inputs
-    /// `GrokCombinedCard` reads (`DeviceSyncQuotaSharedPool.spaceXAI`). Read
-    /// once per sync tick, never per frame.
-    func deviceSyncQuotaSharedPool() -> DeviceSyncQuotaSharedPool? {
-        let grok = account(for: .grok)
-        let cursor = account(for: .cursor)
-        return DeviceSyncQuotaSharedPool.spaceXAI(
-            grok: grok.map { (id: $0.id, quota: quotaService.cachedQuota(for: $0.id),
-                              refreshFailed: quotaService.lastErrorByAccount[$0.id] != nil) },
-            cursor: cursor.map { (id: $0.id, quota: quotaService.cachedQuota(for: $0.id),
-                                  refreshFailed: quotaService.lastErrorByAccount[$0.id] != nil,
-                                  configured: $0.source != .notConfigured) })
-    }
-}

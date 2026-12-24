@@ -45,6 +45,7 @@ public struct SyncFeedPage: Sendable {
     public init(_ value: SyncJSON) throws {
         try value.shape(["changes", "next_after", "drained"])
         next = try value["next_after"]!.nonempty()
+        guard next.utf8.count <= 128 else { throw SyncRelayError.invalidResponse }
         guard let drained = value["drained"]!.boolean else { throw SyncRelayError.invalidResponse }
         self.drained = drained
         var previous = (Int64(0), Int64(0))
@@ -238,8 +239,10 @@ public struct SyncRelayClient: Sendable {
         for attempt in 0..<requestAttempts {
             try Task.checkCancellation()
             var retryAfter: Duration?
+            var receivedResponse = false
             do {
                 let response = try await transport(request)
+                receivedResponse = true
                 try Task.checkCancellation()
                 guard response.body.count <= Self.maximum else { throw SyncRelayError.invalidResponse }
                 if response.status == 429 || response.status == 503 {
@@ -265,7 +268,11 @@ public struct SyncRelayClient: Sendable {
                 } ?? false
                 let relay = error as? SyncRelayError
                 guard (retryable || relay == .unavailable), attempt + 1 < requestAttempts else {
-                    throw relay ?? .unavailable
+                    let failure = relay ?? .unavailable
+                    if SyncJoinRequest.distinguishInterruption, !receivedResponse, failure == .unavailable {
+                        throw SyncJoinRequest.Interrupted(underlying: failure)
+                    }
+                    throw failure
                 }
                 let backoff = min(8.0, 0.25 * pow(2, Double(attempt))) * Double.random(in: 0.8...1.2)
                 try await Task.sleep(for: max(.seconds(backoff), min(.seconds(60), retryAfter ?? .zero)))
