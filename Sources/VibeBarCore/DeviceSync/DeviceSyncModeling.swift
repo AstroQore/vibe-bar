@@ -18,8 +18,7 @@ public enum DeviceSyncFailure: String, Error, Sendable, Equatable {
         if let error = error as? SyncStoreError {
             switch error {
             case .disabled: self = .disabled
-            case .identityInUse: self = .identityInUse
-            case .schema, .sqlite: self = .storage
+            case .identityInUse, .schema, .sqlite: self = .storage
             }
             return
         }

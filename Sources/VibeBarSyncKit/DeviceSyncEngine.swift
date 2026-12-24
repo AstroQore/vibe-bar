@@ -128,6 +128,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var sleeping = false
     private var networkSatisfied: Bool?
     private var nextPoke: Duration?
+    private var trailingPoke: Task<Void, Never>?
+    private var lockAttempts = 0
+    private var rosterForked = false
     private var sleepHeartbeat: Task<Void, Never>?
     package private(set) var pollingTerminated = false
     private var stoppedWriting = false
@@ -250,11 +253,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private func report(_ error: Error) async {
         switch error {
         case SyncStoreError.identityInUse:
-            publish(.identityInUse)
+            publish(.incomplete)
         case let error as SyncProtocolError:
             switch error.code {
             case "roster_fork":
-                stoppedWriting = true
+                pollingTerminated = true
+                rosterForked = true
                 endPolling()
                 publish(.conflict)
             case "keys_unavailable":
@@ -298,7 +302,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     // SQLite operational errors and temporarily locked keys can recover in place.
     package static func terminalFailure(_ error: Error) -> Bool {
         switch error {
-        case SyncStoreError.disabled, SyncStoreError.schema, SyncStoreError.identityInUse: return true
+        case SyncStoreError.disabled, SyncStoreError.schema: return true
         case let failure as SyncProtocolError:
             return ["revoked", "identity_in_use", "roster_fork", "not_configured", "wrong_device"].contains(failure.code)
         default: return false
@@ -307,7 +311,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     private func pollingFailure(_ error: Error) async {
         if snapshot.local != .revoked { await report(error) }
-        if Self.terminalFailure(error) || snapshot.local == .revoked {
+        // A copied identity permanently stops publication, but its feed
+        // still carries the roster that can prove revocation.
+        let readOnly = stoppedWriting && (error as? SyncProtocolError)?.code == "identity_in_use"
+        let expired = context?.configuration.phase == .joining && (error as? SyncRelayError) == .pairingExpired
+        if (Self.terminalFailure(error) && !readOnly) || expired || snapshot.local == .revoked {
             pollingTerminated = true
             endPolling()
             return
@@ -316,8 +324,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
            relay == .notFound || relay == .joinMissing {
             publish(.unknown)
         } else if snapshot.local == .notConfigured {
-            // Restore failed before a baseline existed. Keep the host attached.
-            publish(.unknown)
+            // No baseline yet. Unknown with no devices means unfinished recovery.
+            publish(.incomplete)
+        }
+        if case SyncStoreError.identityInUse = error {
+            let delays = [1, 2, 4, 8, 60]
+            retry.softUntil = timing.now() + .seconds(delays[lockAttempts])
+            lockAttempts = min(lockAttempts + 1, delays.count - 1)
+            return
         }
         if retry.wait(at: timing.now()) == .zero {
             retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error as? SyncRelayError)
@@ -332,6 +346,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if let context { return context }
         if !(try await removeRetiredKeys()) { scheduleKeyCleanup() }
         guard let wire = try await store.metadata("configuration") else { return nil }
+        lockAttempts = 0
         let config = try Configuration(wire, allowLoopback: allowLoopback)
         let identity = try await vault.read(config.account)
         let floors = try await store.metadata("floors").map(SyncPairing.floors) ?? [:]
@@ -374,7 +389,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if let restriction = retry.restriction(at: timing.now()) { throw restriction }
         if writing {
             try syncRequire(!stoppedWriting, "identity_in_use")
-            try syncRequire(current.pin?.forked == false && snapshot.local != .conflict, "roster_fork")
+            try syncRequire(current.pin?.forked == false && !rosterForked, "roster_fork")
             try syncRequire(current.pin?.latest?.devices[current.device]?.active == true, "revoked")
         }
         return current
@@ -454,7 +469,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     let relay = error as? SyncRelayError
                     let waitingForJoin = context?.configuration.phase == .joining
                         && (relay == .notFound || relay == .joinMissing)
-                    guard waitingForJoin || relay == .unauthorized || relay == .unavailable
+                    guard waitingForJoin || relay == .unauthorized || relay == .unavailable || relay == .httpStatus(408)
                             || relay?.minimumWait != nil || (error as? SyncProtocolError)?.code == "keys_unavailable"
                     else { throw error }
                 }
@@ -495,6 +510,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         lastHeartbeat = nil
         connectedBefore = .zero
         stoppedWriting = false
+        rosterForked = false
+        lockAttempts = 0
         pollingTerminated = false
         retry = SyncRetrySchedule()
         try await store.leaveWorkspace()
@@ -565,12 +582,30 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     public func poke() {
         if loop != nil {
             let now = timing.now()
-            guard nextPoke.map({ now >= $0 }) ?? true else { return }
+            if let deadline = nextPoke, now < deadline {
+                if trailingPoke == nil {
+                    trailingPoke = Task { [weak self, timing] in
+                        let remaining = deadline - timing.now()
+                        if remaining > .zero { try? await timing.sleep(remaining) }
+                        guard !Task.isCancelled else { return }
+                        await self?.finishPoke(deadline)
+                    }
+                }
+                return
+            }
+            trailingPoke?.cancel()
+            trailingPoke = nil
             nextPoke = now + .seconds(2)
         }
         retry.softUntil = nil
         skipSlowPoll = true
         invalidatePoll()
+    }
+
+    private func finishPoke(_ deadline: Duration) {
+        guard nextPoke == deadline, !Task.isCancelled else { return }
+        trailingPoke = nil
+        if !sleeping, retry.restriction(at: timing.now()) == nil { poke() }
     }
 
     private func startPolling() {
@@ -602,6 +637,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         sleeping = false
         networkSatisfied = nil
         nextPoke = nil
+        trailingPoke?.cancel()
+        trailingPoke = nil
         sleepHeartbeat?.cancel()
         sleepHeartbeat = nil
         invalidatePoll()
@@ -625,7 +662,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if ![.rejected, .keysUnavailable, .conflict, .suspended].contains(snapshot.local) {
                     publish(.relayUnreachable)
                 }
-            } else if available, snapshot.local == .relayUnreachable || (previous == false && awakeSince == nil) {
+            } else if available, previous != true, snapshot.local == .relayUnreachable || (previous == false && awakeSince == nil) {
                 poke()
             }
         case .willSleep:
@@ -745,8 +782,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             publish(.notConfigured, devices: [:], details: [])
             return false
         }
-        if restored.pin?.forked == true || snapshot.local == .conflict { throw SyncProtocolError("roster_fork") }
-        if stoppedWriting { throw SyncProtocolError("identity_in_use") }
+        if restored.pin?.forked == true || rosterForked { throw SyncProtocolError("roster_fork") }
         if let restriction = retry.restriction(at: timing.now()) { throw restriction }
         let current = try await pruneInvitations(restored)
         switch current.configuration.phase {
@@ -780,7 +816,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             defer { if loop != nil { endPolling() } }
             try await settleRevokedUsageAuthorityEnvelopes()
         } else if !stoppedWriting {
+            // Replay an uncertain commit byte-for-byte, then correct sleep
+            // presence immediately, before entering another long poll.
             try await flush()
+            try await sendScheduledHeartbeat()
         }
         if try await store.metadata("rejected_until") != nil {
             try await store.setMetadata("rejected_until", nil)
@@ -824,7 +863,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             noteCollectionChanges(applied.removed)
         } catch let error as SyncProtocolError {
             if error.code == "roster_fork" {
-                stoppedWriting = true
+                rosterForked = true
                 publish(.conflict)
             } else {
                 _ = try? await store.replayPendingJoinDrain()
@@ -1607,6 +1646,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try await commitHeartbeat(heartbeat)
     }
 
+    @TaskLocal package static var afterHeartbeatReceipt: (@Sendable () async -> Void)?
+
     private func commitHeartbeat(_ metadata: SyncJSON) async throws {
         let current = try await member(writing: true)
         try await flush("device")
@@ -1616,9 +1657,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             "at": metadata["at"] ?? .int(timing.wallSeconds())]))
         let mutation = SyncMutation(identifier: "device", payload: try SyncUsage.validateDevice(payload))
         let pending = try await makeCommit("device", work: Self.plaintext([mutation], reset: false, complete: true))
+        try Task.checkCancellation()
         try await store.save(pending)
         try await send(pending)
-        lastHeartbeat = connectedTime
+        if let hook = Self.afterHeartbeatReceipt { await hook() }
+        lastHeartbeat = metadata["sleep"] == heartbeat?["sleep"] ? connectedTime : nil
     }
 
     public func rotateToken() async throws {

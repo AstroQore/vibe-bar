@@ -26,7 +26,7 @@ public enum SyncRelayError: Error, Equatable, Sendable {
     package var minimumWait: Duration? {
         switch self {
         case .workspaceSuspended: return Self.suspensionRetry
-        case let .unavailableFor(delay): return min(.seconds(60), delay)
+        case let .unavailableFor(delay): return delay
         default: return rateLimitDelay
         }
     }
@@ -276,7 +276,7 @@ public struct SyncRelayClient: Sendable {
                         throw retryAfter.map(SyncRelayError.rateLimitedFor) ?? .rateLimited
                     }
                     if method == "GET", let retryAfter {
-                        throw SyncRelayError.unavailableFor(min(.seconds(60), retryAfter))
+                        throw SyncRelayError.unavailableFor(retryAfter)
                     }
                     throw SyncRelayError.unavailable
                 }
@@ -314,14 +314,27 @@ public struct SyncRelayClient: Sendable {
         throw SyncRelayError.unavailable
     }
 
+    // Allow loopback tests to interrupt the poll between headers and body.
+    @TaskLocal package static var afterResponseHeaders: (@Sendable (Int) -> Void)?
+
     private static func receive(_ request: URLRequest, session: URLSession) async throws -> Response {
         let (stream, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw SyncRelayError.invalidResponse }
-        if http.statusCode == 429 || http.statusCode == 503 {
+        afterResponseHeaders?(http.statusCode)
+        if http.statusCode == 401 || http.statusCode == 429 || http.statusCode == 503 {
             stream.task.cancel()
             return Response(status: http.statusCode, body: Data(), retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
         }
 
+        // Once the headers arrive, finish classifying a possible workspace
+        // suspension even if a poke cancels the enclosing poll.
+        if http.statusCode == 403 {
+            return try await Task { try await readBody(stream, http: http) }.value
+        }
+        return try await readBody(stream, http: http)
+    }
+
+    private static func readBody(_ stream: URLSession.AsyncBytes, http: HTTPURLResponse) async throws -> Response {
         var data = Data(capacity: min(max(0, Int(http.expectedContentLength)), Self.maximum))
         var chunk: [UInt8] = []
         chunk.reserveCapacity(16_384)
