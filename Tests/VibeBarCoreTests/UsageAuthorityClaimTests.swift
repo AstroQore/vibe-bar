@@ -512,7 +512,12 @@ extension UsageAuthorityClaimTests {
         try await exerciseReplay(landed: true)
     }
 
-    private func exerciseReplay(landed: Bool) async throws {
+    func testRevokedOutboxSettlesAgainstSignedRosterLast() async throws {
+        try await exerciseReplay(landed: false, revoked: true)
+        try await exerciseReplay(landed: true, revoked: true)
+    }
+
+    private func exerciseReplay(landed: Bool, revoked: Bool = false) async throws {
         let (relay, nodes) = try await group()
         defer { relay.kill() }
         let id = try await owner(nodes[0])
@@ -530,7 +535,14 @@ extension UsageAuthorityClaimTests {
         if landed {
             _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: pending.body)
         }
-        try await nodes[0].pull()
+        if revoked {
+            try await nodes[1].revoke(device: id)
+            let roster = try await nodes[1].member().pin?.latest
+            try await nodes[0].confirmRoster(XCTUnwrap(roster), current: current)
+            try await nodes[0].flush(SyncCollection.usageSummary)
+        } else {
+            try await nodes[0].pull()
+        }
         if landed {
             let head = try await nodes[0].store.head(.init(workspace: current.workspace,
                 collection: SyncCollection.usageSummary, owner: id), phase: .writer)

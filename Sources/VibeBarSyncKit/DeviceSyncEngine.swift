@@ -689,8 +689,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if let pending = context, pending.identity.pendingToken != nil, !stoppedWriting {
             try await finishTokenRotation(pending)
         }
+        if let current = context, current.pin?.latest?.devices[current.device]?.active == false {
+            try await settleRevokedUsageAuthorityEnvelopes()
+            return true
+        }
         try await catchUp()
-        if !stoppedWriting && snapshot.local != .revoked { try await flush() }
+        if snapshot.local == .revoked {
+            try await settleRevokedUsageAuthorityEnvelopes()
+        } else if !stoppedWriting {
+            try await flush()
+        }
         if try await store.metadata("rejected_until") != nil {
             try await store.setMetadata("rejected_until", nil)
         }
@@ -1101,22 +1109,43 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
+    private func settleRevokedUsageAuthorityEnvelopes() async throws {
+        for pending in try await store.pending(SyncCollection.usageSummary) {
+            let work = try SyncJSON.parse(pending.plaintext)
+            if Self.requiresUsageAuthorityAuthorization(pending.collection, work: work) {
+                try await settleUsageAuthorityEnvelope(pending)
+            }
+        }
+    }
+
     /// A persisted envelope can prove a completed write, but a previous
     /// debug action cannot authorize a first write in a later sync round.
     private func settleUsageAuthorityEnvelope(_ pending: SyncStore.Pending) async throws {
-        try await catchUp()
         let body = try SyncJSON.parse(pending.body)
         let head = try SyncHead(body["head"]!)
-        let mark = try await store.usageSummaryReadMark()
-        let verified = try mark.summary[head.scope.owner].map { try SyncHead(SyncJSON.parse($0)) }
-        if verified?.checkpoint == head.checkpoint {
+        let current = try await member()
+        try syncRequire(head.scope.workspace == current.workspace && head.scope.owner == current.device,
+                        "usage_authority_scope")
+        let confirmed: SyncCheckpoint?
+        if let device = current.pin?.latest?.devices[current.device], !device.active {
+            // The signed roster already fixes this owner's final Relay
+            // checkpoint. A revoked bearer cannot fetch it a second time.
+            confirmed = device.last?[pending.collection]
+        } else {
+            try await catchUp()
+            let mark = try await store.usageSummaryReadMark()
+            let verified = try mark.summary[head.scope.owner].map { try SyncHead(SyncJSON.parse($0)) }
+            confirmed = verified?.checkpoint
+            if confirmed != head.checkpoint &&
+                (mark.summaryStates[head.scope.owner] == "incomplete" || mark.summaryStates[head.scope.owner] == "conflict") {
+                throw SyncProtocolError("usage_authority_outcome_pending")
+            }
+        }
+        if confirmed == head.checkpoint {
             let records = try body["records"]!.items!.map(SyncRecord.init)
             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
-        } else if mark.summaryStates[head.scope.owner] != "incomplete",
-                  mark.summaryStates[head.scope.owner] != "conflict" {
-            try await store.discardRefused(pending)
         } else {
-            throw SyncProtocolError("usage_authority_outcome_pending")
+            try await store.discardRefused(pending)
         }
     }
 
