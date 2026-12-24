@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 139)
+        XCTAssertEqual(cases.count, 153)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -90,6 +90,12 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             })
         case "select_claims":
             return try selectClaims(input)
+        case "creation_action":
+            let selected = try selectClaims(XCTUnwrap(input["authority"]))
+            let action = Summary.creationAction(drained: input["drained"] == .bool(true), requested: input["requested"] == .bool(true),
+                restartConfirmed: input["restart_confirmed"] == .bool(true), hasVisibleClaim: selected["tip"] != .null,
+                orphanOnly: !(selected["orphans"]?.items ?? []).isEmpty, previousStatistics: input["adopted_result"] == .bool(true))
+            return .string(action.rawValue)
         case "accept_manifest":
             return try acceptance(input)
         case "select_revision":
@@ -128,11 +134,15 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         var all = Set<String>()
         var checkpoints: [String: [Summary.Checkpoint]] = [:]
         var manifests: [Summary.Manifest] = []
+        var unread = Set<String>()
         for record in try items(input["claims"]) {
             let owner = try text(record["owner"])
             let payload = try XCTUnwrap(record["payload"])
             all.insert(try Summary.digest(Summary.Kind.authority.label, payload))
-            if let claim = try? Summary.Claim(payload, owner: owner) { claims.append(claim) }
+            if let claim = try? Summary.Claim(payload, owner: owner) {
+                claims.append(claim)
+                if record["checkpoint_unread"] == .bool(true) { unread.insert(claim.digest) }
+            }
             if let value = record["checkpoint"], let checkpoint = try? Summary.Checkpoint(value) {
                 checkpoints[owner, default: []].append(checkpoint)
             }
@@ -144,7 +154,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let unavailable = Set(roster.filter { $0.value["revoked_at"]?.number != nil && $0.value["last_complete"] == .bool(false) }
             .keys.map(\.text))
         let selected = Summary.authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
-            unavailableOwners: unavailable, revokedAt: revoked) { claim in
+            unavailableOwners: unavailable, revokedAt: revoked, unreadCheckpoints: unread) { claim in
                 guard let owner = roster[SyncJSONKey(claim.publisher)], owner["kind"] == .string("full"),
                       let first = owner["active_from"]?.number else { return false }
                 return claim.rosterVersion >= first && claim.rosterVersion <= current &&
@@ -159,18 +169,28 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
     private func acceptance(_ input: SyncJSON) throws -> SyncJSON {
         let claim = try Summary.Claim(XCTUnwrap(input["claim"]))
         let checkpoint = input["checkpoint"].flatMap { try? Summary.Checkpoint($0) }
-        let authority = Summary.Authority(chain: [claim], validClaims: [claim.publisher: [claim.digest]],
-                                          checkpoints: checkpoint.map { [claim.digest: $0] } ?? [:], orphaned: [])
+        var checkpoints = checkpoint.map { [claim.digest: $0] } ?? [:]
+        let ancestors = try (input["ancestors"]?.items ?? []).map { row in
+            let ancestor = try Summary.Claim(XCTUnwrap(row["payload"]))
+            if let value = row["checkpoint"] { checkpoints[ancestor.digest] = try Summary.Checkpoint(value) }
+            return ancestor
+        }
+        let authority = Summary.Authority(chain: ancestors + [claim], validClaims: [claim.publisher: [claim.digest]],
+                                          checkpoints: checkpoints, orphaned: [])
+        let pending = try owners(input["usage_owners"]).values.contains { $0.revoked && !$0.verified }
         let accepted = try Summary.acceptance(Summary.Manifest(XCTUnwrap(input["manifest"])),
             owner: text(input["owner"]), authority: authority, days: items(input["days"]), states: items(input["states"]),
             previousInputs: heads(input["previous_inputs"]), omittable: omittable(input["usage_owners"]),
-            supportedVersion: items(input["supported_versions"]).compactMap(\.number).max() ?? 0)
+            supportedVersion: items(input["supported_versions"]).compactMap(\.number).max() ?? 0,
+            revokedInputsPending: pending)
         switch accepted {
         case .accepted: return .null
         case .wrongAuthority: return .string("wrong_authority")
         case .unsupportedVersion: return .string("unsupported_projection")
         case .watermark: return .string("watermark")
         case .checkpointFloor: return .string("checkpoint_floor")
+        case .awaitingFloor: return .string("checkpoint_pending")
+        case .inputHashConflict: return .string("input_hash_conflict")
         case .resultMismatch: return .string("result_mismatch")
         }
     }
@@ -370,5 +390,24 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
                         "decisions": .object(decisions), "held": strings(result.writers.values.filter(\.held).map(\.id).sorted()),
                         "invalid": strings(all.subtracting(result.validHandoffs).sorted()),
                         "legacy_before": hour(state.bound), "partial_from_hour": hour(state.conflictFrom)])
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testColdReaderChecksAncestorCheckpointWhenChildDropsFloor() throws {
+        let vector = try Self.fixture()
+        let input = try XCTUnwrap(vector["cases"]?["cold-reader-enforces-checkpoint-floor"]?["input"])
+        let tip = try Summary.Claim(XCTUnwrap(input["claim"]))
+        let ancestor = try Summary.Claim(XCTUnwrap(input["claim"]).setting("epoch", .int(1))
+            .setting("id", .string("authority/1/\(tip.publisher)"))
+            .setting("previous_claim", .null).setting("reason", .string("restart")))
+        let floor = try Summary.Checkpoint(XCTUnwrap(input["checkpoint"]))
+        let empty = try Summary.Checkpoint(XCTUnwrap(input["checkpoint"])
+            .setting("required_inputs", .array([])).setting("predecessor_inputs", .array([])))
+        let authority = Summary.Authority(chain: [ancestor, tip], validClaims: [:],
+                                          checkpoints: [ancestor.digest: floor, tip.digest: empty], orphaned: [])
+        let result = try Summary.acceptance(Summary.Manifest(XCTUnwrap(input["manifest"])),
+            owner: tip.publisher, authority: authority, days: items(input["days"]), states: items(input["states"]))
+        XCTAssertEqual(result, .checkpointFloor)
     }
 }

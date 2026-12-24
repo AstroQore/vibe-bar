@@ -191,7 +191,8 @@ extension SyncUsageSummary {
     /// A1 and A2. Valid losing branches are retained for handoff proof.
     public static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]],
                                  manifests: [Manifest] = [], roster: SyncRosterPin,
-                                 unavailableOwners: Set<String> = [], omittableInputs: Set<String> = []) -> Authority {
+                                 unavailableOwners: Set<String> = [], omittableInputs: Set<String> = [],
+                                 unreadCheckpoints: Set<String> = []) -> Authority {
         var revoked: [String: Int64] = [:]
         for (version, snapshot) in roster.history {
             for entry in snapshot.devices.values where !entry.active {
@@ -199,7 +200,8 @@ extension SyncUsageSummary {
             }
         }
         return authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
-                         unavailableOwners: unavailableOwners, omittableInputs: omittableInputs, revokedAt: revoked) {
+                         unavailableOwners: unavailableOwners, omittableInputs: omittableInputs, revokedAt: revoked,
+                         unreadCheckpoints: unreadCheckpoints) {
             roster.latest?.devices[$0.publisher]?.kind == .full &&
                 roster.history[$0.rosterVersion]?.devices[$0.publisher].map { $0.kind == .full && $0.active } == true
         }
@@ -207,7 +209,7 @@ extension SyncUsageSummary {
 
     package static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]], manifests: [Manifest] = [],
                                   unavailableOwners: Set<String>, omittableInputs: Set<String> = [],
-                                  revokedAt: [String: Int64], activeFullAtClaim: (Claim) -> Bool) -> Authority {
+                                  revokedAt: [String: Int64], unreadCheckpoints: Set<String> = [], activeFullAtClaim: (Claim) -> Bool) -> Authority {
         var valid: [String: Claim] = [:]
         var floors: [String: Checkpoint] = [:]
         var orphans = Set<String>()
@@ -225,8 +227,11 @@ extension SyncUsageSummary {
                     $0.verifies(claim: claim, predecessor: $0.predecessorManifest.flatMap { manifestsByDigest[$0] },
                                 omittable: omittableInputs)
                 }
-                guard matching.count == 1, let checkpoint = matching.first else { continue }
-                floors[claim.digest] = checkpoint
+                if matching.count == 1, let checkpoint = matching.first {
+                    floors[claim.digest] = checkpoint
+                } else if !unreadCheckpoints.contains(claim.digest) {
+                    continue
+                }
             }
             valid[claim.digest] = claim
         }
@@ -245,20 +250,46 @@ extension SyncUsageSummary {
         return Authority(chain: chain, validClaims: byOwner, checkpoints: floors, orphaned: orphans)
     }
 
+    package enum CreationAction: String {
+        case initial, restart, wait
+    }
+
+    package static func creationAction(drained: Bool, requested: Bool, restartConfirmed: Bool,
+                                       hasVisibleClaim: Bool, orphanOnly: Bool, previousStatistics: Bool) -> CreationAction {
+        guard drained, requested, !hasVisibleClaim else { return .wait }
+        if orphanOnly || previousStatistics { return restartConfirmed ? .restart : .wait }
+        return .initial
+    }
+
     public enum Acceptance: Sendable, Equatable {
-        case accepted, wrongAuthority, resultMismatch, watermark, checkpointFloor, unsupportedVersion
+        case accepted, wrongAuthority, resultMismatch, watermark, checkpointFloor, awaitingFloor, inputHashConflict, unsupportedVersion
     }
 
     /// A8 and the reader's A7 watermark. Pass an empty watermark to verify an
     /// otherwise valid predecessor before taking over.
     public static func acceptance(_ manifest: Manifest, owner: String, authority: Authority,
                                   days: [SyncJSON], states: [SyncJSON], previousInputs: [InputHead] = [],
-                                  omittable: Set<String> = [], supportedVersion: Int64 = 1) -> Acceptance {
+                                  omittable: Set<String> = [], supportedVersion: Int64 = 1,
+                                  revokedInputsPending: Bool = false) -> Acceptance {
         guard let claim = authority.current, owner == claim.publisher, manifest.claim == claim.digest else { return .wrongAuthority }
         guard manifest.projectionVersion <= supportedVersion else { return .unsupportedVersion }
+        if revokedInputsPending { return .awaitingFloor }
+        var seen: [String: [Int64: String]] = [:]
+        var floors: [[InputHead]] = []
+        for term in authority.chain {
+            let checkpoint = authority.checkpoints[term.digest]
+            if checkpoint == nil && (term.reason == "takeover" || term.predecessorManifest != nil) {
+                return .awaitingFloor
+            }
+            let required = checkpoint?.requiredInputs ?? []
+            floors.append(required)
+            for input in required where !omittable.contains(input.owner) {
+                if let hash = seen[input.owner]?[input.number], hash != input.hash { return .inputHashConflict }
+                seen[input.owner, default: [:]][input.number] = input.hash
+            }
+        }
+        guard floors.allSatisfy({ dominates(manifest.inputs, floor: $0, omittable: omittable) }) else { return .checkpointFloor }
         guard dominates(manifest.inputs, floor: previousInputs, omittable: omittable) else { return .watermark }
-        guard dominates(manifest.inputs, floor: authority.checkpoints[claim.digest]?.requiredInputs ?? [],
-                        omittable: omittable) else { return .checkpointFloor }
         guard manifest.dayCount == days.count, manifest.stateCount == states.count,
               days.allSatisfy({ (try? day($0)) != nil }), states.allSatisfy({ (try? state($0)) != nil }),
               (try? summaryDigest(days: days, states: states)) == manifest.summaryDigest else { return .resultMismatch }

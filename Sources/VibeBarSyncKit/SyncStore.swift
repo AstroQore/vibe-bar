@@ -821,9 +821,17 @@ public actor SyncStore {
         package let summary: [String: Data]
         package let usage: [String: Data]
         package let device: [String: Data]
+        package let summaryStates: [String: String]
         package let visibleSummary: [String: Data]
         package let visibleUsage: [String: Data]
         package let visibleDevice: [String: Data]
+
+        package func matchesUsageControls(_ other: Self) -> Bool {
+            roster == other.roster && payloadReader == other.payloadReader &&
+                summary == other.summary && visibleSummary == other.visibleSummary &&
+                summaryStates == other.summaryStates &&
+                usage == other.usage && visibleUsage == other.visibleUsage
+        }
     }
 
     package func usageSummaryReadMark(includeDevice: Bool = false) throws -> UsageSummaryReadMark {
@@ -840,6 +848,7 @@ public actor SyncStore {
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
             payloadReader: Self.metadata(db, "payload_reader")?.text,
             summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: includeDevice ? heads("device") : [:],
+            summaryStates: streamStates().compactMapValues { $0[SyncCollection.usageSummary] },
             visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
             visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: includeDevice ? visibleHeads(collection: "device") : [:]
         )
@@ -888,6 +897,11 @@ public actor SyncStore {
     package func save(_ pending: Pending) throws {
         try db().run("INSERT OR REPLACE INTO outbox VALUES (?,?,?)",
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+    }
+
+    package func hasReturnedUsageClaim(in authority: SyncUsageSummary.Authority) throws -> Bool {
+        let old = Set(try metadata("usage_orphan_restart")?.items?.compactMap(\.text) ?? [])
+        return authority.validClaims.values.contains { !$0.isDisjoint(with: old) }
     }
 
     package func discardRefused(_ pending: Pending) throws {
@@ -973,6 +987,10 @@ public actor SyncStore {
                         try Self.writeProjects(db, id: id, projects: change["local_projects"])
                     }
                 }
+            }
+            if pending.collection == SyncCollection.usageSummary,
+               let missing = try SyncJSON.parse(pending.plaintext)["orphan_restart"]?.items, !missing.isEmpty {
+                try Self.setMetadata(db, "usage_orphan_restart", .array(missing))
             }
             let calculated = try Self.digest(db, phase: .writer, scope: head.scope, dirty: Set(records.map(\.bucket)))
             try calculated.verify(head)

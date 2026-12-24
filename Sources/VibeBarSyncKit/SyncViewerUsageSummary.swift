@@ -31,7 +31,7 @@ extension SyncUsageSummary {
 
     public struct ReadResult: Sendable {
         public enum Status: Equatable, Sendable {
-            case current, waiting, updating, stale, behind, unsupportedVersion, stopped
+            case current, waiting, updating, stale, behind, unsupportedVersion, stopped, authorityConflict
         }
 
         public let status: Status
@@ -102,7 +102,18 @@ extension SyncViewer {
         var status: SyncUsageSummary.ReadResult.Status = previous == nil ? .waiting : .updating
         var accepted = previous
         var dropped = Set<String>()
-        if let candidate = scan.candidate {
+        if try await store.hasReturnedUsageClaim(in: scan.authority) {
+            return .init(status: .authorityConflict, accepted: previous, authority: nil, subjects: scan.subjects,
+                         droppedOwners: [], handoffs: scan.handoffs)
+        }
+        let revokedInputPending = try pin.latest?.devices.values.contains { device in
+            guard !device.active, let last = device.last?[SyncCollection.usage] else { return false }
+            let verified = try scan.mark.usage[device.id].map { try SyncHead(SyncJSON.parse($0)) }
+            return verified?.checkpoint != last
+        } ?? false
+        if revokedInputPending {
+            status = .behind
+        } else if let candidate = scan.candidate {
             switch SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner, authority: scan.authority,
                                               days: candidate.days, states: candidate.states, previousInputs: previous?.manifest.inputs ?? [],
                                               omittable: scan.omittable) {
@@ -119,7 +130,7 @@ extension SyncViewer {
                 if case .current = status {
                     dropped = Set(previous?.manifest.inputs.map(\.owner) ?? []).subtracting(candidate.manifest.inputs.map(\.owner))
                 }
-            case .watermark, .checkpointFloor: status = .behind
+            case .watermark, .checkpointFloor, .awaitingFloor, .inputHashConflict: status = .behind
             case .unsupportedVersion: status = .unsupportedVersion
             case .wrongAuthority, .resultMismatch: break
             }
@@ -290,9 +301,14 @@ extension SyncViewer {
                 }
             }) else { return nil }
         }
+        let unreadCheckpoints = Set(claims.filter {
+            let state = mark.summaryStates[$0.publisher]
+            return state == "incomplete" || state == "conflict" ||
+                mark.summary[$0.publisher] != mark.visibleSummary[$0.publisher]
+        }.map(\.digest))
         let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
             manifests: predecessors, roster: pin,
-            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable)
+            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints)
         var handoffs: [UsageSummaryInput.HandoffRecord] = []
         guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
             if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
