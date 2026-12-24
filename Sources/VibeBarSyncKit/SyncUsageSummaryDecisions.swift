@@ -261,6 +261,7 @@ private final class UsageSummaryDecisions {
         let readable = input.handoffs.filter {
             !input.unavailableSummaryOwners.contains($0.owner) && input.validClaims[$0.owner]?.contains($0.authorityClaim) == true
         }
+        let present = Set(input.handoffs.map(\.digest))
         let byDigest = Dictionary(readable.map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
         let fixed = Dictionary(grouping: input.reference.states.flatMap(\.bindings), by: \.subject)
         let receipts = input.bindingReceipts.filter { receipt in
@@ -281,7 +282,11 @@ private final class UsageSummaryDecisions {
         for group in Dictionary(grouping: receipts, by: { $0.evidence.decisionDigest }).values {
             guard let first = group.first, group.allSatisfy({ $0.evidence == first.evidence &&
                        $0.decision == first.decision && $0.resolves == first.resolves }) else { continue }
-            operations.append((receipt: true, record: first.proxy))
+            // A receipt can stand in for a missing original, not repair an
+            // original that fails validation. Aliases still require a valid target.
+            if !present.contains(first.evidence.decisionDigest) {
+                operations.append((receipt: true, record: first.proxy))
+            }
             for item in group { aliases[item.digest] = first.evidence.decisionDigest }
         }
         operations.sort {
@@ -472,7 +477,7 @@ private final class UsageSummaryDecisions {
                     (record.writer != first.writer && record.binding == "bind" && first.binding == "bind")
             }) { current.conflict = true }
             current.evidence = first
-            current.awaitingEvidence = valid[first.decisionDigest] == nil && !receipts.contains { $0.evidence == first }
+            current.awaitingEvidence = valid[first.decisionDigest].map(SyncUsageSummary.BindingEvidence.init) != first
             current.contractWriter = first.writer
             current.contractStart = first.start
             current.bound = first.hour

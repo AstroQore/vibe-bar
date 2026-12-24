@@ -162,7 +162,8 @@ extension DeviceSyncEngine {
         } else if let parent, let accepted = snapshot.lastAccepted,
                   accepted.owner == parent.publisher, accepted.manifest.claim == parent.digest,
                   SyncUsageSummary.acceptance(accepted.manifest, owner: accepted.owner, authority: authority,
-                    days: accepted.days, states: accepted.states, omittable: omittable) == .accepted {
+                    days: accepted.days, states: accepted.states, omittable: omittable,
+                    usageOwners: snapshot.controls.inputOwners) == .accepted {
             predecessor = accepted
         }
 

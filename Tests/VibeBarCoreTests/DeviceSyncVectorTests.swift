@@ -268,6 +268,14 @@ final class DeviceSyncVectorTests: XCTestCase {
     }
 
     func testRosterOnlyPageWithdrawsVisibleRecordsAtIncompleteLast() async throws {
+        try await exerciseIncompleteLastRevocation(alreadyPinned: false)
+    }
+
+    func testFirstDrainRepairsPreviouslyPinnedIncompleteLast() async throws {
+        try await exerciseIncompleteLastRevocation(alreadyPinned: true)
+    }
+
+    private func exerciseIncompleteLastRevocation(alreadyPinned: Bool) async throws {
         let vector = try fixture("records")
         let roster = try fixture("roster")
         let scope = try SyncScope(XCTUnwrap(vector["scope"]))
@@ -288,7 +296,20 @@ final class DeviceSyncVectorTests: XCTestCase {
                 changes.append(("record", try XCTUnwrap(vector["records"]?[XCTUnwrap(name.text)])))
             }
             if let update = step["roster"]?.text {
-                changes.append(("roster", try XCTUnwrap(roster["alternate_revocations"]?[update])))
+                let wire = try XCTUnwrap(roster["alternate_revocations"]?[update])
+                if alreadyPinned {
+                    _ = try pinned.observe(wire)
+                    // Recreate an old database that persisted the roster and
+                    // cursor while leaving the incomplete stream visible.
+                    try await store.install(pinned, metadata: [
+                        ("revoked_incomplete_visibility_v1", nil),
+                        ("cursor", .string(String(index + 1)))
+                    ])
+                    await store.close()
+                    pinned = try await store.pin(genesis: pinned.genesis)
+                } else {
+                    changes.append(("roster", wire))
+                }
             }
             let sequence = Int64(index + 1)
             let page = try SyncFeedPage(.object(["changes": .array(changes.enumerated().map { ordinal, change in
@@ -305,6 +326,11 @@ final class DeviceSyncVectorTests: XCTestCase {
             XCTAssertEqual(visible?.number, step["visible"]?.number)
             XCTAssertEqual(records.count, visible == nil ? 0 : 2)
             XCTAssertEqual(result.removed, visible == nil ? [scope.collection] : [])
+            if alreadyPinned, visible == nil {
+                let repeated = try await store.applyReportingChanges(page, workspace: scope.workspace,
+                    device: reader.id, pin: pinned, floors: [:], decode: { _ in nil })
+                XCTAssertTrue(repeated.removed.isEmpty)
+            }
         }
         await store.close()
     }

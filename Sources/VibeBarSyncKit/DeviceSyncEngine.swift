@@ -825,11 +825,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     private func flushCollectionChanges() {
-        for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
-        for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
+        notifyCollectionChanges(pendingCollectionChanges)
+        pendingCollectionChanges.removeAll(keepingCapacity: true)
+    }
+
+    func notifyCollectionChanges(_ names: Set<String>) {
+        let known = names.filter(SyncRecord.known)
+        for name in known { collectionRevisions[name, default: 0] &+= 1 }
+        for observer in collectionObservers.values where !observer.names.isDisjoint(with: known) {
             observer.continuation.yield(())
         }
-        pendingCollectionChanges.removeAll(keepingCapacity: true)
     }
 
     private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {

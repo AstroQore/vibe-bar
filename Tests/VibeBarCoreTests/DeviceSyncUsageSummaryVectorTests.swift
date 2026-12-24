@@ -692,6 +692,39 @@ extension DeviceSyncUsageSummaryVectorTests {
         XCTAssertEqual(resolved.vias[UPF.producer]?.contractWriter, UPF.w2)
     }
 
+    func testBindingReceiptCannotProxyPresentResolutionWithWrongMarker() throws {
+        let hour = UPF.at("2026-12-20T17")
+        let first = UPF.handoff(writer: UPF.w1, hour: hour)
+        let second = UPF.handoff(writer: UPF.w2, hour: hour + 3600)
+        let resolution = UPF.handoff(writer: UPF.w1, hour: hour, decision: 2,
+                                     resolves: [first.digest, second.digest], markerHead: first.markerHead + 1)
+        let evidence = SyncUsageSummary.BindingEvidence(resolution)
+        let wire = evidence.payload.setting("schema", .int(1)).setting("kind", .string("usage_summary_binding"))
+            .setting("id", .string("binding/\(resolution.subject)/\(resolution.digest)"))
+            .setting("attested_claim", .string(resolution.authorityClaim)).setting("decision", .int(resolution.decision))
+            .setting("resolves", .array(resolution.resolves.map(SyncJSON.string)))
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                              subjects: [UPF.revision()], handoffs: [first, second, resolution])
+        input.bindingReceipts = [try SyncUsageSummary.BindingReceipt(wire, owner: resolution.owner)]
+
+        let present = try XCTUnwrap(SyncUsageSummary.resolve(input).vias[UPF.producer])
+        XCTAssertTrue(present.conflict)
+        XCTAssertEqual(Set(present.tips), [first.digest, second.digest])
+
+        var pinned = input
+        pinned.handoffs = [first, resolution]
+        pinned.reference = .init(states: [
+            UsageSummaryState(subject: resolution.subject, handoffs: [resolution.digest], link: "bound",
+                              writers: [resolution.writer], requestDetail: "partial", bindingEvidence: evidence)
+        ])
+        XCTAssertEqual(SyncUsageSummary.resolve(pinned).vias[UPF.producer]?.awaitingEvidence, true)
+
+        input.handoffs.removeLast()
+        let absent = try XCTUnwrap(SyncUsageSummary.resolve(input).vias[UPF.producer])
+        XCTAssertFalse(absent.conflict)
+        XCTAssertEqual(absent.tips, [resolution.digest])
+    }
+
     func testOnlyLettersAndNumbersSatisfyModelIdentity() {
         XCTAssertFalse(SyncUsage.validModel("\u{0301}"))
         XCTAssertTrue(SyncUsage.validModel("é"))

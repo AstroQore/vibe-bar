@@ -356,9 +356,45 @@ public actor SyncStore {
         }
     }
 
-    package func persist(_ roster: SyncRoster) throws {
+    @discardableResult
+    package func persist(_ roster: SyncRoster) throws -> Set<String> {
         let db = try db()
-        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
+        return try db.transaction {
+            try Self.insertRoster(db, roster)
+            return try Self.clearRevokedIncompleteStreams(db, roster: roster)
+        }
+    }
+
+    private static func insertRoster(_ db: SyncDatabase, _ roster: SyncRoster) throws {
+        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
+                   [.int(roster.version), .bytes(roster.wire.encoded())])
+    }
+
+    /// Check signed last checkpoints using indexed stream lookups.
+    private static func clearRevokedIncompleteStreams(_ db: SyncDatabase, roster: SyncRoster) throws -> Set<String> {
+        var removed = Set<String>()
+        for owner in roster.devices.values where !owner.active {
+            for (collection, last) in owner.last ?? [:] {
+                let scope = SyncScope(workspace: roster.workspace, collection: collection, owner: owner.id)
+                guard let bytes = try db.all("""
+                    SELECT verified FROM streams WHERE collection=? AND owner=? AND visible IS NOT NULL
+                    """, Self.scope(scope)).first?.first?.bytes else { continue }
+                let verified = try SyncHead(SyncJSON.parse(bytes))
+                if !verified.complete, verified.checkpoint == last {
+                    try clearVisibleStream(db, scope: scope)
+                    removed.insert(collection)
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func clearVisibleStream(_ db: SyncDatabase, scope: SyncScope) throws {
+        let keys = Self.scope(scope)
+        let prefix = [.int(Phase.visible.rawValue)] + keys
+        try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("UPDATE streams SET visible=NULL WHERE collection=? AND owner=?", keys)
     }
 
     package func packets(recipient: String) throws -> [SyncKeyPacket] {
@@ -475,14 +511,8 @@ public actor SyncStore {
                         let roster = try SyncRoster(change.object)
                         try syncRequire(roster.workspace == workspace, "wrong_workspace")
                         if try pin.observe(change.object) == .pinned {
-                            try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
-                                       [.int(roster.version), .bytes(roster.wire.encoded())])
-                            for owner in roster.devices.values where !owner.active && previous?.devices[owner.id]?.active != false {
-                                for collection in owner.last?.keys.sorted() ?? [] {
-                                    try db.run("UPDATE streams SET dirty=1 WHERE collection=? AND owner=?",
-                                               [.text(collection), .text(owner.id)])
-                                }
-                            }
+                            try Self.insertRoster(db, roster)
+                            removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
                         }
                         if let before = previous?.devices[device], let after = pin.latest?.devices[device] {
                             rewinding = rewinding || after.grants.keys.contains { after.reads($0) && !before.reads($0) }
@@ -511,6 +541,13 @@ public actor SyncStore {
                     }
                 }
                 if page.drained && canRead {
+                    // Older readers may have pinned a revocation without
+                    // clearing the stream, even when the feed is now empty.
+                    let repair = "revoked_incomplete_visibility_v1"
+                    if let roster = pin.latest, try Self.metadata(db, repair) == nil {
+                        removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
+                        try Self.setMetadata(db, repair, .bool(true))
+                    }
                     for (owner, scopes) in floors {
                         for collection in scopes.keys where pin.latest?.devices[device]?.reads(collection) == true {
                             try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)",
@@ -685,11 +722,9 @@ public actor SyncStore {
             try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
             guard head.complete else {
-                if visible != nil, pin.latest?.devices[scope.owner]?.last?[scope.collection] == head.checkpoint {
-                    let prefix = [.int(Phase.visible.rawValue)] + keys
-                    try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
-                    try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
-                    try db.run("UPDATE streams SET visible=NULL WHERE collection=? AND owner=?", keys)
+                if visible != nil, let owner = pin.latest?.devices[scope.owner],
+                   !owner.active, owner.last?[scope.collection] == head.checkpoint {
+                    try clearVisibleStream(db, scope: scope)
                     return true
                 }
                 return false
