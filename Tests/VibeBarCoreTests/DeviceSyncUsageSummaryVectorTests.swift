@@ -841,3 +841,67 @@ extension DeviceSyncUsageSummaryVectorTests {
                        .string("restart"))
     }
 }
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testRootlessPausedPinLearnsVerifiedRootWithoutAllowingSibling() throws {
+        let root = UPF.revision()
+        let state = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
+            timeZone: "UTC", history: "withdrawn", historyReason: "sharing_paused", requestDetail: "none")
+        let carried = try XCTUnwrap(Summary.continuePins([.init(state: state, root: nil)], states: [state],
+            roots: [:], ancestors: [:], grants: [:], closed: [], validResolutions: [:]))
+        var readable = state
+        readable.history = "complete"
+        readable.historyReason = nil
+        let adopted = try XCTUnwrap(Summary.continuePins(carried, states: [readable],
+            roots: [root.digest: root.digest], ancestors: [:], grants: [:], closed: [], validResolutions: [:]))
+        XCTAssertNil(Summary.continuePins(adopted, states: [readable],
+            roots: [root.digest: UPF.claimA], ancestors: [:], grants: [:], closed: [], validResolutions: [:]))
+        let other = UPF.revision(owner: UPF.macB)
+        readable.revision = .init(number: 1, digest: other.digest)
+        XCTAssertNil(Summary.continuePins(carried, states: [readable],
+            roots: [other.digest: other.digest], ancestors: [:], grants: [:], closed: [], validResolutions: [:]))
+    }
+
+    func testCalculatedPauseWithReadableLegacyRevisionContinuesTheAcceptedPin() throws {
+        let root = UPF.revision(zone: "Asia/Tokyo")
+        let fact = UPF.fact("legacy", t: UPF.at("2026-12-20T12"), input: 7)
+        let baseline = UPF.input(devices: [UPF.full(UPF.macA)],
+            feeds: [UPF.feed([fact])], subjects: [root])
+        let open = try UsageProjection.run(baseline).get()
+        let before = try XCTUnwrap(open.states.first { $0.subject == root.subject })
+        XCTAssertEqual(before.timeZone, "Asia/Tokyo")
+        for locallyLatched in [true, false] {
+            var next = baseline
+            next.reference = .init(states: open.states)
+            if locallyLatched {
+                next.closedGrants = [root.digest]
+            } else {
+                next.legacyFeeds = [UPF.feed([], coverage: UPF.coverage([], state: "withdrawn"))]
+            }
+            let after = try UsageProjection.run(next).get().states
+            XCTAssertEqual(after.first?.historyReason, "sharing_paused")
+            let grants = Summary.selectSubjects(next).grants
+            XCTAssertNotNil(Summary.continuePins([.init(state: before, root: root.digest)], states: after,
+                roots: [root.digest: root.digest], ancestors: [:], grants: grants,
+                closed: next.closedGrants, validResolutions: [:]), "local latch: \(locallyLatched)")
+        }
+    }
+
+    func testCalculatedResultCarriesRevokedUnavailableWriterPinWithoutItsUsage() throws {
+        let revision = UPF.writerRevision(UPF.w1, zone: "UTC")
+        let event = UPF.event(UPF.w1, id: "writer", t: UPF.now - 3600, tokens: 9, cost: 1)
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1)], writers: [UPF.w1: [event]], subjects: [revision])
+        let result = try UsageProjection.run(input).get()
+        let before = try XCTUnwrap(result.states.first { $0.subject == UPF.w1 })
+        XCTAssertNotNil(before.revision)
+        XCTAssertTrue(result.days.contains { $0.subject == UPF.w1 })
+        input.reference = .init(states: result.states)
+        input.devices[1].revoked = true
+        input.devices[1].unavailable = true
+        let after = try UsageProjection.run(input).get()
+        XCTAssertFalse(after.days.contains { $0.subject == UPF.w1 })
+        XCTAssertEqual(after.states.first { $0.subject == UPF.w1 }, before)
+        XCTAssertNotNil(Summary.continuePins([.init(state: before, root: revision.digest)], states: after.states,
+            roots: [revision.digest: revision.digest], ancestors: [:], grants: [:], closed: [], validResolutions: [:]))
+    }
+}

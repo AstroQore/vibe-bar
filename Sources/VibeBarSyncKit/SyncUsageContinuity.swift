@@ -34,7 +34,8 @@ extension SyncUsageSummary {
         var proof: [SyncJSONKey: SyncJSON] = [:]
         let oldBySubject = Dictionary(prior.map { ($0.state.subject, $0) }, uniquingKeysWith: { first, _ in first })
         for state in states {
-            let old = oldBySubject[state.subject]?.state
+            let prior = oldBySubject[state.subject]
+            let old = prior?.state
             let root = state.revision.flatMap { roots[$0.digest] }
             let continues: Bool
             if let priorRevision = old?.revision?.digest, let candidateRevision = state.revision?.digest {
@@ -45,7 +46,7 @@ extension SyncUsageSummary {
             var proofRow: SyncJSON = .object(["root": root.map(SyncJSON.string) ?? .null,
                 "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
                 "revision": state.payload["revision"] ?? .null,
-                "continues_revision": .bool(continues && root != nil && root == oldBySubject[state.subject]?.root)])
+                "continues_revision": .bool(continues && root != nil && (prior?.root == nil || root == prior?.root))])
             if let name = state.revision.flatMap({ names[$0.digest] }) {
                 proofRow = proofRow.setting("name", .string(name))
             }
@@ -120,10 +121,13 @@ extension SyncUsageSummary {
                     if (after["name"] ?? name) != name || (checked?["name"] ?? name) != name { return "continuity" }
                 }
             }
-            if let root = checked?["root"], root != .null && root != pin["root"] { return "continuity" }
+            let pinnedRoot = pin["root"]?.text
+            let verifiedRoot = checked?["root"]?.text
+            if let pinnedRoot, let verifiedRoot, verifiedRoot != pinnedRoot { return "continuity" }
             if before["revision"] != .null, before["revision"] != after["revision"] {
-                if checked?["root"] != pin["root"] || checked?["revision"] != after["revision"] ||
-                    checked?["continues_revision"] != .bool(true) { return "continuity" }
+                guard let verifiedRoot, pinnedRoot == nil || verifiedRoot == pinnedRoot,
+                      checked?["revision"] == after["revision"],
+                      checked?["continues_revision"] == .bool(true) else { return "continuity" }
             }
             if paused {
                 let fields = ["revision", "time_zone", "legacy_via", "handoffs", "link"]

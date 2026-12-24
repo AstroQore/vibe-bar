@@ -1729,14 +1729,14 @@ private final class Pass {
                 i = j + 1
             }
             if spans.count > 16 { spans = Array(spans.prefix(15)) + [.init(first: spans[15].first, last: spans.last!.last)] }
-            let pinned = missingSubjectPins.contains(id) ? input.reference.states.first { $0.subject == id } : nil
+            let pinned = s.paused ? input.reference.states.first { $0.subject == id && $0.revision != nil } : nil
             // Q2: no zone when the subject contributes nothing.
             let contributes = s.on && !(ownUsage[id] ?? []).isEmpty
             let revision: UsageSummaryState.Revision?
-            if let live = s.revision {
-                revision = .init(number: live.revision, digest: live.digest)
+            if let pinned {
+                revision = pinned.revision
             } else {
-                revision = pinned?.revision
+                revision = s.revision.map { .init(number: $0.revision, digest: $0.digest) }
             }
             let grant = consentGenerations[id] ?? pinned?.grant
             var binding = vstate?.evidence ?? pinned?.bindingEvidence
@@ -1744,6 +1744,8 @@ private final class Pass {
                let record = input.handoffs.first(where: { $0.writer == writer && vstate?.applied.contains($0.digest) == true }) {
                 binding = UsageSummaryState.BindingEvidence(record)
             }
+            let legacyVia = s.revision != nil && pinned != nil
+                ? pinned?.legacyVia : pausedProducers[id] ?? (who.isEmpty ? nil : via)
             var projected = UsageSummaryState(
                 subject: id, revision: revision,
                 timeZone: pinned?.timeZone ?? (contributes ? s.revision?.timeZone : nil),
@@ -1753,7 +1755,7 @@ private final class Pass {
                     ?? Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
                 requestDetail: plans.contains { $0.value.link == "bound" } && s.on ? "partial" : "none",
                 forwardedThrough: s.on ? s.forwarded : nil,
-                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via), grant: grant, bindingEvidence: binding)
+                legacyVia: legacyVia, grant: grant, bindingEvidence: binding)
             if let pinned {
                 projected.bindings = pinned.bindings
             } else if s.revision != nil, let vstate {
@@ -1786,6 +1788,11 @@ private final class Pass {
                 subject: id, revision: writerRevision[id].map { .init(number: $0.revision, digest: $0.digest) },
                 timeZone: own ? plan.zone : nil, handoffs: Array(plan.handoffs.sorted(by: before).prefix(16)),
                 link: plan.link, writers: [id], requestDetail: "full"))
+        }
+        for state in input.reference.states where state.revision != nil && writerPlans[state.subject] == nil {
+            if let device = roster[state.subject], device.kind == .writer, device.revoked, device.unavailable {
+                out.append(state)
+            }
         }
         return out.sorted { before($0.id, $1.id) }
     }

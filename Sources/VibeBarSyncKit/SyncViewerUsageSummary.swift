@@ -158,7 +158,8 @@ extension SyncViewer {
             case .accepted:
                 if let continuity = try Self.continuityPins(candidate: candidate, previous: previous, pinned: pinned,
                                                            selection: scan.subjects, handoffs: scan.handoffs, closed: closed, writerMarkers: scan.writerMarkers) {
-                    if candidate.manifest.digest == previous?.manifest.digest && candidate.owner == previous?.owner {
+                    if candidate.manifest.digest == previous?.manifest.digest && candidate.owner == previous?.owner &&
+                        continuity.map(\.wire) == pinned.map(\.wire) {
                         if try await store.matchesUsageAdoption(mark: scan.mark, workspace: workspace,
                             previous: previous?.manifest.digest, priorPins: pinned.map(\.wire), closedGrants: closed) {
                             status = .current

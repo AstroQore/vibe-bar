@@ -697,11 +697,20 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if let pending = context, pending.identity.pendingToken != nil, !stoppedWriting {
             try await finishTokenRotation(pending)
         }
-        if let current = context, current.pin?.latest?.devices[current.device]?.active == false {
-            try await settleRevokedUsageAuthorityEnvelopes()
+        // A pending envelope must not prevent the revoked device from
+        // reading the feed evidence needed to settle it.
+        do {
+            try await catchUp()
+        } catch SyncRelayError.unauthorized {
+            // A relay may close the feed as soon as it revokes the token.
+            // Only an applied roster proves revocation and supplies last.
+            guard let member = context, member.pin?.latest?.devices[member.device]?.active == false else {
+                throw SyncRelayError.unauthorized
+            }
+            publish(.revoked)
         }
-        try await catchUp()
         if snapshot.local == .revoked {
+            defer { if loop != nil { endPolling() } }
             try await settleRevokedUsageAuthorityEnvelopes()
         } else if !stoppedWriting {
             try await flush()
@@ -1058,10 +1067,18 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try Self.requireFull(current)
         try syncRequire(current.workspace == prepared.workspace && current.device == prepared.device &&
             current.pin?.latest?.hash == prepared.pin?.latest?.hash, "usage_claim_changed")
-        let mark = try await store.usageSummaryReadMark()
+        let (mark, previous) = try await store.withUsageEvidence { store in
+            try (store.usageSummaryReadMark(), store.acceptedUsageSummary(workspace: current.workspace))
+        }
         guard let pin = current.pin,
-              let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: nil),
-              try await store.usageSummaryReadMark() == mark else { throw SyncProtocolError("usage_claim_changed") }
+              let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: previous)
+        else { throw SyncProtocolError("usage_claim_changed") }
+        let evidenceUnchanged = try await store.withUsageEvidence { store in
+            let accepted = try store.acceptedUsageSummary(workspace: current.workspace)
+            return try store.usageSummaryReadMark() == mark && accepted?.manifest.digest == previous?.manifest.digest &&
+                accepted?.owner == previous?.owner
+        }
+        try syncRequire(evidenceUnchanged, "usage_claim_changed")
         var withdrawing = false
         #if DEBUG
         if case let .decision(payload, _) = authorization {

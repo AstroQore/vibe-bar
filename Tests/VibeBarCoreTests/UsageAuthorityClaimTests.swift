@@ -885,7 +885,11 @@ extension UsageAuthorityClaimTests {
 
 extension UsageAuthorityClaimTests {
     func testOldOrphanChainReturningSuspendsRestartedAuthority() async throws {
-        let (relay, nodes) = try await group(3)
+        let (relay, enrolled) = try await group(3)
+        // The restart must win the root UUID tie when history is absent.
+        let first = try await owner(enrolled[1])
+        let second = try await owner(enrolled[2])
+        let nodes = first < second ? enrolled : [enrolled[0], enrolled[2], enrolled[1]]
         defer { relay.kill() }
         let source = try await nodes[2].member()
         let id = "authority/1/\(source.device)"
@@ -932,6 +936,29 @@ extension UsageAuthorityClaimTests {
         let independent = try await SyncViewer(engine: nodes[0]).debugUsageSummary()
         XCTAssertEqual(independent?.status, .authorityConflict)
         try await expectProtocolError("usage_authority_conflict") { try await publish(nodes[1], key: restarted) }
+        // Retain a verified old result while the old publisher's manifest
+        // disappears. The controls still prove conflict for this reader.
+        let current = try await nodes[1].member()
+        let mark = try await nodes[1].store.usageSummaryReadMark(includeDevice: true)
+        let oldAuthority = SyncUsageSummary.Authority(chain: [oldClaim], validClaims: [:], checkpoints: [:], orphaned: [])
+        let historical = try await reader.usageSummaryCandidate(authority: oldAuthority)
+        let oldAccepted = try XCTUnwrap(historical)
+        let saved = try await nodes[1].store.acceptUsageSummary(oldAccepted, mark: mark,
+            workspace: current.workspace, previous: adopted?.manifest.digest)
+        XCTAssertTrue(saved)
+        let eraseWork = DeviceSyncEngine.plaintext([.init(identifier: "manifest", payload: nil)], reset: false, complete: true)
+        let erase = try await nodes[2].makeCommit(SyncCollection.usageSummary, work: eraseWork,
+                                                  authorizeUsageAuthority: .loopbackFixture)
+        try await nodes[2].send(erase)
+        try await nodes[1].pull()
+        let retainedConflict = try await reader.debugUsageSummary()
+        XCTAssertEqual(retainedConflict?.status, .authorityConflict)
+        let fresh = try await nodes[1].member()
+        let freshMark = try await nodes[1].store.usageSummaryReadMark()
+        let withoutHistory = try await reader.usageSummaryControls(pin: XCTUnwrap(fresh.pin), mark: freshMark, previous: nil)
+        XCTAssertEqual(withoutHistory?.authority.current?.digest, restarted.claimDigest)
+        try await expectProtocolError("usage_authority_conflict") { try await publish(nodes[1], key: restarted) }
+
     }
 }
 
@@ -2010,5 +2037,110 @@ extension UsageAuthorityClaimTests {
         try await engine.pull()
         let settled = try await engine.store.pending(SyncCollection.usageSummary)
         XCTAssertTrue(settled.isEmpty)
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    func testRevokedDeviceAttemptsFeedBeforeReportingUnresolvedEnvelope() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let pending = try await fixtureInitialEnvelope(nodes[1])
+        try await nodes[1].store.save(pending)
+        let current = try await nodes[1].member()
+        try await nodes[0].revoke(device: current.device)
+        let roster = try await nodes[0].member().pin?.latest
+        try await nodes[1].confirmRoster(XCTUnwrap(roster), current: current)
+        await transport.failNextFeed()
+        do {
+            try await nodes[1].pull()
+            XCTFail("Expected injected feed failure before reporting unresolved envelope")
+        } catch SyncRelayError.unavailable {}
+        let retained = try await nodes[1].store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(retained.first?.body, pending.body)
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    func testReaderAdoptsCalculatedPauseWithReadableRevision() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let key = try await claim(nodes[0])
+        let (subject, producer) = try await createSharedSubject(nodes[0])
+        let controls = try await nodes[0].debugUsageDecisions(now: now)
+        let root = try XCTUnwrap(controls.subjects.selected[subject])
+        let via = producer.uuidString.lowercased()
+        let facts = [UPF.fact("history", t: UPF.now - 3600, input: 8)]
+        var input = UPF.input(devices: [UPF.full(key.device)],
+            feeds: [UPF.feed(facts, importer: key.device, subject: subject, via: via)], subjects: [root])
+        let open = try UsageProjection.run(input).get().states
+        XCTAssertEqual(open.first?.timeZone, "UTC")
+        try await publish(nodes[0], key: key, states: open.map(\.payload))
+        try await nodes[1].pull()
+        let reader = SyncViewer(engine: nodes[1])
+        let first = try await reader.debugUsageSummary()
+        XCTAssertEqual(first?.status, .current)
+        let coverage = UPF.coverage([], subject: subject, via: via, state: "withdrawn")
+        input.legacyFeeds = [UPF.feed([], importer: key.device, subject: subject, via: via, coverage: coverage)]
+        input.reference = .init(states: open)
+        let pause = try UsageProjection.run(input).get().states
+        try await publish(nodes[0], key: key, states: pause.map(\.payload))
+        try await nodes[1].pull()
+        let adopted = try await reader.debugUsageSummary()
+        XCTAssertEqual(adopted?.status, .current)
+        XCTAssertEqual(adopted?.accepted?.states.first?["history_reason"], .string("sharing_paused"))
+    }
+
+    func testReaderAdoptsCalculatedResultAfterWriterRevocationWithIncompleteFinalHead() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let key = try await claim(nodes[0])
+        let (writer, id, _) = try await enrollDecisionWriter(host: nodes[0], producer: UUID())
+        let rootPlan = try await nodes[0].debugPrepareUsageDecision(.writerRoot(writer: id), now: now)
+        _ = try await nodes[0].debugCommitUsageDecision(rootPlan)
+        let controls = try await nodes[0].debugUsageDecisions(now: now)
+        let root = try XCTUnwrap(controls.subjects.selected[id])
+        var input = UPF.input(devices: [UPF.full(key.device), UPF.writer(id)], subjects: [root])
+        input.validClaims = [key.device: [key.claimDigest]]
+        let first = try UsageProjection.run(input).get().states
+        XCTAssertNotNil(first.first?.revision)
+        try await publish(nodes[0], key: key, states: first.map(\.payload))
+        try await nodes[1].pull()
+        let reader = SyncViewer(engine: nodes[1])
+        let before = try await reader.debugUsageSummary()
+        XCTAssertEqual(before?.status, .current)
+        try await writer.submit(collection: SyncCollection.usage, changes: [], complete: false)
+        try await nodes[1].pull()
+        try await nodes[0].revoke(device: id)
+        input.reference = .init(states: first)
+        input.devices[1].revoked = true
+        input.devices[1].unavailable = true
+        let next = try UsageProjection.run(input).get().states
+        try await publish(nodes[0], key: key, pricing: .init(revision: "next", digest: price.digest),
+                          states: next.map(\.payload))
+        try await nodes[1].pull()
+        let after = try await reader.debugUsageSummary()
+        XCTAssertEqual(after?.status, .current)
+        XCTAssertEqual(after?.accepted?.states.first { $0["subject"] == .string(id) }, first.first?.payload)
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    func testRevokedPullSettlesSignedRosterLastWhenRelayRejectsFeed() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let pending = try await fixtureInitialEnvelope(nodes[1])
+        try await nodes[1].store.save(pending)
+        let current = try await nodes[1].member()
+        let head = try SyncHead(XCTUnwrap(SyncJSON.parse(pending.body)["head"]))
+        _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: pending.body)
+        try await nodes[0].revoke(device: current.device)
+        let roster = try await nodes[0].member().pin?.latest
+        try await nodes[1].confirmRoster(XCTUnwrap(roster), current: current)
+        try await nodes[1].pull()
+        let saved = try await nodes[1].store.head(head.scope, phase: .writer)
+        let remaining = try await nodes[1].store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(saved?.checkpoint, head.checkpoint)
+        XCTAssertTrue(remaining.isEmpty)
     }
 }
