@@ -128,10 +128,10 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var isImportingClaudeBrowserCookies = false
     @Published private(set) var isImportingGeminiBrowserCookies = false
     @Published private(set) var isImportingGrokBrowserCookies = false
-    @Published private(set) var openAIBrowserCookieImportStatus: String?
-    @Published private(set) var claudeBrowserCookieImportStatus: String?
-    @Published private(set) var geminiBrowserCookieImportStatus: String?
-    @Published private(set) var grokBrowserCookieImportStatus: String?
+    @Published private(set) var openAIBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var claudeBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var geminiBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var grokBrowserCookieImportStatus: BrowserCookieImportStatus?
     @Published private(set) var routeHealth: [PrimaryProviderRoute: PrimaryProviderRouteHealth]
     @Published private(set) var pricingRefreshStatus = MultiSourcePricingRefresher.loadStatus()
     @Published private(set) var isRefreshingPricing = false
@@ -1310,13 +1310,21 @@ final class AppEnvironment: ObservableObject {
         browserGrokCookieImportInFlight = true
         if userInitiated {
             isImportingGrokBrowserCookies = true
-            grokBrowserCookieImportStatus = "Importing from browser..."
+            grokBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? GrokBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> GrokBrowserCookieImporter.Result? in
+            do {
+                return try GrokBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1328,13 +1336,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(GrokWebCookieStore.hasCookieHeader(), to: \.hasGrokWebCookies)
             self.recheckPrimaryRouteHealth(provider: .grok)
             guard let result else {
-                if userInitiated {
-                    self.grokBrowserCookieImportStatus = "No Grok cookies found in readable browser stores."
+                if let report {
+                    self.grokBrowserCookieImportStatus = .failure(site: "grok.com", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.grokBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.grokBrowserCookieImportStatus = .imported(site: "grok.com", sourceLabel: result.sourceLabel)
             }
             self.reloadAccounts { [weak self] in
                 self?.scheduler.triggerRefresh()
@@ -1353,13 +1361,21 @@ final class AppEnvironment: ObservableObject {
         browserGeminiCookieImportInFlight = true
         if userInitiated {
             isImportingGeminiBrowserCookies = true
-            geminiBrowserCookieImportStatus = "Importing from browser..."
+            geminiBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? await GeminiBrowserCookieImporter.importValidatedAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> GeminiBrowserCookieImporter.Result? in
+            do {
+                return try await GeminiBrowserCookieImporter.importValidatedAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1371,16 +1387,20 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(GeminiWebCookieStore.hasCookieHeader(), to: \.hasGeminiWebCookies)
             self.recheckPrimaryRouteHealth(provider: .gemini)
             guard let result else {
-                if userInitiated {
-                    self.geminiBrowserCookieImportStatus = "No Gemini cookies found in readable browser stores."
+                if let report {
+                    self.geminiBrowserCookieImportStatus = .failure(site: "gemini.google.com", report: report)
                 }
                 return
             }
             if userInitiated {
                 if let error = result.validationError {
-                    self.geminiBrowserCookieImportStatus = "Cookies saved from \(result.sourceLabel). \(error.userFacingMessage)"
+                    self.geminiBrowserCookieImportStatus = .importedUnverified(
+                        site: "gemini.google.com",
+                        sourceLabel: result.sourceLabel,
+                        reason: error
+                    )
                 } else {
-                    self.geminiBrowserCookieImportStatus = "Quota verified with cookies from \(result.sourceLabel)."
+                    self.geminiBrowserCookieImportStatus = .imported(site: "gemini.google.com", sourceLabel: result.sourceLabel)
                 }
             }
             self.reloadAccounts { [weak self] in
@@ -1417,13 +1437,21 @@ final class AppEnvironment: ObservableObject {
         browserClaudeCookieImportInFlight = true
         if userInitiated {
             isImportingClaudeBrowserCookies = true
-            claudeBrowserCookieImportStatus = "Importing from browser..."
+            claudeBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? ClaudeBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> ClaudeBrowserCookieImporter.Result? in
+            do {
+                return try ClaudeBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1435,13 +1463,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(ClaudeWebCookieStore.hasCookieHeader(), to: \.hasClaudeWebCookies)
             self.recheckPrimaryRouteHealth(provider: .claude)
             guard let result else {
-                if userInitiated {
-                    self.claudeBrowserCookieImportStatus = "No Claude sessionKey found in readable browser cookies."
+                if let report {
+                    self.claudeBrowserCookieImportStatus = .failure(site: "claude.ai", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.claudeBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.claudeBrowserCookieImportStatus = .imported(site: "claude.ai", sourceLabel: result.sourceLabel)
             }
             self.lastRoutineBudgetAttemptByAccount.removeAll()
             self.reloadAccounts { [weak self] in
@@ -1477,13 +1505,21 @@ final class AppEnvironment: ObservableObject {
         browserOpenAICookieImportInFlight = true
         if userInitiated {
             isImportingOpenAIBrowserCookies = true
-            openAIBrowserCookieImportStatus = "Importing from browser..."
+            openAIBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? OpenAIBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> OpenAIBrowserCookieImporter.Result? in
+            do {
+                return try OpenAIBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1495,13 +1531,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(OpenAIWebCookieStore.hasCookieHeader(), to: \.hasOpenAIWebCookies)
             self.recheckPrimaryRouteHealth(provider: .codex)
             guard let result else {
-                if userInitiated {
-                    self.openAIBrowserCookieImportStatus = "No ChatGPT session cookies found in readable browser cookies."
+                if let report {
+                    self.openAIBrowserCookieImportStatus = .failure(site: "chatgpt.com", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.openAIBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.openAIBrowserCookieImportStatus = .imported(site: "chatgpt.com", sourceLabel: result.sourceLabel)
             }
             self.reloadAccounts { [weak self] in
                 self?.scheduler.triggerRefresh()
