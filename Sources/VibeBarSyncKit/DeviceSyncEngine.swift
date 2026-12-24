@@ -986,7 +986,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         case claim(SyncUsageSummary.Claim, validate: () async throws -> Void,
                    sign: @Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
         case projector(UsageProjectorRunKey)
+        case legacyConsent(@Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
         #if DEBUG
+        case decision(SyncJSON, sign: @Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
         case loopbackFixture
         #endif
     }
@@ -999,6 +1001,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             return
         }
         #endif
+        if case .legacyConsent = authorization { return }
         let changes = work["changes"]?.items ?? []
         try syncRequire(work["complete"] == .bool(true) && work["reset"] == .bool(false), "usage_authority_scope")
         let current = try await member(writing: true)
@@ -1026,6 +1029,19 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 claim.previous == controls.authority.current?.digest && claim.rosterVersion == pin.latest?.version &&
                 (claim.reason != "initial" || controls.claims.isEmpty) &&
                 (requiresCheckpoint ? changes.count == 2 && validCheckpoint : changes.count == 1), "usage_claim_changed")
+        case .legacyConsent: break
+        #if DEBUG
+        case let .decision(payload, _):
+            try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1" &&
+                changes.count == 1 && changes.first?["payload"] == payload &&
+                changes.first?["deleted"] == .bool(false), "usage_decision_scope")
+            if let handoff = UsageSummaryInput.handoff(payload, owner: current.device) {
+                try syncRequire(handoff.sequence == 1 && controls.authority.current?.publisher == current.device &&
+                    controls.authority.current?.digest == handoff.authorityClaim, "usage_decision_not_projector")
+            } else {
+                try syncRequire(UsageSummaryInput.subjectRevision(payload, owner: current.device) != nil, "usage_decision_payload")
+            }
+        #endif
         case let .projector(key):
             try syncRequire(key.workspace == current.workspace && key.device == current.device &&
                 controls.authority.current?.digest == key.claimDigest, "usage_projector_superseded")
@@ -1033,8 +1049,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 let id = change["id"]?.text ?? ""
                 let payload = change["payload"]
                 let kind = payload?["kind"]?.text
-                if id == "manifest" || kind == SyncUsageSummary.Kind.manifest.rawValue ||
-                    id.hasPrefix("handoff/") || kind == SyncUsageSummary.Kind.handoff.rawValue {
+                if id == "manifest" || kind == SyncUsageSummary.Kind.manifest.rawValue {
                     try syncRequire(payload?["authority_claim"] == .string(key.claimDigest), "usage_authority_scope")
                 } else {
                     try syncRequire(id.hasPrefix("day/") || id.hasPrefix("state/"), "usage_authority_scope")
@@ -1053,6 +1068,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                             authorizeUsageAuthority authorization: UsageAuthorityAuthorization? = nil) async throws -> SyncStore.Pending {
         try syncRequire(!Self.requiresUsageAuthorityAuthorization(collection, work: work) || authorization != nil,
                         "usage_claim_requires_authorization")
+        if case .legacyConsent = authorization { try syncRequire(collection == SyncCollection.usage, "legacy_scope") }
         let current = try await member(writing: true)
         let roster = current.pin!.latest!
         _ = try SyncJSON.string(collection).collection()
@@ -1094,9 +1110,18 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             try SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: unsigned)
         }
         let signature: SyncJSON
-        if case let .claim(_, _, guardedSign) = authorization {
-            signature = try await store.finishClaimSignature { isolatedStore in try guardedSign(isolatedStore, sign) }
-        } else {
+        switch authorization {
+        case let .claim(_, _, guardedSign), let .legacyConsent(guardedSign):
+            signature = try await store.withUsageEvidence { isolatedStore in try guardedSign(isolatedStore, sign) }
+        #if DEBUG
+        case let .decision(_, guardedSign):
+            guard let key = records.first?.key else { throw SyncProtocolError("usage_decision_payload") }
+            signature = try await store.withUsageEvidence { isolatedStore in
+                try syncRequire(!isolatedStore.hasUsageDecisionRecord(owner: scope.owner, key: key), "usage_decision_id_used")
+                return try guardedSign(isolatedStore, sign)
+            }
+        #endif
+        default:
             signature = try sign()
         }
         let bytes = try SyncJSON.object(["head": unsigned.setting("signature", signature),
@@ -1279,8 +1304,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let id = change["id"]?.text ?? ""
             let kind = change["payload"]?["kind"]?.text
             return id == "manifest" || id.hasPrefix("day/") || id.hasPrefix("state/")
-                || id.hasPrefix("authority/") || id.hasPrefix("checkpoint/") || id.hasPrefix("handoff/")
-                || [.authority, .checkpoint, .manifest, .day, .state, .handoff].contains { (protected: SyncUsageSummary.Kind) in
+                || id.hasPrefix("authority/") || id.hasPrefix("checkpoint/") || id.hasPrefix("handoff/") || id.hasPrefix("subject/")
+                || [.authority, .checkpoint, .manifest, .day, .state, .handoff, .subject].contains { (protected: SyncUsageSummary.Kind) in
                     protected.rawValue == kind
                 }
         } == true

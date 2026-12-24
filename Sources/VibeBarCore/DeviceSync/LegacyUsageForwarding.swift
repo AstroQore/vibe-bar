@@ -82,7 +82,6 @@ struct LegacyUsageForwarding: Sendable {
                 let needsWithdrawal = (revoked && (!withdrawing || obsoletePlan))
                     || (withdrawing && (obsoletePlan || intent["deferred_withdrawal"] == .bool(true)))
                 if needsWithdrawal, let via = intent["via"]?.text {
-                    if let latestWithdrawal { try await saveWithdrawal(latestWithdrawal.digest, subject: intendedSubject) }
                     // A parked plan no longer owns a staged head. If native
                     // usage is staging, leave its final commit to its writer.
                     if intent["parked"] == .bool(true), !writer.complete { return }
@@ -119,7 +118,7 @@ struct LegacyUsageForwarding: Sendable {
             let binding = writer.binding
             state = try await engine.store.metadata(Self.stateKey) ?? state
             let persisted = state["progress"]?[via]
-            let withdrawal = state["withdrawals"]?[subject.subject]?.text
+            let withdrawal = try await engine.store.usageObservedWithdrawals(workspace: binding.workspace)[subject.subject]
             let chain = views.chains[subject.subject] ?? []
             let restored = withdrawal.map { digest in
                 chain.contains { $0.owner == binding.owner && $0.sharing && $0.previous == digest }
@@ -129,9 +128,6 @@ struct LegacyUsageForwarding: Sendable {
             let saved = freshShare ? nil : persisted
             let paused = views.paused.contains(subject.subject) || (withdrawal != nil && !restored)
             if !subject.sharing || paused {
-                if !subject.sharing {
-                    try await saveWithdrawal(subject.digest, subject: subject.subject)
-                }
                 if saved?["withdrawn"] != .bool(true) {
                     try await withdraw(via: via, subject: subject.subject, epoch: shareEpoch, writer: writer, now: now)
                     writer = try await engine.legacyForwardingWriter(now: now)
@@ -142,7 +138,6 @@ struct LegacyUsageForwarding: Sendable {
                 try await saveProgress((persisted ?? .object([:])).setting("diagnostic", .string("producer_collision")), via: via)
                 continue
             }
-            if restored { try await saveWithdrawal(nil, subject: subject.subject) }
             if saved?["paused"] == .bool(true) { continue }
             let readLedger: RemoteUsageLedger
             let fileID: String
@@ -195,9 +190,14 @@ struct LegacyUsageForwarding: Sendable {
 
             let old = try await existingParts(via: via, writer: writer, hours: reset ? nil : snapshot.readHours,
                                               includeFacts: false)
-            var next: [SyncMutation] = []
-            for (group, facts) in scan.groups.sorted(by: { ($0.key.hour, $0.key.tool) < ($1.key.hour, $1.key.tool) }) {
-                next += try Self.parts(facts, group: group, via: via, subject: subject.subject, budget: partBudget)
+            let groups = scan.groups.sorted { ($0.key.hour, $0.key.tool) < ($1.key.hour, $1.key.tool) }
+            let budget = partBudget
+            let next = try await engine.store.withUsageEvidence { isolatedStore in
+                let observed = try isolatedStore.usageObservedWithdrawals(workspace: binding.workspace)
+                try syncRequire(observed[subject.subject] == withdrawal, "legacy_sharing_changed")
+                return try groups.flatMap { group, facts in
+                    try Self.parts(facts, group: group, via: via, subject: subject.subject, budget: budget)
+                }
             }
             let ids = Set(next.map(\.identifier))
             let changed = try next.filter { try SyncCrypto.sha($0.payload!.encoded()) != writer.receipts[$0.identifier]?.digest }
@@ -635,13 +635,6 @@ struct LegacyUsageForwarding: Sendable {
         try await engine.store.setMetadata(Self.stateKey, state.setting("progress", producers.setting(SyncJSONKey(via), progress)))
     }
 
-    private func saveWithdrawal(_ withdrawal: String?, subject: String) async throws {
-        guard let state = try await engine.store.metadata(Self.stateKey) else { throw SyncProtocolError("legacy_scope") }
-        let withdrawals = state["withdrawals"] ?? .object([:])
-        try await engine.store.setMetadata(Self.stateKey, state.setting("withdrawals",
-            withdrawals.setting(SyncJSONKey(subject), withdrawal.map(SyncJSON.string))))
-    }
-
     func hasPendingPublication() async -> Bool {
         guard let state = try? await engine.store.metadata(Self.stateKey),
               let progress = state["progress"]?.dictionary else { return false }
@@ -683,14 +676,4 @@ struct LegacyUsageForwarding: Sendable {
         try await engine.store.setMetadata(Self.stateKey, state.setting("progress", .object(next)))
     }
 
-}
-
-extension SyncStore {
-    func legacyObservedWithdrawals(workspace: String, owner: String) throws -> [String: String] {
-        guard let state = try metadata("usage_legacy_forwarding"),
-              state["workspace"] == .string(workspace), state["owner"] == .string(owner) else { return [:] }
-        return state["withdrawals"]?.dictionary?.reduce(into: [:]) { result, row in
-            result[row.key.text] = row.value.text
-        } ?? [:]
-    }
 }

@@ -200,7 +200,8 @@ extension SyncViewer {
             subjects: revisions, handoffs: handoffs, validClaims: authority.validClaims,
             reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
             unavailableSummaryOwners: controls.unavailableSummaryOwners)
-        let subjects = SyncUsageSummary.selectSubjects(input)
+        guard let evidenced = try await engine.store.resolveUsageConsent(input, workspace: roster.workspace, mark: mark) else { return nil }
+        let subjects = SyncUsageSummary.selectSubjects(evidenced)
         let candidate: SyncUsageSummary.PublishedResult?
         do { candidate = try await usageSummaryCandidate(authority: authority) }
         catch let error as SyncProtocolError where error.code == "usage_summary_scan_changed" { return nil }

@@ -928,7 +928,7 @@ public actor SyncStore {
         try extras.claimReplay(self, evidence)
     }
 
-    package func finishClaimSignature<T: Sendable>(_ body: @Sendable (isolated SyncStore) throws -> T) rethrows -> T {
+    package func withUsageEvidence<T: Sendable>(_ body: @Sendable (isolated SyncStore) throws -> T) rethrows -> T {
         try body(self)
     }
 
