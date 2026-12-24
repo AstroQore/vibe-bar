@@ -20,6 +20,8 @@ struct QuotaAccountReadingState: Codable, Equatable, Sendable {
     var boundReadingID: UUID?
     var latestReadingID: UUID?
     var vaultUnavailableReadingID: UUID?
+    var requiresLoginEvidenceBinding: Bool?
+    var pendingDeletion: Bool?
     var intervals: [ClosedRange<Date>] = []
     // Present only for the first subject, until the writer checks its old lanes.
     var migrationSample: Date?
@@ -35,6 +37,7 @@ struct QuotaAccountReadingState: Codable, Equatable, Sendable {
             }
         }
         intervals = Array(intervals.suffix(64))
+
     }
 }
 
@@ -54,14 +57,15 @@ struct QuotaAccountSubjectStore: Sendable {
         delete: { try VibeBarCredentialVault.delete(service: service, account: $0) }
     )
 
-    func load(accounts: Set<String>) async -> [String: QuotaAccountSubject] {
-        guard !accounts.isEmpty else { return [:] }
+    func load(accounts: Set<String>, deletionKeys: Set<String> = []) async -> [String: QuotaAccountSubject]? {
+        guard !accounts.isEmpty || !deletionKeys.isEmpty else { return [:] }
         return await withCheckedContinuation { continuation in
             queue.async {
-                let entries = (try? read()) ?? []
+                guard let entries = try? read() else { continuation.resume(returning: nil); return }
                 let decoder = JSONDecoder()
                 var subjects: [String: QuotaAccountSubject] = [:]
-                for entry in entries where accounts.contains(entry.account) {
+                for entry in entries where accounts.contains(entry.account)
+                    || deletionKeys.contains(QuotaAccountReadingStore.key(entry.account)) {
                     guard let subject = try? decoder.decode(QuotaAccountSubject.self, from: entry.data),
                           subject.version == 1, QuotaAccountSubject.normalizedEmail(subject.email) == subject.email
                     else { continue }
@@ -81,6 +85,8 @@ struct QuotaAccountSubjectStore: Sendable {
                     } else {
                         try delete(id)
                     }
+                    continuation.resume(returning: true)
+                } catch KeychainStore.KeychainError.itemNotFound where subject == nil {
                     continuation.resume(returning: true)
                 } catch {
                     continuation.resume(returning: false)

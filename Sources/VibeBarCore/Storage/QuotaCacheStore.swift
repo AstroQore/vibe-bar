@@ -8,6 +8,7 @@ public enum QuotaCacheStore {
         var queriedAt: Date
         var readingID: UUID?
         var mixedSources: Bool?
+        var requiresBindingForEmailTag: Bool?
         var breaksSubjectContinuity: Bool?
         var chatGPTChat: ChatGPTChatSummary?
         var resetCredits: ResetCredits?
@@ -19,7 +20,7 @@ public enum QuotaCacheStore {
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
-            case subscriptionCredits, readingID, mixedSources, breaksSubjectContinuity
+            case subscriptionCredits, readingID, mixedSources, breaksSubjectContinuity, requiresBindingForEmailTag
         }
 
         init(from decoder: Decoder) throws {
@@ -29,6 +30,7 @@ public enum QuotaCacheStore {
             plan = try c.decodeIfPresent(String.self, forKey: .plan)
             queriedAt = try c.decode(Date.self, forKey: .queriedAt)
             readingID = try? c.decodeIfPresent(UUID.self, forKey: .readingID)
+            requiresBindingForEmailTag = try? c.decodeIfPresent(Bool.self, forKey: .requiresBindingForEmailTag)
             mixedSources = try? c.decodeIfPresent(Bool.self, forKey: .mixedSources)
             breaksSubjectContinuity = try? c.decodeIfPresent(Bool.self, forKey: .breaksSubjectContinuity)
             chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
@@ -44,6 +46,7 @@ public enum QuotaCacheStore {
             self.plan = quota.plan
             self.queriedAt = quota.queriedAt
             self.readingID = quota.readingID
+            self.requiresBindingForEmailTag = quota.requiresBindingForEmailTag ? true : nil
             self.mixedSources = quota.emailCoversAllBuckets ? nil : true
             self.breaksSubjectContinuity = quota.breaksSubjectContinuity ? true : nil
             self.chatGPTChat = quota.chatGPTChat
@@ -72,6 +75,7 @@ public enum QuotaCacheStore {
                 usageBreakdown: usageBreakdown
             )
             quota.readingID = readingID
+            quota.requiresBindingForEmailTag = requiresBindingForEmailTag == true
             quota.emailCoversAllBuckets = mixedSources != true
             quota.breaksSubjectContinuity = breaksSubjectContinuity == true
             return quota

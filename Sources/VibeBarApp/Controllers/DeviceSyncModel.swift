@@ -1078,7 +1078,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if let quota {
             try await runRange(.quota) {
                 let enabled = presentation.preferences.syncQuota
-                let ready = quotaIdentityReady()
+                let ready = !enabled || quotaIdentityReady()
                 if enabled, ready, writable {
                     await resolveQuotaSubjects(quota)
                     try Task.checkCancellation()

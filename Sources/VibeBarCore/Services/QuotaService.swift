@@ -87,7 +87,10 @@ public final class QuotaService: ObservableObject {
     private var readingTasks: [String: Task<Void, Never>] = [:]
     private var subjectPersistenceGeneration: UInt64 = 0
     private var readingsWhileDisabled: Set<String> = []
-    public var quotaAccountSubjectsReady: Bool { subjectLoadTask == nil }
+    private var unresolvedVaultSubjects: Set<String> = []
+    private var pendingSubjectClears: Set<String> = []
+    private var restoredQuotaIDs: Set<String> = []
+    public var quotaAccountSubjectsReady: Bool { persistQuotaSubjects() && subjectLoadTask == nil }
     private var persistenceTasks: [UUID: Task<Void, Never>] = [:]
 
     private struct IsolatedPersistence {
@@ -177,6 +180,7 @@ public final class QuotaService: ObservableObject {
         }
         let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
         self.lastSuccessByAccount = cached
+        restoredQuotaIDs = Set(cached.keys)
         self.readingsWhileDisabled = Set(cached.values.filter(\.breaksSubjectContinuity).map(\.accountId))
         self.lastUpdatedByAccount = cached.mapValues(\.queriedAt)
         // A cache entry is by definition the last thing that succeeded, so at
@@ -337,9 +341,17 @@ public final class QuotaService: ObservableObject {
         switch outcome {
         case .completed(.success(var quota)):
             let previous = lastSuccessByAccount[account.id]
-            let oldEmail = QuotaAccountSubject.normalizedEmail(previous?.email) ?? subjects[account.id]?.email
+            let previousState = readingStates[account.id]
+            let previousSubject = subjects[account.id]
+            let restoredEmail = if let readingID = previous?.readingID, previousState?.boundReadingID == readingID,
+                                   previousState?.subjectID == previousSubject?.subjectID { previousSubject?.email }
+                else { nil as String? }
+            let oldEmail = QuotaAccountSubject.normalizedEmail(previous?.email) ?? restoredEmail
             let newEmail = QuotaAccountSubject.normalizedEmail(quota.email)
-            let switched = oldEmail != nil && newEmail != nil && oldEmail != newEmail
+            // A cached window has no mailbox. A new identified reading must
+            // not inherit it until the restored binding proves the account.
+            let switched = newEmail != nil && oldEmail != newEmail
+                && (oldEmail != nil || restoredQuotaIDs.contains(account.id))
             // Claude serves reset credits to the web session only. A refresh
             // answered by the Claude Code login cannot see them, which is not
             // the same as there being none.
@@ -410,9 +422,12 @@ public final class QuotaService: ObservableObject {
                               readingID == readingState.boundReadingID, readingID == readingState.latestReadingID {
             subject.email
         } else { nil as String? }
-        let intervals: [ClosedRange<Date>]? = if let portableEmail, portableEmail != loginEmail {
+        let restrictLoginEvidence = readingState?.requiresLoginEvidenceBinding == true
+            || snapshot?.requiresBindingForEmailTag == true
+            || (loginEmail != nil && (subject.map { $0.email != loginEmail } ?? unresolvedVaultSubjects.contains(identity.id)))
+        let intervals: [ClosedRange<Date>]? = if let portableEmail, portableEmail != loginEmail || restrictLoginEvidence {
             readingState?.intervals ?? []
-        } else if suppressEmail || (!usesProviderID && loginEmail == nil) {
+        } else if !usesProviderID && (suppressEmail || restrictLoginEvidence || loginEmail == nil) {
             []
         } else { nil }
         var evidence: [String: DeviceSyncQuotaEvidence] = [:]
@@ -509,19 +524,31 @@ public final class QuotaService: ObservableObject {
     public func clear(accountId: String) {
         clearedSyncAccounts.insert(accountId)
         if inFlightAccountIds.contains(accountId) { clearedDuringFetch.insert(accountId) }
+        pendingSubjectClears.insert(accountId)
+        restoredQuotaIDs.remove(accountId)
         let pendingSubject = subjectLoadTask
         enqueueReading(for: accountId) { [weak self] in
             await pendingSubject?.value
             guard let self else { return }
             await (self.isolatedPersistence?.cache ?? .shared).delete(accountId: accountId)
             self.sampledReadings.removeValue(forKey: accountId)
+            defer { self.pendingSubjectClears.remove(accountId) }
             let subject = self.subjects.removeValue(forKey: accountId)
-            let existing = self.readingStates.removeValue(forKey: accountId)
-            guard self.persistQuotaSubjects(), subject != nil || existing != nil else { return }
-            let state = QuotaAccountReadingState(migrationDecided: true)
+            let key = QuotaAccountReadingStore.key(accountId)
+            let existing = await self.readingStore.load()[key]
+            self.readingStates.removeValue(forKey: accountId)
+            self.unresolvedVaultSubjects.remove(accountId)
+            guard subject != nil || existing?.subjectID != nil || existing?.pendingDeletion == true else { return }
+            // Sign-out removes previously stored identity even when quota sync
+            // is off. Only the opaque deletion marker remains if vault I/O fails.
+            var state = QuotaAccountReadingState(migrationDecided: true)
+            state.pendingDeletion = true
+            try? await self.readingStore.save(state, for: key)
+            if await self.subjectStore?.save(nil, for: accountId) == true {
+                state.pendingDeletion = nil
+                try? await self.readingStore.save(state, for: key)
+            }
             self.readingStates[accountId] = state
-            try? await self.readingStore.save(state, for: QuotaAccountReadingStore.key(accountId))
-            if subject != nil { _ = await self.subjectStore?.save(nil, for: accountId) }
         }
         lastSuccessByAccount.removeValue(forKey: accountId)
         if selectedSyncSnapshot(for: accountId) != nil { updateVisibleSyncQuota() }
@@ -772,20 +799,35 @@ public final class QuotaService: ObservableObject {
         subjectLoadTask = Task { [weak self, readingStore, subjectLoadTimeout] in
             let stored = await readingStore.load()
             let accounts = Set(accountIDs.filter { stored[QuotaAccountReadingStore.key($0)]?.subjectID != nil })
-            let result = await AsyncTimeout.run(seconds: subjectLoadTimeout) { await subjectStore.load(accounts: accounts) }
+            let deletionKeys = Set(stored.filter { $0.value.pendingDeletion == true }.keys)
+            let result = await AsyncTimeout.run(seconds: subjectLoadTimeout) {
+                await subjectStore.load(accounts: accounts, deletionKeys: deletionKeys)
+            }
             guard let self else { return }
             defer { self.subjectLoadTask = nil }
-            let loaded: [String: QuotaAccountSubject]
-            if case .completed(let values) = result { loaded = values } else { loaded = [:] }
-            for id in accountIDs {
-                guard var state = stored[QuotaAccountReadingStore.key(id)] else { continue }
+            let loaded: [String: QuotaAccountSubject]?
+            if case .completed(let values) = result { loaded = values } else { loaded = nil }
+            if let loaded {
+                for id in loaded.keys where deletionKeys.contains(QuotaAccountReadingStore.key(id)) {
+                    let key = QuotaAccountReadingStore.key(id)
+                    guard await readingStore.load()[key]?.pendingDeletion == true,
+                          await subjectStore.save(nil, for: id) else { continue }
+                    try? await readingStore.save(.init(migrationDecided: true), for: key)
+                }
+            }
+            let currentStates = await readingStore.load()
+            for id in accountIDs where !self.pendingSubjectClears.contains(id) {
+                guard var state = currentStates[QuotaAccountReadingStore.key(id)], state.pendingDeletion != true else { continue }
+                if loaded == nil, state.subjectID != nil {
+                    self.unresolvedVaultSubjects.insert(id)
+                }
                 let cacheMismatch = cachedReadingIDs[id] != state.latestReadingID
-                let vaultMismatch = loaded[id]?.subjectID != state.subjectID
+                let vaultMismatch = loaded != nil && loaded?[id]?.subjectID != state.subjectID
                 if cacheMismatch || vaultMismatch {
                     state.intervals = []
                     state.boundReadingID = nil
                     state.migrationSample = nil
-                    if self.persistQuotaSubjects(), (cacheMismatch || loaded[id] != nil),
+                    if self.persistQuotaSubjects(), (cacheMismatch || loaded != nil),
                        state != stored[QuotaAccountReadingStore.key(id)] {
                         try? await readingStore.save(state, for: QuotaAccountReadingStore.key(id))
                     }
@@ -798,7 +840,7 @@ public final class QuotaService: ObservableObject {
                     self.readingsWhileDisabled.remove(id)
                 }
                 self.readingStates[id] = state
-                self.subjects[id] = loaded[id]
+                self.subjects[id] = state.subjectID == nil ? nil : loaded?[id]
             }
         }
     }
@@ -816,12 +858,14 @@ public final class QuotaService: ObservableObject {
         let generation = subjectPersistenceGeneration
         let login = QuotaAccountSubject.normalizedEmail(identity?.email)
         let email = isMock || !quota.emailCoversAllBuckets ? nil : QuotaAccountSubject.normalizedEmail(quota.email)
+        quota.requiresBindingForEmailTag = canBind && login != nil && email != nil && email != login
         if canBind && !enabled { readingsWhileDisabled.insert(id) }
         quota.breaksSubjectContinuity = canBind && readingsWhileDisabled.contains(id)
         let pendingLoad = subjectLoadTask
         let precedingReadingID = lastSuccessByAccount[id]?.readingID
+        restoredQuotaIDs.remove(id)
         let reading = quota
-        store(success: quota, now: sampledAt, isRawReading: true, skipCacheWrite: canBind && !enabled,
+        store(success: quota, now: sampledAt, isRawReading: true, skipCacheWrite: canBind,
               persistBeforeSampling: { [weak self] in
             await pendingLoad?.value
             guard let self else { return false }
@@ -835,9 +879,18 @@ public final class QuotaService: ObservableObject {
                 disabledReading.breaksSubjectContinuity = true
                 return await (self.isolatedPersistence?.cache ?? .shared).saveImmediately(disabledReading)
             }
+            let cache = self.isolatedPersistence?.cache ?? .shared
+            let offGap = self.readingsWhileDisabled.contains(id)
+            if let login, email == login, self.readingStates[id] == nil, !offGap {
+                // Stable login-only accounts still use the existing throttle.
+                await cache.save(reading)
+                return true
+            }
+            // Write the matching cache before advancing reading state.
+            guard await cache.saveImmediately(reading) else { return false }
             return await self.persistReading(id: id, readingID: readingID, email: email, login: login,
                                              sampledAt: sampledAt, precedingReadingID: precedingReadingID,
-                                             offGap: self.readingsWhileDisabled.contains(id), generation: generation)
+                                             offGap: offGap, generation: generation)
         })
         return quota
     }
@@ -845,11 +898,6 @@ public final class QuotaService: ObservableObject {
     private func persistReading(id: String, readingID: UUID, email: String?, login: String?,
                                 sampledAt: Date, precedingReadingID: UUID?, offGap: Bool, generation: UInt64) async -> Bool {
         guard let subjectStore else { return true }
-        let previous = subjects[id]
-        // Stable login readings need no binding, but must close an existing
-        // interval if this slot previously returned a different mailbox.
-        let mailbox = email == login ? nil : email
-        guard mailbox != nil || readingStates[id] != nil || login == nil else { return true }
         let key = QuotaAccountReadingStore.key(id)
         var state: QuotaAccountReadingState
         if let liveState = readingStates[id] {
@@ -857,7 +905,42 @@ public final class QuotaService: ObservableObject {
         } else {
             let previousState = await readingStore.load()[key]
             state = .init(migrationDecided: previousState?.migrationDecided ?? false)
+            state.pendingDeletion = previousState?.pendingDeletion
+            state.requiresLoginEvidenceBinding = previousState?.requiresLoginEvidenceBinding
         }
+        // Once a slot has carried a different mailbox, even its login mailbox
+        // needs a fresh interval. Earlier local history is no longer attributable.
+        if let login, email != nil,
+           email != login || unresolvedVaultSubjects.contains(id) || (subjects[id] != nil && subjects[id]?.email != login) {
+            state.requiresLoginEvidenceBinding = true
+            state.migrationSample = nil
+            state.migrationDecided = true
+        }
+        let mailbox = (email != login || state.requiresLoginEvidenceBinding == true) ? email : nil
+        guard mailbox != nil || readingStates[id] != nil || login == nil || offGap else { return true }
+        var lookupUnavailable = false
+        if mailbox != nil, unresolvedVaultSubjects.contains(id) {
+            if subjectWriteUptime() < retrySubjectWriteAt {
+                lookupUnavailable = true
+            } else {
+                let result = await AsyncTimeout.run(seconds: subjectLoadTimeout) {
+                    await subjectStore.load(accounts: [id])
+                }
+                if case .completed(let loaded?) = result {
+                    unresolvedVaultSubjects.remove(id)
+                    subjects[id] = loaded[id]
+                    if state.subjectID != loaded[id]?.subjectID {
+                        state.intervals = []
+                        state.boundReadingID = nil
+                        state.migrationSample = nil
+                    }
+                } else {
+                    retrySubjectWriteAt = subjectWriteUptime() + 600
+                    lookupUnavailable = true
+                }
+            }
+        }
+        let previous = subjects[id]
         let wasOpen = state.boundReadingID != nil && state.boundReadingID == state.latestReadingID
             && state.latestReadingID == precedingReadingID
         if offGap {
@@ -867,8 +950,15 @@ public final class QuotaService: ObservableObject {
             state.migrationDecided = true
         }
         var subject = previous
-        var subjectUnavailable = false
-        if let mailbox {
+        var subjectUnavailable = lookupUnavailable
+        if state.pendingDeletion == true {
+            if await subjectStore.save(nil, for: id) {
+                state.pendingDeletion = nil
+            } else {
+                subjectUnavailable = true
+            }
+        }
+        if let mailbox, !subjectUnavailable {
             if previous?.email != mailbox || previous?.subjectID != state.subjectID {
                 let sameMailbox = previous.flatMap { $0.email == mailbox ? $0 : nil }
                 let replacement = sameMailbox ?? QuotaAccountSubject(email: mailbox, subjectID: UUID())
@@ -900,7 +990,8 @@ public final class QuotaService: ObservableObject {
         }
         state.vaultUnavailableReadingID = subjectUnavailable ? readingID : nil
         if subjectUnavailable { state.boundReadingID = nil }
-        if (mailbox == nil || subjectUnavailable), !state.migrationDecided {
+        if (mailbox == nil || subjectUnavailable),
+           !state.migrationDecided || (subjectUnavailable && state.subjectID == nil) {
             state.legacyBoundary = state.legacyBoundary ?? sampledAt
         }
         guard generation == subjectPersistenceGeneration, persistQuotaSubjects() else { return false }

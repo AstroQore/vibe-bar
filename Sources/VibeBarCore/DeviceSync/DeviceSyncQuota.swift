@@ -400,8 +400,9 @@ enum SyncQuota {
             return [.text("provider-id"), .text(providerID)]
         }
         guard !local.suppressEmailIdentity, local.snapshot?.emailCoversAllBuckets != false else { return nil }
+        let loginEmail = local.snapshot?.requiresBindingForEmailTag == true ? nil : local.identity.email
         if let email = QuotaAccountSubject.normalizedEmail(local.portableEmail)
-            ?? QuotaAccountSubject.normalizedEmail(local.identity.email) {
+            ?? QuotaAccountSubject.normalizedEmail(loginEmail) {
             return [.text("email"), .text(email)]
         }
         return nil
