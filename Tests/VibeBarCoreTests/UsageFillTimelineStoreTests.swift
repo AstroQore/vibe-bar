@@ -144,7 +144,7 @@ final class UsageFillTimelineStoreTests: XCTestCase {
         }
     }
 
-    func testChatBucketsJoinTheTimelineOnceTheyHaveAPercentage() async {
+    func testRetiredChatBucketsAreSkippedEvenWithAPercentage() async {
         let store = UsageFillTimelineStore(fileURL: tempURL)
         let now = Date(timeIntervalSince1970: 1_780_000_123)
         // A counted Pro allowance has a percentage but no reset the service
@@ -158,10 +158,7 @@ final class UsageFillTimelineStoreTests: XCTestCase {
         await store.observe(quota(tool: .chatgptChat, buckets: [counted, learning]), now: now)
 
         let pro = await store.points(accountId: "acct-1", bucketId: "gpt6_pro_weekly")
-        XCTAssertEqual(pro.count, 1)
-        XCTAssertEqual(pro.first?.usedPercent, 3)
-        XCTAssertNil(pro.first?.resetAt)
-        XCTAssertEqual(pro.first?.rawWindowSeconds, 604_800)
+        XCTAssertTrue(pro.isEmpty)
         let image = await store.points(accountId: "acct-1", bucketId: "image_gen")
         XCTAssertTrue(image.isEmpty, "a bucket without a percentage is not stored as zero")
     }
@@ -222,12 +219,17 @@ final class UsageFillTimelineStoreTests: XCTestCase {
             usedPercent: 42,
             sampledAt: sampledAt
         )
-        struct LegacyStorage: Encodable {
-            let schemaVersion = 1
-            let points: [FillTimelinePoint]
-        }
+        let encoded = try JSONEncoder().encode(point)
+        let codex = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var chat = codex
+        chat["tool"] = "chatgptChat"
+        chat["accountId"] = "web-chatgpt-chat"
+        chat["bucketId"] = "image_gen"
+        var unknown = codex
+        unknown["tool"] = "futureProvider"
         let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("legacy.json")
-        try JSONEncoder().encode(LegacyStorage(points: [point])).write(to: legacyURL, options: .atomic)
+        let json = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "points": [codex, unknown, chat]])
+        try json.write(to: legacyURL, options: .atomic)
 
         let store = UsageFillTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
         let migrated = await store.points(accountId: "acct-legacy", bucketId: "weekly")
@@ -244,5 +246,7 @@ final class UsageFillTimelineStoreTests: XCTestCase {
         let reopened = UsageFillTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
         let persisted = await reopened.points(accountId: "acct-legacy", bucketId: "weekly")
         XCTAssertEqual(persisted.count, 1)
+        let all = await reopened.allPoints()
+        XCTAssertEqual(Set(all.map(\.tool)), [.codex, .chatgptChat])
     }
 }

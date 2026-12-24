@@ -401,7 +401,8 @@ public final class MCPServer: @unchecked Sendable {
         let tools = try arguments.optionalEnumList("tools", ToolType.self)
         let includeForecast = try arguments.optionalBool("includeForecast") ?? false
         let accounts = try await dataSource.quotaAccounts(tools: tools, includeForecast: includeForecast)
-        return MCPQuotaSnapshotDTO(generatedAt: now(), accounts: accounts)
+        let retired = Set(RetiredQuotaProviders.tools.map(\.rawValue))
+        return MCPQuotaSnapshotDTO(generatedAt: now(), accounts: accounts.filter { !retired.contains($0.tool) })
     }
 
     private func quotaRefresh(_ arguments: MCPArguments) async throws -> MCPRefreshResultDTO {
@@ -673,7 +674,12 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func statusGet(_ arguments: MCPArguments) async throws -> MCPServiceStatusDTO {
-        try await dataSource.serviceStatus(tools: try arguments.optionalEnumList("tools", ToolType.self))
+        let tools = try arguments.optionalEnumList("tools", ToolType.self)?
+            .filter { !RetiredQuotaProviders.contains($0) }
+        let status = try await dataSource.serviceStatus(tools: tools)
+        let retired = Set(RetiredQuotaProviders.tools.map(\.rawValue))
+        return MCPServiceStatusDTO(generatedAt: status.generatedAt, lastFetched: status.lastFetched,
+                                   companies: status.companies.filter { !retired.contains($0.tool) })
     }
 
     private func pricingEffective(_ arguments: MCPArguments) async throws -> MCPPricingDTO {

@@ -44,6 +44,33 @@ final class SettingsStoreMergeTests: XCTestCase {
     /// The case the whole change exists for: a key written by another client
     /// or a newer build, which `AppSettings` drops on decode, is still in the
     /// file after this build saves.
+    func testRetirementWritesBothFlagsForDowngradeAndPreservesOtherWritersKeys() throws {
+        for input in [
+            #"{"futureSetting":{"a":1}}"#,
+            #"{"chatGPTChat":{"enabled":true,"trackProModels":true,"futureKey":"keep"}}"#
+        ] {
+            try writeFile(input)
+            let store = try makeStore()
+            XCTAssertFalse(store.settings.chatGPTChat.enabled)
+            XCTAssertFalse(store.settings.chatGPTChat.trackProModels)
+            let saved = try fileObject()
+            let legacy = try XCTUnwrap(saved["chatGPTChat"] as? [String: Any])
+            // Version 0 and missing keys both meant "on" to the old reader.
+            let oldVersion = legacy["defaultsVersion"] as? Int ?? 0
+            XCTAssertGreaterThanOrEqual(oldVersion, 1)
+            XCTAssertFalse(legacy["enabled"] as? Bool ?? true)
+            XCTAssertFalse(legacy["trackProModels"] as? Bool ?? true)
+            if input.contains("futureKey") { XCTAssertEqual(legacy["futureKey"] as? String, "keep") }
+
+            try writeFile(#"{"chatGPTChat":{"enabled":true,"trackProModels":true,"futureKey":"external"}}"#)
+            store.flush()
+            let next = try XCTUnwrap(try fileObject()["chatGPTChat"] as? [String: Any])
+            XCTAssertEqual(next["futureKey"] as? String, "external")
+            XCTAssertEqual(next["enabled"] as? Bool, false)
+            XCTAssertEqual(next["trackProModels"] as? Bool, false)
+        }
+    }
+
     func testAKeyThisBuildCannotDecodeSurvivesASave() throws {
         try writeFile(#"{"displayMode":"remaining","refreshIntervalSeconds":600,"futureSetting":{"a":1}}"#)
 

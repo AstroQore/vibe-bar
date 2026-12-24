@@ -67,6 +67,23 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(accounts.first?["tool"]?.stringValue, "codex")
     }
 
+    func testRetiredChatIsAbsentFromQuotaAndStatusTools() async throws {
+        source.includeLegacyChat = true
+        let quota = try await call("quota.get")
+        XCTAssertEqual(quota["accounts"]?.arrayValue?.compactMap { $0["tool"]?.stringValue }, ["claude", "codex"])
+        let legacyArgument = MCPJSON.object(["tools": .array([.string("chatgptChat")])])
+        let selected = try await call("quota.get", legacyArgument)
+        XCTAssertEqual(selected["accounts"]?.arrayValue, [])
+        let status = try await call("status.get", legacyArgument)
+        XCTAssertEqual(status["companies"]?.arrayValue, [])
+
+        let old = AccountQuota(accountId: "legacy", tool: .chatgptChat, buckets: [],
+                               chatGPTChat: .init(transport: "fixture"))
+        let dto = MCPQuotaAccountDTO(quota: old, lastUpdated: nil, lastAttempted: nil, inFlight: false, error: nil)
+        let decoded = try JSONDecoder().decode(MCPQuotaAccountDTO.self, from: JSONEncoder().encode(dto))
+        XCTAssertNotNil(decoded.chatAllowance)
+    }
+
     func testQuotaRefreshDefaultsToStaleOnly() async throws {
         let result = try await call("quota.refresh")
         XCTAssertEqual(result["mode"]?.stringValue, "stale-only")

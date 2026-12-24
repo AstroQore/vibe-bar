@@ -22,7 +22,7 @@ public enum QuotaCacheStore {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             tool = try c.decode(ToolType.self, forKey: .tool)
-            buckets = try c.decode([QuotaBucket].self, forKey: .buckets)
+            buckets = try c.decode([LossyHistoryEntry<QuotaBucket>].self, forKey: .buckets).compactMap(\.value)
             plan = try c.decodeIfPresent(String.self, forKey: .plan)
             queriedAt = try c.decode(Date.self, forKey: .queriedAt)
             chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
@@ -81,10 +81,12 @@ public enum QuotaCacheStore {
 
     public static func load(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) -> AccountQuota? {
         if let stored = try? VibeBarLocalStore.readJSON(StoredQuota.self, from: url(for: accountId, base: base)) {
+            guard !RetiredQuotaProviders.contains(stored.tool) else { return nil }
             return stored.quota(accountId: accountId)
         }
 
-        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId, base: base)) else {
+        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId, base: base)),
+              !RetiredQuotaProviders.contains(legacy.tool) else {
             return nil
         }
         let sanitized = AccountQuota(

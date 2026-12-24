@@ -102,7 +102,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         accountId = try c.decode(String.self, forKey: .accountId)
         tool = try c.decode(ToolType.self, forKey: .tool)
-        buckets = try c.decode([QuotaBucket].self, forKey: .buckets)
+        buckets = try c.decode([LossyHistoryEntry<QuotaBucket>].self, forKey: .buckets).compactMap(\.value)
         plan = VisibleSecretRedactor.dropIfSensitive(try c.decodeIfPresent(String.self, forKey: .plan))
         email = try c.decodeIfPresent(String.self, forKey: .email)
         queriedAt = try c.decode(Date.self, forKey: .queriedAt)

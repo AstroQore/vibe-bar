@@ -2519,6 +2519,7 @@ public extension MenuBarComposition {
     ) -> TokenContent? {
         switch token.kind {
         case let .logo(tool):
+            guard !RetiredQuotaProviders.contains(tool) else { return nil }
             return TokenContent(
                 text: nil,
                 glyph: .provider(tool),

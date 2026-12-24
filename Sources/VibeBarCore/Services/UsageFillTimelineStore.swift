@@ -23,9 +23,9 @@ public actor UsageFillTimelineStore {
         legacyJSONURL: VibeBarLocalStore.fillTimelineURL
     )
 
-    private struct LegacyStorage: Codable {
+    private struct LegacyStorage: Decodable {
         var schemaVersion: Int
-        var points: [FillTimelinePoint]
+        var points: [LossyHistoryEntry<FillTimelinePoint>]
     }
 
     private let fileURL: URL
@@ -47,10 +47,8 @@ public actor UsageFillTimelineStore {
     /// Defensive cap on the legacy import: a JSON file past this size is
     /// corrupt, not legitimate history.
     private static let maxLegacyFileBytes = 24 * 1024 * 1024
-    /// The providers with a dedicated card, ChatGPT Chat included. The list
-    /// used to be written out by hand and missed a provider twice: Cursor
-    /// when it was promoted, and Chat from the day it was added, whose
-    /// learned and counted buckets never reached the Workbench timelines.
+    /// The current dedicated-card providers. Retired rows remain readable
+    /// for compatibility with the persisted timeline.
     private static let supportedTools = Set(ToolType.dedicatedCardProviders)
 
     public init(fileURL: URL = UsageFillTimelineStore.defaultFileURL(), legacyJSONURL: URL? = nil) {
@@ -290,7 +288,8 @@ public actor UsageFillTimelineStore {
         guard let upsert else { return }
         defer { sqlite3_finalize(upsert) }
         database.exec("BEGIN IMMEDIATE")
-        for point in legacy.points {
+        for entry in legacy.points {
+            guard let point = entry.value else { continue }
             sqlite3_reset(upsert)
             database.bindText(upsert, 1, point.accountId)
             database.bindText(upsert, 2, point.tool.rawValue)

@@ -191,7 +191,10 @@ struct EInkSlidesEditor: View {
         for (index, page) in pageSlides.enumerated() {
             for fieldID in page.quotaFieldIDs where pageByField[fieldID] == nil { pageByField[fieldID] = index + 1 }
         }
-        let shown = slide.orderedQuotaFieldIDs
+        let shown = slide.orderedQuotaFieldIDs.filter { fieldID in
+            guard let tool = EInkDataAssembler.selector(fieldID: fieldID)?.tool else { return true }
+            return !RetiredQuotaProviders.contains(tool)
+        }
         let taken = Set(shown)
         // A page is marked where it first starts: a long name the panel
         // could not fit moves to the next page, so the order and the pages do
