@@ -35,13 +35,17 @@ package struct UsageAuthorityMetadata: Sendable {
     fileprivate let now: Int64
     fileprivate let scope: UsageSummaryInput.Scope
     fileprivate let pricing: UsageSummaryInput.Pricing
-    fileprivate let withdrawals: [String: String]
+    fileprivate let closedGrants: Set<String>
 
-    fileprivate func input(controls: SyncViewer.UsageSummaryControls) -> UsageSummaryInput {
-        UsageSummaryInput(now: now, scope: scope, pricing: pricing, devices: devices, full: full,
+    func input(controls: SyncViewer.UsageSummaryControls) -> UsageSummaryInput {
+        var input = UsageSummaryInput(now: now, scope: scope, pricing: pricing, devices: devices, full: full,
             legacyFeeds: legacyFeeds, subjects: controls.revisions, handoffs: controls.handoffs,
             validClaims: controls.authority.validClaims, reference: reference, term: term,
-            unavailableSummaryOwners: controls.unavailableSummaryOwners, observedWithdrawals: withdrawals)
+            unavailableSummaryOwners: controls.unavailableSummaryOwners)
+        input.consents = controls.consents
+        input.bindingReceipts = controls.bindingReceipts
+        input.closedGrants = closedGrants
+        return input
     }
 }
 
@@ -329,23 +333,21 @@ extension DeviceSyncEngine {
                                         scope: UsageSummaryInput.Scope = .group,
                                         reference: UsageSummaryInput.Reference? = nil,
                                         term: UsageSummaryInput.Term? = nil,
-                                        observedWithdrawals: [String: String] = [:],
                                         allowMissingAcceptedState: Bool = false) async throws -> UsageAuthoritySnapshot {
         try await captureUsageAuthority(now: now, pricing: pricing, scope: scope, reference: reference, term: term,
-                                        observedWithdrawals: observedWithdrawals, allowMissingAcceptedState: allowMissingAcceptedState, beforePin: {})
+                                        allowMissingAcceptedState: allowMissingAcceptedState, beforePin: {})
     }
 
     #if DEBUG
     package func usageAuthoritySnapshot(now: Int64, pricing: UsageSummaryInput.Pricing,
                                         afterControls: @Sendable () async throws -> Void) async throws -> UsageAuthoritySnapshot {
         try await captureUsageAuthority(now: now, pricing: pricing, scope: .group, reference: nil, term: nil,
-                                        observedWithdrawals: [:], allowMissingAcceptedState: false, beforePin: afterControls)
+                                        allowMissingAcceptedState: false, beforePin: afterControls)
     }
     #endif
 
     private func captureUsageAuthority(now: Int64, pricing: UsageSummaryInput.Pricing, scope: UsageSummaryInput.Scope,
                                        reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?,
-                                       observedWithdrawals: [String: String],
                                        allowMissingAcceptedState: Bool, beforePin: () async throws -> Void) async throws -> UsageAuthoritySnapshot {
         for delay in [25, 50, 0] {
             guard !isDisabled(), !usageAuthorityReadsPaused, let current = context, current.configuration.phase == .member,
@@ -362,7 +364,7 @@ extension DeviceSyncEngine {
                 try Self.checkRevokedOwners(roster: roster, mark: mark)
                 let captured = try await store.captureAuthorityIndex(roster: roster, mark: mark,
                     workspace: current.workspace, device: current.device, now: now, pricing: pricing, scope: scope,
-                    reference: reference, term: term, withdrawals: observedWithdrawals,
+                    reference: reference, term: term,
                     allowMissingAcceptedState: allowMissingAcceptedState, readDisabled: usageReadDisabled)
                 do {
                     let reader = SyncViewer(engine: self)
@@ -412,7 +414,7 @@ extension DeviceSyncEngine {
 extension SyncStore {
     fileprivate func captureAuthorityIndex(roster: SyncRoster, mark: UsageSummaryReadMark, workspace: String,
         device: String, now: Int64, pricing: UsageSummaryInput.Pricing, scope: UsageSummaryInput.Scope,
-        reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?, withdrawals: [String: String],
+        reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?,
         allowMissingAcceptedState: Bool, readDisabled: @escaping @Sendable () -> Bool) throws
         -> (connection: SyncUsageReadConnection, metadata: UsageAuthorityMetadata,
             heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?, adopted: Bool, evidence: UsageAuthorityLocalEvidence) {
@@ -478,7 +480,7 @@ extension SyncStore {
         }
         let catalogue = UsageAuthorityMetadata(devices: devices, full: full, legacyFeeds: legacyFeeds,
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
-            withdrawals: withdrawals)
+            closedGrants: try closedUsageGrants(workspace: workspace))
         let evidence = try usageAuthorityLocalEvidence(roster: roster, mark: mark)
         return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted, evidence)
     }

@@ -10,7 +10,9 @@ human-facing version of the same rules.
 
 - Upstream: `AstroQore/vibe-bar` on GitHub.
 - Default branch: `main`.
-- License: AGPL-3.0-only. Any contribution is licensed under AGPL-3.0.
+- License: AGPL-3.0-only, except `Sources/VibeBarSyncKit/`, which is Apache-2.0
+  (its own `LICENSE`). A contribution is licensed under the licence of the
+  directory it changes.
 
 ## Branch and worktree rules
 
