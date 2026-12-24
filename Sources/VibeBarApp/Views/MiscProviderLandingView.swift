@@ -170,6 +170,9 @@ struct MiscProviderLandingView: View {
 private struct OutcomeRow: View {
     let title: String
     let outcome: MiscCookieResolver.BatchImportOutcome.Result
+    /// The inputs are data and do not move with the language; this does, so
+    /// SwiftUI redraws the line when it changes.
+    private let language = LanguageStamp.current
 
     var body: some View {
         HStack(spacing: 6) {
@@ -192,7 +195,7 @@ private struct OutcomeRow: View {
         case .noSessionFound:   return "minus.circle"
         case .keychainCooldown: return "lock.slash"
         case .cookiesDisabled:  return "slash.circle"
-        case .saveFailed:       return "exclamationmark.triangle"
+        case .saveFailed, .browserUnreadable: return "exclamationmark.triangle"
         }
     }
 
@@ -200,7 +203,7 @@ private struct OutcomeRow: View {
         switch outcome {
         case .imported:                         return .green
         case .noSessionFound, .cookiesDisabled: return .secondary
-        case .keychainCooldown, .saveFailed:    return .orange
+        case .keychainCooldown, .saveFailed, .browserUnreadable: return .orange
         }
     }
 
@@ -219,6 +222,8 @@ private struct OutcomeRow: View {
             return "Cookie sources turned off in settings.json"
         case .saveFailed:
             return "Could not save to Keychain"
+        case let .browserUnreadable(failure):
+            return failure.message
         }
     }
 

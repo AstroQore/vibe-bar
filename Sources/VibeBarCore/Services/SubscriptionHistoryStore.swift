@@ -60,13 +60,14 @@ public actor SubscriptionHistoryStore {
     }
 
     private struct VersionHeader: Decodable { let schemaVersion: Int }
+    private enum StorageError: Error { case newerSchema }
 
     private let fileURL: URL
     /// Last-good protection: completed cycles and reset-credit receipts are
     /// inferred once, from observations that are gone afterwards.
     private var stateFile: LastGoodStateFile
-    /// The file is there but neither it nor its `.bak` decodes. Observations
-    /// still update memory; nothing is written over the file this launch.
+    /// The primary cannot safely be replaced. Observations can still update
+    /// memory for this launch, starting from a usable backup if available.
     private var isFileUnreadable = false
     private var cachedStorage: Storage?
     /// Positions in `cachedStorage.samples`, keyed by account + bucket.
@@ -1039,7 +1040,9 @@ public actor SubscriptionHistoryStore {
 
     private func load() -> Storage {
         if let cachedStorage { return cachedStorage }
-        switch stateFile.read(Self.decodeStorage) {
+        let result = stateFile.read(Self.decodeStorage)
+        isFileUnreadable = stateFile.primaryCouldNotBeRead
+        switch result {
         case .missing:
             break
         case .unreadable:
@@ -1057,11 +1060,11 @@ public actor SubscriptionHistoryStore {
         return empty
     }
 
-    /// A file of another schema version decodes as a fresh store, as it
-    /// always has — that is a deliberate discard, not damage. Only bytes
-    /// that are not this file at all throw, and so count as unreadable.
+    /// An obsolete schema still starts fresh. A newer schema is unreadable
+    /// to this build, so LastGoodStateFile can offer a readable backup.
     private static func decodeStorage(_ data: Data) throws -> Storage {
         let header = try JSONDecoder().decode(VersionHeader.self, from: data)
+        guard header.schemaVersion <= storageSchemaVersion else { throw StorageError.newerSchema }
         guard header.schemaVersion == storageSchemaVersion else { return Storage() }
         return try JSONDecoder().decode(Storage.self, from: data)
     }
@@ -1112,7 +1115,22 @@ public actor SubscriptionHistoryStore {
         guard !isFileUnreadable else { return }
         guard let data = try? JSONEncoder().encode(storage) else { return }
         do {
-            try stateFile.write(data) { (try? Self.decodeStorage($0)) != nil }
+            try stateFile.write(data) { previous in
+                do {
+                    _ = try Self.decodeStorage(previous)
+                    return true
+                } catch StorageError.newerSchema {
+                    // A readable backup can supply history without replacing
+                    // the newer primary on the next observation.
+                    throw StorageError.newerSchema
+                } catch {
+                    return false
+                }
+            }
+        } catch StorageError.newerSchema {
+            isFileUnreadable = true
+        } catch LastGoodStateFile.WriteError.unreadablePrimary {
+            isFileUnreadable = true
         } catch {
             SafeLog.warn("Saving subscription history failed: \(SafeLog.sanitize(error.localizedDescription))")
         }

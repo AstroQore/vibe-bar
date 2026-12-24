@@ -19,7 +19,7 @@ import SQLite3
 /// for the same reason as the fill timeline: whole-file JSON rewrites of a
 /// multi-megabyte history every save throttle blew the OS disk-write budget,
 /// while WAL upserts cost a few KB per refresh. A legacy
-/// `forecast_timeline.json` is imported once and removed.
+/// `forecast_timeline.json` is removed after a committed import.
 public actor UsageForecastTimelineStore {
     public static let shared = UsageForecastTimelineStore(
         fileURL: UsageForecastTimelineStore.defaultFileURL(),
@@ -33,6 +33,7 @@ public actor UsageForecastTimelineStore {
 
     private let fileURL: URL
     private let legacyJSONURL: URL?
+    private let executeSchema: @Sendable (TimelineSQLite, String) -> Int32
     private var database: TimelineSQLite?
     private var openAttempted = false
     private var sidecarPermissionsSet = false
@@ -45,10 +46,12 @@ public actor UsageForecastTimelineStore {
     private static let pruneInterval: TimeInterval = 60 * 60
 
     private static let databaseSchemaVersion: Int32 = 1
+    // SQLITE_READONLY_ROLLBACK is a C expression macro unavailable in Swift.
+    private static let readOnlyRollback = SQLITE_READONLY | (3 << 8)
+    private static let databaseSidecars = ["-wal", "-shm", "-journal"]
     /// Highest legacy JSON schema this build can import.
     private static let legacyJSONSchemaVersion = 1
-    /// Defensive cap on the legacy import: a JSON file past this size is
-    /// corrupt, not legitimate history.
+    /// Defensive cap on the size of the JSON import read.
     private static let maxLegacyFileBytes = 24 * 1024 * 1024
     /// The providers with a dedicated card, ChatGPT Chat included. The list
     /// used to be written out by hand and missed a provider twice: Cursor
@@ -57,8 +60,15 @@ public actor UsageForecastTimelineStore {
     private static let supportedTools = Set(ToolType.dedicatedCardProviders)
 
     public init(fileURL: URL = UsageForecastTimelineStore.defaultFileURL(), legacyJSONURL: URL? = nil) {
+        self.init(fileURL: fileURL, legacyJSONURL: legacyJSONURL) { db, sql in
+            sqlite3_exec(db.handle, sql, nil, nil, nil)
+        }
+    }
+
+    init(fileURL: URL, legacyJSONURL: URL? = nil, executeSchema: @escaping @Sendable (TimelineSQLite, String) -> Int32) {
         self.fileURL = fileURL
         self.legacyJSONURL = legacyJSONURL
+        self.executeSchema = executeSchema
     }
 
     public static func defaultFileURL() -> URL {
@@ -175,6 +185,10 @@ public actor UsageForecastTimelineStore {
         close()
         lastPrunedAt = nil
         removeDatabaseFiles()
+        let directory = fileURL.deletingLastPathComponent()
+        for name in LastGoodStateFile(url: fileURL, maxBytes: .max).quarantinedNames() {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
         if let legacyJSONURL {
             try? FileManager.default.removeItem(at: legacyJSONURL)
         }
@@ -193,34 +207,28 @@ public actor UsageForecastTimelineStore {
         guard !openAttempted else { return nil }
         openAttempted = true
 
-        var db = TimelineSQLite(url: fileURL)
-        if db == nil || !Self.initializeSchema(db!) {
-            // A corrupt database loads empty and still accepts new points —
-            // same contract the JSON store had for a corrupt file.
-            db?.close()
-            removeDatabaseFiles()
-            db = TimelineSQLite(url: fileURL)
-            guard let retried = db, Self.initializeSchema(retried) else {
-                db?.close()
-                return nil
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            // Probe before opening a writer: even closing a writable
+            // connection could checkpoint a newer database's WAL.
+            guard let probe = TimelineSQLite(url: fileURL, readOnly: true) else { return nil }
+            let version = probe.readUserVersion()
+            let error = sqlite3_extended_errcode(probe.handle)
+            probe.close()
+            if let version {
+                guard supportsSchema(version) else { return nil }
+            } else if error != Self.readOnlyRollback {
+                guard Self.isCorruption(error) else {
+                    SafeLog.warn("Could not read forecast timeline schema (SQLite code \(error))")
+                    return nil
+                }
+                guard quarantineDatabase(reason: "SQLite code \(error)") else { return nil }
             }
+            // READONLY_ROLLBACK permits one writable open. Its version read
+            // triggers journal recovery before any schema initialization.
         }
-        guard let opened = db else { return nil }
 
-        if opened.userVersion > Self.databaseSchemaVersion {
-            // A future build owns this file. Start over rather than guessing
-            // at its schema — mirrors the JSON store's reset-on-future-schema.
-            opened.close()
-            removeDatabaseFiles()
-            guard let fresh = TimelineSQLite(url: fileURL), Self.initializeSchema(fresh) else {
-                return nil
-            }
-            fresh.userVersion = Self.databaseSchemaVersion
-            database = fresh
-        } else {
-            opened.userVersion = Self.databaseSchemaVersion
-            database = opened
-        }
+        guard let opened = openDatabase() else { return nil }
+        database = opened
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: fileURL.path
@@ -229,10 +237,104 @@ public actor UsageForecastTimelineStore {
         return database
     }
 
-    private static func initializeSchema(_ db: TimelineSQLite) -> Bool {
-        db.exec("""
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
+    private func supportsSchema(_ version: Int32) -> Bool {
+        guard version <= Self.databaseSchemaVersion else {
+            SafeLog.warn("Forecast timeline disabled for newer SQLite schema \(version)")
+            return false
+        }
+        return true
+    }
+
+    private func openDatabase() -> TimelineSQLite? {
+        guard let opened = TimelineSQLite(url: fileURL) else {
+            SafeLog.warn("Could not open forecast timeline database")
+            return nil
+        }
+        guard let version = opened.readUserVersion() else {
+            let error = sqlite3_extended_errcode(opened.handle)
+            opened.close()
+            if Self.isCorruption(error) { return rebuildDatabase(reason: "SQLite code \(error)") }
+            SafeLog.warn("Could not read writable forecast timeline schema (SQLite code \(error))")
+            return nil
+        }
+        guard supportsSchema(version) else {
+            opened.close()
+            return nil
+        }
+        let error = initializeSchema(opened, version: version)
+        guard error != SQLITE_OK else { return opened }
+
+        let hasIndexConflict = error == SQLITE_ERROR && Self.hasConflictingIndex(opened)
+        opened.close()
+        if Self.isCorruption(error) { return rebuildDatabase(reason: "SQLite code \(error)") }
+        if hasIndexConflict {
+            return rebuildDatabase(reason: "an index occupies the forecast_points table name")
+        }
+        SafeLog.warn("Could not initialize forecast timeline schema (SQLite code \(error))")
+        return nil
+    }
+
+    private static func isCorruption(_ error: Int32) -> Bool {
+        let primary = error & 0xff
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB
+    }
+
+    private static func hasConflictingIndex(_ db: TimelineSQLite) -> Bool {
+        guard let statement = db.prepare("""
+            SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'forecast_points' COLLATE NOCASE
+            """) else { return false }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW
+    }
+
+    private func rebuildDatabase(reason: String) -> TimelineSQLite? {
+        guard quarantineDatabase(reason: reason),
+              let fresh = TimelineSQLite(url: fileURL) else { return nil }
+        let error = initializeSchema(fresh, version: 0)
+        guard error == SQLITE_OK else {
+            SafeLog.warn("Could not initialize rebuilt forecast timeline (SQLite code \(error))")
+            fresh.close()
+            return nil
+        }
+        return fresh
+    }
+
+    /// Park the database and its sidecars together. Move the main file last
+    /// so a failed sidecar move leaves no opening for a fresh database.
+    private func quarantineDatabase(reason: String) -> Bool {
+        let fm = FileManager.default
+        let quarantine = LastGoodStateFile(url: fileURL, maxBytes: .max)
+        let previous = quarantine.quarantinedNames()
+        let destination = quarantine.quarantineDestination(now: Date(), previous: previous)
+        var moved: [(from: URL, to: URL)] = []
+        do {
+            try fm.createDirectory(at: destination, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            for suffix in Self.databaseSidecars + [""] {
+                let source = URL(fileURLWithPath: fileURL.path + suffix)
+                if !suffix.isEmpty, !fm.fileExists(atPath: source.path) { continue }
+                let target = destination.appendingPathComponent(source.lastPathComponent)
+                try fm.moveItem(at: source, to: target)
+                moved.append((source, target))
+            }
+        } catch {
+            for item in moved.reversed() {
+                try? fm.moveItem(at: item.to, to: item.from)
+            }
+            // If a rollback move failed, keep the sidecar in quarantine.
+            if (try? fm.contentsOfDirectory(atPath: destination.path)) == [] {
+                try? fm.removeItem(at: destination)
+            }
+            SafeLog.warn("Could not quarantine forecast timeline: \(SafeLog.sanitize(error.localizedDescription))")
+            return false
+        }
+        quarantine.trimQuarantine(previous: previous)
+        SafeLog.warn("Quarantined forecast timeline before rebuilding (\(reason))")
+        return true
+    }
+
+    private func initializeSchema(_ db: TimelineSQLite, version: Int32) -> Int32 {
+        let result = executeSchema(db, """
             CREATE TABLE IF NOT EXISTS forecast_points (
                 account_id TEXT NOT NULL,
                 tool TEXT NOT NULL,
@@ -246,19 +348,17 @@ public actor UsageForecastTimelineStore {
                 raw_window_seconds INTEGER,
                 PRIMARY KEY(account_id, bucket_id, slot_start)
             );
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
             """)
+        guard result == SQLITE_OK, version != Self.databaseSchemaVersion else { return result }
+        return executeSchema(db, "PRAGMA user_version = \(Self.databaseSchemaVersion)")
     }
 
     private func importLegacyJSONIfPresent() {
         guard let legacyJSONURL, let database,
               FileManager.default.fileExists(atPath: legacyJSONURL.path)
         else { return }
-        defer {
-            // One shot either way: a file that failed to decode is corrupt or
-            // from a future build, and leaving it would only re-run this on
-            // every launch. The new database is the source of truth now.
-            try? FileManager.default.removeItem(at: legacyJSONURL)
-        }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: legacyJSONURL.path),
            let size = (attrs[.size] as? NSNumber)?.intValue,
            size > Self.maxLegacyFileBytes {
@@ -277,8 +377,30 @@ public actor UsageForecastTimelineStore {
             """)
         guard let upsert else { return }
         defer { sqlite3_finalize(upsert) }
-        database.exec("BEGIN IMMEDIATE")
+        guard let newerPoint = database.prepare("""
+            SELECT 1 FROM forecast_points
+            WHERE account_id = ? AND bucket_id = ? AND slot_start = ? AND sampled_at > ?
+            """) else { return }
+        defer { sqlite3_finalize(newerPoint) }
+        // Make the import durable before deleting its only source.
+        guard database.exec("PRAGMA synchronous=FULL") else { return }
+        defer { database.exec("PRAGMA synchronous=NORMAL") }
+        guard database.exec("BEGIN IMMEDIATE") else { return }
+        var committed = false
+        defer {
+            if !committed { database.exec("ROLLBACK") }
+        }
         for point in legacy.points {
+            // A previous import may have failed before live points arrived.
+            database.bindText(newerPoint, 1, point.accountId)
+            database.bindText(newerPoint, 2, point.bucketId)
+            database.bindDouble(newerPoint, 3, point.slotStart.timeIntervalSince1970)
+            database.bindDouble(newerPoint, 4, point.sampledAt.timeIntervalSince1970)
+            let existing = sqlite3_step(newerPoint)
+            sqlite3_reset(newerPoint)
+            if existing == SQLITE_ROW { continue }
+            guard existing == SQLITE_DONE else { return }
+
             sqlite3_reset(upsert)
             database.bindText(upsert, 1, point.accountId)
             database.bindText(upsert, 2, point.tool.rawValue)
@@ -290,9 +412,12 @@ public actor UsageForecastTimelineStore {
             database.bindDouble(upsert, 8, point.projectedUsedUpperPercent)
             database.bindOptionalDouble(upsert, 9, point.resetAt?.timeIntervalSince1970)
             database.bindOptionalInt(upsert, 10, point.rawWindowSeconds)
-            sqlite3_step(upsert)
+            guard sqlite3_step(upsert) == SQLITE_DONE,
+                  sqlite3_changes(database.handle) == 1 else { return }
         }
-        database.exec("COMMIT")
+        guard database.exec("COMMIT") else { return }
+        committed = true
+        try? FileManager.default.removeItem(at: legacyJSONURL)
         setSidecarPermissionsIfNeeded()
     }
 
@@ -357,7 +482,7 @@ public actor UsageForecastTimelineStore {
     }
 
     private func removeDatabaseFiles() {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in [""] + Self.databaseSidecars {
             try? FileManager.default.removeItem(atPath: fileURL.path + suffix)
         }
     }

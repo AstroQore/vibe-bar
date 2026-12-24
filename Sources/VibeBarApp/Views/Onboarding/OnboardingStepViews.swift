@@ -278,7 +278,7 @@ private struct OnboardingCoreProviderCard: View {
 
     /// Whether this provider's web cookies are in the Keychain, and the
     /// last import's status line, if any.
-    private var cookieState: (saved: Bool, status: String?) {
+    private var cookieState: (saved: Bool, status: BrowserCookieImportStatus?) {
         switch tool {
         case .codex:
             (environment.hasOpenAIWebCookies, environment.openAIBrowserCookieImportStatus)
@@ -302,9 +302,7 @@ private struct OnboardingCoreProviderCard: View {
                 .foregroundStyle(.green)
         }
         if let status {
-            Text(status)
-                .font(.caption2)
-                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+            BrowserCookieImportStatusText(status: status)
         }
     }
 }
@@ -380,7 +378,7 @@ struct OnboardingBrowserCookiesStep: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func providerRow(_ tool: ToolType, importing: Bool, saved: Bool, status: String?) -> some View {
+    private func providerRow(_ tool: ToolType, importing: Bool, saved: Bool, status: BrowserCookieImportStatus?) -> some View {
         HStack(spacing: 10) {
             CompanyBrandBadge(tool: tool, iconSize: 17, containerSize: 24)
             Text(tool.vendorName)
@@ -394,13 +392,12 @@ struct OnboardingBrowserCookiesStep: View {
     }
 
     @ViewBuilder
-    private func statusText(importing: Bool, saved: Bool, status: String?) -> some View {
+    private func statusText(importing: Bool, saved: Bool, status: BrowserCookieImportStatus?) -> some View {
         if importing {
             Text(L10n.Onboarding.Cookies.importing)
                 .foregroundStyle(.secondary)
         } else if let status {
-            Text(status)
-                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+            BrowserCookieImportStatusText(status: status)
         } else if saved {
             Text(L10n.Onboarding.Cookies.saved)
                 .foregroundStyle(.green)
