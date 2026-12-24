@@ -187,13 +187,19 @@ public struct SyncViewQuota: Sendable, Equatable {
                 presentationDevice: String? = nil, annotatingDevices: Set<String> = [],
                 sharedPools: [SyncQuotaSharedPool] = [], readingDevicesByAccountID: [String: Set<String>] = [:]) {
         self.accounts = accounts
-        var readingDevices = readingDevicesByAccountID
-        for account in accounts { readingDevices[account.id, default: []].insert(account.device) }
-        self.readingDevicesByAccountID = readingDevices
+        self.readingDevicesByAccountID = readingDevicesByAccountID
         self.presentation = presentation
         self.presentationDevice = presentationDevice
         self.annotatingDevices = annotatingDevices
         self.sharedPools = sharedPools
+    }
+
+    /// Replaces the accounts for display while carrying their pre-selection reader provenance.
+    public func with(accounts: [SyncViewQuotaAccount]) -> Self {
+        let ids = Set(accounts.map(\.id))
+        return Self(accounts: accounts, presentation: presentation, presentationDevice: presentationDevice,
+                    annotatingDevices: annotatingDevices, sharedPools: sharedPools,
+                    readingDevicesByAccountID: readingDevicesByAccountID.filter { ids.contains($0.key) })
     }
 
     public static let empty = SyncViewQuota(accounts: [])

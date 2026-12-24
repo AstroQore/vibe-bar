@@ -195,15 +195,22 @@ agree within 60 seconds and at least one bucket agrees. Rolling and
 not-started buckets are skipped. A window that starts or ends between
 observations can explain a missing or changed reset. Two adjacent
 boundaries may overlap by up to 60 seconds to allow for rounding.
-A crossed window supplies no evidence of agreement, even for short windows.
-Equal observation times are ordered by account ID for comparison.
+The observation interval also allows 60 seconds of rounding at either end.
+A crossed window supplies no evidence of agreement, even for short windows
+or when a window length is missing. Equal observation times are ordered by
+account ID for comparison.
 
 Each connected component folds only if every pair corroborates and
 each account's reader devices are disjoint from the others, including
 devices whose readings lost snapshot selection. A component can contain
 at most one portable tag, recognized by an unflagged reading from a device
-that sends a `presentation` object. Unflagged readings from older writers
-remain separate. Local readings are flagged `device_local: true`.
+that sends a `presentation` object and has reader-device provenance.
+Use `SyncViewQuota.with(accounts:)` when filtering the snapshot to preserve
+that provenance. Without it, the portable reading stays separate. Local
+readings are flagged `device_local: true`. An outside reading also blocks
+a fold if it cannot be ruled out and shares a reader device with the
+component or would introduce a second portable tag. Different resets for
+two still-active windows can rule out an outside reading.
 
 Rows are ordered by account ID and draw the newest reading (the lower
 device ID breaks a tie). The display tag is the portable tag when present,
@@ -216,9 +223,16 @@ Pass filtered folds to `make(foldedAccounts:...)` to preserve the original
 readings. `Member.sharedPool` gives the applied pool and
 `matchesAccountID` matches its references through any alias.
 For forecasts use `Member.forecast`: it uses the identity reading and that
-reading's own bucket with its lanes. If that reading cannot forecast, the
-displayed bucket can supply a cold-start prediction with no lanes. For
-other account-level quantities use the original `identityReading`.
+reading's own bucket with its lanes. For a local row or a different
+displayed window it uses the newer bucket for a cold start with no lanes.
+Cold starts use the caller's activity data. A failed fallback preserves
+the portable reading's history for details. For other account-level
+quantities use the original `identityReading`.
+
+When iPhone upgrades the kernel pin, remove `QuotaReadings.folded` in the
+same change and apply folding once through the kernel. Use
+`resolveLimitID` for saved selections, `Member.forecast` for predictions,
+and `matchesAccountID` for shared-pool references.
 
 ### Shared pool
 
@@ -246,7 +260,7 @@ the same record does not carry. The `row` account shows that row alone.
 When several devices publish one, a viewer applies them in the
 presentation's rank order and skips a decision that names an account an
 earlier one already claimed, or whose `row` it does not hold. It is
-applied before duplicate accounts fold.
+applied after duplicate accounts fold, resolving references through the folded account IDs.
 
 The HMAC key is the generation-1 quota scalar. The message uses v2
 length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of

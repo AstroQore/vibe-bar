@@ -121,16 +121,35 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                              activity: QuotaActivityContext = .empty, now: Date,
                              allowsPostResetGrace: Bool = false) -> SyncViewQuotaForecast? {
             guard let displayed = rows.first(where: { $0.bucket.id == bucketID })?.bucket else { return nil }
-            if let input = forecastInput(forBucketID: bucketID) {
-                let result = SyncViewerPayloads.quotaForecast(account: input.account, bucket: input.bucket, lanes: lanes,
-                                                             activity: activity, now: now,
-                                                             allowsPostResetGrace: allowsPostResetGrace)
-                if result.forecast != nil { return result }
-                // Preserve the evidence for details on an unchanged reading.
-                if input.account == foldedAccount.readings.first && input.bucket == displayed { return result }
+            func coldStart(_ bucket: SyncViewQuotaBucket) -> SyncViewQuotaForecast {
+                SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: .empty, activity: activity,
+                                                now: now, allowsPostResetGrace: allowsPostResetGrace)
             }
-            return SyncViewerPayloads.quotaForecast(account: account, bucket: displayed, lanes: .empty, now: now,
-                                                    allowsPostResetGrace: allowsPostResetGrace)
+            if foldedAccount.identityReading.isDeviceLocal {
+                // The newest reading supplies the quota value. A shared pool's
+                // percentFrom adjustment is display-only on this path.
+                let bucket = foldedAccount.account.buckets.first { $0.id == bucketID } ?? displayed
+                return coldStart(bucket)
+            }
+            guard let input = forecastInput(forBucketID: bucketID) else { return coldStart(displayed) }
+            let differentWindow = input.bucket.resetAt.flatMap { reset in
+                displayed.resetAt.map { abs(reset.timeIntervalSince($0)) > SyncQuotaLayout.resetAgreement }
+            } ?? false
+            // The identity forecast uses its original percentage even when
+            // a shared pool draws a finer percentage via percentFrom.
+            if differentWindow {
+                let fallback = coldStart(displayed)
+                if fallback.forecast != nil { return fallback }
+            }
+            let result = SyncViewerPayloads.quotaForecast(account: input.account, bucket: input.bucket, lanes: lanes,
+                                                         activity: activity, now: now,
+                                                         allowsPostResetGrace: allowsPostResetGrace)
+            if differentWindow { return result.withoutPrediction() }
+            if result.forecast != nil { return result }
+
+            // The existing fallback uses the rendered bucket, including any pool adjustment.
+            let fallback = coldStart(displayed)
+            return fallback.forecast != nil ? fallback : result
         }
         /// Copies from other devices included in the display fold.
         public var collapsedCopies: Int { foldedAccount.readings.count - 1 }
@@ -209,8 +228,10 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     public static func make(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation?,
                             presentationDevice: String? = nil, sharedPools: [SyncQuotaSharedPool] = [], now: Date,
                             recentWindow: TimeInterval = defaultRecentWindow,
-                            annotatingDevices: Set<String> = []) -> SyncQuotaLayout {
-        make(foldedAccounts: folded(accounts, annotatingDevices: annotatingDevices), presentation: presentation,
+                            annotatingDevices: Set<String> = [],
+                            readingDevicesByAccountID: [String: Set<String>] = [:]) -> SyncQuotaLayout {
+        make(foldedAccounts: folded(accounts, annotatingDevices: annotatingDevices,
+                                    readingDevicesByAccountID: readingDevicesByAccountID), presentation: presentation,
              presentationDevice: presentationDevice, sharedPools: sharedPools, now: now, recentWindow: recentWindow)
     }
 
@@ -521,7 +542,8 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         }
     }
 
-    /// Compatibility projection of the display rows and their extra copy counts.
+    /// Compatibility projection ordered by account ID, observation time, and device,
+    /// like `folded(_:annotatingDevices:readingDevicesByAccountID:)`.
     public static func collapsed(_ accounts: [SyncViewQuotaAccount]) -> [(account: SyncViewQuotaAccount, copies: Int)] {
         folded(accounts).map { ($0.account, $0.readings.count - 1) }
     }
@@ -545,7 +567,9 @@ public struct SyncQuotaLayout: Sendable, Equatable {
 
         let idCounts = Dictionary(accounts.map { ($0.id, 1) }, uniquingKeysWith: +)
         let candidates = Dictionary(grouping: accounts.indices.filter {
-            accounts[$0].isDeviceLocal || annotatingDevices.contains(accounts[$0].device)
+            let reading = accounts[$0]
+            return reading.isDeviceLocal || (annotatingDevices.contains(reading.device)
+                && readingDevicesByAccountID[reading.id]?.contains(reading.device) == true)
         }) { index in
             let reading = accounts[index]
             return Key(tool: reading.tool, plan: reading.plan, buckets: Set(reading.buckets.map(\.id)))
@@ -559,17 +583,28 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             let buckets = indices.map { index in
                 Dictionary(accounts[index].buckets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             }
+            let readers = indices.map { index in
+                let reading = accounts[index]
+                return (readingDevicesByAccountID[reading.id] ?? []).union([reading.device])
+            }
             var neighbors = Array(repeating: [Int](), count: indices.count)
+            var uncertain = neighbors
             for left in indices.indices {
                 let older = accounts[indices[left]]
                 guard buckets[left].count == older.buckets.count else { continue }
                 for right in indices.indices.dropFirst(left + 1) {
                     let newer = accounts[indices[right]]
-                    guard buckets[right].count == newer.buckets.count,
-                          corroborate(buckets[left], buckets[right], older: older.fetchedAt, newer: newer.fetchedAt)
-                    else { continue }
-                    neighbors[left].append(right)
-                    neighbors[right].append(left)
+                    guard buckets[right].count == newer.buckets.count else { continue }
+                    switch compare(buckets[left], buckets[right], older: older.fetchedAt, newer: newer.fetchedAt) {
+                    case .agrees:
+                        neighbors[left].append(right)
+                        neighbors[right].append(left)
+                    case .indeterminate:
+                        uncertain[left].append(right)
+                        uncertain[right].append(left)
+                    case .conflicts:
+                        break
+                    }
                 }
             }
 
@@ -591,11 +626,19 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                 guard portable.count <= 1, group.allSatisfy({ idCounts[$0.id] == 1 }) else { continue }
 
                 var devices: Set<String> = []
-                guard group.allSatisfy({ reading in
-                    let readers = (readingDevicesByAccountID[reading.id] ?? []).union([reading.device])
-                    guard devices.isDisjoint(with: readers) else { return false }
-                    devices.formUnion(readers)
+                guard component.allSatisfy({ index in
+                    guard devices.isDisjoint(with: readers[index]) else { return false }
+                    devices.formUnion(readers[index])
                     return true
+                }) else { continue }
+
+                // Any uncertain edge leaves the agreeing component. An outside
+                // reading can still make the identity ambiguous.
+                guard !component.contains(where: { member in
+                    uncertain[member].contains { outside in
+                        !devices.isDisjoint(with: readers[outside])
+                            || (!portable.isEmpty && !accounts[indices[outside]].isDeviceLocal)
+                    }
                 }) else { continue }
                 let readings = group.sorted {
                     $0.fetchedAt != $1.fetchedAt ? $0.fetchedAt > $1.fetchedAt : $0.device < $1.device
@@ -614,31 +657,45 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     /// How far apart two comparable resets for the same bucket may be.
     public static let resetAgreement: TimeInterval = 60
 
-    private static func corroborate(_ beforeBuckets: [String: SyncViewQuotaBucket],
-                                    _ afterBuckets: [String: SyncViewQuotaBucket], older: Date, newer: Date) -> Bool {
-        var compared = false
+    private enum Agreement {
+        case agrees, conflicts, indeterminate
+    }
+
+    private static func compare(_ beforeBuckets: [String: SyncViewQuotaBucket],
+                                _ afterBuckets: [String: SyncViewQuotaBucket], older: Date, newer: Date) -> Agreement {
+        var agrees = false
+        var uncertain = false
         for (id, before) in beforeBuckets {
-            guard let after = afterBuckets[id] else { return false }
+            guard let after = afterBuckets[id] else { return .indeterminate }
             if before.hasRollingReset || after.hasRollingReset || before.notStarted || after.notStarted { continue }
             if crossedWindow(before: before, after: after, older: older, newer: newer) { continue }
             switch (before.resetAt, after.resetAt) {
-            case (nil, nil): continue
-            case (let old?, let new?) where abs(old.timeIntervalSince(new)) <= resetAgreement: compared = true
-            default: return false
+            case (nil, nil):
+                continue
+            case (let old?, let new?) where old > newer && new > newer:
+                if abs(old.timeIntervalSince(new)) > resetAgreement { return .conflicts }
+                agrees = true
+            default:
+                uncertain = true
             }
         }
-        return compared
+        return agrees && !uncertain ? .agrees : .indeterminate
     }
 
-    /// A window boundary explains a missing or changed reset, but contributes
-    /// no agreement. Allow one tolerance of overlap for rounded window boundaries.
+    /// A window boundary can explain a changed reset without corroborating identity.
+    /// Allow rounding at both ends of the observation interval and at the window seam.
     private static func crossedWindow(before: SyncViewQuotaBucket, after: SyncViewQuotaBucket,
                                       older: Date, newer: Date) -> Bool {
-        if let end = before.resetAt, !(older...newer).contains(end) { return false }
+        let interval = older.addingTimeInterval(-resetAgreement)...newer.addingTimeInterval(resetAgreement)
+        if let end = before.resetAt, !interval.contains(end) { return false }
         guard let reset = after.resetAt else { return before.resetAt != nil }
+        if let end = before.resetAt,
+           (before.windowSeconds == nil || after.windowSeconds == nil), (older...newer).contains(end) {
+            return true
+        }
         guard let length = after.windowSeconds, length > 0 else { return false }
         let start = reset.addingTimeInterval(-TimeInterval(length))
-        guard (older...newer).contains(start) else { return false }
+        guard interval.contains(start) else { return false }
         guard let end = before.resetAt else { return true }
         return reset > end && start.timeIntervalSince(end) >= -resetAgreement
     }
