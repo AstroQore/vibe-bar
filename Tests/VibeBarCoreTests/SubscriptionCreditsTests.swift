@@ -401,6 +401,8 @@ final class SubscriptionCreditsTests: XCTestCase {
                                                 resetsAt: nil, expiresAt: nil)
         XCTAssertEqual(try decode(#"{"claude":{"prepaidUSD":12.9,"promotions":[\#(promotion)]}}"#),
                        .claude(prepaid: .available(usd: 12.9), promotions: [row]))
+        XCTAssertEqual(try decode(#"{"claude":{"prepaidUSD":0,"promotions":[\#(promotion)]}}"#),
+                       .claude(prepaid: .empty, promotions: [row]))
         for wallet in ["", #""prepaidUSD":-5,"#, #""prepaid":{"state":"later"},"#, #""prepaid":7,"#,
                        #""prepaid":{"state":"available"},"#, #""prepaid":{"state":"available","usd":-5},"#,
                        #""prepaid":{"state":"unread","last":{"usd":-5,"readAt":0}},"#] {

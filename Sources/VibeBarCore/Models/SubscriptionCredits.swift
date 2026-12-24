@@ -13,9 +13,11 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
     private enum ClaudeKeys: String, CodingKey { case prepaid, prepaidUSD, promotions }
 
     /// Caches written before the wallet had a state hold only `prepaidUSD`.
-    /// A positive one was read with that snapshot; its absence meant either
-    /// empty or failed, so it counts as unread. Neither ever costs the
-    /// promotions beside it.
+    /// One that is there was read with that snapshot, zero included: the old
+    /// reader wrote zero only for a wallet the server reported as empty. Its
+    /// absence meant either a failed read or an empty wallet without a
+    /// currency, so it counts as unread. Neither ever costs the promotions
+    /// beside it.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if c.contains(.codex) {
@@ -26,8 +28,8 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
             var prepaid = PrepaidCredits.unread(.notRequested)
             if claude.contains(.prepaid) {
                 prepaid = (try? claude.decode(PrepaidCredits.self, forKey: .prepaid)) ?? prepaid
-            } else if let usd = try? claude.decode(Double.self, forKey: .prepaidUSD), usd.isFinite, usd > 0 {
-                prepaid = .available(usd: usd)
+            } else if let usd = try? claude.decode(Double.self, forKey: .prepaidUSD), usd.isFinite, usd >= 0 {
+                prepaid = usd > 0 ? .available(usd: usd) : .empty
             }
             self = .claude(prepaid: prepaid,
                            promotions: try claude.decode([Promotion].self, forKey: .promotions))
