@@ -124,7 +124,9 @@ final class GeminiDualFetchTests: XCTestCase {
                                                           httpVersion: nil, headerFields: ["Location": "https://www.google.com/sorry/index"]))
             return (response, Data())
         }
-        let adapter = GeminiQuotaAdapter(session: URLSession(configuration: config), cookieHeader: { "SID=synthetic" },
+        let adapter = GeminiQuotaAdapter(session: URLSession(configuration: config),
+                                         homeDirectory: try makeTemporaryVibeBarHome().path,
+                                         cookieHeader: { "SID=synthetic" },
                                          browserCookieImporter: { XCTFail("Do not retry a traffic check with another profile"); return [] })
         do {
             _ = try await adapter.fetch(for: account(source: .webCookie))
@@ -221,6 +223,7 @@ final class GeminiDualFetchTests: XCTestCase {
         let fallbackHeaders = LockedStrings()
         let adapter = GeminiQuotaAdapter(
             session: session,
+            homeDirectory: try makeTemporaryVibeBarHome().path,
             cookieHeader: { "__Secure-1PSID=synthetic-expired" },
             browserCookieImporter: {
                 [
@@ -334,6 +337,7 @@ final class GeminiDualFetchTests: XCTestCase {
 
         let adapter = GeminiQuotaAdapter(
             session: session,
+            homeDirectory: try makeTemporaryVibeBarHome().path,
             cookieHeader: { "__Secure-1PSID=synthetic" },
             browserCookieImporter: { [] },
             storeCookieHeader: { _ in },

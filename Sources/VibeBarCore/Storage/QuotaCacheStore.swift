@@ -70,21 +70,21 @@ public enum QuotaCacheStore {
         }
     }
 
-    public static func loadAll(accountIds: [String]) -> [String: AccountQuota] {
+    public static func loadAll(accountIds: [String], base: URL = VibeBarLocalStore.baseDirectory) -> [String: AccountQuota] {
         var out: [String: AccountQuota] = [:]
         for accountId in Set(accountIds) {
-            guard let quota = load(accountId: accountId) else { continue }
+            guard let quota = load(accountId: accountId, base: base) else { continue }
             out[accountId] = quota
         }
         return out
     }
 
-    public static func load(accountId: String) -> AccountQuota? {
-        if let stored = try? VibeBarLocalStore.readJSON(StoredQuota.self, from: url(for: accountId)) {
+    public static func load(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) -> AccountQuota? {
+        if let stored = try? VibeBarLocalStore.readJSON(StoredQuota.self, from: url(for: accountId, base: base)) {
             return stored.quota(accountId: accountId)
         }
 
-        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId)) else {
+        guard let legacy = try? VibeBarLocalStore.readJSON(AccountQuota.self, from: legacyURL(for: accountId, base: base)) else {
             return nil
         }
         let sanitized = AccountQuota(
@@ -97,8 +97,8 @@ public enum QuotaCacheStore {
             error: nil,
             providerExtras: nil
         )
-        try? save(sanitized)
-        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId))
+        try? save(sanitized, base: base)
+        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId, base: base))
         return sanitized
     }
 
@@ -106,14 +106,14 @@ public enum QuotaCacheStore {
         PrivacyPreservingHash.fileComponent(prefix: "quota-v1", rawValue: accountId)
     }
 
-    public static func save(_ quota: AccountQuota) throws {
-        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: url(for: quota.accountId))
-        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: quota.accountId))
+    public static func save(_ quota: AccountQuota, base: URL = VibeBarLocalStore.baseDirectory) throws {
+        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: url(for: quota.accountId, base: base), base: base)
+        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: quota.accountId, base: base))
     }
 
-    public static func delete(accountId: String) throws {
-        try VibeBarLocalStore.deleteFile(at: url(for: accountId))
-        try VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId))
+    public static func delete(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) throws {
+        try VibeBarLocalStore.deleteFile(at: url(for: accountId, base: base))
+        try VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId, base: base))
     }
 
     /// Remove `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` files: the
@@ -132,14 +132,14 @@ public enum QuotaCacheStore {
         name.range(of: #"^quota-v1-[0-9a-f]{64}\.json$"#, options: .regularExpression) != nil
     }
 
-    private static func url(for accountId: String) -> URL {
-        VibeBarLocalStore.quotaDirectory
+    private static func url(for accountId: String, base: URL) -> URL {
+        VibeBarLocalStore.QuotaPaths(base: base).quotaDirectory
             .appendingPathComponent(cacheFileComponent(for: accountId))
             .appendingPathExtension("json")
     }
 
-    private static func legacyURL(for accountId: String) -> URL {
-        VibeBarLocalStore.quotaDirectory
+    private static func legacyURL(for accountId: String, base: URL) -> URL {
+        VibeBarLocalStore.QuotaPaths(base: base).quotaDirectory
             .appendingPathComponent(VibeBarLocalStore.safeFileComponent(accountId))
             .appendingPathExtension("json")
     }
