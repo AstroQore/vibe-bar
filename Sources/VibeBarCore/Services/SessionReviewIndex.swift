@@ -98,25 +98,41 @@ public actor SessionReviewIndex {
             guard let parent = Self.text(statement, 0), !parent.isEmpty else { return }
             overview.countsByParent[parent] = Int(sqlite3_column_int64(statement, 1))
         }
-        // The same predicate `summaryPage(excludingProviderVariantPrefix:)`
-        // applies, on the same rows `harnessCounts()` counts — every provider,
-        // harness not null — so the subtraction is exact.
+        // Count archives and reviews through the list's visibility rule.
         try query(
             """
-            SELECT harness, COUNT(*),
-                   SUM(CASE WHEN provider_variant LIKE ?1 ESCAPE '\\' THEN 1 ELSE 0 END)
+            SELECT harness, provider, provider_variant, COUNT(*)
               FROM sessions
              WHERE harness IS NOT NULL
-             GROUP BY harness
+             GROUP BY harness, provider, provider_variant
             """,
-            [.text(Self.likePrefix(prefix))]
+            []
         ) { statement in
-            guard let raw = Self.text(statement, 0), let harness = Harness(rawValue: raw) else { return }
-            let hidden = Int(sqlite3_column_int64(statement, 2))
-            if hidden > 0 { overview.hiddenRowsByHarness[harness] = hidden }
-            overview.listedRowsByHarness[harness] = Int(sqlite3_column_int64(statement, 1)) - hidden
+            guard let raw = Self.text(statement, 0), let harness = Harness(rawValue: raw),
+                  let name = Self.text(statement, 1), let provider = SessionProvider(rawValue: name) else { return }
+            let summary = SessionSummary(provider: provider, sessionID: "", providerVariant: Self.text(statement, 2),
+                                         sourcePath: "")
+            let count = Int(sqlite3_column_int64(statement, 3))
+            if SessionVisibleRows.isListed(summary) {
+                overview.listedRowsByHarness[harness, default: 0] += count
+            } else {
+                overview.hiddenRowsByHarness[harness, default: 0] += count
+                overview.listedRowsByHarness[harness, default: 0] += 0
+            }
         }
         return overview
+    }
+
+    /// The indexed path can disappear while the original file remains after migration.
+    public func containsListedSession(sourcePath: String) throws -> Bool {
+        var listed = false
+        try query("SELECT provider, provider_variant FROM sessions WHERE source_path = ?", [.text(sourcePath)]) { statement in
+            guard let name = Self.text(statement, 0), let provider = SessionProvider(rawValue: name) else { return }
+            let row = SessionSummary(provider: provider, sessionID: "", providerVariant: Self.text(statement, 1),
+                                     sourcePath: sourcePath)
+            listed = SessionVisibleRows.isListed(row)
+        }
+        return listed
     }
 
     /// The Auto Reviews of `parents`, oldest first, at most `limit` of them.

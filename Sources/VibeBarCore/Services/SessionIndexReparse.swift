@@ -218,6 +218,20 @@ public enum SessionIndexReparse {
         return Outcome(version: reached, cursorsDropped: dropped)
     }
 
+    /// Force every discovered file to be re-read while retaining the
+    /// cursors that let the kit confirm which sources really disappeared.
+    /// Called under the index maintenance gate.
+    public static func markAllForReread(databaseURL: URL = VibeBarLocalStore.sessionIndexURL) -> Bool {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        defer { if let handle { sqlite3_close_v2(handle) } }
+        guard opened == SQLITE_OK, let handle else { return false }
+        sqlite3_busy_timeout(handle, 5_000)
+        return sqlite3_exec(handle, """
+            UPDATE session_files SET mtime_ns = -9223372036854775808, size = -9223372036854775808
+            """, nil, nil, nil) == SQLITE_OK
+    }
+
     /// One step's deletes. False as soon as one does not report
     /// `SQLITE_DONE`: a busy database is the ordinary case — an index refresh
     /// is running — and it is why the step must not be stamped, since a stamp

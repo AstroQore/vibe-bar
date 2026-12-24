@@ -138,10 +138,7 @@ final class SharedSessionIndex {
                 result = await service.refreshIndexBatch(budget: Self.preloadBudget)
             case .full, .rebuild:
                 recentQueue = nil
-                if pass == .rebuild {
-                    do { try await store.eraseAll() }
-                    catch { return nil }
-                }
+                if pass == .rebuild, !SessionIndexReparse.markAllForReread() { return nil }
                 result = await service.refreshIndexFully(progress: progress)
             }
             let succeeded = !result.failed && !result.cancelled && !result.busy
@@ -150,6 +147,7 @@ final class SharedSessionIndex {
                 changed: pass == .rebuild || result.written > 0 || result.pruned > 0 || result.modeChanged
                     || retitled > 0,
                 completedDiscovery: result.completedDiscovery,
+                discoveryTruncated: result.discoveryTruncated,
                 hasMore: result.hasMore && succeeded,
                 succeeded: succeeded
             )

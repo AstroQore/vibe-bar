@@ -520,10 +520,13 @@ private struct SessionConversationHeader: View {
                         .disabled(!SessionManagerModel.isConvertible(summary) || manager.isConverting)
                 }
                 Divider()
-                Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
-                    manager.requestDelete([summary])
+                if manager.isDeletable(summary) {
+                    Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
+                        manager.requestDelete([summary])
+                    }
+                } else {
+                    Text(SessionDeleteError.providerIsReadOnly(summary.provider).message)
                 }
-                .disabled(!SessionManagerModel.isDeletable(summary))
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 13, weight: .medium))

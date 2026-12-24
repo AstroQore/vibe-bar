@@ -732,8 +732,8 @@ final class SessionManagerModel: ObservableObject {
         }
     }
 
-    /// Throw the cache away under the same gate as refresh, then re-read
-    /// the sources. A background slice cannot repopulate it from an old round.
+    /// Force a full re-read under the same gate as refresh. The kit keeps
+    /// cached rows for sources whose absence it cannot confirm.
     func rebuildIndex() {
         guard let task = index.refreshes?.requestRefresh(rebuild: true) else { return }
         Task { [weak self] in
@@ -814,7 +814,16 @@ final class SessionManagerModel: ObservableObject {
                let first = fetched.first {
                 self.select(first)
             }
-            if !preservingLoadedRows { self.reconcileSelection() }
+            if !preservingLoadedRows {
+                self.reconcileSelection()
+            } else if let selected = self.selection,
+                      selected.provider == .cursor || selected.provider == .grok,
+                      !self.summaries.contains(where: { $0.id == selected.id }),
+                      let listed = try? await self.reviewIndex.containsListedSession(sourcePath: selected.sourcePath),
+                      !listed, !Task.isCancelled,
+                      generation == self.summaryGeneration, self.selection?.id == selected.id {
+                self.select(nil)
+            }
 
             // The first page has landed. Whole-index aggregates are an
             // independent read, valid across filter changes.
@@ -1811,14 +1820,10 @@ final class SessionManagerModel: ObservableObject {
 
     // MARK: - Deletion
 
-    /// AntiGravity, Cursor, and Claude Cowork all keep their stores under
-    /// another running app, so their adapters refuse to plan a delete.
-    /// Filtering those rows out here keeps the confirmation sheet from
-    /// promising something that will fail — the fact itself lives in Core so
-    /// the gate and the adapters cannot drift apart.
-    static func isDeletable(_ summary: SessionSummary) -> Bool {
+    func isDeletable(_ summary: SessionSummary) -> Bool {
         // A subagent transcript goes with the session that wrote it.
-        summary.provider.supportsDeletion && !ClaudeSubagentFiles.isSubagentSummary(summary) && !isRemote(summary)
+        !Self.isRemote(summary) && !ClaudeSubagentFiles.isSubagentSummary(summary)
+            && registry.supportsDeletion(for: summary)
     }
 
     var checkedSummaries: [SessionSummary] {
@@ -1826,7 +1831,7 @@ final class SessionManagerModel: ObservableObject {
     }
 
     func toggleChecked(_ summary: SessionSummary) {
-        guard Self.isDeletable(summary) else { return }
+        guard isDeletable(summary) else { return }
         if checkedIDs.contains(summary.id) {
             checkedIDs.remove(summary.id)
         } else {
@@ -1835,7 +1840,7 @@ final class SessionManagerModel: ObservableObject {
     }
 
     func requestDelete(_ summaries: [SessionSummary]) {
-        let deletable = summaries.filter(Self.isDeletable)
+        let deletable = summaries.filter { isDeletable($0) }
         guard !deletable.isEmpty else {
             // One refusal reason per provider, so the toast says which app
             // owns the store rather than a generic "not supported".

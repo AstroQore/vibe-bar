@@ -18,11 +18,9 @@ public enum SessionVisibleRows {
     /// applies in SQL when it is handed this prefix.
     public static let hiddenVariantPrefix = CodexSessionAdapter.autoReviewVariantPrefix
 
-    /// True when a row is listed as a session of its own. Mirrors the SQL
-    /// exclusion in `page` exactly, so a host-side check of an index row can
-    /// never disagree with the page it came from.
+    /// True when a row appears on its own in the active session list.
     public static func isListed(_ summary: SessionSummary) -> Bool {
-        !(summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false)
+        summary.isArchived != true && !(summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false)
     }
 
     /// The session an Auto Review row belongs to, or `nil` for anything else.
@@ -55,10 +53,8 @@ public enum SessionVisibleRows {
 
     // MARK: - Listing
 
-    /// One page of listed sessions. Every product list read goes through
-    /// this — the Workbench page, its label scan, and `sessions.list` — so
-    /// the Auto Review exclusion is applied in SQL, where `totalCount` and
-    /// paging stay exact, rather than filtered out of a page afterwards.
+    /// A page of active sessions. Apply visibility before slicing the
+    /// public page so its count and offsets refer to the rows people see.
     public static func page(
         _ index: SessionIndexService,
         providers: [SessionProvider]? = nil,
@@ -70,17 +66,50 @@ public enum SessionVisibleRows {
         offset: Int = 0,
         limit: Int = 250
     ) async throws -> SessionSummaryPage {
-        try await index.summaryPage(
-            providers: providers,
-            harnesses: harnesses,
-            since: since,
-            projectIncludes: projectIncludes,
-            projectExcludes: projectExcludes,
-            excludingProviderVariantPrefix: hiddenVariantPrefix,
-            order: order,
-            offset: offset,
-            limit: limit
-        )
+        func rawPage(providers: [SessionProvider]?, offset: Int, limit: Int) async throws -> SessionSummaryPage {
+            try await index.summaryPage(
+                providers: providers, harnesses: harnesses, since: since,
+                projectIncludes: projectIncludes, projectExcludes: projectExcludes,
+                excludingProviderVariantPrefix: hiddenVariantPrefix, order: order, offset: offset, limit: limit
+            )
+        }
+
+        // Count archived rows among the providers that supply archive status.
+        // The ordinary SQL page still applies when none match the filters.
+        let archiveProviders: [SessionProvider] = [.grok, .cursor].filter { provider in
+            (providers?.contains(provider) ?? true) && (harnesses?.contains(provider.defaultHarness) ?? true)
+        }
+        var archivedCount = 0
+        var cursor = 0
+        while !archiveProviders.isEmpty {
+            try Task.checkCancellation()
+            let page = try await rawPage(providers: archiveProviders, offset: cursor, limit: 500)
+            archivedCount += page.summaries.lazy.filter { $0.isArchived == true }.count
+            cursor += page.summaries.count
+            if page.summaries.isEmpty || cursor >= page.totalCount { break }
+        }
+        guard archivedCount > 0 else {
+            return try await rawPage(providers: providers, offset: offset, limit: limit)
+        }
+
+        let offset = max(0, offset)
+        let limit = min(max(1, limit), 500)
+        var total = 0
+        var visible = 0
+        var rows: [SessionSummary] = []
+        cursor = 0
+        repeat {
+            try Task.checkCancellation()
+            let page = try await rawPage(providers: providers, offset: cursor, limit: 500)
+            total = max(0, page.totalCount - archivedCount)
+            for summary in page.summaries where isListed(summary) {
+                if visible >= offset, rows.count < limit { rows.append(summary) }
+                visible += 1
+            }
+            cursor += page.summaries.count
+            if page.summaries.isEmpty || cursor >= page.totalCount { break }
+        } while rows.count < limit
+        return SessionSummaryPage(summaries: rows, totalCount: total, offset: offset, limit: limit)
     }
 
     // MARK: - Searching
@@ -140,7 +169,7 @@ public enum SessionVisibleRows {
         var seen: Set<String> = []
         out.reserveCapacity(hits.count)
         for hit in hits {
-            if isSelfLinkedReview(hit.summary) { continue }
+            if hit.summary.isArchived == true || isSelfLinkedReview(hit.summary) { continue }
             if let parentID = reviewParentID(of: hit.summary),
                let parent = parents[parentID],
                isListed(parent) {
@@ -393,7 +422,6 @@ public enum SessionDeletionCascade {
         var out: [String] = []
         for target in targets
         where target.provider == .codex
-            && target.provider.supportsDeletion
             && SessionVisibleRows.reviewParentID(of: target) == nil {
             guard seen.insert(target.sessionID).inserted else { continue }
             out.append(target.sessionID)

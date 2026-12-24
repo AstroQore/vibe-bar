@@ -30,15 +30,18 @@ public enum SessionIndexingBounds {
         .codex, .claude, .claudeCowork, .muse
     ]
 
-    /// `registry`, with every adapter wrapped in the indexing bounds.
+    /// `registry`, with the host's indexing bounds where needed.
     public static func boundedRegistry(
         _ registry: SessionProviderRegistry,
         policy: SessionIndexExcerptPolicy = .standard,
         scratchDirectory: URL = VibeBarLocalStore.sessionIndexScratchDirectoryURL
     ) -> SessionProviderRegistry {
-        SessionProviderRegistry(adapters: registry.adapters.map {
-            BoundedSessionAdapter(inner: $0, policy: policy, scratchDirectory: scratchDirectory)
-        })
+        // The native host adapters share export discovery and validate migration lineage.
+        let adapters: [any SessionProviderAdapter] = registry.adapters.map { adapter in
+            if adapter is GrokSessionAdapter || adapter is CursorSessionAdapter { return adapter }
+            return BoundedSessionAdapter(inner: adapter, policy: policy, scratchDirectory: scratchDirectory)
+        }
+        return SessionProviderRegistry(adapters: adapters)
     }
 
     // MARK: - Reading a transcript for the screen
@@ -88,7 +91,10 @@ public enum SessionIndexingBounds {
         scratchDirectory: URL = VibeBarLocalStore.sessionIndexScratchDirectoryURL,
         isCancelled: () -> Bool = { Task.isCancelled }
     ) throws -> BoundedTranscript {
-        let size = SessionParsing.fileSize(fileURL)
+        // Measure the physical body while passing the locator to the
+        // adapter's parser, which uses it to choose and validate the format.
+        let bodyURL = adapter.transcriptFileURL(for: fileURL)
+        let size = bodyURL.map(SessionParsing.fileSize) ?? 0
         // The autoreleasepool is what actually returns the parse's transient
         // strings: without it a run of selections holds every intermediate
         // NSString until the enclosing task hits a suspension point.
@@ -96,6 +102,7 @@ public enum SessionIndexingBounds {
             if isCancelled() { throw CancellationError() }
             guard let headByteLimit,
                   headByteLimit > 0,
+                  bodyURL?.path == fileURL.path,
                   headTruncatableProviders.contains(adapter.provider),
                   size > headByteLimit
             else {
@@ -169,7 +176,7 @@ public enum SessionIndexingBounds {
         // may be an agent in a loop. Refuse rather than quietly parsing the
         // whole thing: a refusal naming the size is something the agent can
         // act on, a multi-hundred-megabyte parse is a stall it cannot.
-        let size = SessionParsing.fileSize(fileURL)
+        let size = adapter.transcriptFileURL(for: fileURL).map(SessionParsing.fileSize) ?? 0
         if !headTruncatableProviders.contains(adapter.provider), size > byteCeiling {
             throw TranscriptReadRefusal.wholeFileOnly(
                 provider: adapter.provider,
@@ -207,7 +214,7 @@ public enum SessionIndexingBounds {
                 return window(
                     for: request,
                     in: read.document.messages,
-                    reachedEndOfFile: !read.isHeadTruncated,
+                    reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated,
                     bytesRead: read.isHeadTruncated ? limit : read.fileByteSize,
                     fileBytes: read.fileByteSize
                 )
@@ -228,7 +235,7 @@ public enum SessionIndexingBounds {
         return window(
             for: request,
             in: read.document.messages,
-            reachedEndOfFile: !read.isHeadTruncated,
+            reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated,
             bytesRead: read.isHeadTruncated ? limit : read.fileByteSize,
             fileBytes: read.fileByteSize
         )
@@ -647,6 +654,18 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
     /// real parent, or unlinked when it never recorded one. See
     /// `CodexReviewLinkRepair`. Only the indexer sees this; the deleter's
     /// re-parse compares session ids, which the repair never changes.
+    func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
+        inner.discoverSessionFilesWithStatus(homeDirectory: homeDirectory)
+    }
+
+    func transcriptFileURL(for fileURL: URL) -> URL? {
+        inner.transcriptFileURL(for: fileURL)
+    }
+
+    func supportsDeletion(for summary: SessionSummary) -> Bool {
+        inner.supportsDeletion(for: summary)
+    }
+
     func extractMetadata(fileURL: URL) throws -> SessionSummary {
         let summary = CodexReviewLinkRepair.repaired(try inner.extractMetadata(fileURL: fileURL), fileURL: fileURL)
         return ClaudeTitleRepair.repaired(summary)
