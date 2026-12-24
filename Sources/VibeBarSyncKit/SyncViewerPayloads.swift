@@ -162,6 +162,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
 /// published beside them.
 public struct SyncViewQuota: Sendable, Equatable {
     public let accounts: [SyncViewQuotaAccount]
+    /// Devices that reported each account ID before snapshot selection chose its newest reading.
+    public let readingDevicesByAccountID: [String: Set<String>]
     /// The presentation of the snapshot whose newest reading is the most
     /// recent (see `SyncViewerPayloads.quotaSnapshot`); nil when no device
     /// published one.
@@ -183,8 +185,11 @@ public struct SyncViewQuota: Sendable, Equatable {
 
     public init(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation? = nil,
                 presentationDevice: String? = nil, annotatingDevices: Set<String> = [],
-                sharedPools: [SyncQuotaSharedPool] = []) {
+                sharedPools: [SyncQuotaSharedPool] = [], readingDevicesByAccountID: [String: Set<String>] = [:]) {
         self.accounts = accounts
+        var readingDevices = readingDevicesByAccountID
+        for account in accounts { readingDevices[account.id, default: []].insert(account.device) }
+        self.readingDevicesByAccountID = readingDevices
         self.presentation = presentation
         self.presentationDevice = presentationDevice
         self.annotatingDevices = annotatingDevices
@@ -359,6 +364,7 @@ public enum SyncViewerPayloads {
     /// ties. A snapshot without a valid `presentation` does not compete.
     public static func quotaSnapshot(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuota {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        var readingDevices: [String: Set<String>] = [:]
         var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
         var annotating: Set<String> = []
         var pools: [(pool: SyncQuotaSharedPool, rank: (Date, Int64), device: String)] = []
@@ -372,6 +378,7 @@ public enum SyncViewerPayloads {
             var carried: [String: Set<String>] = [:]
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                readingDevices[account.id, default: []].insert(device)
                 carried[account.id, default: []].formUnion(account.buckets.map(\.id))
                 newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
@@ -395,7 +402,7 @@ public enum SyncViewerPayloads {
         }.map(\.element.pool)
         return SyncViewQuota(accounts: selected.values.sorted { $0.id < $1.id },
                              presentation: arrangement?.presentation, presentationDevice: arrangement?.device,
-                             annotatingDevices: annotating, sharedPools: rankedPools)
+                             annotatingDevices: annotating, sharedPools: rankedPools, readingDevicesByAccountID: readingDevices)
     }
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {

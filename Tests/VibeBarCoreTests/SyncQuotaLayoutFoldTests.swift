@@ -22,13 +22,23 @@ final class SyncQuotaLayoutFoldTests: XCTestCase {
                              lastAttemptAt: now.addingTimeInterval(fetched + 1), isDeviceLocal: local)
     }
 
+    private func lane(for reading: SyncViewQuotaAccount) throws -> SyncQuotaForecast.Lane {
+        let input = try XCTUnwrap(reading.buckets.first)
+        let used = try XCTUnwrap(input.usedPercent)
+        let point = FillTimelinePoint(accountId: reading.account, tool: reading.tool, bucketId: input.id,
+                                      slotStart: reading.fetchedAt, usedPercent: used, sampledAt: reading.fetchedAt,
+                                      resetAt: input.resetAt, rawWindowSeconds: input.windowSeconds)
+        return SyncQuotaForecast.Lane(tool: reading.tool, account: reading.account, bucket: input.id,
+                                      evidence: .init(observations: [point]), now: Int64(now.timeIntervalSince1970))
+    }
+
     func testDistinctPortableTagsNeverFoldEvenWithAnAgreeingLocalCopy() {
         let a = reading("portable-a", on: "A", local: false, buckets: [bucket()])
         let b = reading("portable-b", on: "B", local: false, buckets: [bucket()])
         let c = reading("local", on: "C", buckets: [bucket()])
         let devices: Set<String> = ["A", "B"]
         XCTAssertEqual(SyncQuotaLayout.folded([a, b], annotatingDevices: devices).map(\.readings), [[a], [b]])
-        XCTAssertEqual(SyncQuotaLayout.folded([a, b, c], annotatingDevices: devices).map(\.readings), [[a], [b], [c]])
+        XCTAssertEqual(SyncQuotaLayout.folded([a, b, c], annotatingDevices: devices).map(\.readings), [[c], [a], [b]])
     }
 
     func testWholeGroupRequiresEveryPairAndIncludesTheSixtySecondBoundary() {
@@ -86,15 +96,6 @@ final class SyncQuotaLayoutFoldTests: XCTestCase {
         XCTAssertEqual(member.foldedAccount, row)
         XCTAssertEqual(member.collapsedCopies, 2)
 
-        func lane(for reading: SyncViewQuotaAccount) throws -> SyncQuotaForecast.Lane {
-            let input = try XCTUnwrap(reading.buckets.first)
-            let used = try XCTUnwrap(input.usedPercent)
-            let point = FillTimelinePoint(accountId: reading.account, tool: reading.tool, bucketId: input.id,
-                                          slotStart: reading.fetchedAt, usedPercent: used, sampledAt: reading.fetchedAt,
-                                          resetAt: input.resetAt, rawWindowSeconds: input.windowSeconds)
-            return SyncQuotaForecast.Lane(tool: reading.tool, account: reading.account, bucket: input.id,
-                                          evidence: .init(observations: [point]), now: Int64(now.timeIntervalSince1970))
-        }
         let portableLane = try lane(for: portable)
         let localLane = try lane(for: newest)
         let lanes = SyncViewQuotaForecastLanes(byDevice: [
@@ -152,7 +153,103 @@ final class SyncQuotaLayoutFoldTests: XCTestCase {
         XCTAssertEqual(fold(missing, bucket("five_hour", reset: -10_000, window: fiveHours)), 2,
                        "The window had already started on the first read")
         XCTAssertEqual(fold(ended, bucket("five_hour", reset: 17_900)), 2, "Unknown new window start")
-        XCTAssertEqual(fold(bucket("five_hour", reset: -90), began), 2, "The two windows overlap")
+        XCTAssertEqual(fold(bucket("five_hour", reset: -80), bucket("five_hour", reset: 17_850, window: fiveHours)), 2, "The two windows overlap")
+    }
+
+    func testUnrelatedPortableAccountDoesNotBlockLocalComponent() {
+        let x = reading("x", on: "A", local: false, buckets: [bucket(reset: 20_000)])
+        let b = reading("b", on: "B", buckets: [bucket()])
+        let c = reading("c", on: "C", buckets: [bucket()])
+        let rows = SyncQuotaLayout.folded([x, b, c], annotatingDevices: ["A"])
+        XCTAssertEqual(rows.map(\.id), [b.id, x.id])
+        XCTAssertEqual(rows.map(\.allAccountIDs), [[b.id, c.id], [x.id]])
+    }
+
+    func testSameSecondTieProducesTheSameRowsForEveryPermutation() {
+        let a = reading("a", on: "A", buckets: [bucket(), bucket("short", reset: nil)])
+        let b = reading("b", on: "B", buckets: [bucket(), bucket("short", reset: 100, window: 200)])
+        let c = reading("c", on: "C", buckets: [bucket(reset: 20_000), bucket("short", reset: nil)])
+        let expected = SyncQuotaLayout.folded([a, b, c])
+        XCTAssertEqual(expected.map(\.id), [a.id, c.id])
+        for permutation in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+            XCTAssertEqual(SyncQuotaLayout.folded(permutation), expected)
+        }
+    }
+
+    func testShortRolloverIsNotEvidenceAndRoundedBoundaryCanBeSkipped() {
+        let before = bucket("short", reset: -90, window: 60)
+        let after = bucket("short", reset: -30, window: 60)
+        let a = reading("a", on: "A", at: -91, buckets: [before])
+        let b = reading("b", on: "B", at: -89, buckets: [after])
+        XCTAssertEqual(SyncQuotaLayout.folded([a, b]).count, 2)
+        XCTAssertEqual(SyncQuotaLayout.folded([a.with(buckets: [before, bucket()]),
+                                               b.with(buckets: [after, bucket()])]).count, 1)
+
+        let old = bucket("long", reset: -60, window: fiveHours)
+        let new = bucket("long", reset: 17_900, window: fiveHours)
+        let c = reading("c", on: "C", at: -110, buckets: [old, bucket()])
+        let d = reading("d", on: "D", at: -10, buckets: [new, bucket()])
+        XCTAssertEqual(SyncQuotaLayout.folded([c, d]).count, 1, "The boundary is rounded back by 40 seconds")
+    }
+
+    func testSavedLimitIDsResolveAcrossLocalAndPortableIDChanges() throws {
+        let b = reading("b", on: "B", buckets: [bucket()])
+        let c = reading("c", on: "C", buckets: [bucket()])
+        let a = reading("a", on: "A", buckets: [bucket()])
+        let portable = reading("p", on: "D", local: false, buckets: [bucket()])
+        for (readings, chosen) in [([b, c], b), ([b, c, a], a), ([b, c, a, portable], portable)] {
+            let row = try XCTUnwrap(SyncQuotaLayout.folded(readings, annotatingDevices: ["D"]).first)
+            XCTAssertEqual(row.allAccountIDs, Set(readings.map(\.id)))
+            for reading in readings { XCTAssertEqual(row.resolveLimitID(reading.id + "/weekly"), chosen.id + "/weekly") }
+            XCTAssertNil(row.resolveLimitID(b.id + "/missing"))
+        }
+    }
+
+    func testPrefoldedLayoutPreservesAliasesPoolAndForecastInput() throws {
+        let portable = reading("portable", on: "A", tool: .grok, local: false,
+                               buckets: [bucket(window: 604_800), bucket("extra")])
+        let local = reading("local", on: "B", at: -10, tool: .grok,
+                            buckets: [bucket(window: 604_800, used: 90), bucket("extra")])
+        let cursor = reading("cursor", on: "B", tool: .cursor, buckets: [bucket("models")])
+        let pool = try XCTUnwrap(SyncQuotaSharedPool(name: SyncQuotaSharedPool.xSubscriptionName,
+            row: .init(tool: .grok, account: local.account, bucket: "weekly"),
+            members: [.init(tool: .cursor, account: cursor.account)])).published(by: "B")
+        let folds = SyncQuotaLayout.folded([portable, local, cursor], annotatingDevices: ["A"]).map { row in
+            row.withDisplayedBuckets(row.account.buckets.filter { $0.id != "extra" })
+        }
+        let layout = SyncQuotaLayout.make(foldedAccounts: folds, presentation: nil, sharedPools: [pool], now: now)
+        let member = try XCTUnwrap(layout.primary.first { $0.representative == .grok }?.members.first)
+        XCTAssertEqual(member.sharedPool, pool)
+        XCTAssertTrue(member.matchesAccountID(pool.row.accountID))
+        XCTAssertEqual(member.rows.map(\.id), [portable.id + "/weekly"])
+        XCTAssertEqual(layout.resolveLimitID(local.id + "/weekly"), portable.id + "/weekly")
+        XCTAssertNil(layout.resolveLimitID(local.id + "/extra"))
+        XCTAssertNil(layout.resolveLimitID(cursor.id + "/models"))
+        XCTAssertEqual(member.collapsedCopies, 1)
+        XCTAssertEqual(member.forecastInput(forBucketID: "weekly")?.account, portable)
+        XCTAssertEqual(member.forecastInput(forBucketID: "weekly")?.bucket.usedPercent, 35)
+        XCTAssertNil(member.forecastInput(forBucketID: "extra"))
+    }
+
+    func testExpiredIdentityForecastFallsBackToDisplayedBucketWithoutLanes() throws {
+        let portable = reading("portable", on: "A", at: -200, local: false,
+                               buckets: [bucket("short", reset: -100, window: fiveHours), bucket()])
+        let local = reading("local", on: "B", at: -10,
+                            buckets: [bucket("short", reset: 17_900, window: fiveHours, used: 90), bucket()])
+        let primaryLane = try lane(for: portable)
+        let localLane = try lane(for: local)
+        let lanes = SyncViewQuotaForecastLanes(byDevice: [
+            "A": [primaryLane.id: primaryLane], "B": [localLane.id: localLane],
+        ])
+        let layout = SyncQuotaLayout.make(SyncViewQuota(accounts: [local, portable], annotatingDevices: ["A"]), now: now)
+        let member = try XCTUnwrap(layout.primary.first?.members.first)
+        XCTAssertEqual(member.collapsedCopies, 1)
+        let result = try XCTUnwrap(member.forecast(forBucketID: "short", lanes: lanes, now: now))
+        let expected = SyncViewerPayloads.quotaForecast(account: member.account, bucket: local.buckets[0],
+                                                        lanes: .empty, now: now)
+        XCTAssertNotNil(expected.forecast)
+        XCTAssertEqual(result, expected)
+        XCTAssertTrue(result.evidence.observations.isEmpty)
     }
 
     func testDisplayCopiesPreserveNotStartedRollingAndShareFields() {

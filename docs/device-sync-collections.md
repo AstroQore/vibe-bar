@@ -189,30 +189,36 @@ ones the Mac shows.
 
 ### Display folding
 
-`SyncQuotaLayout.folded` groups display copies by provider, plan (including
-whether a plan was reported), and set of bucket IDs. The group may contain
-readings flagged `device_local: true` and at most one unflagged reading from
-a device that sends a `presentation` object. That unflagged reading has a
-portable tag. Unflagged readings from older writers remain separate. The
-group must have one reading per device and distinct account IDs. A group
-with conflicting portable tags or competing readings from one device stays
-separate.
+`SyncQuotaLayout.folded` first compares readings with the same provider,
+plan and bucket IDs. A pair corroborates only when all comparable resets
+agree within 60 seconds and at least one bucket agrees. Rolling and
+not-started buckets are skipped. A window that starts or ends between
+observations can explain a missing or changed reset. Two adjacent
+boundaries may overlap by up to 60 seconds to allow for rounding.
+A crossed window supplies no evidence of agreement, even for short windows.
+Equal observation times are ordered by account ID for comparison.
 
-Every pair in the group must agree: all comparable resets must be within
-60 seconds, with at least one agreeing bucket per pair. Rolling and
-not-started buckets are skipped. A window that ends or starts between the
-two observations can explain a missing reset or a transition between
-non-overlapping windows when their boundaries can be established. It
-supplies no evidence of agreement. If the only comparable window turned
-over, the viewer keeps both readings visible.
+Each connected component folds only if every pair corroborates and
+each account's reader devices are disjoint from the others, including
+devices whose readings lost snapshot selection. A component can contain
+at most one portable tag, recognized by an unflagged reading from a device
+that sends a `presentation` object. Unflagged readings from older writers
+remain separate. Local readings are flagged `device_local: true`.
 
-The row draws the newest reading (the lower device ID breaks a tie). Its
-display tag is the portable tag when present, otherwise the lexicographically
-smallest local tag. Each row retains the original readings with their own
-tags, devices and observation times. Use the row's `identityReading` and
-its own buckets for account-level values and forecast inputs. A local
-display copy supplies neither account-level values nor forecast history to
-a portable account.
+Rows are ordered by account ID and draw the newest reading (the lower
+device ID breaks a tie). The display tag is the portable tag when present,
+otherwise the smallest local tag. Group membership changes can change
+the display ID. Resolve saved limit IDs through `resolveLimitID` on the
+current layout (or on a fold before layout) using any tag the group still
+contains. `allAccountIDs` exposes the available aliases.
+
+Pass filtered folds to `make(foldedAccounts:...)` to preserve the original
+readings. `Member.sharedPool` gives the applied pool and
+`matchesAccountID` matches its references through any alias.
+For forecasts use `Member.forecast`: it uses the identity reading and that
+reading's own bucket with its lanes. If that reading cannot forecast, the
+displayed bucket can supply a cold-start prediction with no lanes. For
+other account-level quantities use the original `identityReading`.
 
 ### Shared pool
 

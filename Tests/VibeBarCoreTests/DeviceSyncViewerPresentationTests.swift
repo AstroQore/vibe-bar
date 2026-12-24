@@ -518,6 +518,23 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
 
     // MARK: Display folding
 
+    func testSnapshotDedupRetainsBothReadersAndPreventsSameDeviceFold() {
+        let weekly = [bucket("weekly", "Weekly", short: "wk")]
+        let older = account("gemini", tag: 1, fetched: now - 90, plan: "Pro", buckets: weekly)
+        let local = account("gemini", tag: 2, fetched: now - 50, plan: "Pro", buckets: weekly,
+                            extra: ["device_local": .bool(true)])
+        let newer = account("gemini", tag: 1, fetched: now - 20, plan: "Pro", buckets: weekly)
+        let quota = SyncViewerPayloads.quotaSnapshot([
+            mac: [snapshot([older, local], presentation: .object([:]))],
+            server: [snapshot([newer], presentation: .object([:]))],
+        ], now: now)
+        let portableID = "gemini/" + hash(1)
+        XCTAssertEqual(quota.accounts.first { $0.id == portableID }?.device, server)
+        XCTAssertEqual(quota.readingDevicesByAccountID[portableID], [mac, server])
+        XCTAssertEqual(SyncQuotaLayout.folded(quota).count, 2)
+        XCTAssertEqual(SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now))).primary.first?.members.count, 2)
+    }
+
     func testTwoOlderMacsWithDifferentSamePlanAccountsStayTwo() {
         let weekly = [row("weekly", "Weekly", short: "wk", reset: now + 3_600)]
         // Writers too old to flag: neither account says device_local.
