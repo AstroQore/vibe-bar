@@ -170,7 +170,7 @@ final class UsageReconcilerLogicTests: XCTestCase {
     func testReconcilerAloneHidesWithdrawnHistoryOnALateFreeze() throws {
         let late = "2025-11-19"
         let root = UPF.revision()
-        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
+        let withdraw = UPF.consent(root)
         let model = Row(name: "model-a", tokens: 50, micros: 500)
         let unpriced = Row(name: "model-unpriced", tokens: 7, micros: 0)
         // Last published before the day became final: the subject's 7 tokens
@@ -185,7 +185,7 @@ final class UsageReconcilerLogicTests: XCTestCase {
         let full = In.Full(costCoverage: true, tokenCoverage: true, costDays: [UPF.cost(late, tokens: 50, micros: 500)],
                            tokenDays: [UPF.ledger(late, tokens: 50)])
         let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)], full: [UPF.macA: full],
-                              subjects: [root, withdraw], reference: In.Reference(days: [group, subject, macA]))
+                              subjects: [root], consents: [withdraw], reference: In.Reference(days: [group, subject, macA]))
         let output = UsageReconciler.reconcile(input)
         func hidden(_ day: UsageSummaryDay) -> UsageSummaryDay {
             with(day) { $0.micros = 0; $0.tokens = 0; $0.ledgerTokens = 0; $0.unpricedTokens = 0; $0.models = []

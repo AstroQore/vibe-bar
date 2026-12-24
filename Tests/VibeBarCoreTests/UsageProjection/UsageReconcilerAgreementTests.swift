@@ -73,8 +73,7 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         if chance(50) { handoffs.append(UPF.handoff(writer: UPF.w1, hour: h, binding: pick(["bind", "reject"]))) }
         if chance(25) { handoffs.append(UPF.handoff(writer: UPF.w2, hour: h + 3600)) }
         let root = UPF.revision(zone: pick(["UTC", "Asia/Kolkata", "America/Los_Angeles"]))
-        var subjects = [root]
-        if chance(20) { subjects.append(UPF.revision(revision: 2, previous: root.digest, zone: root.timeZone, sharing: false)) }
+        let consents = chance(20) ? [UPF.consent(root)] : []
         var trusted: [In.TrustedLegacySet] = []
         if coverage.factsDigest != In.factsDigest(facts) || chance(20) {
             let older = Array(facts.prefix(facts.count / 2))
@@ -84,7 +83,7 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         }
         return UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB), UPF.full(UPF.macC, revoked: chance(30))] + writers,
                          full: full, writers: writerEvents, feeds: chance(85) ? [UPF.feed(facts, coverage: coverage)] : [],
-                         trusted: trusted, subjects: chance(90) ? subjects : [], handoffs: handoffs)
+                         trusted: trusted, subjects: chance(90) ? [root] : [], handoffs: handoffs, consents: consents)
     }
 
     /// The next run five days later over the published result, with a

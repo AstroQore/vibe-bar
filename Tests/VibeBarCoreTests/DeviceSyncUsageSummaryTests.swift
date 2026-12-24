@@ -52,7 +52,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         try XCTUnwrap(DeviceSyncUsageSummaryVectorTests.fixture()["payloads"]?[name])
     }
 
-    private func roster(_ names: Set<String>, includeReader: Bool = false) throws -> (SyncRosterPin, SyncIdentity, SyncIdentity?) {
+    private func roster(_ names: Set<String>, includeReader: Bool = false, readerKind: SyncDeviceKind = .source) throws -> (SyncRosterPin, SyncIdentity, SyncIdentity?) {
         var identity = SyncIdentity()
         let recovery = try SyncRecoveryKey(seed: SyncCrypto.random(32))
         let rings = try DeviceSyncEngine.rotatedRings(names: names, old: nil, identity: &identity)
@@ -77,7 +77,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         var viewer = SyncIdentity()
         viewer.keys = identity.keys
         let next = try SyncRoster.signed(unsigned.setting("version", .int(2)).setting("previous", .string(genesis.hash))
-            .setting("devices", .array([first, entry(reader, kind: .source, identity: viewer)])), by: identity.signing)
+            .setting("devices", .array([first, entry(reader, kind: readerKind, identity: viewer)])), by: identity.signing)
         _ = try pin.observe(next.wire)
         return (pin, identity, viewer)
     }
@@ -238,21 +238,21 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
     func testDefinite507ReusesHeadAndTimeoutReplaysIdenticalCommit() async throws {
         let (pin, identity, _) = try roster(["device", "usage"])
         let relay = CommitRelay([.storage, .accepted, .timeout, .accepted, .storage])
-        let engine = try await configured(pin, identity: identity, as: owner, relay: relay)
+        let engine = try await configured(pin, identity: identity, as: owner, relay: relay, loopback: true)
         let hour = try fixture("usage_legacy_hour")
         let id = try XCTUnwrap(hour["id"]?.text)
         let ownID = try XCTUnwrap(usageHour["id"]?.text)
         let own = SyncMutation(identifier: ownID, payload: usageHour)
         let forward = SyncMutation(identifier: id, payload: hour)
         do {
-            try await engine.submit(collection: "usage", changes: [own, forward])
+            try await submitLegacyWireFixture(engine, changes: [own, forward])
             XCTFail("Expected storage pressure")
         } catch { XCTAssertEqual(error as? SyncRelayError, .storagePressure) }
         let refused = try await engine.store.pending("usage")
         XCTAssertTrue(refused.isEmpty)
         try await engine.submit(collection: "usage", changes: [own])
         do {
-            try await engine.submit(collection: "usage", changes: [forward])
+            try await submitLegacyWireFixture(engine, changes: [forward])
             XCTFail("Expected timeout")
         } catch { XCTAssertEqual(error as? SyncRelayError, .unavailable) }
         try await engine.flush("usage")
@@ -274,7 +274,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(receipts[id]?.digest, SyncCrypto.sha(try hour.encoded()))
         do {
             _ = try await engine.makeCommit("usage", work: DeviceSyncEngine.plaintext(
-                [.init(identifier: "v1/wrong", payload: hour)], reset: false, complete: true))
+                [.init(identifier: "v1/wrong", payload: hour)], reset: false, complete: true), authorizeUsageAuthority: .loopbackFixture)
             XCTFail("Expected invalid identifier")
         } catch { XCTAssertEqual((error as? SyncProtocolError)?.code, "invalid_identifier") }
     }
@@ -291,7 +291,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [state])))
         let published = try parts(summary, number: 1, payloads: [claim, day, state, manifest], pin: pin, identity: identity)
         try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
-        let result = try await SyncViewer(engine: engine).usageSummary()
+        let result = try await SyncViewer(engine: engine).debugUsageSummary()
         XCTAssertEqual(result?.status, .current)
         XCTAssertEqual(result?.accepted?.days, [day])
         let adopted = try await engine.store.metadata("usage_summary_adopted")
@@ -309,14 +309,14 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let mismatch = try parts(summary, number: 2, payloads: [malformed, incomplete],
                                  previous: published.0, retained: published.1, pin: pin, identity: identity)
         try await apply(mismatch, store: engine.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
-        let held = try await SyncViewer(engine: engine).usageSummary()
+        let held = try await SyncViewer(engine: engine).debugUsageSummary()
         XCTAssertEqual(held?.status, .updating)
         XCTAssertEqual(try held?.accepted?.payload.encoded(), acceptedBytes)
         let regressed = incomplete.setting("inputs", .array([]))
         let behind = try parts(summary, number: 3, payloads: [day, regressed], previous: mismatch.0,
                                retained: published.1 + mismatch.1, pin: pin, identity: identity)
         try await apply(behind, store: engine.store, pin: pin, sequence: 3) { try receiver.decrypt($0) }
-        let rejected = try await SyncViewer(engine: engine).usageSummary()
+        let rejected = try await SyncViewer(engine: engine).debugUsageSummary()
         XCTAssertEqual(rejected?.status, .behind)
         XCTAssertEqual(try rejected?.accepted?.payload.encoded(), acceptedBytes)
         let routes = await relay.routes
@@ -338,7 +338,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let published = try parts(summary, number: 1, payloads: [claim, manifest], pin: pin, identity: identity)
         try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
         let heartbeat = try parts("device", number: 1, payloads: [], pin: pin, identity: identity)
-        let snapshot = try await SyncViewer(engine: engine).usageSummary(afterScan: {
+        let snapshot = try await SyncViewer(engine: engine).debugUsageSummary(afterScan: {
             try await self.apply(heartbeat, store: engine.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
         })
         XCTAssertEqual(snapshot?.status, .current)
@@ -354,7 +354,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let published = try parts(summary, number: 1, payloads: [claim, manifest], pin: pin, identity: identity)
         try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
         let reader = SyncViewer(engine: engine)
-        let accepted = try await reader.usageSummary()
+        let accepted = try await reader.debugUsageSummary()
         let old = try XCTUnwrap(accepted?.accepted?.payload.encoded())
         let updated = try XCTUnwrap(accepted?.accepted?.payload)
             .setting("manifest", manifest.setting("generated_at", .int(1_893_553_201)))
@@ -461,7 +461,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [], states: [state])))
         let published = try parts(summary, number: 1, payloads: [claim, state, manifest], pin: pin, identity: identity)
         try await apply(published, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
-        let result = try await SyncViewer(engine: engine).usageSummary()
+        let result = try await SyncViewer(engine: engine).debugUsageSummary()
         XCTAssertEqual(result?.status, .current)
         var conflicting = adopted
         conflicting.revision = nil
@@ -786,7 +786,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let viewerReader = SyncViewer(engine: engine)
         try await engine.store.interruptUsageSummaryAdoptionForTesting()
         do {
-            _ = try await viewerReader.usageSummary()
+            _ = try await viewerReader.debugUsageSummary()
             XCTFail("Expected the write of the adoption mark to abort")
         } catch let error as SyncStoreError {
             guard case .sqlite = error else { throw error }
@@ -796,7 +796,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let mark = try await engine.store.metadata("usage_summary_adopted")
         XCTAssertNil(before)
         XCTAssertNil(mark)
-        let after = try await viewerReader.usageSummary()
+        let after = try await viewerReader.debugUsageSummary()
         XCTAssertEqual(after?.accepted?.days, [day])
         let committedMark = try await engine.store.metadata("usage_summary_adopted")
         XCTAssertEqual(committedMark, .string(workspace))
@@ -863,8 +863,9 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
                               UPF.event(UPF.w3, id: "after", t: h + 1, tokens: 9, cost: 9)]]
         for sharing in [true, false] {
             let decisions = [rejects] + (sharing ? otherBinds : [])
-            let input = UPF.input(devices: devices, writers: events, subjects: [UPF.revision(sharing: sharing)],
-                                  handoffs: decisions)
+            let root = UPF.revision()
+            let input = UPF.input(devices: devices, writers: events, subjects: [root],
+                                  handoffs: decisions, consents: sharing ? [] : [UPF.consent(root)])
             let result = try UsageProjection.run(input).get()
             let reference = UsageReconciler.reconcile(input)
             XCTAssertEqual(result.states.first { $0.subject == UPF.w3 }?.link, "rejected")
@@ -914,9 +915,9 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let hour = try fixture("usage_legacy_hour")
         for outcome in [CommitRelay.Outcome.empty507, .other507] {
             let relay = CommitRelay([outcome, .accepted])
-            let engine = try await configured(pin, identity: identity, as: owner, relay: relay)
+            let engine = try await configured(pin, identity: identity, as: owner, relay: relay, loopback: true)
             do {
-                try await engine.submit(collection: "usage", changes: [.init(identifier: XCTUnwrap(hour["id"]?.text), payload: hour)])
+                try await submitLegacyWireFixture(engine, changes: [.init(identifier: XCTUnwrap(hour["id"]?.text), payload: hour)])
                 XCTFail("Expected ambiguous reply")
             } catch { XCTAssertNotEqual(error as? SyncRelayError, .storagePressure) }
             let pending = try await engine.store.pending("usage")
@@ -1006,16 +1007,24 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let root = UPF.revision(zone: "Asia/Tokyo")
         let contract = UPF.handoff(writer: UPF.w1, hour: h)
         let prior = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
-            timeZone: root.timeZone, handoffs: [contract.digest], link: "bound", writers: [UPF.w1], requestDetail: "partial")
+            timeZone: root.timeZone, handoffs: [contract.digest], link: "bound", writers: [UPF.w1], requestDetail: "partial", legacyVia: UPF.producer)
         var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1)],
             writers: [UPF.w1: [UPF.event(UPF.w1, id: nil, t: h - 1, tokens: 5),
                              UPF.event(UPF.w1, id: nil, t: h, tokens: 9)]],
             subjects: [], handoffs: [contract], reference: .init(states: [prior]))
+        let frozen = UsageSummaryDay(scope: "device", subject: root.subject, tool: .codex, day: "2025-11-20",
+                                     micros: 9, tokens: 11, sources: ["legacy_hour"], final: "frozen")
+        input.reference.days = [frozen]
         let paused = SyncUsageSummary.resolve(input)
+        XCTAssertTrue(paused.subjects.paused.contains(root.subject))
+        XCTAssertNil(paused.subjects.selected[root.subject])
         XCTAssertEqual(paused.writers[UPF.w1]?.zone, root.timeZone)
         XCTAssertEqual(paused.writers[UPF.w1]?.lower, h)
         let during = try UsageProjection.run(input).get()
+        XCTAssertEqual(during.days.first { $0.id == frozen.id }, frozen)
         let state = try XCTUnwrap(during.states.first { $0.subject == root.subject })
+        XCTAssertEqual(state.revision, prior.revision)
+        XCTAssertEqual(state.legacyVia, prior.legacyVia)
         XCTAssertEqual(state.link, prior.link)
         XCTAssertEqual(state.handoffs, prior.handoffs)
         XCTAssertEqual(state.writers, prior.writers)
@@ -1032,16 +1041,15 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(restored.subjects.selected[root.subject]?.sharing, true)
     }
 
-    func testMissingObservedWithdrawalStaysPausedEvenWhenSelectedRevisionIsOff() throws {
+    func testLocalWithdrawalPendingKeepsHistoryPaused() throws {
         let root = UPF.revision()
-        let off = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        var input = UPF.input(devices: [UPF.full(UPF.macA)], subjects: [root, off])
-        input.observedWithdrawals[root.subject] = SyncCrypto.b64(Data(repeating: 3, count: 32))
+        var input = UPF.input(devices: [UPF.full(UPF.macA)], subjects: [root])
+        input.closedGrants = [root.digest]
         XCTAssertEqual(try UsageProjection.run(input).get().states.first?.historyReason, "sharing_paused")
         XCTAssertEqual(UsageReconciler.reconcile(input).states.first?.historyReason, "sharing_paused")
     }
 
-    func testMovedMarkerEscapesMissingPinAcrossThreePublications() throws {
+    func testMovedMarkerEscapesUnconfirmedPinAcrossThreePublications() throws {
         let hour = UPF.at("2026-12-20T12")
         let root = UPF.revision()
         let contract = UPF.handoff(writer: UPF.w1, hour: hour)
@@ -1073,8 +1081,15 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(states.first { $0.subject == UPF.w1 }?.link, "own")
                 }
             }
-            input.reference = .init(states: try projected.states.map { try SyncUsageSummary.state($0.payload) })
-            comparison.reference = .init(states: try reconciled.states.map { try SyncUsageSummary.state($0.payload) })
+            func withoutConfirmedContract(_ states: [UsageSummaryState]) throws -> [UsageSummaryState] {
+                try states.map {
+                    var state = try SyncUsageSummary.state($0.payload)
+                    state.bindings = []
+                    return state
+                }
+            }
+            input.reference = .init(states: try withoutConfirmedContract(projected.states))
+            comparison.reference = .init(states: try withoutConfirmedContract(reconciled.states))
         }
     }
 
@@ -1149,7 +1164,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let (pin, identity, _) = try roster(["device", "usage"])
         let relay = CommitRelay()
         let engine = try await configured(pin, identity: identity, as: owner, relay: relay)
-        let result = try await SyncViewer(engine: engine).usageSummary()
+        let result = try await SyncViewer(engine: engine).debugUsageSummary()
         XCTAssertNil(result)
         XCTAssertFalse(DeviceSyncEngine.currentCollections.contains(summary))
         XCTAssertEqual(SyncJoinRole.viewerGrants[summary], .read)
@@ -1282,5 +1297,55 @@ private extension SyncStore {
                          [.text(owner), .text(subject), .text("trusted"), .bytes(try trusted.encoded()),
                           .bytes(try aggregate.encoded())])
         try database.run("DELETE FROM metadata WHERE key=?", [.text("usage_trusted_facts_v1")])
+    }
+}
+
+
+private func submitLegacyWireFixture(_ engine: DeviceSyncEngine, changes: [SyncMutation]) async throws {
+    let work = DeviceSyncEngine.plaintext(changes, reset: false, complete: true)
+    let pending = try await engine.makeCommit("usage", work: work, authorizeUsageAuthority: .loopbackFixture)
+    try await engine.store.save(pending)
+    try await engine.send(pending)
+}
+
+extension DeviceSyncUsageSummaryTests {
+    func testRevokedFinalSummaryHeadLatchesPreviouslyVisibleWithdrawal() async throws {
+        let names: Set<String> = ["device", summary]
+        let (active, identity, other) = try roster(names, includeReader: true, readerKind: .full)
+        let publisher = try XCTUnwrap(other)
+        let store = SyncStore(directory: try root())
+        try await store.setMetadata("configuration", .object(["workspace": .string(workspace), "device": .string(owner)]))
+        let rootPayload = UPF.revisionJSON(owner: owner)
+        let root = try XCTUnwrap(UsageSummaryInput.subjectRevision(rootPayload, owner: owner))
+        let withdrawal: SyncJSON = .object(["schema": .int(1), "kind": .string("usage_summary_consent"),
+            "id": .string("withdraw/\(root.subject)/\(root.digest)"), "subject": .string(root.subject),
+            "root": .string(root.digest), "grant": .string(root.digest), "action": .string("withdraw")])
+        let earlier = try parts(summary, number: 1, payloads: [withdrawal], pin: active,
+                                identity: publisher, publishingOwner: reader)
+        let final = try parts(summary, number: 2, payloads: [], previous: earlier.0, retained: earlier.1,
+                              pin: active, identity: publisher, publishingOwner: reader)
+        try await apply(earlier, store: store, pin: active, sequence: 1, as: owner) { try identity.decrypt($0) }
+
+        let previous = try XCTUnwrap(active.latest)
+        let removed = try XCTUnwrap(previous.devices[reader]).wire.setting("status", .string("revoked"))
+            .setting("last", SyncCheckpoint.encode([summary: final.0.checkpoint]))
+        var rotatedIdentity = identity
+        let rings = try DeviceSyncEngine.rotatedRings(names: names, old: previous, identity: &rotatedIdentity)
+        let next = try SyncRoster.signed(DeviceSyncEngine.successor(previous, signer: owner)
+            .setting("collections", .array(rings))
+            .setting("devices", .array([try XCTUnwrap(previous.devices[owner]).wire, removed])), by: identity.signing)
+        var revoked = active
+        _ = try revoked.observe(next.wire)
+        let rootBatch = try parts(summary, number: 1, payloads: [rootPayload], pin: active, identity: identity)
+        try await apply(rootBatch, store: store, pin: revoked, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let waiting = try await store.closedUsageGrants(workspace: workspace)
+        XCTAssertFalse(waiting.contains(root.digest))
+
+        try await apply(final, store: store, pin: revoked, sequence: 3, as: owner) { try identity.decrypt($0) }
+        let visible = try await store.head(final.0.scope, phase: .visible)
+        XCTAssertEqual(visible?.checkpoint, final.0.checkpoint)
+        await store.close()
+        let latched = try await store.closedUsageGrants(workspace: workspace)
+        XCTAssertTrue(latched.contains(root.digest))
     }
 }

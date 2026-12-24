@@ -23,10 +23,11 @@ extension UsageProjectionContext {
     func buildStates() {
         guard isGroup else { return }
         let linkOrder = ["conflict", "confirm_again", "needs_recovery", "waiting", "bound", "rejected", "own"]
+        let selectedGrants = SyncUsageSummary.selectSubjects(input).grants
+        let decisions = SyncUsageSummary.validHandoffs(input)
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id] else { continue }
-            let pinned = subject.paused && subject.revision == nil
-                ? input.reference.states.first { $0.subject == id && $0.revision != nil } : nil
+            let pinned = subject.paused ? input.reference.states.first { $0.subject == id && $0.revision != nil } : nil
             let via = subject.via
             let plans = writers.values.filter { $0.via != nil && $0.via == via }
             var link = "none"
@@ -51,9 +52,11 @@ extension UsageProjectionContext {
             let bound = plans.contains { $0.link == "bound" }
             // Keep the adopted pin while sharing is paused, so the next
             // publication still cannot adopt a different revision 1.
-            states.append(UsageSummaryState(
+            let legacyVia = subject.revision != nil && pinned != nil
+                ? pinned?.legacyVia : suspendedVias[id] ?? (involved.isEmpty ? nil : via)
+            var approval = UsageSummaryState(
                 subject: id,
-                revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) } ?? pinned?.revision,
+                revision: pinned?.revision ?? subject.revision.map { .init(number: $0.revision, digest: $0.digest) },
                 // § 4.11: null when the subject contributes nothing.
                 timeZone: pinned?.timeZone ?? (subject.sharing && contributing.contains(id) ? subject.zone : nil),
                 handoffs: pinned?.handoffs ?? Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),
@@ -64,7 +67,16 @@ extension UsageProjectionContext {
                 partialFrom: open, gaps: Self.ranges(Array(closed), cap: 16),
                 requestDetail: bound && subject.sharing ? "partial" : "none",
                 forwardedThrough: subject.sharing ? subject.forwardedThrough : nil,
-                legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via)))
+                legacyVia: legacyVia,
+                grant: subject.revision != nil ? selectedGrants[id]?.generation : pinned?.grant)
+            if let pinned {
+                approval.bindings = pinned.bindings
+            } else if subject.revision != nil, let state, let via {
+                let prior = input.reference.states.first(where: { $0.subject == id })?.bindings ?? []
+                approval.bindings = SyncUsageSummary.bindingBoundaries(subject: id, via: via, state: state,
+                                                                        valid: decisions, prior: prior)
+            }
+            states.append(approval)
         }
         for id in writers.keys.sorted(by: Self.less) {
             guard let plan = writers[id] else { continue }
@@ -80,6 +92,12 @@ extension UsageProjectionContext {
                 timeZone: own ? plan.zone : nil,
                 handoffs: Array(plan.handoffs.sorted(by: Self.less).prefix(16)),
                 link: plan.link, writers: [id], requestDetail: "full"))
+        }
+        // An unavailable revoked writer contributes no usage, but readers
+        // still need its last adopted revision and link to advance.
+        states += input.reference.states.filter { prior in
+            guard prior.revision != nil, writers[prior.subject] == nil, let device = devices[prior.subject] else { return false }
+            return device.kind == .writer && device.revoked && device.unavailable
         }
         states.sort { Self.less($0.id, $1.id) }
         days.sort { Self.less($0.id, $1.id) }
