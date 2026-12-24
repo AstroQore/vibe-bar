@@ -30,7 +30,7 @@ let package = Package(
         // from a clean checkout with no Package.resolved (it is gitignored),
         // so the pin is the only thing that makes two builds of the same
         // Vibe Bar commit contain the same package. Bump it deliberately.
-        .package(url: "https://github.com/AstroQore/agent-session-kit.git", exact: "0.16.1"),
+        .package(url: "https://github.com/AstroQore/agent-session-kit.git", exact: "0.17.0"),
         // SweetCookieKit encapsulates Chromium cookie + localStorage parsing,
         // "Chrome Safe Storage" Keychain decryption, and Safari
         // binarycookies / Firefox SQLite reads used by misc providers.
@@ -75,6 +75,9 @@ let package = Package(
             dependencies: [
                 .product(name: "VibeBarLocalization", package: "vibe-bar-i18n")
             ],
+            // This directory carries its own licence (Apache-2.0); the file
+            // is not a build input.
+            exclude: ["LICENSE"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

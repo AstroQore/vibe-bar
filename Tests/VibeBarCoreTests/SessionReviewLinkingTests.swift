@@ -267,7 +267,7 @@ final class SessionReviewLinkingTests: XCTestCase {
         line: UInt = #line
     ) async throws {
         let index = service(store, registry: boundedRegistry)
-        let page = try await SessionVisibleRows.page(index, limit: 100)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: databaseURL), limit: 100)
         XCTAssertEqual(Set(page.summaries.map(\.sessionID)), [parentID, otherID], file: file, line: line)
         for needle in ["quokkaparade", "narwhalbanner"] {
             let result = try await SessionVisibleRows.search(index, query: needle)
@@ -375,7 +375,7 @@ final class SessionReviewLinkingTests: XCTestCase {
         // leaves the number of rows the list can show.
         XCTAssertEqual(overview.hiddenRowsByHarness.values.reduce(0, +), 2)
         let harnessCounts = try await store.harnessCounts()
-        let page = try await SessionVisibleRows.page(service(store, registry: boundedRegistry))
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: databaseURL))
         XCTAssertEqual(harnessCounts.values.reduce(0, +) - overview.totalHiddenRows, page.totalCount)
 
         let children = try await reviews.reviews(forParents: [parentID], limit: 10)
@@ -600,7 +600,7 @@ final class SessionReviewLinkingTests: XCTestCase {
         let index = service(store, registry: boundedRegistry)
         await index.refreshIndex()
 
-        let page = try await SessionVisibleRows.page(index, limit: 100)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: databaseURL), limit: 100)
         XCTAssertEqual(Set(page.summaries.map(\.sessionID)), [parentID, otherID, orphanID])
         XCTAssertEqual(page.totalCount, 3)
         XCTAssertTrue(page.summaries.allSatisfy(SessionVisibleRows.isListed))
@@ -608,8 +608,7 @@ final class SessionReviewLinkingTests: XCTestCase {
             $0.providerVariant?.hasPrefix(CodexSessionAdapter.autoReviewVariantPrefix) == true
         })
         // The filters `sessions.list` passes through keep the exclusion.
-        let codexOnly = try await SessionVisibleRows.page(
-            index, providers: [.codex], projectIncludes: ["Code/demo"], order: .oldestFirst, limit: 100
+        let codexOnly = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: databaseURL), providers: [.codex], projectIncludes: ["Code/demo"], order: .oldestFirst, limit: 100
         )
         XCTAssertEqual(codexOnly.summaries.map(\.sessionID), [parentID, orphanID, otherID])
     }

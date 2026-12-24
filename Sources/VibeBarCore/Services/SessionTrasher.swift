@@ -55,6 +55,8 @@ public struct SessionTrasher: Sendable {
         }
         guard let adapter = registry.adapter(for: summary.provider) else { return failed(.unsupportedProvider) }
 
+        guard adapter.supportsDeletion(for: summary) else { return failed(.providerIsReadOnly(summary.provider)) }
+
         let plan: SessionDeletionPlan
         do {
             plan = try adapter.deletionPlan(for: summary, homeDirectory: homeDirectory)

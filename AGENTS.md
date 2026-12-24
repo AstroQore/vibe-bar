@@ -116,7 +116,7 @@ Single SwiftPM package, two product targets and one test target:
 ├── AGENTS.md / AGENT-DEPLOY.md / AGENT-PR.md
 ├── CONTRIBUTING.md / SECURITY.md
 ├── README.md / README.zh-CN.md
-├── LICENSE                        # AGPL-3.0-only
+├── LICENSE                        # AGPL-3.0-only (Sources/VibeBarSyncKit/LICENSE: Apache-2.0)
 └── CLAUDE.md
 ```
 
@@ -192,7 +192,7 @@ there, not in the package.
 
 **Where it comes from.** `Package.swift` pins the package to an exact
 tag on GitHub (`.package(url: "https://github.com/AstroQore/agent-session-kit.git",
-exact: "0.16.1")`), so a plain clone builds and a release build resolves the
+exact: "0.17.0")`), so a plain clone builds and a release build resolves the
 same package the developer built against — `Package.resolved` is
 gitignored here, and the exact pin is what stands in for it.
 
@@ -624,23 +624,14 @@ is written to a hidden `.<name>.<uuid>.partial` file beside the chosen one
 and moved over it only if the export was not cancelled
 (`UsageRequestCSV.write`); a cancelled or failed write removes that file.
 
-**Four providers are listed and readable but never deletable**, because
-another app owns the store and removing from underneath it corrupts
-rather than cleans:
-
-| Provider        | Store                                              | Why it is refused                               |
-| --------------- | -------------------------------------------------- | ----------------------------------------------- |
-| `antigravity`   | `~/.gemini/antigravity{,-cli,-ide}/conversations`   | The CLI and IDE hold live WAL handles.          |
-| `cursor`        | `~/.cursor/chats/**/store.db`                       | Cursor keeps the agent store open.              |
-| `claudeCowork`  | `…/Application Support/Claude/local-agent-mode-sessions` | The files are inside Claude.app's own container. |
-| `grokBot`       | `…/Application Support/Grok Bot/sand-client-persistence` | It is Grok Bot's own cache of conversations that live on xAI's servers. |
-
-`SessionProvider.supportsDeletion` is the single source of truth: those
-adapters throw `SessionDeleteError.providerIsReadOnly(provider)` — which
-carries a per-provider message naming the app to delete from — and the
-Sessions page asks the same property before offering the action, so the
-gate and the adapters cannot drift. A new read-only provider adds a case
-there and nowhere else. Read-only also means read-only in the small: these
+**Deletion is a per-session decision.** The Sessions page and Trash
+ask the owning adapter's supportsDeletion(for:) before offering or
+performing a removal. Provider-wide defaults still apply to adapters
+whose stores share one policy. Grok Build's unified CLI and desktop
+host sessions are read-only, and legacy Grok CLI sessions can still
+be removed under their original roots. The deletion plan, root fence,
+symlink check, and session-ID revalidation also apply to permanent deletion.
+For read-only stores, these
 adapters open the SQLite stores through the package's
 `LiveSQLiteReader`, which only ever
 opens the real file `SQLITE_OPEN_READONLY` and falls back to a private
@@ -3371,7 +3362,11 @@ more than one human or agent shaped a commit.
 ## 9. Pull Request Workflow
 
 The repository is `AstroQore/vibe-bar` on GitHub. Default branch is
-`main`. Any contribution is licensed under AGPL-3.0.
+`main`. A contribution is licensed under the licence of the directory it
+changes: Apache-2.0 for `Sources/VibeBarSyncKit/` (the sync kernel shared
+with other clients, see its `LICENSE`), AGPL-3.0 everywhere else. Keep code
+moving between the two in mind: only move code into the kernel that may be
+offered under Apache-2.0.
 
 ### 9.1 Branch and worktree rules
 
@@ -4124,8 +4119,8 @@ because each one passed its first round of tests.
   writing the machine-managed `updates` branch at
   `https://raw.githubusercontent.com/AstroQore/vibe-bar/updates/appcast.xml`.
   Never hand-edit that shared appcast.
-- The license is AGPL-3.0-only; don't relicense without an explicit
-  board decision.
+- The license is AGPL-3.0-only, with `Sources/VibeBarSyncKit/` under
+  Apache-2.0; don't relicense either without an explicit board decision.
 - Releases remain ad-hoc signed when Apple credentials are absent. With the
   documented Developer ID secrets, the same workflow signs with hardened
   runtime, notarizes, and staples the unsandboxed app. There is no Homebrew
@@ -4133,8 +4128,8 @@ because each one passed its first round of tests.
 
 ## 13. What You Should Not Change Without Explicit Instruction
 
-- The license. AGPL-3.0-only is a board decision, not a code style
-  choice.
+- The license. AGPL-3.0-only, and Apache-2.0 for `Sources/VibeBarSyncKit/`,
+  are board decisions, not a code style choice.
 - The bundle ID `com.astroqore.VibeBar`.
 - The sandbox state in `Resources/VibeBar.entitlements`. The plist is
   intentionally empty (see § 6) so the misc-providers feature can read

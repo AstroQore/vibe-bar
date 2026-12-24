@@ -181,6 +181,31 @@ final class MuseAgentQuotaTests: XCTestCase {
         )
     }
 
+    func testImmutableChunkDirectoryIsRecognisedAndUsedForDownloads() {
+        let html = """
+        <script src="/_next/static/immutable/chunks/40x39examplechunk.js" async></script>
+        "static/immutable/chunks/app/page-9.js" "static/immutable/chunks/../escape.js"
+        """
+        XCTAssertEqual(MuseAgentActionDiscovery.chunkNames(in: html), ["40x39examplechunk.js", "app/page-9.js"])
+        let base = MuseAgentActionDiscovery.chunkBase(inHTML: html)
+        XCTAssertEqual(base, MuseAgentActionDiscovery.immutableChunkBaseURL)
+        XCTAssertEqual(
+            MuseAgentActionDiscovery.chunkURL("app/page-9.js", base: base)?.absoluteString,
+            "https://muse.ai/_next/static/immutable/chunks/app/page-9.js"
+        )
+        XCTAssertEqual(
+            MuseAgentActionDiscovery.chunkBase(inHTML: "<script src=\"/_next/static/chunks/a.js\"></script>"),
+            MuseAgentActionDiscovery.chunkBaseURL
+        )
+    }
+
+    func testConflictIsTreatedAsAStaleActionID() throws {
+        let response = HTTPURLResponse(url: MuseAgentQuotaAdapter.actionURL, statusCode: 409, httpVersion: nil, headerFields: nil)!
+        guard case .actionNotFound = try MuseAgentQuotaAdapter.classify(status: 409, headers: response, data: Data()) else {
+            return XCTFail("A 409 should send the adapter looking for the new action id")
+        }
+    }
+
     func testTheActionIDIsTheOneRegisteredUnderTheActionsName() {
         XCTAssertEqual(MuseAgentActionDiscovery.actionID(inChunk: Self.chunk(declaring: Self.actionID)), Self.actionID)
         XCTAssertNil(MuseAgentActionDiscovery.actionID(
