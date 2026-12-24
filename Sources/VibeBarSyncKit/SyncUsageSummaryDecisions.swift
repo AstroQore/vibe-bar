@@ -361,8 +361,22 @@ private final class UsageSummaryDecisions {
         let candidates = Dictionary(grouping: receipts.map(\.evidence), by: \.via)
         for via in Set(confirmed.keys).union(candidates.keys) {
             let evidence = confirmed[via] ?? candidates[via] ?? []
-            guard let first = evidence.first, evidence.allSatisfy({ $0 == first }) else { continue }
+            guard let first = evidence.first else { continue }
             var current = vias[via] ?? ViaState()
+            if !evidence.allSatisfy({ $0 == first }) {
+                // Conflicting evidence cannot authorize the remaining tip
+                // to silently take over the contract on a cold reader.
+                current.conflict = true
+                current.awaitingEvidence = true
+                current.contractWriter = nil
+                current.contractStart = nil
+                current.bound = nil
+                current.evidence = nil
+                current.applied = []
+                current.involved.formUnion(evidence.map(\.writer))
+                vias[via] = current
+                continue
+            }
             let replacement = current.tips.compactMap { valid[$0] }.first {
                 $0.resolves.contains(first.decisionDigest)
             }
