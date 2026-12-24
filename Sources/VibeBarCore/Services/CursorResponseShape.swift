@@ -137,27 +137,35 @@ struct CursorDiagnosticBody {
         }
     }
 
-    private static func isSafeKey(_ name: String) -> Bool {
+    private static func isSafeKey(_ name: String, allowMeterPunctuation: Bool = false) -> Bool {
         func initial(_ byte: UInt8) -> Bool {
             (65...90).contains(byte) || (97...122).contains(byte) || byte == 95
         }
         let bytes = name.utf8
         guard let first = bytes.first, bytes.count <= 64, initial(first) else { return false }
-        return bytes.dropFirst().allSatisfy { initial($0) || (48...57).contains($0) }
+        return bytes.dropFirst().allSatisfy {
+            initial($0) || (48...57).contains($0) || (allowMeterPunctuation && ($0 == 45 || $0 == 46))
+        }
     }
 
-    private static func visibleKeys(_ object: [String: Any]) -> (names: [String], redacted: Int) {
-        let allowed = object.keys.filter(isSafeKey)
+    private static func visibleKeys(
+        _ object: [String: Any], allowMeterPunctuation: Bool = false
+    ) -> (names: [String], redacted: Int) {
+        let allowed = object.keys.filter { isSafeKey($0, allowMeterPunctuation: allowMeterPunctuation) }
         return (Array(allowed.sorted().prefix(40)), object.count - allowed.count)
     }
 
-    private static func keyList(_ object: [String: Any], expandChildren: Bool = false) -> CursorResponseShape.Keys {
-        let keys = visibleKeys(object)
+    private static func keyList(
+        _ object: [String: Any], expandChildren: Bool = false, allowMeterPunctuation: Bool = false
+    ) -> CursorResponseShape.Keys {
+        let keys = visibleKeys(object, allowMeterPunctuation: allowMeterPunctuation)
         return .init(keys: keys.names.map { name in
             let value = object[name]
             var key = CursorResponseShape.Key(name: name, type: jsonType(value))
             if expandChildren {
-                key.objectKeys = (value as? [String: Any]).map { keyList($0) }
+                key.objectKeys = (value as? [String: Any]).map {
+                    keyList($0, allowMeterPunctuation: name == "usage")
+                }
                 if let array = value as? [Any] {
                     key.arrayLength = array.count
                     key.firstElementType = array.first.map { jsonType($0) }
@@ -203,12 +211,13 @@ struct CursorDiagnosticBody {
         }
         let expected: [JSONType]?
         switch field {
-        case nil, "tokenUsage", "usage", "pricing", "pagination", "displayExtras": expected = [.object]
+        case nil, "tokenUsage", "usage", "pricing", "pagination", "displayExtras", "principal": expected = [.object]
         case "usageEventsDisplay", "data": expected = [.array]
-        case "model", "kind", "clientType", "nextCursor", "billingItemId", "eventTime", "product",
+        case "model", "kind", "clientType", "nextCursor", "billingItemId", "product",
+             "usageType", "chargeCategory", "type", "currency",
              "deviceId", "clientId", "requestId", "machineId", "contracted": expected = [.string]
-        case "isHeadless", "hasMore": expected = [.boolean]
-        case "totalTokens": expected = [.number, .string]
+        case "isHeadless", "hasMore", "hasTokenMeters": expected = [.boolean]
+        case "totalTokens", "eventTime": expected = [.number, .string]
         case "totalUsageEventsCount", "timestamp", "inputTokens", "outputTokens", "cacheWriteTokens",
              "cacheReadTokens", "totalCents": expected = [.number, .string]
         default: expected = billingItems && path.dropLast().last?.stringValue == "usage" ? [.number, .string] : nil

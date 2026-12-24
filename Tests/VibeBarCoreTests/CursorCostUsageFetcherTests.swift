@@ -250,9 +250,126 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         XCTAssertEqual(data.arrayLength, 4)
         XCTAssertEqual(fields.first { $0.name == "displayExtras" }?.objectKeys?.keys.map(\.name), ["model", "userEmail"])
         XCTAssertEqual(fields.first { $0.name == "details" }?.firstElementKeys?.keys.map(\.name), ["body"])
-        XCTAssertEqual(fields.first { $0.name == "usage" }?.objectKeys?.redactedKeyCount, 1)
+        XCTAssertEqual(fields.first { $0.name == "usage" }?.objectKeys?.keys.map(\.name), ["prompt-text-tokens"])
+        XCTAssertEqual(fields.first { $0.name == "usage" }?.objectKeys?.redactedKeyCount, 0)
         let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         for secret in secretFields { XCTAssertFalse(output.contains(secret)) }
+    }
+
+    func testV2StatisticsCountEnumsCrossTabsAndUnknownSources() async throws {
+        let fixture = """
+        {"data":[
+          {"product":"cursor","usageType":"included","chargeCategory":"usage","hasTokenMeters":true,
+           "principal":{"type":"user","id":"private-principal-id"},"billingItemId":"private-billing-id",
+           "eventTime":"2026-12-02T00:00:00.123+02:00",
+           "displayExtras":{"userEmail":"fixture-email@example.invalid","displayLabel":"private-label-text"},
+           "pricing":{"currency":"USD","contracted":"0.000"},
+           "totalTokens":"10","usage":{"prompt-text-tokens":"1","cached-prompt-text-tokens":2,
+             "cache-write-text-tokens":"3","completion-text-tokens":"4","meter.extra":1,"9private-meter":2}},
+          {"product":"cursor","usageType":"on_demand","chargeCategory":"usage","hasTokenMeters":false,
+           "principal":{"type":"team"},"billingItemId":"private-billing-id","eventTime":"2026-12-01T22:00:00Z",
+           "displayExtras":{"model":"fixture-model"},"pricing":{"currency":"EUR","contracted":"86753091"},
+           "totalTokens":"9","usage":{"Prompt text tokens":"1","Cached prompt text tokens":"2",
+             "Cache write text tokens":"3","Completion text tokens":"4"}},
+          {"product":"grok-bot","usageType":"included","chargeCategory":"grant","billingItemId":"private-unique-id",
+           "eventTime":1796256000,"pricing":{"currency":"USD","contracted":"0oops"}},
+          {"product":"cursor","eventTime":"1796256000123","clientType":"fixture-unmapped-client"}
+        ]}
+        """
+        let result = await billingProbe(legacy: "{}") { _ in Self.response(fixture) }
+        let stats = try XCTUnwrap(result.billingItems?.statistics)
+        XCTAssertEqual(stats.enumCounts["product"], ["cursor": 3, "grok-bot": 1])
+        XCTAssertEqual(stats.enumCounts["usageType"], ["included": 2, "on_demand": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["chargeCategory"], ["usage": 2, "grant": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["principal.type"], ["user": 1, "team": 1, "<missing>": 2])
+        XCTAssertEqual(stats.enumCounts["pricing.currency"], ["USD": 2, "EUR": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["hasTokenMeters"], ["true": 1, "false": 1, "<missing>": 2])
+        XCTAssertEqual(stats.productByUsageType["cursor"], ["included": 1, "on_demand": 1, "<missing>": 1])
+        XCTAssertEqual(stats.productByModelPresence["cursor"], ["present": 1, "missing": 2])
+        XCTAssertEqual(stats.productByPrincipalType["cursor"], ["user": 1, "team": 1, "<missing>": 1])
+        XCTAssertEqual(stats.unknownProductByUsageType, ["cursor": ["included": 1, "on_demand": 1, "<missing>": 1]])
+        XCTAssertEqual(stats.unknownSourceReasons, ["noClientTypeOrBotHint": 2, "unrecognizedClientType": 1])
+        XCTAssertEqual(result.billingItems?.coverage?.first { $0.source == .botOrCloud }?.eventCount, 1)
+        XCTAssertEqual(result.billingItems?.coverage?.first { $0.source == .unknown }?.eventCount, 3)
+
+        XCTAssertEqual(stats.eventTime.formats, [
+            "iso8601FractionalSeconds": 1, "iso8601Seconds": 1, "epochSeconds": 1, "epochMilliseconds": 1
+        ])
+        XCTAssertEqual(stats.eventTime.earliestUTCDate, "2026-12-01")
+        XCTAssertEqual(stats.eventTime.latestUTCDate, "2026-12-03")
+        XCTAssertEqual(stats.eventTime.maxRowsInOneSecond, 2)
+        XCTAssertEqual(stats.billingItemIDs, .init(
+            rowsWithID: 3, distinctIDs: 2, repeatedRows: 1, uniqueAcrossAllRows: false
+        ))
+        XCTAssertEqual(stats.tokenTotalsMatch, .init(matchingRows: 1, comparableRows: 2))
+        XCTAssertEqual(stats.contractedPriceIsZero, .init(matchingRows: 1, comparableRows: 2))
+        let fields = try XCTUnwrap(result.billingItems?.responseShape?.topLevelKeys?.first?.firstElementKeys?.keys)
+        let usage = try XCTUnwrap(fields.first { $0.name == "usage" }?.objectKeys)
+        XCTAssertEqual(usage.keys.map(\.name), [
+            "cache-write-text-tokens", "cached-prompt-text-tokens", "completion-text-tokens", "meter.extra", "prompt-text-tokens"
+        ])
+        XCTAssertEqual(usage.redactedKeyCount, 1)
+
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in ["private-principal-id", "private-billing-id", "private-unique-id", "fixture-email@example.invalid",
+                       "private-label-text", "fixture-model", "fixture-unmapped-client", "86753091", "2026-12-02T00:00", "1796256000123", "9private-meter"] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testV2EnumBucketsEnforceSyntaxLengthCardinalityAndCrossTabLabels() async throws {
+        let allowed48 = "A" + String(repeating: "x", count: 47)
+        let punctuation = "aB9_.:-"
+        let invalid = ["1invalid", "has space", "fixture@example.invalid", "非ASCII", "has/slash",
+                       allowed48 + "X", "<other>", ""]
+        let valid = [allowed48, punctuation] + (0..<20).map { "type\($0)" }
+        let fixtureRows: [[String: Any]] = (valid + invalid).map {
+            ["product": $0, "usageType": "included", "principal": ["type": "user"]]
+        } + [["product": true, "usageType": 7, "hasTokenMeters": "true"]]
+        let payload = try JSONSerialization.data(withJSONObject: ["data": fixtureRows])
+        let result = await billingProbe(legacy: "{}") { _ in (200, payload) }
+        let stats = try XCTUnwrap(result.billingItems?.statistics)
+        let products = try XCTUnwrap(stats.enumCounts["product"])
+        XCTAssertEqual(products[allowed48], 1)
+        XCTAssertEqual(products[punctuation], 1)
+        XCTAssertEqual(products["<other>"], 2)
+        XCTAssertEqual(products["<redacted>"], invalid.count + 1)
+        XCTAssertEqual(products.keys.filter { !$0.hasPrefix("<") }.count, 20)
+        XCTAssertEqual(stats.productByUsageType["<other>"], ["included": 2])
+        XCTAssertEqual(stats.productByPrincipalType["<redacted>"], ["user": invalid.count, "<missing>": 1])
+        XCTAssertEqual(stats.productByUsageType["<redacted>"]?["<redacted>"], 1)
+        XCTAssertEqual(stats.enumCounts["hasTokenMeters"]?["<redacted>"], 1)
+        XCTAssertEqual(stats.unknownProductByUsageType, stats.productByUsageType)
+        let serialized = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for value in invalid where !value.hasPrefix("<") && !value.isEmpty { XCTAssertFalse(serialized.contains(value)) }
+        XCTAssertFalse(serialized.contains("type19"))
+    }
+
+    func testV2StatisticsCombinePagesAndReportMissingDenominators() async throws {
+        let unique = await billingProbe(legacy: "{}") { req in
+            if URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.last?.name != "cursor" {
+                return Self.response("""
+                {"data":[{"billingItemId":"fixture-a","product":"cursor","usageType":"included"}],
+                 "pagination":{"hasMore":true,"nextCursor":"fixture-next"}}
+                """)
+            }
+            return Self.response("""
+            {"data":[{"billingItemId":"fixture-b","product":"cursor","usageType":"included"}]}
+            """)
+        }
+        let uniqueStats = try XCTUnwrap(unique.billingItems?.statistics)
+        XCTAssertEqual(uniqueStats.billingItemIDs.uniqueAcrossAllRows, true)
+        XCTAssertEqual(uniqueStats.productByUsageType["cursor"]?["included"], 2)
+        XCTAssertNil(uniqueStats.tokenTotalsMatch.fraction)
+        XCTAssertNil(uniqueStats.contractedPriceIsZero.fraction)
+
+        let missing = await billingProbe(legacy: "{}") { _ in
+            Self.response("{\"data\":[{}, {\"billingItemId\":\"fixture-c\",\"eventTime\":\"malformed\",\"pricing\":{\"contracted\":\"-0e+999\"}}]}")
+        }
+        let missingStats = try XCTUnwrap(missing.billingItems?.statistics)
+        XCTAssertNil(missingStats.billingItemIDs.uniqueAcrossAllRows)
+        XCTAssertEqual(missingStats.eventTime.formats, ["missing": 1, "unrecognized": 1])
+        XCTAssertEqual(missingStats.contractedPriceIsZero, .init(matchingRows: 1, comparableRows: 1))
     }
 
     func testV2PaginationUsesOpaqueCursorAndSharesLegacyPageBudget() async throws {

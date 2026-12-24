@@ -2710,7 +2710,10 @@ When the legacy response is empty or cannot be decoded, the probe can also read
 `GET https://cursor.com/api/dashboard/v2/query-billing-items` for personal usage.
 Both requests share the 90 s deadline and the 20-page budget. Each page is
 limited to 4 MiB, and redirects are refused. The probe returns status, response
-shape and field presence counts. Its account
+shape and field presence counts. A complete v2 run adds bounded distributions
+for explicit enum fields, cross-counts, UTC calendar dates and aggregate
+billing-ID, timing, token and price checks. Billing IDs stay in memory and
+are used only to count repeats. Its account
 events do not enter history, the usage ledger, or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows

@@ -27,13 +27,15 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
         public let coverage: [SourceCoverage]?
         public let responseShape: CursorResponseShape?
         public let decodeFailure: CursorDecodeFailure?
+        public let statistics: CursorBillingStatistics?
 
-        init(_ diagnostic: CursorAccountEventsDiagnostic) {
+        init(_ diagnostic: CursorAccountEventsDiagnostic, statistics: CursorBillingStatistics? = nil) {
             state = diagnostic.state
             httpStatus = diagnostic.httpStatus
             coverage = diagnostic.coverage
             responseShape = diagnostic.responseShape
             decodeFailure = diagnostic.decodeFailure
+            self.statistics = statistics
         }
     }
 

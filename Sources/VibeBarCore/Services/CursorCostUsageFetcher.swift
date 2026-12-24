@@ -293,10 +293,9 @@ struct CursorCostUsageFetcher: Sendable {
         var legacy = await diagnoseLegacy(cookieHeader: cookieHeader, since: since, until: until,
                                           pagesRemaining: &pagesRemaining)
         if legacy.state == .legacyEndpointEmpty || legacy.state == .empty || legacy.state == .decodeError {
-            let v2 = await diagnoseBillingItems(
+            legacy.billingItems = await diagnoseBillingItems(
                 cookieHeader: cookieHeader, since: since, until: until, pagesRemaining: pagesRemaining
             )
-            legacy.billingItems = .init(v2)
         }
         return legacy
     }
@@ -511,7 +510,7 @@ struct CursorCostUsageFetcher: Sendable {
 
     private func diagnoseBillingItems(
         cookieHeader: String, since: Date, until: Date, pagesRemaining: Int
-    ) async -> CursorAccountEventsDiagnostic {
+    ) async -> CursorAccountEventsDiagnostic.BillingItems {
         typealias Coverage = CursorAccountEventsDiagnostic.SourceCoverage
         // Keep only the current bounded page and aggregate field counts.
         var latest: CursorDiagnosticBody?
@@ -519,6 +518,7 @@ struct CursorCostUsageFetcher: Sendable {
         var seenCursors = Set<String>()
         var populatedShape: CursorResponseShape?
         var bySource: [Coverage.Source: Coverage] = [:]
+        var statistics = CursorBillingStatisticsAccumulator()
         do {
             for _ in 0..<pagesRemaining {
                 try Task.checkCancellation()
@@ -533,6 +533,7 @@ struct CursorCostUsageFetcher: Sendable {
                 }
                 for item in page.data {
                     let source = item.source
+                    statistics.add(item, source: source)
                     var counts = bySource[source, default: Coverage(source: source)]
                     counts.eventCount += 1
                     for name in item.coveredFields { counts.fields[name, default: 0] += 1 }
@@ -541,10 +542,11 @@ struct CursorCostUsageFetcher: Sendable {
                 guard page.pagination?.hasMore == true else {
                     let coverage = Coverage.Source.allCases.compactMap { bySource[$0] }
                     let state: CursorAccountEventsDiagnostic.State = coverage.isEmpty ? .empty : .events
-                    return .init(
+                    let diagnostic = CursorAccountEventsDiagnostic(
                         state, httpStatus: latest?.http.statusCode, coverage: coverage,
                         responseShape: populatedShape ?? latest?.diagnostic(.empty, billingItems: true).responseShape
                     )
+                    return .init(diagnostic, statistics: statistics.snapshot())
                 }
                 guard let next = page.pagination?.nextCursor, Self.isSafePageCursor(next, cookieHeader: cookieHeader),
                       seenCursors.insert(next).inserted else {
@@ -555,17 +557,17 @@ struct CursorCostUsageFetcher: Sendable {
                 }
                 cursor = next
             }
-            return latest?.diagnostic(.truncated, billingItems: true) ?? .init(.truncated)
+            return .init(latest?.diagnostic(.truncated, billingItems: true) ?? .init(.truncated))
         } catch let error as DecodingError {
-            return latest?.diagnostic(.decodeError, decodingError: error, billingItems: true) ?? .init(.decodeError)
+            return .init(latest?.diagnostic(.decodeError, decodingError: error, billingItems: true) ?? .init(.decodeError))
         } catch let error as CursorDiagnosticHTTPError {
-            return latest?.diagnostic(.httpError, billingItems: true) ?? .init(.httpError, httpStatus: error.status)
+            return .init(latest?.diagnostic(.httpError, billingItems: true) ?? .init(.httpError, httpStatus: error.status))
         } catch let error as CursorAccountEventsDiagnostic.State {
-            return latest?.diagnostic(error, billingItems: true) ?? .init(error)
+            return .init(latest?.diagnostic(error, billingItems: true) ?? .init(error))
         } catch let error as URLError where error.code == .timedOut {
-            return latest?.diagnostic(.timedOut, billingItems: true) ?? .init(.timedOut)
+            return .init(latest?.diagnostic(.timedOut, billingItems: true) ?? .init(.timedOut))
         } catch {
-            return latest?.diagnostic(.transportError, billingItems: true) ?? .init(.transportError)
+            return .init(latest?.diagnostic(.transportError, billingItems: true) ?? .init(.transportError))
         }
     }
 
