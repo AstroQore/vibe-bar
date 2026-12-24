@@ -33,14 +33,14 @@ public actor SyncStore {
         package let leave: String
         /// Collection name to the index table whose row for an owner is
         /// dropped when records an older build could not read are decoded.
-        package let projectionReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool
+        package let projectionReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool?
         package let claimReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool
         package let rereadIndexes: [String: String]
 
         public init(prepare: @escaping @Sendable (SyncDatabase) throws -> Void = { _ in }, leave: String = "",
                     rereadIndexes: [String: String] = [:],
                     claimReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool = { _, _ in false },
-                    projectionReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool = { _, _ in false }) {
+                    projectionReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool? = { _, _ in nil }) {
             self.prepare = prepare
             self.leave = leave
             self.rereadIndexes = rereadIndexes
@@ -1031,15 +1031,15 @@ public actor SyncStore {
         lastUsageSummaryDrain = nil
     }
 
-    package func usageSummaryDrainExhausted(roster: SyncRoster, mark: UsageSummaryReadMark) throws -> Bool? {
-        guard try usageSummaryReadMark() == mark else { return nil }
+    package func usageSummaryDrainExhausted(roster: SyncRoster, mark: UsageSummaryReadMark, includeDevice: Bool = false) throws -> Bool? {
+        guard try usageSummaryReadMark(includeDevice: includeDevice) == mark else { return nil }
         let cursor = try self.cursor()
         return lastUsageSummaryDrain?.roster == roster.hash && lastUsageSummaryDrain?.cursor == cursor
     }
 
     /// D validates its persisted plan through this hook. Reconciliation
     /// always runs first and does not depend on the plan remaining eligible.
-    package func validatePersistedUsageProjection(_ evidence: SyncJSON) throws -> Bool {
+    package func validatePersistedUsageProjection(_ evidence: SyncJSON) throws -> Bool? {
         try extras.projectionReplay(self, evidence)
     }
 

@@ -10,6 +10,27 @@ extension SyncStore {
         case projectionManifest = "projection_manifest"
     }
 
+    package enum UsageSettlementError: Error, Equatable, Sendable {
+        /// The result is unknown and the old confirmation is no longer
+        /// eligible. Check again after synchronization or enter recovery.
+        case retryInvalidated
+
+        package var nextAction: String { "wait_for_relay_or_recover" }
+    }
+
+    package func updatePending(_ pending: Pending, plaintext: Data) throws {
+        try db().run("UPDATE outbox SET plaintext=? WHERE collection=? AND body=?",
+                     [.bytes(plaintext), .text(pending.collection), .bytes(pending.body)])
+    }
+
+    package func markUsageTransportAttempt(_ envelope: Pending) throws -> Bool {
+        guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else { return false }
+        let work = try SyncJSON.parse(stored.plaintext)
+        if work["transport_attempted"] == .bool(true) { return true }
+        try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
+        return false
+    }
+
     package enum UsageEnvelopeOutcome: Equatable, Sendable {
         case committed, definitelyRefused, displaced, unknown, waitingEvidence
 
@@ -70,7 +91,6 @@ extension SyncStore {
             let summaryStates: [String: String]
             let deviceEvidence: [String: Data]
             let adopted: String?
-            let withdrawals: [String: String]
             let closed: [String]
         }
         let mark = try usageSummaryReadMark(includeDevice: true)
@@ -85,7 +105,7 @@ extension SyncStore {
         let state = try Witness(workspace: workspace, owner: owner, roster: mark.roster,
             summary: mark.summary, visible: mark.visibleSummary, summaryStates: mark.summaryStates, deviceEvidence: devices,
             adopted: acceptedUsageSummary(workspace: workspace)?.manifest.digest,
-            withdrawals: usageObservedWithdrawals(workspace: workspace), closed: closedUsageGrants(workspace: workspace).sorted())
+            closed: closedUsageGrants(workspace: workspace).sorted())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try SyncCrypto.b64(SyncCrypto.sha(encoder.encode(state)))

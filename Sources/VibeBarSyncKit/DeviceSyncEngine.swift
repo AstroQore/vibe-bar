@@ -1254,73 +1254,83 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             throw SyncProtocolError("usage_claim_restart_required")
         }
         if outcome == .waitingEvidence { throw SyncProtocolError("usage_authority_outcome_pending") }
+        guard legacyUsageEnabled, !usageAuthorityReadsPaused else {
+            throw SyncProtocolError("usage_authority_outcome_pending")
+        }
         let work = try SyncJSON.parse(pending.plaintext)
         let operation = work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) ?? .claim
         if work["retry_invalidated"] == .bool(true) || work["claim_retry_invalidated"] == .bool(true) {
-            throw SyncProtocolError("usage_claim_restart_required")
+            throw SyncStore.UsageSettlementError.retryInvalidated
         }
         #if DEBUG
-        if allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
-           device?.active == true, device?.kind == .full, current.pin?.forked == false,
-           mark.summaryStates[head.scope.owner] != "incomplete", mark.summaryStates[head.scope.owner] != "conflict",
-           !stoppedWriting, !usageAuthorityReadsPaused,
-           (verified?.number ?? 0) == head.number - 1,
-           ((verified?.checkpoint.hash).map(SyncJSON.string) ?? .null) == head.wire["previous"] {
-            let valid: Bool
-            if operation == .withdrawal, legacyUsageEnabled, let pin = current.pin {
-                valid = try await mayRetryUsageWithdrawal(work, current: current, pin: pin, mark: mark)
-            } else if let grant = usageClaimRetry, grant.body == pending.body {
-                valid = try await grant.validate()
-            } else if let evidence = work["claim_retry_evidence"] {
-                valid = try await store.validatePersistedClaim(evidence)
-            } else if legacyUsageEnabled, let witness = work["retry_evidence"]?.text,
-                      work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) != nil {
-                let unchanged = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
-                if unchanged, let projection = work["projection"] {
-                    valid = try await store.validatePersistedUsageProjection(projection)
-                } else {
-                    valid = unchanged
+        guard allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
+              !stoppedWriting, current.pin?.forked == false,
+              (verified?.number ?? 0) == head.number - 1,
+              ((verified?.checkpoint.hash).map(SyncJSON.string) ?? .null) == head.wire["previous"] else {
+            throw SyncProtocolError("usage_authority_outcome_pending")
+        }
+        let valid: Bool
+        if device?.active != true || device?.kind != .full {
+            valid = false
+        } else if operation == .withdrawal, let pin = current.pin {
+            guard let result = try await mayRetryUsageWithdrawal(work, current: current, pin: pin, mark: mark) else {
+                throw SyncProtocolError("usage_authority_outcome_pending")
+            }
+            valid = result
+        } else if let grant = usageClaimRetry, grant.body == pending.body {
+            valid = try await grant.validate()
+        } else if let evidence = work["claim_retry_evidence"] {
+            valid = try await store.validatePersistedClaim(evidence)
+        } else if let witness = work["retry_evidence"]?.text {
+            let unchanged = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
+            if unchanged, let projection = work["projection"] {
+                guard let matches = try await store.validatePersistedUsageProjection(projection) else {
+                    throw SyncProtocolError("usage_authority_outcome_pending")
                 }
+                valid = matches
             } else {
-                valid = false
+                valid = unchanged
             }
-            if outcome.mayRetry(operation: operation, evidenceValid: valid) {
-                try await send(pending)
-                usageClaimRetry = nil
-                try await catchUp()
-                return
-            }
+        } else {
+            valid = false
+        }
+        if outcome.mayRetry(operation: operation, evidenceValid: valid) {
+            try await send(pending, replaying: true)
+            usageClaimRetry = nil
+            try await catchUp()
+            return
         }
         if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
+        try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+        throw SyncStore.UsageSettlementError.retryInvalidated
+        #else
+        throw SyncProtocolError("usage_authority_outcome_pending")
         #endif
-        // An old head does not prove a timed-out POST was refused. Keep the
-        // exact envelope for later reconciliation and retire its retry grant.
-        let retired = try work.setting("retry_invalidated", .bool(true)).encoded()
-        try await store.save(.init(collection: pending.collection, body: pending.body, plaintext: retired))
-        throw SyncProtocolError("usage_claim_restart_required")
     }
 
     private func mayRetryUsageWithdrawal(_ work: SyncJSON, current: Context, pin: SyncRosterPin,
-                                          mark: SyncStore.UsageSummaryReadMark) async throws -> Bool {
+                                          mark: SyncStore.UsageSummaryReadMark) async throws -> Bool? {
         guard let payload = work["changes"]?.items?.first?["payload"],
-              let record = try? SyncUsageSummary.Consent(payload, owner: current.device), record.action == "withdraw",
-              let roster = pin.latest,
+              let record = try? SyncUsageSummary.Consent(payload, owner: current.device), record.action == "withdraw" else { return false }
+        guard let roster = pin.latest,
               let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: nil),
               let root = controls.revisions.first(where: { $0.digest == record.root && $0.subject == record.subject && $0.revision == 1 }),
-              try await store.usageSummaryReadMark() == mark else { return false }
+              try await store.usageSummaryReadMark() == mark else { return nil }
         let full = Set(roster.devices.values.filter { $0.kind == .full && !controls.unavailableSummaryOwners.contains($0.id) }.map(\.id))
         let closed = try await store.closedUsageGrants(workspace: current.workspace)
         let grant = SyncUsageSummary.resolveGrant(root: root, records: controls.consents, fullOwners: full, closed: closed)
         return grant.generation == record.grant && grant.verifiedWithdrawals.isEmpty && closed.contains(record.grant)
     }
 
-    package func send(_ initial: SyncStore.Pending) async throws {
+    package func send(_ initial: SyncStore.Pending, replaying: Bool = false) async throws {
         var pending = initial
         for _ in 0..<3 {
             let current = try await member(writing: true)
             let body = try SyncJSON.parse(pending.body)
             let head = try SyncHead(body["head"]!)
             let records = try body["records"]!.items!.map(SyncRecord.init)
+            let summary = pending.collection == SyncCollection.usageSummary
+            let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending) : false
             do {
                 let receipt = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: pending.body)
                 try receipt.shape(["head", "hash", "duplicate"])
@@ -1331,17 +1341,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return
             } catch let error as SyncRelayError {
                 switch error {
+                case .storagePressure where summary, .staleGeneration where summary, .rosterConflict where summary:
+                    let outcome = SyncStore.UsageEnvelopeOutcome.reconcile(expected: head.checkpoint, verified: nil,
+                        successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt && !replaying)
+                    if outcome == .definitelyRefused { try await store.discardRefused(pending) }
+                    throw error
                 case .storagePressure where Self.isUsageSummaryPublication(pending):
                     try await store.discardRefused(pending)
                     throw error
                 case .staleGeneration, .rosterConflict:
                     let work = try SyncJSON.parse(pending.plaintext)
-                    if pending.collection == SyncCollection.usageSummary {
-                        // A definite roster refusal invalidates the claim
-                        // preview. Only the explicit claim entry can re-sign.
-                        try await store.discardRefused(pending)
-                        throw error
-                    }
                     try await catchUp()
                     if pending.collection == "usage",
                        work["changes"]?.items?.contains(where: { change in
@@ -1371,6 +1380,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                             try await store.discardRefused(pending)
                             throw SyncProtocolError("usage_claim_restart_required")
                         }
+                        if summary { throw error }
                         let writer = try await store.head(head.scope, phase: .writer)
                         if writer?.checkpoint == conflicting.checkpoint { throw error }
                         stoppedWriting = true
