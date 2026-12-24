@@ -124,6 +124,7 @@ public actor SyncStore {
               record_id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(workspace,device,claim,record_id)
             ) WITHOUT ROWID
             """)
+        try db.exec(Self.usagePublicationJournalSchema)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
@@ -315,6 +316,7 @@ public actor SyncStore {
                 DELETE FROM usage_projector_runs;
                 DELETE FROM usage_projector_publications;
                 DELETE FROM usage_projector_acknowledged;
+                DELETE FROM usage_publication_journal;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }

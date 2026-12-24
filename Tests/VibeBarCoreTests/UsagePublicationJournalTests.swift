@@ -1,0 +1,297 @@
+import Foundation
+import XCTest
+@testable import VibeBarCore
+
+final class UsagePublicationJournalTests: XCTestCase {
+    let workspace = "10000000-0000-4000-8000-000000000001"
+    let device = "20000000-0000-4000-8000-000000000001"
+    let empty = UsagePublicationOwnerMirror(verifiedHead: 0, verifiedHash: nil, records: [])
+
+    private func digest(_ seed: UInt8) -> String { SyncCrypto.b64(Data(repeating: seed, count: 32)) }
+
+    private func run(_ term: UInt8 = 1) -> UsageProjectorRunKey {
+        .init(workspace: workspace, device: device, claimDigest: digest(term))
+    }
+
+    private func fixtureStore() async throws -> SyncStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        try await store.setMetadata("configuration", .object(["workspace": .string(workspace), "device": .string(device)]))
+        return store
+    }
+
+    private func plan(term: UInt8 = 1, mirror: UsagePublicationOwnerMirror? = nil) throws -> UsagePublicationPlan {
+        let days = ["2026-01-01", "2026-01-02", "2026-01-03"].map {
+            UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: $0, micros: 3, tokens: 10,
+                            sources: ["full_snapshot"]).payload
+        }
+        let state = UsageSummaryState(subject: device, requestDetail: "full").payload
+        let manifest: SyncJSON = .object(["schema": .int(1), "id": .string("manifest"),
+            "kind": .string("usage_summary_manifest"), "authority_claim": .string(digest(term)),
+            "projection_version": .int(1), "pricing_revision": .string("fixture"), "pricing_digest": .string(digest(2)),
+            "inputs": .array([]), "unrecoverable_through": .null, "generated_at": .int(100),
+            "day_count": .int(3), "state_count": .int(1),
+            "summary_digest": .string(try SyncUsageSummary.summaryDigest(days: days, states: [state]))])
+        let evidence = UsagePublicationEvidence(createdAt: 101, snapshotNow: 100, inputBases: [:],
+            requiredFloorDigest: digest(3), referenceManifestDigest: nil, configurationDigest: digest(4),
+            consentGenerations: [:], handoffDigest: digest(5), pricingGeneration: 12, priceConfirmationReference: nil)
+        return try .init(key: .init(run: run(term)), evidence: evidence, manifest: manifest, days: days,
+                         states: [state], mirror: mirror ?? empty)
+    }
+
+    private func fingerprints(_ plan: UsagePublicationPlan) -> UsagePublicationFingerprints {
+        .init(targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: ["scope": [device]])
+    }
+
+    private func loaded(_ store: SyncStore, term: UInt8 = 1) async throws -> (UsagePublicationRun, UsagePublicationPlan) {
+        switch try await store.usagePublicationJournal(for: run(term)) {
+        case let .active(run, plan): return (run, plan)
+        default: throw UsagePublicationRecovery.missingPlan
+        }
+    }
+
+    func testPlanInstallationIsAtomicAndRestartsWithoutRecomputingTargets() async throws {
+        let store = try await fixtureStore()
+        let plan = try plan()
+        let db = try await store.db()
+        try db.exec("""
+            CREATE TRIGGER fail_install BEFORE INSERT ON usage_publication_journal
+            WHEN NEW.category='run' BEGIN SELECT RAISE(ABORT, 'crash'); END;
+            """)
+        do {
+            try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+            XCTFail("Expected interruption")
+        } catch {}
+        let count = try db.all("SELECT COUNT(*) FROM usage_publication_journal").first?.first?.int
+        XCTAssertEqual(count, 0)
+        try db.exec("DROP TRIGGER fail_install")
+        await store.close()
+        if case .idle = try await store.usagePublicationJournal(for: run()) {} else { XCTFail("Expected idle") }
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        await store.close()
+        let (state, restored) = try await loaded(store)
+        XCTAssertEqual(state.phase, .planned)
+        XCTAssertEqual(restored, plan)
+        let artifact = try await store.usagePublicationFingerprints(for: restored.key)
+        XCTAssertEqual(artifact, fingerprints(plan))
+        let reference = try await store.usageProjectorRunState(for: run())
+        XCTAssertNil(reference)
+    }
+
+    func testResplittingPreservesExactTargetAndDiffUsesCrossTermOwnerMirror() async throws {
+        let store = try await fixtureStore()
+        let old = try plan()
+        let obsolete = UsagePublicationMirrorEntry(id: "day/g/-/codex/2025-01-01", digest: digest(6), head: 4)
+        let mirror = UsagePublicationOwnerMirror(verifiedHead: 4, verifiedHash: digest(7),
+            records: old.target.map { .init(id: $0.id, digest: $0.digest, head: 4) } + [obsolete])
+        try await store.replaceUsagePublicationOwnerMirror(mirror, for: old.key)
+        let nextKey = UsagePublicationKey(run: run(2))
+        let recovered = try await store.usagePublicationOwnerMirror(for: nextKey)
+        XCTAssertEqual(recovered, mirror)
+        let repeated = try old.resplit(mirror: mirror, budget: 6500)
+        XCTAssertNotEqual(repeated.key.planID, old.key.planID)
+        XCTAssertEqual(repeated.manifest, old.manifest)
+        XCTAssertEqual(repeated.target, old.target)
+        XCTAssertEqual(repeated.evidence, old.evidence)
+        XCTAssertEqual(repeated.batches.flatMap { $0 }.map(\.id), [obsolete.id])
+        let split = try old.resplit(mirror: empty, budget: 6500)
+        XCTAssertGreaterThan(split.batches.count, old.batches.count)
+        XCTAssertEqual(split.target, old.target)
+        XCTAssertEqual(split.manifestDigest, old.manifestDigest)
+        let control = UsagePublicationOwnerMirror(verifiedHead: 1, verifiedHash: digest(7),
+            records: [.init(id: "authority/1/\(device)", digest: digest(7), head: 1)])
+        let protected = try old.resplit(mirror: control, budget: UsagePublicationPlan.batchLimit)
+        XCTAssertEqual(protected.batches, old.batches)
+    }
+
+    func testRestartRetainsOutboxAttemptAndReceiptTransactionIsAtomic() async throws {
+        let store = try await fixtureStore()
+        let plan = try plan()
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        let (before, _) = try await loaded(store)
+        var writing = before
+        writing.phase = .writingRecords
+        try await store.saveUsagePublicationRun(writing, replacing: before)
+        // Simulate D2's boundaries with sentinel bytes. D1 never creates a
+        // business envelope or runs the 4C sender.
+        await store.close()
+        let unsigned = try await store.pending(SyncCollection.usageSummary)
+        XCTAssertTrue(unsigned.isEmpty)
+        let payload = Data([1, 2, 3])
+        for attempted in [false, true] {
+            let metadata = try SyncJSON.object(["transport_attempted": .bool(attempted)]).encoded()
+            try await store.save(.init(collection: SyncCollection.usageSummary, body: payload, plaintext: metadata))
+            await store.close()
+            let replay = try await store.pending(SyncCollection.usageSummary)
+            XCTAssertEqual(replay.first?.body, payload)
+            XCTAssertEqual(replay.first?.plaintext, metadata)
+        }
+        let record = UsagePublicationBatchReceipt(plan: plan.key, batchIndex: 0, operation: .records,
+            targetManifestDigest: plan.manifestDigest, confirmedHead: 1, confirmedHash: digest(11))
+        var premature = writing
+        premature.phase = .manifestPending
+        do {
+            try await store.saveUsagePublicationRun(premature, replacing: writing)
+            XCTFail("Relay acceptance alone is not confirmation")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        let db = try await store.db()
+        XCTAssertThrowsError(try db.transaction {
+            try SyncStore.recordUsagePublicationReceipt(record, in: db)
+            try db.run("DELETE FROM outbox WHERE collection=?", [.text(SyncCollection.usageSummary)])
+            throw UsagePublicationJournalError.invalidTransition
+        })
+        await store.close()
+        let rolledBack = try await store.usagePublicationReceipt(for: plan.key, batch: 0)
+        let pending = try await store.pending(SyncCollection.usageSummary)
+        XCTAssertNil(rolledBack)
+        XCTAssertEqual(pending.first?.body, payload)
+        let reopened = try await store.db()
+        try reopened.transaction {
+            try SyncStore.recordUsagePublicationReceipt(record, in: reopened)
+            try reopened.run("DELETE FROM outbox WHERE collection=?", [.text(SyncCollection.usageSummary)])
+        }
+        await store.close()
+        let confirmed = try await store.usagePublicationReceipt(for: plan.key, batch: 0)
+        let (unchanged, _) = try await loaded(store)
+        XCTAssertEqual(confirmed, record)
+        XCTAssertEqual(unchanged.phase, .writingRecords)
+    }
+
+    func testManifestConfirmationAndAdoptionSurviveSeparateCrashes() async throws {
+        let store = try await fixtureStore()
+        let plan = try plan()
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        let (original, _) = try await loaded(store)
+        let db = try await store.db()
+        for index in 0..<plan.batches.count {
+            let receipt = UsagePublicationBatchReceipt(plan: plan.key, batchIndex: index, operation: .records,
+                targetManifestDigest: plan.manifestDigest, confirmedHead: Int64(index + 1), confirmedHash: digest(10))
+            try db.transaction { try SyncStore.recordUsagePublicationReceipt(receipt, in: db) }
+        }
+        var waitingManifest = original
+        waitingManifest.phase = .manifestPending
+        try await store.saveUsagePublicationRun(waitingManifest, replacing: original)
+        let manifestReceipt = UsagePublicationBatchReceipt(plan: plan.key, batchIndex: plan.batches.count, operation: .manifest,
+            targetManifestDigest: plan.manifestDigest, confirmedHead: Int64(plan.batches.count + 1), confirmedHash: digest(11))
+        try db.transaction { try SyncStore.recordUsagePublicationReceipt(manifestReceipt, in: db) }
+        await store.close()
+        let (resumed, _) = try await loaded(store)
+        XCTAssertEqual(resumed.phase, .manifestPending)
+        var verifying = resumed
+        verifying.phase = .verifying
+        try await store.saveUsagePublicationRun(verifying, replacing: resumed)
+        let payload = try SyncJSON.object(["owner": .string(device), "manifest": SyncJSON.parse(plan.manifest),
+            "days": .array(plan.target.filter { $0.id.hasPrefix("day/") }.map { try SyncJSON.parse($0.payload) }),
+            "states": .array(plan.target.filter { $0.id.hasPrefix("state/") }.map { try SyncJSON.parse($0.payload) })]).encoded()
+        let reloaded = try await store.db()
+        XCTAssertThrowsError(try reloaded.transaction {
+            try reloaded.run("INSERT INTO usage_summary_accepted VALUES (?,?)", [.text(workspace), .bytes(payload)])
+            throw UsagePublicationJournalError.invalidTransition
+        })
+        var adopted = verifying
+        adopted.phase = .adopted
+        do {
+            try await store.saveUsagePublicationRun(adopted, replacing: verifying)
+            XCTFail("A rolled back adoption must not advance the phase")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        try reloaded.run("INSERT INTO usage_summary_accepted VALUES (?,?)", [.text(workspace), .bytes(payload)])
+        await store.close()
+        let (afterCrash, _) = try await loaded(store)
+        XCTAssertEqual(afterCrash.phase, .verifying)
+        try await store.saveUsagePublicationRun(adopted, replacing: afterCrash)
+        let (final, _) = try await loaded(store)
+        XCTAssertEqual(final.phase, .adopted)
+    }
+
+    func testMissingDamagedAndUnknownVersionPlansRequireRecovery() async throws {
+        for expected in [UsagePublicationRecovery.missingPlan, .damagedJournal, .unsupportedVersion(99)] {
+            let store = try await fixtureStore()
+            let plan = try plan()
+            try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+            let db = try await store.db()
+            switch expected {
+            case .missingPlan:
+                try db.run("DELETE FROM usage_publication_journal WHERE category='plan'")
+            case .damagedJournal:
+                try db.run("UPDATE usage_publication_journal SET body=X'00' WHERE category='plan'")
+            case .unsupportedVersion:
+                let bytes = Data(#"{"journalVersion":99}"#.utf8)
+                let checksum = SyncCrypto.b64(SyncCrypto.sha(bytes))
+                try db.run("UPDATE usage_publication_journal SET body=?,digest=? WHERE category='plan'",
+                           [.bytes(bytes), .text(checksum)])
+            case .wrongIdentity: XCTFail("Test setup")
+            }
+            await store.close()
+            guard case let .recovery(reason) = try await store.usagePublicationJournal(for: run()) else {
+                return XCTFail("Expected recovery for \(expected)")
+            }
+            XCTAssertEqual(reason, expected)
+            let replacement = try self.plan()
+            do {
+                try await store.installUsagePublicationPlan(replacement, fingerprints: fingerprints(replacement))
+                XCTFail("Existing evidence must not be overwritten")
+            } catch let reason as UsagePublicationRecovery { XCTAssertEqual(reason, expected) }
+        }
+    }
+}
+
+extension UsagePublicationJournalTests {
+    func testExistingSyncSchemaOpensAdditivelyAndRetiredPlanNeverRestarts() async throws {
+        let store = try await fixtureStore()
+        let inherited = UsageProjectorRunState(inheritance: .inherited)
+        try await store.saveUsageProjectorRunState(inherited, for: run())
+        let db = try await store.db()
+        try db.exec("DROP TABLE usage_publication_journal")
+        await store.close()
+        if case .idle = try await store.usagePublicationJournal(for: run()) {} else { XCTFail("Expected additive upgrade") }
+        let restored = try await store.usageProjectorRunState(for: run())
+        XCTAssertEqual(restored, inherited)
+        let plan = try plan()
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        let (current, _) = try await loaded(store)
+        var retired = current
+        retired.phase = .retired
+        retired.storageStop = .init(plan: plan.key, batchIndex: 0, operation: .records, refusedHead: 1, reason: "507")
+        try await store.saveUsagePublicationRun(retired, replacing: current)
+        await store.close()
+        let (saved, _) = try await loaded(store)
+        XCTAssertEqual(saved.storageStop, retired.storageStop)
+        XCTAssertEqual(UsagePublicationTransport.derive(pending: (.control, .records), stop: saved.storageStop),
+                       .unresolved(.control, .records))
+        do {
+            try await store.saveUsagePublicationRun(current, replacing: saved, explicitlyResumingStorage: true)
+            XCTFail("A retired plan is terminal")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        var resumed = saved
+        resumed.storageStop = nil
+        do {
+            try await store.saveUsagePublicationRun(resumed, replacing: saved)
+            XCTFail("A storage stop needs explicit resume")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        try await store.saveUsagePublicationRun(resumed, replacing: saved, explicitlyResumingStorage: true)
+        let replacement = try plan.resplit(mirror: empty, budget: 6500)
+        try await store.installUsagePublicationPlan(replacement, fingerprints: fingerprints(replacement))
+        let terminal = try await store.terminalUsagePublicationRun(for: plan.key)
+        XCTAssertEqual(terminal?.phase, .retired)
+    }
+}
+
+extension UsagePublicationJournalTests {
+    func testMissingRunPointerWithPersistedPlanRequiresRecovery() async throws {
+        let store = try await fixtureStore()
+        let plan = try plan()
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        let db = try await store.db()
+        try db.run("DELETE FROM usage_publication_journal WHERE category='run'")
+        await store.close()
+        guard case .recovery(.damagedJournal) = try await store.usagePublicationJournal(for: run()) else {
+            return XCTFail("An orphaned plan is evidence of journal loss")
+        }
+        let newTarget = try self.plan()
+        do {
+            try await store.installUsagePublicationPlan(newTarget, fingerprints: fingerprints(newTarget))
+            XCTFail("Expected orphan plan recovery")
+        } catch UsagePublicationRecovery.damagedJournal {}
+    }
+}
