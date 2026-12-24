@@ -610,6 +610,9 @@ public actor DeviceSyncTranscriptService {
             preparation.record(check, for: key)
             return false
         }
+        // Recheck before evicting, so a card that cannot be read right now
+        // does not cost other sessions their shared transcripts.
+        guard allowsCurrentBody(row, rules: rules) else { return false }
         try await deleteBodies(evictions)
         guard allowsCurrentBody(row, rules: rules) else { return false }
         try await engine.submit(collection: SyncTranscript.collection, changes: [.init(identifier: key.identifier, payload: excerpt.wire)])
