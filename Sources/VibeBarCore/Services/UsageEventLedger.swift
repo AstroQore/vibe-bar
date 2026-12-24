@@ -1339,13 +1339,40 @@ public actor UsageEventLedger: CostUsageEventSink {
         .codex, .grok, .mistralVibe, .devin, .antigravity, .muse, .gemini, .noQuotaHarness
     ]
 
+    // Upgrade before either folding details away or comparing a desktop stop.
+    // A rotated CLI file may never be readable again. Only successful, committed
+    // session rows qualify, never another desktop receipt or a rollup estimate.
+    private func backfillGrokCLI() throws {
+        guard try scalarText("SELECT value FROM ledger_meta WHERE key='grok_cli_backfill'", []) == nil else { return }
+        try execute("BEGIN IMMEDIATE")
+        defer { if sqlite3_get_autocommit(database) == 0 { try? execute("ROLLBACK") } }
+        let rows = try prepare("""
+            SELECT session_id, message_id, source_key, day FROM usage_events
+            WHERE tool=? AND source_key GLOB 'grok-session-v1-*'
+              AND session_id <> '' AND message_id <> '' AND \(Self.succeededOrUnknownSQL)
+            """)
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(ToolType.grok.rawValue)], to: rows)
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let session = columnText(rows, 0), let id = columnText(rows, 1),
+                  let owner = columnText(rows, 2), let day = columnText(rows, 3) else { throw UsageLedgerError.statement }
+            try run("INSERT OR IGNORE INTO grok_cli_turns(source, owner, day) VALUES(?,?,?)",
+                    [.text(GrokDesktopTurn.source(session, id)), .text(owner), .text(day)])
+        }
+        try execute("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('grok_cli_backfill','1')")
+        try execute("COMMIT")
+    }
+
     // The queue is disposable only after this actor has committed it. Keep
     // first-seen dates through folding and remember positive CLI replacements.
     func reconcileGrokDesktop(
         _ rows: [PricedUsageEvent], home: String, epoch: UInt64, now: Date, cutoff: Date?, version: Int,
         summarize: Bool = true, loops: [String: Int] = [:]
-    ) throws -> (CostUsageScanner.CostAggregator, Set<Date>)? {
+    ) throws -> (CostUsageScanner.CostAggregator, [Date: DailyCostPoint])? {
         guard !passIngestFailures.contains(.grok), !Task.isCancelled else { throw UsageLedgerError.statement }
+        try backfillGrokCLI()
         // Only committed winners qualify, including a session currently
         // unreadable or already folded. Parsed candidates are not evidence.
         var remove = try dayColumn("""
@@ -1397,7 +1424,31 @@ public actor UsageEventLedger: CostUsageEventSink {
                        costUSD: sqlite3_column_double(query, 4) / 1e6,
                        requests: Int(sqlite3_column_int64(query, 5)), dailyOnly: day != nil)
         }
-        return (totals, days)
+        // Keep a zero share for days whose last desktop turn moved to CLI.
+        var shares = Dictionary(uniqueKeysWithValues: days.map {
+            ($0, DailyCostPoint(date: $0, costUSD: 0, totalTokens: 0))
+        })
+        let desktop = try prepare("""
+            SELECT day, SUM(tokens), SUM(cost_micros) FROM (
+                SELECT day, fresh_input + output + cache_read + cache_creation AS tokens, cost_micros
+                FROM usage_events WHERE tool=? AND source_key GLOB 'grok-desktop-v1-*'
+                  AND \(Self.succeededOrUnknownSQL)
+                UNION ALL
+                SELECT day, fresh_input + output + cache_read + cache_creation, cost_micros
+                FROM usage_source_rollups WHERE tool=? AND source_key GLOB 'grok-desktop-v1-*'
+            ) GROUP BY day
+            """)
+        defer { sqlite3_finalize(desktop) }
+        bindAll([.text(ToolType.grok.rawValue), .text(ToolType.grok.rawValue)], to: desktop)
+        while true {
+            let step = sqlite3_step(desktop)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let key = columnText(desktop, 0), let day = dayFormatter.date(from: key)
+            else { throw UsageLedgerError.statement }
+            shares[day] = DailyCostPoint(date: day, costUSD: sqlite3_column_double(desktop, 2) / 1e6,
+                                         totalTokens: Int(sqlite3_column_int64(desktop, 1)))
+        }
+        return (totals, shares)
     }
 
     /// Throwing form of `consume`, for tests and for callers that want to
@@ -2828,6 +2879,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         detailDays: Int = UsageEventLedger.defaultDetailDays,
         retentionDays: Int
     ) throws {
+        try backfillGrokCLI()
         let today = calendar.startOfDay(for: now)
         let detailFrom = calendar.date(byAdding: .day, value: -max(0, detailDays), to: today) ?? today
         let rollupCutoffDay = dayString(for: detailFrom)

@@ -191,7 +191,7 @@ struct PopoverRoot: View {
         case .openAI: return "OpenAI"
         case .claude: return "Anthropic"
         case .googleAI: return "Google AI"
-        case .grok: return "SpaceXAI"
+        case .grok: return "SpaceXSI"
         case .metaAI: return "Meta AI"
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
@@ -377,7 +377,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
         case .openAI:   return "OpenAI"
         case .claude:   return "Anthropic"
         case .googleAI: return "Google AI"
-        case .grok:     return "SpaceXAI"
+        case .grok:     return "SpaceXSI"
         case .metaAI:   return "Meta AI"
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
@@ -849,7 +849,7 @@ private struct OverviewWaterfall: View {
                     snapshotOverride: context.grokSnapshot,
                     titleOverride: L10n.Cost.SpaceXAI.title,
                     emptyMessageOverride: L10n.Cost.SpaceXAI.empty,
-                    toolNameOverride: "SpaceXAI",
+                    toolNameOverride: "SpaceXSI",
                     heatmapTitleOverride: L10n.Usage.WhenYouUse.spaceXAI
                 )
             } else {

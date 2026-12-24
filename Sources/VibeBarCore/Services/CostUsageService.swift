@@ -308,6 +308,13 @@ public final class CostUsageService: ObservableObject {
         return CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: parts, now: now)
     }
 
+    public func drainGrokDesktopBeforeDisabling() async {
+        let settings = costDataSettingsProvider()
+        guard !settings.privacyModeEnabled, !mockProvider(), !DemoMode.isEnabled, let usageLedger else { return }
+        await CostUsageScanner.drainBeforeDisabling(home: homeDirectory, ledger: usageLedger,
+                                                    retentionDays: settings.retentionDays)
+    }
+
     public func refreshAll() async {
         guard !isRefreshing else { return }
         isRefreshing = true

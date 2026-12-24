@@ -24,7 +24,7 @@
     {
       "id" : "spacexai",
       "markID" : "spacexai",
-      "name" : "SpaceXAI",
+      "name" : "SpaceXSI",
       "quotaPlacement" : "dedicated",
       "quotaRepresentativeTool" : "grok"
     },

@@ -355,6 +355,16 @@ codesign --verify --deep --strict "$APP_DIR"
 # So hide that directory and require the app to start without it, with a
 # surface rendered so the localized paths are actually exercised. A launch that
 # proves nothing is worse than no launch at all.
+hook_output="$(printf '{}' | "$APP_DIR/Contents/MacOS/VibeBarHook" --cursor-hook)" || {
+    echo "Packaged VibeBarHook exited unsuccessfully" >&2
+    exit 1
+}
+if [[ "$hook_output" != '{}' ]]; then
+    echo "Unexpected VibeBarHook response" >&2
+    exit 1
+fi
+echo "==> VibeBarHook smoke passed"
+
 smoke_home="$(mktemp -d)"
 mkdir -p "$smoke_home/.vibebar"
 : > "$smoke_home/VIBEBAR_DEMO_HOME.txt"

@@ -1862,11 +1862,48 @@ public enum CostUsageScanner {
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
-        var desktopDays = Set<Date>()
+        let drained = await drainGrokDesktop(homeDirectory: homeDirectory, now: now, cutoff: cutoff,
+            pricing: pricing, eventSink: eventSink, epoch: epoch, version: projection.version,
+            initial: aggregator, cliTurns: cliTurns, summarize: true)
+        let (desktopDays, hasDesktop) = (drained.days, drained.hasDesktop)
+        aggregator = drained.aggregator
+        allSessionsRead = allSessionsRead && drained.complete
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
+        if !shouldReparse || allSessionsRead {
+            cache.parserVersion = grokParserVersion
+        }
+        CostUsageScanCacheStore.shared.checkin(
+            cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
+        )
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
+        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
+        snapshot.scanCoverage?.grokDesktopShares = desktopDays
+        return snapshot
+    }
+
+    // A final pass during shutdown consumes only the inbox, without starting
+    // another CLI discovery pass or publishing an incomplete daily snapshot.
+    static func drainBeforeDisabling(home: String, ledger: UsageEventLedger, retentionDays: Int) async {
+        let now = Date()
+        _ = await drainGrokDesktop(homeDirectory: home, now: now,
+            cutoff: retentionCutoff(now: now, retentionDays: retentionDays), pricing: CostPricingContext(),
+            eventSink: ledger, epoch: GrokDesktopHook.epoch(home), version: UsageIdentityProjection(.grok, now: now).version,
+            initial: CostAggregator(tool: .grok, now: now), cliTurns: [], summarize: false)
+    }
+
+    private static func drainGrokDesktop(
+        homeDirectory: String, now: Date, cutoff: Date?, pricing: CostPricingContext,
+        eventSink: (any CostUsageEventSink)?, epoch: UInt64, version: Int,
+        initial: CostAggregator, cliTurns: Set<String>, summarize: Bool
+    ) async -> (aggregator: CostAggregator, days: [Date: DailyCostPoint], hasDesktop: Bool, complete: Bool) {
+        var aggregator = initial
+        var complete = true
+        var desktopDays: [Date: DailyCostPoint] = [:]
         var hasDesktop = false
         var cursor: Int64 = 0
         repeat {
             let page = GrokDesktopHook.pending(home: homeDirectory, after: cursor, now: now)
+            if page.recovered { SafeLog.warn("Quarantined damaged Grok desktop inbox and requested rebuild") }
             cursor = page.next
             var rows: [PricedUsageEvent] = []
             var loops: [String: Int] = [:]
@@ -1880,13 +1917,13 @@ public enum CostUsageScanner {
                 do {
                     let result = try await ledger.reconcileGrokDesktop(
                         rows, home: homeDirectory, epoch: epoch, now: now, cutoff: cutoff,
-                        version: projection.version, summarize: cursor == 0, loops: loops
+                        version: version, summarize: summarize && cursor == 0, loops: loops
                     )
                     if let result { (aggregator, desktopDays) = result }
                     let expired = GrokDesktopHook.acknowledge(page, home: homeDirectory)
                     if expired > 0 { SafeLog.warn("Expired unverified Grok desktop stops: \(expired)") }
                 } catch {
-                    allSessionsRead = false
+                    complete = false
                     break
                 }
             } else {
@@ -1897,17 +1934,7 @@ public enum CostUsageScanner {
                 }
             }
         } while cursor != 0 && !Task.isCancelled
-        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
-        if !shouldReparse || allSessionsRead {
-            cache.parserVersion = grokParserVersion
-        }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
-        )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
-        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
-        snapshot.scanCoverage?.grokLedgerDays = desktopDays
-        return snapshot
+        return (aggregator, desktopDays, hasDesktop, complete)
     }
 
     /// The order sessions are read in, which decides who keeps a turn two

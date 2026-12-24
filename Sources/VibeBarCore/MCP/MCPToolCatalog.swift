@@ -192,7 +192,7 @@ public enum MCPToolCatalog {
         description: """
             Subscription quota per account from the local cache and synchronized devices — no network call. \
             When synchronized, accounts[].source identifies the device and when it fetched the snapshot. \
-            This is the quota axis: L1 company (OpenAI, Anthropic, Google AI, SpaceXAI, Meta AI), L2 \
+            This is the quota axis: L1 company (OpenAI, Anthropic, Google AI, SpaceXSI, Meta AI), L2 \
             SubProvider (ChatGPT Agentic, Claude, Gemini Web, AntiGravity, Grok, Cursor, Muse Code, Muse), L3 \
             buckets ('5 Hours', 'Weekly', per-model groups). Answers 'how much Codex / Claude / Gemini / \
             Grok / Cursor / Muse Code / Muse do I have left'. Percentages come back both used and remaining. \
@@ -454,7 +454,7 @@ public enum MCPToolCatalog {
         description: """
             Each provider company's own status page, as Vibe Bar last read it: indicator \
             (none / minor / major / critical / maintenance) plus the page's own description. Rows are at \
-            the L1 company level — Google AI covers Gemini and AntiGravity, SpaceXAI covers Grok and \
+            the L1 company level — Google AI covers Gemini and AntiGravity, SpaceXSI covers Grok and \
             Cursor, Meta AI reads Meta's Model API status for Muse Code (Muse, the personal agent, has \
             no public status page). Useful when a provider looks broken and you want to know whether it is them or the \
             local setup.
@@ -462,7 +462,7 @@ public enum MCPToolCatalog {
         inputSchema: object(properties: [
             "tools": toolFilter,
             "cursorAccountEvents": boolean(
-                "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXAI "
+                "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXSI "
                     + "are enabled. Can request Keychain access. Returns status and field coverage counts."
             ),
             "cursorAccountEventsRetry": boolean(

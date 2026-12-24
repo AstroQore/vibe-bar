@@ -233,34 +233,74 @@ public enum GrokDesktopHook {
                 data = payload
             }
             let turn = try JSONDecoder().decode(GrokDesktopTurn.self, from: data)
-            guard turn.valid, turn.source == source, verified(turn.conversation_id, home: home) else { return nil }
+            guard turn.valid, turn.source == source, !sealed || verified(turn.conversation_id, home: home) else { return nil }
             return turn.sanitized
         }
     }
 
-    private static func database(_ fd: Int32, create: Bool) -> TimelineSQLite? {
-        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | (create ? O_CREAT : 0)
-        let handle = openat(fd, file, flags, 0o600)
-        guard handle >= 0 else { return nil }
-        defer { close(handle) }
+    // Closing any descriptor for this inode can release another connection's
+    // POSIX locks. Serialize through close and leave the inode to SQLite.
+    private static let inboxLock = NSLock()
+    private static let quarantine = (0..<3).map { file + ".bad-" + String($0) }
+
+    private static func database(_ fd: Int32, create: Bool, recover: Bool = false,
+                                 onRecovery: () -> Void = {}) -> TimelineSQLite? {
         var info = stat()
-        guard fstat(handle, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_nlink == 1, fchmod(handle, 0o600) == 0 else { return nil }
-        // NOFOLLOW rejects symlinked parents too (including macOS /var).
-        // Resolve the already-open directory, never the database leaf.
+        let exists = fstatat(fd, file, &info, AT_SYMLINK_NOFOLLOW) == 0
+        guard exists ? (info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1)
+                     : (errno == ENOENT && create) else { return nil }
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(fd, F_GETPATH, &path) == 0 else { return nil }
         let url = URL(fileURLWithPath: String(cString: path)).appendingPathComponent(file)
-        guard let db = TimelineSQLite(url: url, noFollow: true) else { return nil }
-        sqlite3_busy_timeout(db.handle, create ? 0 : 500)
-        guard db.exec("""
-            PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS inbox(
-                source TEXT PRIMARY KEY, first REAL, received REAL, loop INTEGER, revision TEXT, payload TEXT
-            );
-            CREATE INDEX IF NOT EXISTS inbox_revision ON inbox(revision);
-            """) else { db.close(); return nil }
-        return db
+        if let db = TimelineSQLite(url: url, noFollow: true) {
+            sqlite3_busy_timeout(db.handle, create && !recover ? 0 : 500)
+            guard fstatat(fd, file, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_nlink == 1,
+                  info.st_mode & S_IFMT == S_IFREG,
+                  fchmodat(fd, file, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else { db.close(); return nil }
+            if let version = db.readUserVersion() {
+                guard version <= 1 else { db.close(); return nil }
+                if db.exec("PRAGMA synchronous=FULL"),
+                   version == 1 || db.exec("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS inbox(
+                        source TEXT PRIMARY KEY, first REAL, received REAL, loop INTEGER, revision TEXT, payload TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS inbox_revision ON inbox(revision);
+                    PRAGMA user_version=1;
+                    COMMIT;
+                    """),
+                   db.exec("SELECT source, first, received, loop, revision, payload FROM inbox LIMIT 0"),
+                   !recover || healthy(db) { return db }
+            }
+            let error = sqlite3_errcode(db.handle)
+            db.close()
+            guard [SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_OK].contains(error)
+            else { return nil }
+        }
+        // Only a scanner with exclusive directory access can rotate a broken
+        // file. Never rotate on contention, disk pressure or a newer schema.
+        guard recover, exists else { return nil }
+        for i in (1..<quarantine.count).reversed() {
+            _ = renameat(fd, quarantine[i - 1], fd, quarantine[i])
+        }
+        guard renameat(fd, file, fd, quarantine[0]) == 0 else { return nil }
+        unlinkat(fd, file + "-journal", 0)
+        onRecovery()
+        return database(fd, create: true)
+    }
+
+    private static func healthy(_ db: TimelineSQLite) -> Bool {
+        guard let check = db.prepare("PRAGMA quick_check(1)") else { return false }
+        defer { sqlite3_finalize(check) }
+        return sqlite3_step(check) == SQLITE_ROW && db.columnText(check, 0) == "ok"
+    }
+
+    private static func temporaries(_ home: String) -> [String] {
+        let base = URL(fileURLWithPath: home).appendingPathComponent(".vibebar")
+        let prefix = file + ".tmp-"
+        return ((try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []).filter {
+            $0.hasPrefix(prefix) && UUID(uuidString: String($0.dropFirst(prefix.count))) != nil
+        }
     }
 
     // Compact on every write. A duplicate can update a full inbox. The
@@ -313,11 +353,12 @@ public enum GrokDesktopHook {
 
     package static func append(_ turn: GrokDesktopTurn, home: String, date: Date = Date(), maximum: Int = capacity) {
         guard turn.valid else { return }
+        inboxLock.lock()
+        defer { inboxLock.unlock() }
         let fd = directory(home)
         guard fd >= 0 else { return }
         defer { close(fd) }
-        // Other writers and scans use shared locks. Only an explicit erase
-        // takes the exclusive lock, and settings are rechecked afterwards.
+        // Recheck consent after scanner maintenance or a privacy erase.
         guard allowed(fd), flock(fd, LOCK_SH) == 0, allowed(fd) else { return }
         guard let row = try? Envelope(turn, home: home, date: date) else { mark(fd); return }
         let db = database(fd, create: true)
@@ -334,30 +375,39 @@ public enum GrokDesktopHook {
         package var revisions: [String] = []
         package var expired: Set<String> = []
         package var next: Int64 = 0
+        package var recovered = false
     }
 
     package static func pending(home: String, after: Int64 = 0, now: Date = Date()) -> Page {
+        inboxLock.lock()
+        defer { inboxLock.unlock() }
         var page = Page()
         let fd = directory(home)
         guard fd >= 0 else { return page }
         defer { close(fd) }
-        guard flock(fd, LOCK_SH) == 0, allowed(fd),
-              let db = database(fd, create: false) else { return page }
+        guard allowed(fd, requireEnabled: false) else { return page }
+        let maintenance = after == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
+        guard maintenance || flock(fd, LOCK_SH) == 0, allowed(fd, requireEnabled: false) else { return page }
+        let enabled = allowed(fd)
+        let files = maintenance ? outstanding(fd, home: home) : []
+        guard let db = database(fd, create: !files.isEmpty, recover: maintenance,
+                                onRecovery: { page.recovered = true }) else { return page }
         defer { db.close() }
-        if after == 0 {
-            // Serialize imports, never producers. An interrupted import is
-            // replayable because source and received are stable.
-            let lock = openat(fd, file + ".import", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-            if lock >= 0 {
-                defer { close(lock) }
-                if flock(lock, LOCK_EX | LOCK_NB) == 0 {
-                    for name in reserves {
-                        let bytes = readFile(fd, name, maximum: 8192)
-                        guard !bytes.isEmpty, let row = try? JSONDecoder().decode(Envelope.self, from: bytes),
-                              store(row, db: db, maximum: capacity) == true else { continue }
-                        unlinkat(fd, name, 0)
-                    }
+        if maintenance {
+            // The exclusive snapshot excludes live temporary writers. Allow
+            // producers back in before the per-record synchronous commits.
+            guard flock(fd, LOCK_SH) == 0 else { return page }
+            for name in files {
+                let bytes = readFile(fd, name, maximum: 8192)
+                guard let row = try? JSONDecoder().decode(Envelope.self, from: bytes) else {
+                    if name.hasPrefix(file + ".tmp-") { unlinkat(fd, name, 0) }
+                    continue
                 }
+                if store(row, db: db, maximum: capacity) == true { unlinkat(fd, name, 0) }
+            }
+            if faccessat(fd, marker, F_OK, 0) == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                clearMarkerIfEmpty(db, fd: fd, home: home)
+                guard flock(fd, LOCK_SH) == 0 else { return page }
             }
         }
         guard let query = db.prepare("SELECT rowid,first,payload FROM inbox WHERE rowid>? ORDER BY rowid LIMIT 256")
@@ -370,7 +420,7 @@ public enum GrokDesktopHook {
             let first = Date(timeIntervalSince1970: sqlite3_column_double(query, 1))
             guard let text = db.columnText(query, 2),
                   let row = try? JSONDecoder().decode(Envelope.self, from: Data(text.utf8)) else { continue }
-            if let turn = try? row.resolve(home: home, names: &names) {
+            if enabled, let turn = try? row.resolve(home: home, names: &names) {
                 page.records.append(Record(date: first, turn: turn))
             } else if now.timeIntervalSince(first) >= retryWindow {
                 page.expired.insert(row.revision)
@@ -382,6 +432,8 @@ public enum GrokDesktopHook {
 
     @discardableResult
     package static func acknowledge(_ page: Page, home: String) -> Int {
+        inboxLock.lock()
+        defer { inboxLock.unlock() }
         guard !page.revisions.isEmpty else { return 0 }
         let fd = directory(home)
         guard fd >= 0 else { return 0 }
@@ -397,27 +449,37 @@ public enum GrokDesktopHook {
             switch sqlite3_step(query) {
             case SQLITE_ROW:
                 if let id = db.columnText(query, 0), page.expired.contains(id) { count += 1 }
-            case SQLITE_DONE: return count
+            case SQLITE_DONE:
+                if faccessat(fd, marker, F_OK, 0) == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                    clearMarkerIfEmpty(db, fd: fd, home: home)
+                }
+                return count
             default: return 0
             }
         }
     }
 
+    private static func outstanding(_ fd: Int32, home: String) -> [String] {
+        reserves.filter { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 } + temporaries(home)
+    }
+
+    private static func clearMarkerIfEmpty(_ db: TimelineSQLite, fd: Int32, home: String) {
+        guard faccessat(fd, marker, F_OK, 0) == 0,
+              outstanding(fd, home: home).isEmpty, let query = db.prepare("SELECT 1 FROM inbox LIMIT 1") else { return }
+        defer { sqlite3_finalize(query) }
+        if sqlite3_step(query) == SQLITE_DONE { unlinkat(fd, marker, 0) }
+    }
+
     package static func erase(home: String) {
+        inboxLock.lock()
+        defer { inboxLock.unlock() }
         gate.withLock {
             epochs[home, default: 0] &+= 1
             let fd = directory(home)
             guard fd >= 0 else { return }
             defer { close(fd) }
             guard flock(fd, LOCK_EX) == 0 else { return }
-            // A killed producer may have stopped between fsync and rename.
-            let base = URL(fileURLWithPath: home).appendingPathComponent(".vibebar")
-            let prefix = file + ".tmp-"
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
-                where name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil {
-                unlinkat(fd, name, 0)
-            }
-            for name in reserves + [file, file + "-journal", file + ".import", marker] {
+            for name in reserves + quarantine + temporaries(home) + [file, file + "-journal", marker] {
                 unlinkat(fd, name, 0)
             }
         }

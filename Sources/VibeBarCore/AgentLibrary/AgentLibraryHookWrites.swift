@@ -223,7 +223,6 @@ struct AgentHookReceipt: Codable {
     let name: String
     let event: String
     let fingerprint: String
-    var desktopRevision: String? = nil
     var desktopPath: String? = nil
     static func key(_ target: AgentLibraryTarget, _ name: String) -> String { "hook|" + target.rawValue + "|" + name }
 }
@@ -378,6 +377,10 @@ extension AgentLibraryService {
                 let document = try hookFile(format)
                 let desired = format.entry(definition)
                 let fingerprint = Self.definitionFingerprint(desired)
+                if id == Self.desktopID, let entries = document.list(event),
+                   entries.filter({ $0.object.map(Self.definitionFingerprint) == fingerprint }).count > 1 {
+                    throw AgentLibraryError.ambiguousDefinition
+                }
                 let action: AgentHookPlanItem.Action
                 if let receipt = receipts[AgentHookReceipt.key(target, definition.name)] {
                     guard document.ownedIndex(receipt) != nil else {
@@ -465,6 +468,17 @@ extension AgentLibraryService {
                 } catch { result.problems.append(.init(target: item.target, code: Self.code(error))) }
                 continue
             }
+            // Explicit desktop consent also covers registering an existing unique command.
+            if confirmed.hookID == Self.desktopID, item.action == .reuse {
+                let document = try hookFile(.cursor, expectedRevision: item.revision)
+                let receipt = AgentHookReceipt(target: .cursor, name: definition.name, event: item.nativeEvent,
+                    fingerprint: Self.definitionFingerprint(AgentHookFormat.cursor.entry(definition)),
+                    desktopPath: desktopExecutable)
+                guard document.ownedIndex(receipt) != nil else { throw AgentLibraryError.projectionModified }
+                var receipts = try hookReceipts()
+                receipts[AgentHookReceipt.key(.cursor, definition.name)] = receipt
+                try saveHookReceipts(receipts)
+            }
             guard item.writes else { result.unchanged.append(item.target); continue }
             do {
                 guard let format = AgentHookFormat.format(item.target) else { throw AgentLibraryError.unsupportedTarget }
@@ -511,7 +525,6 @@ extension AgentLibraryService {
                     guard installed.snapshot.data == data else { throw AgentLibraryError.projectionModified }
                     receipts[key] = .init(target: item.target, name: definition.name, event: item.nativeEvent,
                                           fingerprint: Self.definitionFingerprint(format.entry(definition)),
-                                          desktopRevision: definition.name == Self.desktopName ? installed.desktopRevision : nil,
                                           desktopPath: definition.name == Self.desktopName ? desktopExecutable : nil)
                     try saveHookReceipts(receipts)
                 }
@@ -561,14 +574,6 @@ extension AgentLibraryService {
         func index(event: String, fingerprint: String) -> Int? {
             list(event)?.firstIndex { $0.object.map(AgentLibraryService.definitionFingerprint) == fingerprint }
         }
-        // Cursor has no immutable entry id. Automatic withdrawal requires
-        // the entire installed file generation, even after a byte-for-byte copy.
-        var desktopRevision: String? {
-            var info = stat()
-            guard lstat(snapshot.logical.path, &info) == 0 else { return nil }
-            return "\(snapshot.revision)-\(info.st_ino)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)"
-        }
-
         func matches(_ receipt: AgentHookReceipt) -> [Int] {
             guard let entries = list(receipt.event) else { return [] }
             return entries.indices.filter {
@@ -577,9 +582,6 @@ extension AgentLibraryService {
         }
 
         func ownedIndex(_ receipt: AgentHookReceipt) -> Int? {
-            if receipt.name == AgentLibraryService.desktopName {
-                guard let revision = receipt.desktopRevision, revision == desktopRevision else { return nil }
-            }
             let indices = matches(receipt)
             return indices.count == 1 ? indices.first : nil
         }
@@ -734,7 +736,7 @@ extension AgentLibraryService {
         try planHookShare(id: Self.desktopID, targets: [.cursor])
     }
 
-    public enum DesktopStatus: Sendable { case registered, absent, invalid }
+    public enum DesktopStatus: Sendable { case registered, absent, invalid, ambiguous }
 
     /// Consent covers executable relocation and withdrawal only. Never
     /// recreate a missing entry, take ownership by equality, or repair edits.
@@ -742,7 +744,7 @@ extension AgentLibraryService {
         let key = AgentHookReceipt.key(.cursor, Self.desktopName)
         guard let receipt = try hookReceipts()[key] else { return enabled ? .invalid : .absent }
         let document = try hookFile(.cursor)
-        if document.matches(receipt).count > 1 { return .invalid }
+        if document.matches(receipt).count > 1 { return .ambiguous }
         if !enabled {
             let plan = try planHookWithdrawal(id: Self.desktopID, target: .cursor)
             let released = plan.items.first?.action == .release
@@ -751,6 +753,7 @@ extension AgentLibraryService {
             return !released && result.problems.isEmpty ? .absent : .invalid
         }
         let plan = try desktopPlan()
+        if plan.problems.contains(where: { $0.code == AgentLibraryError.ambiguousDefinition.code }) { return .ambiguous }
         switch plan.items.first?.action {
         case .unchanged: return .registered
         case .update:

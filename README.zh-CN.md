@@ -94,7 +94,7 @@ claude mcp add --scope user vibebar -- "/Applications/Vibe Bar.app/Contents/MacO
 | ChatGPT Agentic（Codex） | Codex 订阅窗口、Spark、点数余额、限额重置券及 OpenAI 状态 | `~/.codex/sessions/**/*.jsonl` |
 | Claude Code / Cowork | 5 Hours、Weekly、按模型的周窗口、Anthropic 状态 | `~/.claude/projects/**/*.jsonl`，以及 Claude.app 的 Cowork transcript |
 | Gemini + AntiGravity | Gemini Web 配额、本地 AntiGravity Language Server 配额 | 本地 Gemini / AntiGravity 用量记录 |
-| Grok + Cursor | Grok 配额、Cursor Models 与 Other Models、Grok Bot 周配额、SpaceXAI + Cursor 状态 | 本地 Grok 记录、Cursor 账户用量事件；Cursor 会话来自 `~/.cursor/chats` 与 `~/.cursor/projects/*/agent-transcripts` 下的 agent transcript；Grok Bot 会话只读 |
+| Grok + Cursor | Grok 配额、Cursor Models 与 Other Models、Grok Bot 周配额、SpaceXSI + Cursor 状态 | 本地 Grok 记录、Cursor 账户用量事件；Cursor 会话来自 `~/.cursor/chats` 与 `~/.cursor/projects/*/agent-transcripts` 下的 agent transcript；Grok Bot 会话只读 |
 | Devin | Cognition 的 Daily 与 Weekly 窗口，来自 `devin` CLI 的套餐缓存；Devin 状态 | `~/.local/share/devin/cli/sessions.db`（CLI 与 Devin 桌面 app 共用），按模型计价 |
 | Mistral Vibe | Mistral AI 的 Monthly 窗口，来自 console.mistral.ai 的浏览器会话；Mistral 状态 | `~/.vibe/logs/session/*/meta.json`，按 Mistral API 单价折算；Vibe 3.1 的统一存储（`~/.vibe/logs/session/unified/`）作为只读会话 |
 | Muse Code | Meta AI 的 5 Hours 与 Weekly 窗口，macOS 允许后读取 `muse` CLI 的登录信息；Meta Model API 状态 | `~/.local/share/muse/sessions/**/session.jsonl` —— token 用量，成本按 Meta API 单价折算（订阅本身不按 token 计费） |
@@ -173,10 +173,10 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 - Skills 管理器只写 `~/.agents/skills/`、六个受管 harness 的 skills 根目录，以及
   Codex/Claude/Gemini/Grok/Muse Code/Mistral Vibe 用户配置里明确的 Skill 启停字段；每次配置 patch 都先备份到
   `~/.vibebar/skill_backups/`。
-- **Grok Build 桌面用量**从你在「设置 → SpaceXAI」确认 Cursor 的 `stop` 命令后开始记录。
+- **Grok Build 桌面用量**从你在「设置 → SpaceXSI」确认 Cursor 的 `stop` 命令后开始记录。
   本地收件表入账后清理，只保留已完成回合的用量、模型、回合和会话标识、时间与状态等元数据，
-  丢弃消息正文和工作区路径。未知模型只统计 token。关闭开关或停用 SpaceXAI 时，
-  Vibe Bar 从 `~/.cursor/hooks.json` 撤销自己写入且未经修改的条目。
+  丢弃消息正文和工作区路径。未知模型只统计 token。关闭开关或停用 SpaceXSI 时，
+  Vibe Bar 先将已核实的回合入账，再从 `~/.cursor/hooks.json` 撤销唯一匹配的条目。遇到重复条目会提示并保留原样。
   Cursor IDE 和 CLI 也会执行命令，其事件会被忽略。安装用户钩子后，Grok Build 会在更多文件夹要求信任。
   待核对的事件最多重试七天，收件表满时设置页会提示截断。
   费用隐私模式会停止采集并清空收件表。CLI 继续读取 `usage.json`，桌面端历史回合暂不补录。

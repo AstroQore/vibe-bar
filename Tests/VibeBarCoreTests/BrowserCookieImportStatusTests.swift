@@ -44,13 +44,15 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         for failure in [
             .keychainDenied(.chrome), .storeUnreadable(.chrome), .dataUnusable(.chrome), .storeMissing(.chrome)
         ] as [BrowserCookieImportFailure] {
-            XCTAssertTrue(failure.message.hasPrefix(Browser.chrome.displayName), failure.message)
+            XCTAssertTrue(failure.message.contains(Browser.chrome.displayName), failure.message)
         }
         let messages = ([
             .keychainDenied(.chrome), .keychainItemMissing(.chrome), .storeUnreadable(.chrome), .dataUnusable(.chrome), .storeMissing(.chrome),
             .noSession, .noBrowser, .saveFailed
         ] as [BrowserCookieImportFailure]).map(\.message)
-        XCTAssertEqual(Set(messages).count, messages.count, "Two reasons must not read the same.")
+        // A missing key and unreadable ciphertext both prevent decryption.
+        XCTAssertEqual(messages[1], L10n.Settings.Cookies.Import.undecryptable(browser: Browser.chrome.displayName))
+        XCTAssertEqual(Set(messages).count, messages.count - 1)
     }
 
     func testTheMostUsefulReasonLeads() {
@@ -64,7 +66,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         let status = BrowserCookieImportStatus.failure(site: "claude.ai", report: report)
         XCTAssertEqual(status.tone, .attention)
         XCTAssertEqual(status.message, BrowserCookieImportFailure.keychainDenied(.chrome).message)
-        XCTAssertTrue(status.help.contains("claude.ai · " + BrowserCookieImportFailure.noSession.message))
+        XCTAssertTrue(status.help.contains(L10n.Settings.Cookies.Import.noSession(site: "claude.ai")))
         XCTAssertFalse(status.help.contains("example"))
         XCTAssertFalse(status.help.contains("/Users"))
     }
@@ -76,7 +78,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
     func testSuccessNamesTheSiteAndHidesPersonalText() {
         let status = BrowserCookieImportStatus.imported(site: "claude.ai", sourceLabel: "Google Chrome (person@example.com)")
         XCTAssertEqual(status.tone, .success)
-        XCTAssertTrue(status.message.hasPrefix("claude.ai · Google Chrome"))
+        XCTAssertTrue(status.message.contains("claude.ai") && status.message.contains("Google Chrome"))
         XCTAssertFalse(status.message.contains("person@"))
 
         let unverified = BrowserCookieImportStatus.importedUnverified(
@@ -109,10 +111,10 @@ final class BrowserCookieImportStatusTests: XCTestCase {
             session: nil, blockedByCooldown: [], failure: .storeUnreadable(.safari)
         ).emptyOutcome
         guard case let .browserUnreadable(failure) = misc else { return XCTFail("\(misc)") }
-        check({ failure.message }, { "Safari · \(L10n.Settings.Browsers.cookieStoreUnavailable)" })
+        check({ failure.message }, { L10n.Settings.Cookies.Import.storeUnreadable(browser: "Safari") })
 
         let failed = BrowserCookieImportStatus.failed(site: "claude.ai", [.noSession, .dataUnusable(.chrome)])
-        check({ failed.message }, { "claude.ai · \(L10n.Onboarding.Cookies.signInFirst)" })
+        check({ failed.message }, { L10n.Settings.Cookies.Import.noSession(site: "claude.ai") })
 
         let unverified = BrowserCookieImportStatus.importedUnverified(
             site: "gemini.google.com", sourceLabel: "Safari", reason: .needsLogin
@@ -137,7 +139,7 @@ final class BrowserCookieImportStatusTests: XCTestCase {
 
     func testASignedOutMessageNamesItsSite() {
         let status = BrowserCookieImportStatus.failed(site: "grok.com", [.noSession])
-        XCTAssertEqual(status.message, "grok.com · " + BrowserCookieImportFailure.noSession.message)
+        XCTAssertEqual(status.message, L10n.Settings.Cookies.Import.noSession(site: "grok.com"))
         XCTAssertEqual(status.help, status.message)
     }
 

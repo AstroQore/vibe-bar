@@ -160,7 +160,9 @@ final class GrokDesktopHookTests: XCTestCase {
         try invoke(payload("moved"))
         try FileManager.default.moveItem(at: home.appendingPathComponent(".grok/agent-host-daemon/sessions/desktop"),
                                          to: home.appendingPathComponent("moved"))
-        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).revisions.isEmpty)
+        let moved = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, eventSink: ledger)
+        XCTAssertEqual(moved?.allTimeTokens, 201474)
+        try invoke(payload("unverified"))
         let expired = GrokDesktopHook.pending(home: home.path, now: Date().addingTimeInterval(8 * 86400))
         XCTAssertEqual(expired.expired.count, 1)
         XCTAssertEqual(GrokDesktopHook.acknowledge(expired, home: home.path), 1)
@@ -206,6 +208,99 @@ final class GrokDesktopHookTests: XCTestCase {
         let row = try XCTUnwrap(GrokDesktopHook.pending(home: home.path).records.first)
         XCTAssertEqual(row.date.timeIntervalSince1970, first.timeIntervalSince1970, accuracy: 0.001)
         XCTAssertEqual(row.turn.generation_id, "turn")
+        GrokDesktopHook.acknowledge(GrokDesktopHook.pending(home: home.path), home: home.path)
+        XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
+    }
+
+    func testExhaustedReservesClearWarningOnlyAfterDrain() throws {
+        try enable()
+        try invoke(payload())
+        let db = try XCTUnwrap(TimelineSQLite(url: base.appendingPathComponent(GrokDesktopHook.file)))
+        XCTAssertTrue(db.exec("BEGIN EXCLUSIVE"))
+        for i in 0...64 { try invoke(payload(String(i))) }
+        XCTAssertTrue(db.exec("ROLLBACK"))
+        db.close()
+        let page = GrokDesktopHook.pending(home: home.path)
+        XCTAssertEqual(page.records.count, 65)
+        XCTAssertTrue(GrokDesktopHook.truncated(home: home.path))
+        GrokDesktopHook.acknowledge(page, home: home.path)
+        XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
+    }
+
+    func testDamagedInboxQuarantineAndTemporaryReplay() throws {
+        try enable()
+        let file = GrokDesktopHook.file
+        let url = base.appendingPathComponent(file)
+        for _ in 0..<5 {
+            try Data("bad database".utf8).write(to: url)
+            try invoke(payload())
+            let slot = base.appendingPathComponent(file + ".reserve-0")
+            try FileManager.default.moveItem(at: slot, to: base.appendingPathComponent(file + ".tmp-" + UUID().uuidString))
+            let partial = base.appendingPathComponent(file + ".tmp-" + UUID().uuidString)
+            try Data("{".utf8).write(to: partial)
+            let page = GrokDesktopHook.pending(home: home.path)
+            XCTAssertTrue(page.recovered)
+            XCTAssertEqual(page.records.count, 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+            let db = try XCTUnwrap(TimelineSQLite(url: url))
+            XCTAssertEqual(db.userVersion, 1)
+            db.close()
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: base.path)
+        XCTAssertEqual(files.filter { $0.hasPrefix(file + ".bad-") }.count, 3)
+        GrokDesktopHook.erase(home: home.path)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: base.path).contains { $0.hasPrefix(file) })
+    }
+
+    func testDisableDrainsVerifiedAndExpiresSealedAfterSevenDays() async throws {
+        try enable()
+        try invoke(payload())
+        try invoke(Data(String(decoding: payload("later"), as: UTF8.self).replacingOccurrences(of: "desktop", with: "other").utf8))
+        let ledger = try UsageEventLedger(url: base.appendingPathComponent("ledger.sqlite3"))
+        await CostUsageScanner.drainBeforeDisabling(home: home.path, ledger: ledger, retentionDays: 30)
+        try JSONEncoder().encode(AppSettings.default).write(to: base.appendingPathComponent("settings.json"))
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: Date()))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertGreaterThan(GrokDesktopHook.pending(home: home.path).next, 0)
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path,
+                                        now: Date().addingTimeInterval(8 * 86400), eventSink: ledger)
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).next, 0)
+    }
+
+    func testUpgradeBackfillsUnreadableCLIAndProtectsPartialHistory() async throws {
+        try enable()
+        let url = base.appendingPathComponent("ledger.sqlite3")
+        let ledger = try UsageEventLedger(url: url)
+        let cli = home.appendingPathComponent(".grok/agent-host/sessions/desktop/usage.json")
+        try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let now = Date()
+        let stamp = ISO8601DateFormatter().string(from: now)
+        try Data(#"""
+        {"sessionId":"desktop","turns":[{"turnId":"turn","endedAt":"\#(stamp)",
+         "primaryModelId":"grok-build","inputTokens":50,"outputTokens":10}]}
+        """#.utf8).write(to: cli)
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+        let db = try XCTUnwrap(TimelineSQLite(url: url))
+        XCTAssertTrue(db.exec("DELETE FROM grok_cli_turns; DELETE FROM ledger_meta WHERE key='grok_cli_backfill'"))
+        db.close()
+        try Data("{".utf8).write(to: cli)
+        try invoke(payload())
+        let scan = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+        let snapshot = try XCTUnwrap(scan)
+        XCTAssertEqual(snapshot.scanCoverage?.isComplete, false)
+        XCTAssertEqual(snapshot.allTimeTokens, 60)
+        let history = CostHistoryStore(fileURL: base.appendingPathComponent("history.json"))
+        await history.mergeSeries([DailyCostPoint(date: now, costUSD: 8, totalTokens: 999)], tool: .grok)
+        let merged = await history.mergeAndAugment(snapshot)
+        XCTAssertEqual(merged.dailyHistory.map(\.totalTokens).reduce(0, +), 999)
+        XCTAssertEqual(merged.dailyHistory.map(\.costUSD).reduce(0, +), 8)
+        try invoke(payload("distinct"))
+        for _ in 0..<2 {
+            let partial = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+            let saved = await history.mergeAndAugment(try XCTUnwrap(partial))
+            XCTAssertEqual(saved.allTimeTokens, 999 + 100737)
+            XCTAssertEqual(saved.allTimeCostUSD, 8)
+        }
     }
 
     func testPagedDrainAcrossUnverifiedPrefix() async throws {
@@ -329,14 +424,21 @@ final class GrokDesktopHookTests: XCTestCase {
         }
     }
 
-    func testByteIdenticalReplacementReleasesOnlyReceipt() async throws {
+    func testByteIdenticalReplacementCanWithdrawAndConfirmReuse() async throws {
         let service = try AgentLibraryService(homeDirectory: home, desktopExecutable: "/bin/sh")
         _ = try await service.applyHookPlan(service.desktopPlan())
         let file = home.appendingPathComponent(".cursor/hooks.json")
         let copy = try Data(contentsOf: file)
         try copy.write(to: file, options: .atomic)
         let status = try await service.reconcileDesktopHook(enabled: false)
-        XCTAssertEqual(status, .invalid)
+        XCTAssertEqual(status, .absent)
+        XCTAssertNotEqual(try Data(contentsOf: file), copy)
+        try copy.write(to: file, options: .atomic)
+        let plan = try await service.desktopPlan()
+        XCTAssertEqual(plan.items.first?.action, .reuse)
+        _ = try await service.applyHookPlan(plan)
+        let registered = try await service.reconcileDesktopHook(enabled: true)
+        XCTAssertEqual(registered, .registered)
         XCTAssertEqual(try Data(contentsOf: file), copy)
         let released = try await service.reconcileDesktopHook(enabled: false)
         XCTAssertEqual(released, .absent)
@@ -360,14 +462,16 @@ final class GrokDesktopHookTests: XCTestCase {
         let copied = try JSONSerialization.data(withJSONObject: json)
         try copied.write(to: url)
         let result = try await service.reconcileDesktopHook(enabled: false)
-        XCTAssertEqual(result, .invalid)
+        XCTAssertEqual(result, .ambiguous)
         XCTAssertEqual(try Data(contentsOf: url), copied)
         json["hooks"] = ["stop": [["command": "edited"]] + entries]
         let changed = try JSONSerialization.data(withJSONObject: json)
         try changed.write(to: url)
         let released = try await service.reconcileDesktopHook(enabled: false)
-        XCTAssertEqual(released, .invalid)
-        XCTAssertEqual(try Data(contentsOf: url), changed)
+        XCTAssertEqual(released, .absent)
+        let remaining = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(remaining.contains("edited"))
+        XCTAssertFalse(remaining.contains("--cursor-hook"))
         let after = try await service.reconcileDesktopHook(enabled: false)
         XCTAssertEqual(after, .absent)
     }
@@ -436,7 +540,25 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(summary.unpricedRequests, 1)
     }
 
-    func testConfirmationRelocationAndWithdrawal() async throws {
+    func testLibrarySharePreservesDesktopOwnership() async throws {
+        let service = try AgentLibraryService(homeDirectory: home, desktopExecutable: "/bin/sh")
+        _ = try await service.applyHookPlan(service.desktopPlan())
+        let other = AgentHookDefinition(name: "notify", event: .native(.cursor, "stop"), command: "echo done", timeout: 5)
+        let store = await service.hookLibraryInventory().storeRevision
+        _ = try await service.saveHook(other, expectedStoreRevision: store, isNew: true)
+        let plan = try await service.planHookShare(id: other.id, targets: [.cursor])
+        let result = try await service.applyHookPlan(plan)
+        XCTAssertEqual(result.changed, [.cursor])
+        let registered = try await service.reconcileDesktopHook(enabled: true)
+        XCTAssertEqual(registered, .registered)
+        let off = try await service.reconcileDesktopHook(enabled: false)
+        XCTAssertEqual(off, .absent)
+        let text = try String(contentsOf: home.appendingPathComponent(".cursor/hooks.json"), encoding: .utf8)
+        XCTAssertTrue(text.contains("echo done"))
+        XCTAssertFalse(text.contains("--cursor-hook"))
+    }
+
+    func testOtherEntryEditAllowsRelocationAndWithdrawal() async throws {
         let url = home.appendingPathComponent(".cursor/hooks.json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let original = #"{"version":1,"extra":42,"hooks":{"stop":[{"command":"theirs"}],"future":[]}}"#
@@ -447,6 +569,8 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(plan.items.first?.action, .add)
         let result = try await service.applyHookPlan(plan)
         XCTAssertEqual(result.backups.count, 1)
+        let edited = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "theirs", with: "changed")
+        try Data(edited.utf8).write(to: url, options: .atomic)
         let moved = try AgentLibraryService(homeDirectory: home, desktopExecutable: "/New App/VibeBar")
         let status = try await moved.reconcileDesktopHook(enabled: true)
         XCTAssertEqual(status, .registered)
@@ -456,7 +580,7 @@ final class GrokDesktopHookTests: XCTestCase {
         let off = try await moved.reconcileDesktopHook(enabled: false)
         XCTAssertEqual(off, .absent)
         XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? NSDictionary,
-                       try JSONSerialization.jsonObject(with: Data(original.utf8)) as? NSDictionary)
+                       try JSONSerialization.jsonObject(with: Data(original.replacingOccurrences(of: "theirs", with: "changed").utf8)) as? NSDictionary)
     }
 
     func testSymlinkAndStaleConfirmationFailClosed() async throws {

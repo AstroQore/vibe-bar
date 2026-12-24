@@ -7,11 +7,12 @@ from pathlib import Path
 import sqlite3
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
 root = Path(__file__).resolve().parents[1]
-binary = root / ".build/debug/VibeBarHook"
+binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / ".build/debug/VibeBarHook"
 
 
 def measure(command, data):
@@ -28,7 +29,8 @@ def report(label, samples):
           f"p95={sorted(samples)[int(len(samples)*.95)]:.2f} max={max(samples):.2f} ms")
 
 
-report("Debug helper, empty object", [measure([binary, "--cursor-hook"], b"{}") for _ in range(31)])
+label = binary.relative_to(root) if binary.is_relative_to(root) else binary.name
+report(f"{label}, empty object", [measure([binary, "--cursor-hook"], b"{}") for _ in range(31)])
 with tempfile.TemporaryDirectory() as directory:
     home = Path(directory)
     store = home / ".vibebar"

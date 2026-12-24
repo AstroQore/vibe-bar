@@ -31,6 +31,8 @@ public actor CostHistoryStore {
         /// rotate away — AntiGravity keeps ~9 days of conversations, and
         /// "Model detail is unavailable" for anything older was this.
         var models: [ModelEntry]?
+        // The replaceable part of a Grok day. Pre-hook entries were all CLI.
+        var grokDesktop: DailyCostPoint? = nil
     }
 
     struct ModelEntry: Codable, Equatable {
@@ -261,7 +263,8 @@ public actor CostHistoryStore {
         tool: ToolType,
         retentionDays: Int,
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
-        replacement: DayReplacement?
+        replacement: DayReplacement?,
+        desktopShares: [Date: DailyCostPoint] = [:]
     ) {
         let replacingFrom = replacement?.movedUsage == nil || replacement?.repairOtherDays == true
             ? replacement?.fromKey : nil
@@ -327,10 +330,21 @@ public actor CostHistoryStore {
                 storage.entries[idx].costUSD = point.costUSD
                 storage.entries[idx].totalTokens = point.totalTokens
                 storage.entries[idx].models = Self.persistedModels(from: modelsByKey[key])
+                storage.entries[idx].grokDesktop = desktopShares[point.date]
             } else if let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 // The models follow whichever side won the token max: a
                 // fresh scan that saw at least as much of the day is the
                 // better witness; a rotated-away day keeps its stored mix.
+                // On partial scans compare CLI to CLI. Retain rotated usage
+                // while allowing a late CLI winner to lower the desktop share.
+                if let share = desktopShares[point.date] {
+                    let previous = storage.entries[idx].grokDesktop
+                    storage.entries[idx].totalTokens = max(0, storage.entries[idx].totalTokens - (previous?.totalTokens ?? 0))
+                        + share.totalTokens
+                    storage.entries[idx].costUSD = max(0, storage.entries[idx].costUSD - (previous?.costUSD ?? 0))
+                        + share.costUSD
+                    storage.entries[idx].grokDesktop = share
+                }
                 let freshWins = point.totalTokens >= storage.entries[idx].totalTokens
                 storage.entries[idx].costUSD = max(storage.entries[idx].costUSD, point.costUSD)
                 storage.entries[idx].totalTokens = max(storage.entries[idx].totalTokens, point.totalTokens)
@@ -343,7 +357,8 @@ public actor CostHistoryStore {
                     date: key,
                     costUSD: point.costUSD,
                     totalTokens: point.totalTokens,
-                    models: Self.persistedModels(from: modelsByKey[key])
+                    models: Self.persistedModels(from: modelsByKey[key]),
+                    grokDesktop: desktopShares[point.date]
                 ))
             }
         }
@@ -427,15 +442,15 @@ public actor CostHistoryStore {
                         dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
-        // Ledger days include the last successful CLI ingestion, even if
-        // discovery or an unrelated file failed during this pass.
-        if snapshot.tool == .grok, let coverage = snapshot.scanCoverage, !coverage.grokLedgerDays.isEmpty {
-            let days = Set(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
+        // A partial ledger subtotal cannot replace CLI history preserved only in JSON.
+        if snapshot.tool == .grok, let coverage = snapshot.scanCoverage, coverage.isComplete,
+           !coverage.grokDesktopShares.isEmpty {
+            let days = Set(coverage.grokDesktopShares.keys.map { dateFormatter.string(from: $0) })
             replacement = DayReplacement(fromKey: "", coveredKeys: days, wholeHistory: false)
         }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
             var coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
-            coveredKeys.formUnion(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
+            coveredKeys.formUnion(coverage.grokDesktopShares.keys.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
                 replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
             } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {
@@ -457,7 +472,8 @@ public actor CostHistoryStore {
             tool: snapshot.tool,
             retentionDays: retentionDays,
             dailyModels: snapshot.dailyModelBreakdown,
-            replacement: replacement
+            replacement: replacement,
+            desktopShares: snapshot.scanCoverage?.grokDesktopShares ?? [:]
         )
         return augmentedSnapshot(snapshot, retentionDays: retentionDays)
     }

@@ -51,12 +51,14 @@ Key product surfaces:
 
 ## 2. Repository Layout
 
-Single SwiftPM package, two product targets and one test target:
+Single SwiftPM package, four products, one internal library and one test target:
 
 ```text
 .
 ├── Package.swift                  # SwiftPM manifest, macOS 26 + Swift 6.2
 ├── Sources/
+│   ├── VibeBarHook/               # Standalone desktop stop receiver
+│   ├── VibeBarLocalKit/           # Shared local inbox and SQLite utilities
 │   ├── VibeBarSyncKit/            # Device sync protocol, store and engine, shared with the iPhone client (macOS + iOS)
 │   ├── VibeBarApp/                # AppKit/SwiftUI menu-bar UI (executable)
 │   │   ├── AppDelegate.swift
@@ -124,6 +126,10 @@ Targets:
 
 - **`VibeBar`** — executable, built from `Sources/VibeBarApp`. The actual
   app binary that goes inside `.build/Vibe Bar.app/Contents/MacOS/VibeBar`.
+- **`VibeBarHook`** — standalone signed executable in `Contents/MacOS/`.
+  It handles `--cursor-hook` without loading AppKit, Sparkle or session adapters.
+- **`VibeBarLocalKit`** — internal library shared by the receiver and Core
+  for the inbox, SQLite access and privacy-preserving identifiers.
 - **`VibeBarCore`** — library, built from `Sources/VibeBarCore`.
   Testable, pure Swift, no AppKit/SwiftUI imports.
 - **`VibeBarSyncKit`** — library, built from `Sources/VibeBarSyncKit`.
@@ -1362,7 +1368,7 @@ The misc-providers feature (see § 12 below) needs:
   Keychain "Chrome Safe Storage" entry;
 - to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
   in read-only mode for the explicit account-events diagnostic. Only
-  when SpaceXAI and agent refresh tools are enabled, Cost Privacy Mode
+  when SpaceXSI and agent refresh tools are enabled, Cost Privacy Mode
   is off, and the envelope and macOS ciphertext are recognized does
   the probe read the Keychain "Cursor Safe Storage" item. The password
   and plaintext token stay in memory. The app opens Cursor files and
@@ -1403,6 +1409,9 @@ real user home — `~/.codex/`, `~/.claude/`, `~/.config/claude/`,
 equivalent to `NSHomeDirectory()`, but keeping every call site routed
 through one helper means re-enabling the sandbox later (or porting to a
 sandboxed fork) does not require auditing every credential read again.
+
+The standalone `VibeBarHook` uses `getpwuid(getuid())` to find the real
+home independently of the invoking shell's HOME without linking Core or the session kit.
 
 There are two of them, on purpose. agent-session-kit declares one and
 `Sources/VibeBarCore/Utilities/RealHomeDirectory.swift` declares another
@@ -1966,13 +1975,15 @@ capture against § 8 before committing it — a screenshot is source content.
   permission for ordinary library definitions and no MCP tool that writes a hook.
 
   The built-in Grok Build desktop usage hook is a machine-local use of
-  this same write path. Offer once with SpaceXAI visible and Grok desktop installed.
+  this same write path. Offer once with SpaceXSI visible and Grok desktop installed.
   After confirmation, project one Cursor `stop` command (the shell-quoted
   `Contents/MacOS/VibeBarHook` executable plus `--cursor-hook`, timeout one second) into
   `~/.cursor/hooks.json`. Derive the definition locally, keep its receipt
   as `vibebar-grok-desktop-usage`, and use `applyHookPlan` with the same
   backup and revision checks for consented automatic relocation and withdrawal on
-  disable. Never adopt, recreate or overwrite a changed entry. Leave
+  disable. Match a unique event and entry fingerprint across unrelated edits.
+  Confirm reuse before recording an existing command. Preserve duplicates and
+  the receipt on ambiguity. Never recreate or overwrite a changed entry. Leave
   `~/.grok/config.toml` alone. The AppKit-free receiver checks
   `grokDesktopHookEnabled` and cost privacy, accepts completed headless stops and returns
   `{}` even on error. Keep only counts, model identifiers, conversation
@@ -1980,11 +1991,15 @@ capture against § 8 before committing it — a screenshot is source content.
   `~/.vibebar/grok_desktop.sqlite3` (0600). VibeBarLocalKit shares the
   receiver and SQLite primitives between Core and the signed helper. Use
   `python3 Scripts/measure_grok_hook.py` after a debug build to time both.
+  Pass `".build/Vibe Bar.app/Contents/MacOS/VibeBarHook"` as the argument
+  to measure the packaged executable with an empty object.
   Upsert by session and generation (32,768 rows) with 64 atomic reserve
   slots on contention. Signal truncation on overflow. Scan in 256-row pages,
   acknowledge unchanged revisions after ledger commit, and recheck privacy
   at commit. Resolve sealed headless stops against daemon directory names
-  for up to seven days. Log only the count expired. Prefer CLI turns with
+  for up to seven days, including expiry scans after disable. Drain verified
+  stops before disabling. Import complete interrupted writes and quarantine up
+  to three damaged inboxes. Log only recovery and expiry counts. Prefer CLI turns with
   committed ledger evidence. Preserve ambiguous hook copies and receipts.
   Never log stdin. The Grok scanner owns desktop generations separately
   from CLI sessions under the same Grok Build harness.
@@ -2698,9 +2713,9 @@ in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
 | Anthropic  | Claude                | All Models, Sonnet, Opus, Fable …         |
 | Google AI  | Gemini Web            | 5 Hours, Weekly                           |
 | Google AI  | AntiGravity           | Gemini Models, Claude & GPT Models        |
-| SpaceXAI   | Grok                  | Weekly Credits — on The X Subscription the one pool, drawn once under the plan's name with per-product shares |
-| SpaceXAI   | Cursor                | Weekly (The X Subscription pool); Cursor Models, Other Models (legacy plans) |
-| SpaceXAI   | Grok Bot              | Weekly (cloud-only SubProvider)           |
+| SpaceXSI   | Grok                  | Weekly Credits — on The X Subscription the one pool, drawn once under the plan's name with per-product shares |
+| SpaceXSI   | Cursor                | Weekly (The X Subscription pool); Cursor Models, Other Models (legacy plans) |
+| SpaceXSI   | Grok Bot              | Weekly (cloud-only SubProvider)           |
 | Meta AI    | Muse Code             | 5 Hours, Weekly                           |
 | Meta AI    | Muse                  | Weekly                                    |
 | Cognition  | Devin                 | Daily, Weekly                             |
@@ -2708,7 +2723,7 @@ in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
 
 **The X Subscription.** xAI bills Grok (Chat, Imagine, Voice, Bot, Build)
 and Cursor from one weekly pool. When the **Grok account** is on it, the
-SpaceXAI family shows exactly one SubProvider, "X Subscription": Grok's
+SpaceXSI family shows exactly one SubProvider, "X Subscription": Grok's
 Weekly bucket with its per-product `shares`, and no Cursor or Grok Bot row
 anywhere (popover, Overview, provider page, usage table, menu bar, mini
 windows, e-ink, quota alerts). The rule lives in
@@ -2733,7 +2748,7 @@ Cursor can wrap its stored token as `cursor-safe-storage:v1:<base64>`.
 Quota refresh reports `QuotaError.cursorSessionEncrypted` when that is
 the only session. MCP `status.get` with `cursorAccountEvents: true`
 explicitly runs the account-events probe for the last seven days. With
-SpaceXAI and agent refresh tools enabled and Cost Privacy Mode off, a valid
+SpaceXSI and agent refresh tools enabled and Cost Privacy Mode off, a valid
 macOS `v10` blob can use the "Cursor Safe Storage" Keychain grant. The app
 reads the item. macOS can update its access control when the person chooses
 Always Allow. User cancellation and authentication failure are held for the
@@ -2781,9 +2796,9 @@ display names). The mapping from a harness onto the quota axis —
 | Claude Cowork | Anthropic  | `…/Application Support/Claude/local-agent-mode-sessions/**/.claude/projects` |
 | Gemini CLI    | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`, telemetry log |
 | AntiGravity   | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`    |
-| Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl` — usage from each `turn_completed`'s `usage.modelUsage`, cost from its `costUsdTicks` |
-| Cursor        | SpaceXAI   | `~/.cursor/chats/**/store.db` and, since 2026-10, `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` for sessions; dashboard events for cost |
-| Grok Bot      | SpaceXAI   | `~/Library/Application Support/Grok Bot/sand-client-persistence` — sessions only; quota rides in on Cursor's `grok_bot_weekly` bucket |
+| Grok Build    | SpaceXSI   | `~/.grok/sessions/**/updates.jsonl` — usage from each `turn_completed`'s `usage.modelUsage`, cost from its `costUsdTicks` |
+| Cursor        | SpaceXSI   | `~/.cursor/chats/**/store.db` and, since 2026-10, `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` for sessions; dashboard events for cost |
+| Grok Bot      | SpaceXSI   | `~/Library/Application Support/Grok Bot/sand-client-persistence` — sessions only; quota rides in on Cursor's `grok_bot_weekly` bucket |
 | Muse Code     | Meta AI    | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`, plus `<id>/subagent/*` for reminder children |
 | Muse          | Meta AI    | `~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app) — sessions only; the UUID-named files beside them are Meta AI.app's |
 | Devin         | Cognition  | `~/.local/share/devin/cli/sessions.db` — one database for every session of the `devin` CLI and the Devin app |
@@ -3138,7 +3153,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.36.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.37.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

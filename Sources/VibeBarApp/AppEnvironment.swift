@@ -351,7 +351,7 @@ final class AppEnvironment: ObservableObject {
             // own fixed cadence — see `scheduleCostScanLoop`.
         )
         self.scheduler = scheduler
-        grokDesktopHook.start(settings)
+        grokDesktopHook.start(settings, cost: costService)
 
         // Re-schedule + reload accounts when interval / mock / usage mode
         // changes. Quota refresh is cheap (in-memory + a couple of HTTPS
