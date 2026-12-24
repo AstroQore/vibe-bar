@@ -349,7 +349,7 @@ enum PageModuleCatalog {
                     return [OverviewQuotaPartition.sharedPool(granularity: settings.overviewQuotaGranularity)]
                 }
                 if sharedPool != nil || unified, member == .cursor { return [] }
-                if member == .chatgptChat && !settings.chatGPTChat.enabled { return [] }
+                if RetiredQuotaProviders.contains(member) { return [] }
                 if member == .cursor,
                    !(environment.account(for: .cursor).map { $0.source != .notConfigured } ?? false),
                    environment.quota(for: .cursor) == nil { return [] }
@@ -555,11 +555,6 @@ enum PageModuleCatalog {
         } else if tool == .codex {
             accountId = environment.account(for: .codex)?.id
             buckets = environment.quota(for: .codex)?.buckets ?? []
-            if environment.settingsStore.settings.chatGPTChat.enabled,
-               let chat = environment.account(for: .chatgptChat) {
-                additional = (environment.quotaService.cachedQuota(for: chat.id)?.buckets ?? [])
-                    .map { FillTimelineSeries(tool: .chatgptChat, accountId: chat.id, bucket: $0) }
-            }
         } else if tool == .muse {
             // Muse, Meta AI's second SubProvider, stacks under Muse Code.
             // A Muse nobody set up adds no card to the page.
@@ -606,15 +601,14 @@ enum PageModuleCatalog {
     }
 
     /// Tools whose refresh button the provider-header quota card pumps.
-    static func quotaRefreshTools(for tool: ToolType, settings: AppSettings) -> [ToolType] {
-        if tool == .codex { return ToolType.chatGPTQuotaSources(includeChat: settings.chatGPTChat.enabled) }
+    static func quotaRefreshTools(for tool: ToolType) -> [ToolType] {
         return quotaHistoryTools(for: tool)
     }
 
     /// History keeps past observations even when a source is turned off.
     static func quotaHistoryTools(for tool: ToolType) -> [ToolType] {
         switch tool {
-        case .codex: ToolType.codex.coreProviderMembers
+        case .codex: [.codex]
         case .muse: ToolType.muse.coreProviderMembers
         case .gemini: ToolType.googleAIPair
         case .grok: ToolType.grokFamily

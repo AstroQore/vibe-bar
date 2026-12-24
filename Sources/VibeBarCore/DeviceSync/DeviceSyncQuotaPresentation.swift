@@ -21,7 +21,7 @@ extension AppSettings {
             visibleMisc: Set(visibleMiscProviderList),
             displayMode: displayMode,
             staleAfterSeconds: quotaStaleAfterSeconds,
-            hiddenProviders: chatGPTChat.enabled ? [] : [.chatgptChat]
+            hiddenProviders: RetiredQuotaProviders.tools
         )
     }
 }

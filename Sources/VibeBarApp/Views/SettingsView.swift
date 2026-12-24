@@ -328,7 +328,7 @@ struct SettingsView: View {
                             representative: .codex,
                             healthProviders: [.codex]
                         )
-                        coreProviderPlanBadgeRows(for: settingsStore.settings.chatGPTChat.enabled ? ToolType.codex.coreProviderMembers : [.codex])
+                        coreProviderPlanBadgeRows(for: [.codex])
                         Divider()
                             .padding(.vertical, 2)
                         Picker(L10n.Settings.usageSource, selection: $settingsStore.settings.codexUsageMode) {
@@ -374,8 +374,6 @@ struct SettingsView: View {
                         }
                         Divider()
                             .padding(.vertical, 2)
-                        ChatGPTChatSettingsSection()
-                        Divider()
                         connectionHealthRows(provider: .codex)
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .codex)

@@ -277,10 +277,6 @@ final class ChatGPTChatTests: XCTestCase {
         // Nothing spent yet: both resets are "now + window" and slide with
         // every read, so neither may be read as a cycle ending.
         XCTAssertTrue(quota.buckets.allSatisfy(\.hasRollingReset), "an untouched allowance's reset slides")
-        for field in MenuBarFieldCatalog.chatGPTChatFields {
-            XCTAssertTrue(MenuBarFieldCatalog.isBranchStyleField(field),
-                          "\(field.bucketId) carries an L3 group, so every surface that composes one must know")
-        }
         XCTAssertNotNil(UsagePace.compute(bucket: quota.buckets[0], now: base))
         XCTAssertNil(quota.chatGPTChat?.history)
         let calls = await transport.calls
@@ -292,8 +288,8 @@ final class ChatGPTChatTests: XCTestCase {
         let fixture = ChatGPTChatProAllowance(id: "pro_weekly", group: "Pro Models", title: "Weekly",
             models: ["gpt-6-pro", "gpt-5-6-pro"], limit: 10, windowSeconds: 7 * 86_400)
         QuotaLimitsCatalog.resetSnapshot(to: .init(updatedAt: nil, chatGPTChat: ["prolite": [fixture]]), loaded: true)
-        let settings = ChatGPTChatSettings()
-        XCTAssertTrue(settings.trackProModels, "counting Pro messages is the default")
+        var settings = ChatGPTChatSettings()
+        settings.trackProModels = true
         let counted = try await client.fetch(account: AccountIdentity(id: "local", tool: .chatgptChat, source: .webCookie), settings: settings, now: base)
         XCTAssertEqual(counted.buckets.map(\.id), ["image_gen", "deep_research", "pro_weekly"])
         let pro = try XCTUnwrap(counted.buckets.last)
@@ -317,8 +313,10 @@ final class ChatGPTChatTests: XCTestCase {
             let client = ChatGPTChatClient(transport: transport,
                 store: ChatGPTChatAllowanceStore(url: directory.appendingPathComponent("learning.json")),
                 historyStore: ChatGPTChatHistoryStore(url: directory.appendingPathComponent("history.json")))
+            var tracking = ChatGPTChatSettings()
+            tracking.trackProModels = true
             let quota = try await client.fetch(account: .init(id: "local", tool: .chatgptChat, source: .webCookie),
-                                               settings: ChatGPTChatSettings(), now: base)
+                                               settings: tracking, now: base)
             XCTAssertEqual(quota.buckets.map(\.id), ["image_gen", "deep_research"], plan)
             XCTAssertEqual(quota.buckets.map { $0.quantity?.remaining }, [998, 250])
             XCTAssertNil(quota.chatGPTChat?.history)
@@ -335,8 +333,10 @@ final class ChatGPTChatTests: XCTestCase {
             let client = ChatGPTChatClient(transport: transport,
                 store: ChatGPTChatAllowanceStore(url: directory.appendingPathComponent("learning.json")),
                 historyStore: ChatGPTChatHistoryStore(url: directory.appendingPathComponent("history.json")))
+            var tracking = ChatGPTChatSettings()
+            tracking.trackProModels = true
             let quota = try await client.fetch(account: .init(id: "local", tool: .chatgptChat, source: .webCookie),
-                                               settings: ChatGPTChatSettings(), now: base)
+                                               settings: tracking, now: base)
             let exhausted = try XCTUnwrap(quota.buckets.last)
             XCTAssertEqual(exhausted.id, "gpt6_pro_weekly")
             XCTAssertEqual(exhausted.title, "GPT-6 Astra Pro")
@@ -468,8 +468,6 @@ final class ChatGPTChatTests: XCTestCase {
         let table = QuotaLimitsCatalog.Table(updatedAt: nil, chatGPTChat: ["prolite": proFixtures])
         XCTAssertEqual(ChatGPTChatProAllowances.allowances(plan: "ProLite", table: table), proFixtures)
         XCTAssertTrue(ChatGPTChatProAllowances.allowances(plan: "pro500", table: table).isEmpty)
-        let ids = Set(MenuBarFieldCatalog.chatGPTChatFields.map(\.bucketId))
-        for allowance in proFixtures { XCTAssertTrue(ids.contains(allowance.id), allowance.id) }
     }
 
     func testAnInMemoryTableCannotBypassThePro200CohortGate() {
@@ -581,11 +579,9 @@ final class ChatGPTChatTests: XCTestCase {
         XCTAssertFalse(registry.record(tool: .chatgptChat, buckets: buckets, now: base), "stable fields need no dynamic duplicate")
         let selectedIds = cases.map { "chatgptChat." + $0.1 }
         XCTAssertEqual(MenuBarFieldCatalog.migratedFieldIds(selectedIds), selectedIds)
-        for (_, id, title, group) in cases {
-            let field = try XCTUnwrap(MenuBarFieldCatalog.field(id: "chatgptChat." + id, registry: registry))
-            let bucket = try XCTUnwrap(quota.bucket(id: field.bucketId))
-            XCTAssertTrue(MenuBarFieldCatalog.isBranchStyleField(field))
-            XCTAssertEqual(MenuBarFieldCatalog.namingGroupKey(for: field), group)
+        for (_, id, title, _) in cases {
+            XCTAssertNil(MenuBarFieldCatalog.field(id: "chatgptChat." + id, registry: registry))
+            let bucket = try XCTUnwrap(quota.bucket(id: id))
             XCTAssertEqual(bucket.groupTitle, title)
             XCTAssertEqual(bucket.title, title, "an unknown window keeps the model's name")
             XCTAssertEqual(bucket.resetAt, reset)
@@ -689,21 +685,16 @@ final class ChatGPTChatTests: XCTestCase {
     }
 
     func testLegacySettingsDecodeWithoutRestoringModelTracking() throws {
-        // A file from before the defaults changed takes them once — both
-        // switches on — whatever it said; its old model-tracking keys are dropped.
-        let legacy = try JSONDecoder().decode(ChatGPTChatSettings.self, from: Data(#"{"enabled":false,"includeHistory":false,"astraWeeklyLimit":200}"#.utf8))
-        XCTAssertTrue(legacy.enabled)
-        XCTAssertTrue(legacy.trackProModels)
-        XCTAssertEqual(legacy.defaultsVersion, ChatGPTChatSettings.currentDefaultsVersion)
-        let data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as! [String: Any]
-        XCTAssertEqual(Set(data.keys), ["enabled", "trackProModels", "defaultsVersion"])
-        // A choice made under the current defaults is kept.
-        let chosen = try JSONDecoder().decode(ChatGPTChatSettings.self, from: Data(#"{"enabled":false,"trackProModels":false,"defaultsVersion":1}"#.utf8))
-        XCTAssertFalse(chosen.enabled)
-        XCTAssertFalse(chosen.trackProModels)
-        XCTAssertTrue(ChatGPTChatSettings().enabled)
-        XCTAssertTrue(ChatGPTChatSettings().trackProModels)
-        XCTAssertEqual(MenuBarFieldCatalog.chatGPTChatFields.count, 6)
+        for json in [#"{}"#, #"{"enabled":true,"trackProModels":true,"defaultsVersion":1}"#] {
+            let legacy = try JSONDecoder().decode(ChatGPTChatSettings.self, from: Data(json.utf8))
+            XCTAssertFalse(legacy.enabled)
+            XCTAssertFalse(legacy.trackProModels)
+            let data = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
+            XCTAssertEqual(data["enabled"] as? Bool, false)
+            XCTAssertEqual(data["trackProModels"] as? Bool, false)
+            XCTAssertEqual(data["defaultsVersion"] as? Int, 1)
+        }
+        XCTAssertFalse(MenuBarFieldCatalog.allFields.contains { $0.tool == .chatgptChat })
         XCTAssertEqual(ToolType.codex.coreProviderMembers, [.codex, .chatgptChat])
     }
 }
