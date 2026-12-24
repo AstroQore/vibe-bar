@@ -111,15 +111,25 @@ public enum QuotaCacheStore {
 
     public static func save(_ quota: AccountQuota, base: URL = VibeBarLocalStore.baseDirectory) throws {
         let currentURL = url(for: quota.accountId, base: base)
-        do {
-            _ = try VibeBarLocalStore.readJSON(StoredQuota.self, from: currentURL)
-        } catch CocoaError.fileReadNoSuchFile {
-            // The first refresh has no previous generation to preserve.
-        } catch {
-            try LastGoodStateFile(url: currentURL, maxBytes: .max).copyToQuarantine(now: Date())
-        }
+        let legacyURL = legacyURL(for: quota.accountId, base: base)
+        let quarantine = LastGoodStateFile(url: currentURL, maxBytes: .max)
+        let now = Date()
+        try preserveUndecodable(StoredQuota.self, at: currentURL, in: quarantine, now: now)
+        try preserveUndecodable(AccountQuota.self, at: legacyURL, in: quarantine, now: now)
         try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: currentURL, base: base)
-        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: quota.accountId, base: base))
+        try? VibeBarLocalStore.deleteFile(at: legacyURL)
+    }
+
+    private static func preserveUndecodable<T: Decodable>(
+        _ type: T.Type, at url: URL, in quarantine: LastGoodStateFile, now: Date
+    ) throws {
+        do {
+            _ = try VibeBarLocalStore.readJSON(type, from: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            // There is no previous generation to preserve.
+        } catch {
+            try quarantine.copyToQuarantine(from: url, now: now)
+        }
     }
 
     public static func delete(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) throws {

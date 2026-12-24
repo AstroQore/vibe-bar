@@ -66,8 +66,8 @@ public actor SubscriptionHistoryStore {
     /// Last-good protection: completed cycles and reset-credit receipts are
     /// inferred once, from observations that are gone afterwards.
     private var stateFile: LastGoodStateFile
-    /// There is no readable generation, or the primary belongs to a newer
-    /// build. Observations can still update memory for this launch.
+    /// The primary cannot safely be replaced. Observations can still update
+    /// memory for this launch, starting from a usable backup if available.
     private var isFileUnreadable = false
     private var cachedStorage: Storage?
     /// Positions in `cachedStorage.samples`, keyed by account + bucket.
@@ -1048,7 +1048,9 @@ public actor SubscriptionHistoryStore {
 
     private func load() -> Storage {
         if let cachedStorage { return cachedStorage }
-        switch stateFile.read(Self.decodeStorage) {
+        let result = stateFile.read(Self.decodeStorage)
+        isFileUnreadable = stateFile.primaryCouldNotBeRead
+        switch result {
         case .missing:
             break
         case .unreadable:
@@ -1134,6 +1136,8 @@ public actor SubscriptionHistoryStore {
                 }
             }
         } catch StorageError.newerSchema {
+            isFileUnreadable = true
+        } catch LastGoodStateFile.WriteError.unreadablePrimary {
             isFileUnreadable = true
         } catch {
             SafeLog.warn("Saving subscription history failed: \(SafeLog.sanitize(error.localizedDescription))")

@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import VibeBarCore
 
@@ -228,19 +229,79 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.int16Value, 0o600)
     }
 
-    func testCorruptFileLoadsEmptyAndStillAcceptsNewPoints() async throws {
-        try Data("not json".utf8).write(to: tempURL, options: .atomic)
+    func testNonDatabaseFilesAreQuarantinedBeforeRebuildAndBounded() async throws {
+        let quarantine = LastGoodStateFile(url: tempURL, maxBytes: .max)
+        let directory = tempURL.deletingLastPathComponent()
         let store = UsageForecastTimelineStore(fileURL: tempURL)
-        let initial = await store.allPoints()
-        XCTAssertTrue(initial.isEmpty)
+        let originals = (0..<5).map { Data("not a database \($0)".utf8) }
+        for original in originals {
+            await store.close()
+            try original.write(to: tempURL, options: .atomic)
+            let initial = await store.allPoints()
+            XCTAssertTrue(initial.isEmpty)
 
-        await store.observe(
-            [observation(bucketId: "weekly", projected: 30)],
-            accountId: "acct-1",
-            tool: .claude
-        )
+            await store.observe(
+                [observation(bucketId: "weekly", projected: 30)],
+                accountId: "acct-1",
+                tool: .claude
+            )
+            let points = await store.allPoints()
+            XCTAssertEqual(points.count, 1)
+        }
+        let parked = try quarantine.quarantinedNames().map {
+            try Data(contentsOf: directory.appendingPathComponent($0).appendingPathComponent(tempURL.lastPathComponent))
+        }
+        XCTAssertEqual(parked, Array(originals.suffix(LastGoodStateFile.retainedQuarantineCount)))
+        await store.eraseAll()
+        XCTAssertTrue(quarantine.quarantinedNames().isEmpty)
+    }
+
+    func testCorruptSQLiteDatabaseIsQuarantinedBeforeRebuild() async throws {
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("CREATE TABLE fixture (value TEXT)"))
+        fixture.close()
+        var original = try Data(contentsOf: tempURL)
+        // Damage the first page's b-tree header, leaving the SQLite signature intact.
+        original[100] = 0
+        try original.write(to: tempURL)
+
+        let probe = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
+        // Reading user_version only needs the header. Query the damaged page.
+        XCTAssertFalse(probe.exec("SELECT name FROM sqlite_schema"))
+        XCTAssertEqual(sqlite3_errcode(probe.handle), SQLITE_CORRUPT)
+        probe.close()
+
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        await store.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
         let points = await store.allPoints()
         XCTAssertEqual(points.count, 1)
+        let quarantine = LastGoodStateFile(url: tempURL, maxBytes: .max)
+        let parked = try XCTUnwrap(quarantine.quarantinedNames().first)
+        let parkedURL = tempURL.deletingLastPathComponent().appendingPathComponent(parked)
+            .appendingPathComponent(tempURL.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: parkedURL), original)
+        await store.close()
+    }
+
+    func testSchemaCreationFailureQuarantinesDatabaseBeforeRebuild() async throws {
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("""
+            CREATE TABLE fixture (value TEXT);
+            CREATE INDEX forecast_points ON fixture(value);
+            """))
+        fixture.close()
+        let original = try Data(contentsOf: tempURL)
+
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        await store.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        let points = await store.allPoints()
+        XCTAssertEqual(points.count, 1)
+        let quarantine = LastGoodStateFile(url: tempURL, maxBytes: .max)
+        let parked = try XCTUnwrap(quarantine.quarantinedNames().first)
+        let parkedURL = tempURL.deletingLastPathComponent().appendingPathComponent(parked)
+            .appendingPathComponent(tempURL.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: parkedURL), original)
+        await store.close()
     }
 
     func testOversizedFileIsIgnored() async throws {
@@ -341,7 +402,7 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         await store.close()
     }
 
-    func testFailedLegacyImportRollsBackAndRetainsSourceForRetry() async throws {
+    func testFailedLegacyImportRollsBackAndRetryKeepsNewerLivePoint() async throws {
         let legacyURL = tempURL.deletingLastPathComponent().appendingPathComponent("forecast_timeline.json")
         let seed = UsageForecastTimelineStore(fileURL: tempURL)
         _ = await seed.allPoints()
@@ -358,7 +419,9 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
             let schemaVersion = 1
             let points: [ForecastTimelinePoint]
         }
-        let sampledAt = Date(timeIntervalSince1970: 1_780_000_000)
+        let sampledAt = UsageTimelineSlotPolicy.slotStart(
+            for: Date(timeIntervalSince1970: 1_780_000_000), windowSeconds: 604_800
+        )
         let points = ["first", "second"].map { bucketId in
             ForecastTimelinePoint(
                 accountId: "acct-legacy", tool: .codex, bucketId: bucketId,
@@ -373,6 +436,11 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         let partial = await failing.allPoints()
         XCTAssertTrue(partial.isEmpty)
         XCTAssertEqual(try Data(contentsOf: legacyURL), original)
+        await failing.observe([observation(bucketId: "first", projected: 80)], accountId: "acct-legacy",
+                              tool: .codex, now: sampledAt.addingTimeInterval(60))
+        let livePoints = await failing.allPoints()
+        let live = try XCTUnwrap(livePoints.first)
+        XCTAssertEqual(live.slotStart, sampledAt)
         await failing.close()
 
         let repair = try XCTUnwrap(TimelineSQLite(url: tempURL))
@@ -380,13 +448,13 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         repair.close()
         let retry = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
         let imported = await retry.allPoints()
-        XCTAssertEqual(Set(imported), Set(points))
+        XCTAssertEqual(Set(imported), Set([live, points[1]]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
         await retry.close()
 
         let reopened = UsageForecastTimelineStore(fileURL: tempURL)
         let committed = await reopened.allPoints()
-        XCTAssertEqual(Set(committed), Set(points))
+        XCTAssertEqual(Set(committed), Set([live, points[1]]))
         await reopened.close()
     }
 
@@ -411,6 +479,42 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         let readback = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
         defer { readback.close() }
         XCTAssertEqual(readback.userVersion, 99)
+    }
+
+    func testNewerSQLiteSchemaInUncheckpointedWALPreservesBothFiles() async throws {
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            PRAGMA user_version=99;
+            CREATE TABLE future_points (value TEXT NOT NULL);
+            INSERT INTO future_points VALUES ('synthetic WAL marker');
+            """))
+        let walURL = URL(fileURLWithPath: tempURL.path + "-wal")
+        let mainBytes = try Data(contentsOf: tempURL)
+        let walBytes = try Data(contentsOf: walURL)
+        XCTAssertGreaterThan(walBytes.count, 32)
+        XCTAssertEqual(Array(mainBytes[60..<64]), [0, 0, 0, 0], "version 99 exists only in the WAL")
+
+        // A read-only transaction prevents the fixture writer from checkpointing
+        // on close. Leave both connections closed before the store opens.
+        let reader = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
+        XCTAssertTrue(reader.exec("BEGIN"))
+        XCTAssertEqual(reader.userVersion, 99)
+        fixture.close()
+        reader.close()
+        XCTAssertEqual(try Data(contentsOf: tempURL), mainBytes)
+        XCTAssertEqual(try Data(contentsOf: walURL), walBytes)
+
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        let initial = await store.allPoints()
+        XCTAssertTrue(initial.isEmpty)
+        await store.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        await store.flushPendingWrites()
+        await store.close()
+
+        XCTAssertEqual(try Data(contentsOf: tempURL), mainBytes)
+        XCTAssertEqual(try Data(contentsOf: walURL), walBytes)
     }
 
     func testObservationMirrorsComputedForecast() throws {
