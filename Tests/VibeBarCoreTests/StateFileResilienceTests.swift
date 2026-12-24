@@ -170,6 +170,35 @@ final class StateFileResilienceTests: XCTestCase {
         XCTAssertEqual(try names(), (keep + [young]).sorted())
     }
 
+    func testQuotaRefreshKeepsUnreadableBytesInBoundedCopies() throws {
+        let quota = AccountQuota(accountId: "acct", tool: .claude, buckets: [], queriedAt: Date())
+        let paths = VibeBarLocalStore.QuotaPaths(base: directory)
+        let cacheDirectory = paths.quotaDirectory
+        let cacheURL = cacheDirectory
+            .appendingPathComponent(QuotaCacheStore.cacheFileComponent(for: quota.accountId))
+            .appendingPathExtension("json")
+        try QuotaCacheStore.save(quota, base: directory)
+        var recentDamage: [Data] = []
+        for index in 0..<12 {
+            let damaged = Data("{\"tool\":\"future-\(index)\"}".utf8)
+            try damaged.write(to: cacheURL, options: .atomic)
+            XCTAssertNil(QuotaCacheStore.load(accountId: quota.accountId, base: directory))
+
+            try QuotaCacheStore.save(quota, base: directory)
+
+            let copies = try FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(cacheURL.lastPathComponent + ".bad-") }
+            XCTAssertEqual(copies.count, min(index + 1, LastGoodStateFile.retainedQuarantineCount))
+            recentDamage.append(damaged)
+            let retainedBytes = try copies.map { try Data(contentsOf: $0) }
+            XCTAssertEqual(Set(retainedBytes), Set(recentDamage.suffix(LastGoodStateFile.retainedQuarantineCount)))
+            XCTAssertEqual(QuotaCacheStore.load(accountId: quota.accountId, base: directory)?.tool, .claude)
+        }
+
+        try QuotaCacheStore.delete(accountId: quota.accountId, base: directory)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path), [])
+    }
+
     func testLeftoverTargetParsing() {
         XCTAssertEqual(AtomicWriteLeftovers.leftoverTarget(of: "a.json.sb-12345678-abcdef"), "a.json")
         XCTAssertNil(AtomicWriteLeftovers.leftoverTarget(of: ".sb-12345678-abcdef"))
@@ -236,6 +265,36 @@ final class StateFileResilienceTests: XCTestCase {
         await store.flushPendingWrites()
         let header = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
         XCTAssertEqual(header?["schemaVersion"] as? Int, 2, "a known older schema is a deliberate discard, as before")
+    }
+
+    func testSubscriptionHistoryPreservesNewerSchemaWithOrWithoutBackup() async throws {
+        let future = Data(#"{"schemaVersion":99,"futureCycles":[123]}"#.utf8)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let bucket = QuotaBucket(id: "five_hour", title: "5h", shortLabel: "5h", usedPercent: 40,
+                                 resetAt: start.addingTimeInterval(18_000), rawWindowSeconds: 18_000)
+        let quota = AccountQuota(accountId: "acct", tool: .claude, buckets: [bucket], queriedAt: start)
+
+        for withBackup in [false, true] {
+            let url = directory.appendingPathComponent("subscription_history-\(withBackup).json")
+            let backupURL = url.appendingPathExtension("bak")
+            if withBackup {
+                let seed = SubscriptionHistoryStore(fileURL: url)
+                await seed.observe(quota, now: start)
+                await seed.flushPendingWrites()
+                try FileManager.default.copyItem(at: url, to: backupURL)
+            }
+            try future.write(to: url, options: .atomic)
+
+            let store = SubscriptionHistoryStore(fileURL: url)
+            let recovered = await store.samples(accountId: quota.accountId, bucketId: bucket.id)
+            XCTAssertEqual(recovered.count, withBackup ? 1 : 0)
+            await store.observe(quota, now: start.addingTimeInterval(60))
+            await store.flushPendingWrites()
+
+            XCTAssertEqual(try Data(contentsOf: url), future)
+            let copyName = try XCTUnwrap(quarantined(url.lastPathComponent).first)
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent(copyName)), future)
+        }
     }
 
     func testChatGPTChatLearningNeverSavesOverAnUnreadableFile() async throws {

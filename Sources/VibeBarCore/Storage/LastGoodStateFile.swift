@@ -113,17 +113,17 @@ public struct LastGoodStateFile: Sendable {
     /// a `.bad-<time>` copy when it is not.
     ///
     /// `isValid` is consulted only when the file on disk is not the one this
-    /// value last read or wrote.
+    /// value last read or wrote. Throwing from it stops the replacement.
     public mutating func write(
         _ data: Data,
         now: Date = Date(),
-        isValid: (Data) -> Bool
+        isValid: (Data) throws -> Bool
     ) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             let current = Fingerprint(url)
             let known = current != nil && current == verified
-            if known || (Self.boundedRead(url, maxBytes: maxBytes).map(isValid) ?? false) {
+            if try known || (Self.boundedRead(url, maxBytes: maxBytes).map(isValid) ?? false) {
                 keepAsBackup()
             } else {
                 quarantine(now: now)
@@ -174,30 +174,41 @@ public struct LastGoodStateFile: Sendable {
     /// Internal so a file with its own write rules (`settings.json`) can keep
     /// a copy of damage without adopting the rest of this type.
     func quarantine(now: Date) {
-        let fm = FileManager.default
         let directory = url.deletingLastPathComponent()
-        let existing = quarantinedNames()
-        if let newest = existing.last,
+        if let newest = quarantinedNames().last,
            Self.sameContents(url, directory.appendingPathComponent(newest), maxBytes: maxBytes) {
             return
         }
-        let stamp = Self.quarantineStamp(now)
-        var name = quarantinePrefix + stamp
-        var suffix = 2
-        while fm.fileExists(atPath: directory.appendingPathComponent(name).path) {
-            name = quarantinePrefix + stamp + "-\(suffix)"
-            suffix += 1
-        }
-        let target = directory.appendingPathComponent(name)
         do {
-            try fm.copyItem(at: url, to: target)
-            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+            try copyToQuarantine(now: now)
         } catch {
             SafeLog.warn("Could not keep a copy of unreadable \(url.lastPathComponent): \(SafeLog.sanitize(error.localizedDescription))")
-            return
         }
-        let all = quarantinedNames()
-        for stale in all.dropLast(Self.retainedQuarantineCount) {
+    }
+
+    /// Preserve the current bytes before a caller that can rebuild its data
+    /// replaces them. A failed copy must stop that replacement.
+    func copyToQuarantine(now: Date) throws {
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        let stem = quarantinePrefix + Self.quarantineStamp(now)
+        let numberedPrefix = stem + "-"
+        let previousSuffix = quarantinedNames()
+            .filter { $0.hasPrefix(numberedPrefix) }
+            .compactMap { Int($0.dropFirst(numberedPrefix.count)) }
+            .max()
+        var suffix = (previousSuffix ?? 0) + 1
+        var name = suffix == 1 ? stem : numberedPrefix + String(suffix)
+        while fm.fileExists(atPath: directory.appendingPathComponent(name).path) {
+            suffix += 1
+            name = numberedPrefix + String(suffix)
+        }
+        let target = directory.appendingPathComponent(name)
+        try fm.copyItem(at: url, to: target)
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+
+        let previous = quarantinedNames().filter { $0 != name }
+        for stale in previous.dropLast(Self.retainedQuarantineCount - 1) {
             try? fm.removeItem(at: directory.appendingPathComponent(stale))
         }
     }
@@ -207,7 +218,9 @@ public struct LastGoodStateFile: Sendable {
     func quarantinedNames() -> [String] {
         let directory = url.deletingLastPathComponent()
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return names.filter { $0.hasPrefix(quarantinePrefix) }.sorted()
+        return names.filter { $0.hasPrefix(quarantinePrefix) }.sorted {
+            $0.compare($1, options: .numeric) == .orderedAscending
+        }
     }
 
     static func quarantineStamp(_ date: Date) -> String {

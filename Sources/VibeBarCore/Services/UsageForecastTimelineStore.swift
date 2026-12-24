@@ -19,7 +19,7 @@ import SQLite3
 /// for the same reason as the fill timeline: whole-file JSON rewrites of a
 /// multi-megabyte history every save throttle blew the OS disk-write budget,
 /// while WAL upserts cost a few KB per refresh. A legacy
-/// `forecast_timeline.json` is imported once and removed.
+/// `forecast_timeline.json` is removed after a committed import.
 public actor UsageForecastTimelineStore {
     public static let shared = UsageForecastTimelineStore(
         fileURL: UsageForecastTimelineStore.defaultFileURL(),
@@ -47,8 +47,7 @@ public actor UsageForecastTimelineStore {
     private static let databaseSchemaVersion: Int32 = 1
     /// Highest legacy JSON schema this build can import.
     private static let legacyJSONSchemaVersion = 1
-    /// Defensive cap on the legacy import: a JSON file past this size is
-    /// corrupt, not legitimate history.
+    /// Defensive cap on the size of the JSON import read.
     private static let maxLegacyFileBytes = 24 * 1024 * 1024
     /// The providers with a dedicated card, ChatGPT Chat included. The list
     /// used to be written out by hand and missed a provider twice: Cursor
@@ -193,34 +192,33 @@ public actor UsageForecastTimelineStore {
         guard !openAttempted else { return nil }
         openAttempted = true
 
-        var db = TimelineSQLite(url: fileURL)
-        if db == nil || !Self.initializeSchema(db!) {
-            // A corrupt database loads empty and still accepts new points —
-            // same contract the JSON store had for a corrupt file.
-            db?.close()
-            removeDatabaseFiles()
-            db = TimelineSQLite(url: fileURL)
-            guard let retried = db, Self.initializeSchema(retried) else {
-                db?.close()
-                return nil
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            // Probe before opening a writer: even closing a writable
+            // connection could checkpoint a newer database's WAL.
+            guard let probe = TimelineSQLite(url: fileURL, readOnly: true) else { return nil }
+            let version = probe.readUserVersion()
+            let error = sqlite3_errcode(probe.handle)
+            probe.close()
+            if let version {
+                guard version <= Self.databaseSchemaVersion else { return nil }
+            } else {
+                // Only replace an identified non-database. A failed read
+                // can also mean a lock or an inaccessible WAL.
+                guard error == SQLITE_NOTADB else { return nil }
+                removeDatabaseFiles()
             }
         }
-        guard let opened = db else { return nil }
 
-        if opened.userVersion > Self.databaseSchemaVersion {
-            // A future build owns this file. Start over rather than guessing
-            // at its schema — mirrors the JSON store's reset-on-future-schema.
+        guard let opened = TimelineSQLite(url: fileURL) else { return nil }
+        guard let version = opened.readUserVersion(),
+              version <= Self.databaseSchemaVersion,
+              Self.initializeSchema(opened)
+        else {
             opened.close()
-            removeDatabaseFiles()
-            guard let fresh = TimelineSQLite(url: fileURL), Self.initializeSchema(fresh) else {
-                return nil
-            }
-            fresh.userVersion = Self.databaseSchemaVersion
-            database = fresh
-        } else {
-            opened.userVersion = Self.databaseSchemaVersion
-            database = opened
+            return nil
         }
+        opened.userVersion = Self.databaseSchemaVersion
+        database = opened
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: fileURL.path
@@ -253,12 +251,6 @@ public actor UsageForecastTimelineStore {
         guard let legacyJSONURL, let database,
               FileManager.default.fileExists(atPath: legacyJSONURL.path)
         else { return }
-        defer {
-            // One shot either way: a file that failed to decode is corrupt or
-            // from a future build, and leaving it would only re-run this on
-            // every launch. The new database is the source of truth now.
-            try? FileManager.default.removeItem(at: legacyJSONURL)
-        }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: legacyJSONURL.path),
            let size = (attrs[.size] as? NSNumber)?.intValue,
            size > Self.maxLegacyFileBytes {
@@ -277,7 +269,14 @@ public actor UsageForecastTimelineStore {
             """)
         guard let upsert else { return }
         defer { sqlite3_finalize(upsert) }
-        database.exec("BEGIN IMMEDIATE")
+        // Make the import durable before deleting its only source.
+        guard database.exec("PRAGMA synchronous=FULL") else { return }
+        defer { database.exec("PRAGMA synchronous=NORMAL") }
+        guard database.exec("BEGIN IMMEDIATE") else { return }
+        var committed = false
+        defer {
+            if !committed { database.exec("ROLLBACK") }
+        }
         for point in legacy.points {
             sqlite3_reset(upsert)
             database.bindText(upsert, 1, point.accountId)
@@ -290,9 +289,12 @@ public actor UsageForecastTimelineStore {
             database.bindDouble(upsert, 8, point.projectedUsedUpperPercent)
             database.bindOptionalDouble(upsert, 9, point.resetAt?.timeIntervalSince1970)
             database.bindOptionalInt(upsert, 10, point.rawWindowSeconds)
-            sqlite3_step(upsert)
+            guard sqlite3_step(upsert) == SQLITE_DONE,
+                  sqlite3_changes(database.handle) == 1 else { return }
         }
-        database.exec("COMMIT")
+        guard database.exec("COMMIT") else { return }
+        committed = true
+        try? FileManager.default.removeItem(at: legacyJSONURL)
         setSidecarPermissionsIfNeeded()
     }
 

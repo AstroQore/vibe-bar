@@ -97,8 +97,11 @@ public enum QuotaCacheStore {
             error: nil,
             providerExtras: nil
         )
-        try? save(sanitized, base: base)
-        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId, base: base))
+        do {
+            try save(sanitized, base: base)
+        } catch {
+            SafeLog.warn("Migrating quota cache failed: \(SafeLog.sanitize(error.localizedDescription))")
+        }
         return sanitized
     }
 
@@ -107,13 +110,26 @@ public enum QuotaCacheStore {
     }
 
     public static func save(_ quota: AccountQuota, base: URL = VibeBarLocalStore.baseDirectory) throws {
-        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: url(for: quota.accountId, base: base), base: base)
+        let currentURL = url(for: quota.accountId, base: base)
+        do {
+            _ = try VibeBarLocalStore.readJSON(StoredQuota.self, from: currentURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            // The first refresh has no previous generation to preserve.
+        } catch {
+            try LastGoodStateFile(url: currentURL, maxBytes: .max).copyToQuarantine(now: Date())
+        }
+        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: currentURL, base: base)
         try? VibeBarLocalStore.deleteFile(at: legacyURL(for: quota.accountId, base: base))
     }
 
     public static func delete(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) throws {
-        try VibeBarLocalStore.deleteFile(at: url(for: accountId, base: base))
+        let currentURL = url(for: accountId, base: base)
+        try VibeBarLocalStore.deleteFile(at: currentURL)
         try VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId, base: base))
+        let directory = currentURL.deletingLastPathComponent()
+        for name in LastGoodStateFile(url: currentURL, maxBytes: .max).quarantinedNames() {
+            try VibeBarLocalStore.deleteFile(at: directory.appendingPathComponent(name))
+        }
     }
 
     /// Remove `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` files: the

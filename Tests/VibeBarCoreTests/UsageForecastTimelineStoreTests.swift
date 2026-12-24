@@ -266,12 +266,14 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
 
     func testOversizedLegacyJSONIsNotImported() async throws {
         let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("legacy.json")
-        try Data(count: 25 * 1024 * 1024).write(to: legacyURL, options: .atomic)
+        let original = Data(count: 25 * 1024 * 1024)
+        try original.write(to: legacyURL, options: .atomic)
 
         let store = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
         let points = await store.allPoints()
         XCTAssertTrue(points.isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        XCTAssertTrue(try Data(contentsOf: legacyURL) == original)
+        await store.close()
     }
 
     func testLegacyJSONImportsAndIsRemoved() async throws {
@@ -300,7 +302,7 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
     }
 
-    func testFutureSchemaLegacyJSONIsDroppedNotImported() async throws {
+    func testFutureSchemaLegacyJSONIsPreserved() async throws {
         struct FutureStorage: Encodable {
             let schemaVersion = 99
             let points: [ForecastTimelinePoint]
@@ -317,11 +319,98 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
             projectedUsedUpperPercent: 74
         )
         let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("legacy.json")
-        try JSONEncoder().encode(FutureStorage(points: [point])).write(to: legacyURL, options: .atomic)
+        let original = try JSONEncoder().encode(FutureStorage(points: [point]))
+        try original.write(to: legacyURL, options: .atomic)
 
         let store = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
         let points = await store.allPoints()
         XCTAssertTrue(points.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: legacyURL), original)
+        await store.close()
+    }
+
+    func testMalformedLegacyJSONIsPreserved() async throws {
+        let legacyURL = tempURL.deletingLastPathComponent().appendingPathComponent("forecast_timeline.json")
+        let original = Data(#"{"schemaVersion":1,"points":["#.utf8)
+        try original.write(to: legacyURL)
+
+        let store = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
+        let points = await store.allPoints()
+        XCTAssertTrue(points.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: legacyURL), original)
+        await store.close()
+    }
+
+    func testFailedLegacyImportRollsBackAndRetainsSourceForRetry() async throws {
+        let legacyURL = tempURL.deletingLastPathComponent().appendingPathComponent("forecast_timeline.json")
+        let seed = UsageForecastTimelineStore(fileURL: tempURL)
+        _ = await seed.allPoints()
+        await seed.close()
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("""
+            CREATE TRIGGER reject_second_point BEFORE INSERT ON forecast_points
+            WHEN NEW.bucket_id = 'second'
+            BEGIN SELECT RAISE(ABORT, 'synthetic import failure'); END;
+            """))
+        fixture.close()
+
+        struct LegacyStorage: Encodable {
+            let schemaVersion = 1
+            let points: [ForecastTimelinePoint]
+        }
+        let sampledAt = Date(timeIntervalSince1970: 1_780_000_000)
+        let points = ["first", "second"].map { bucketId in
+            ForecastTimelinePoint(
+                accountId: "acct-legacy", tool: .codex, bucketId: bucketId,
+                slotStart: sampledAt, sampledAt: sampledAt, projectedUsedPercent: 61,
+                projectedUsedLowerPercent: 50, projectedUsedUpperPercent: 74
+            )
+        }
+        let original = try JSONEncoder().encode(LegacyStorage(points: points))
+        try original.write(to: legacyURL)
+
+        let failing = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
+        let partial = await failing.allPoints()
+        XCTAssertTrue(partial.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: legacyURL), original)
+        await failing.close()
+
+        let repair = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(repair.exec("DROP TRIGGER reject_second_point"))
+        repair.close()
+        let retry = UsageForecastTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
+        let imported = await retry.allPoints()
+        XCTAssertEqual(Set(imported), Set(points))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        await retry.close()
+
+        let reopened = UsageForecastTimelineStore(fileURL: tempURL)
+        let committed = await reopened.allPoints()
+        XCTAssertEqual(Set(committed), Set(points))
+        await reopened.close()
+    }
+
+    func testNewerSQLiteSchemaDisablesReadsAndWritesWithoutReplacingFile() async throws {
+        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
+        XCTAssertTrue(fixture.exec("""
+            PRAGMA user_version = 99;
+            CREATE TABLE future_points (value TEXT NOT NULL);
+            INSERT INTO future_points VALUES ('synthetic marker');
+            """))
+        fixture.close()
+        let original = try Data(contentsOf: tempURL)
+
+        let store = UsageForecastTimelineStore(fileURL: tempURL)
+        let initial = await store.allPoints()
+        XCTAssertTrue(initial.isEmpty)
+        await store.observe([observation(bucketId: "weekly", projected: 30)], accountId: "acct", tool: .claude)
+        await store.flushPendingWrites()
+        await store.close()
+
+        XCTAssertEqual(try Data(contentsOf: tempURL), original)
+        let readback = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
+        defer { readback.close() }
+        XCTAssertEqual(readback.userVersion, 99)
     }
 
     func testObservationMirrorsComputedForecast() throws {
