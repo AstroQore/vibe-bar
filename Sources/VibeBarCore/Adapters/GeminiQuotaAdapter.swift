@@ -15,6 +15,7 @@ public struct GeminiQuotaAdapter: QuotaAdapter {
     static let forcedReimportInterval: TimeInterval = 3_600
 
     private let session: URLSession
+    private let recipeURL: URL
     private let now: @Sendable () -> Date
     private let cookieHeader: @Sendable () throws -> String
     private let browserCookieImporter: @Sendable () -> [GeminiBrowserCookieImporter.Result]
@@ -27,7 +28,7 @@ public struct GeminiQuotaAdapter: QuotaAdapter {
 
     public init(
         session: URLSession = .shared,
-        homeDirectory _: String = RealHomeDirectory.path,
+        homeDirectory: String = RealHomeDirectory.path,
         now: @escaping @Sendable () -> Date = { Date() },
         cookieHeader: @escaping @Sendable () throws -> String = {
             try GeminiWebCookieStore.readCookieHeader()
@@ -42,6 +43,7 @@ public struct GeminiQuotaAdapter: QuotaAdapter {
     ) {
         self.storeCookieHeader = storeCookieHeader
         self.session = session
+        self.recipeURL = GeminiWebUsageRecipeStore.fileURL(homeDirectory: homeDirectory)
         self.now = now
         self.cookieHeader = cookieHeader
         self.browserCookieImporter = browserCookieImporter
@@ -58,7 +60,9 @@ public struct GeminiQuotaAdapter: QuotaAdapter {
         } catch {
             throw QuotaError.noCredential
         }
-        let fetcher = GeminiWebQuotaFetcher(session: session, now: now)
+        let fetcher = GeminiWebQuotaFetcher(session: session, now: now) { [recipeURL] in
+            GeminiWebUsageRecipeStore.load(from: recipeURL)
+        }
         let snapshot: GeminiWebQuotaSnapshot
         do {
             snapshot = try await fetcher.fetch(cookieHeader: header)
