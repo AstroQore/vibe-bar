@@ -1488,10 +1488,12 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         "title":"Synthetic host session","isArchived":false,"latestRootBlobIdHex":"abcd"}
         """.write(to: card, atomically: true, encoding: .utf8)
 
-        let store = try SessionIndexStore(url: root.appendingPathComponent("host-fixture.sqlite3"))
+        let database = root.appendingPathComponent("host-fixture.sqlite3")
+        let store = try SessionIndexStore(url: database)
         let registry = SessionIndexingBounds.boundedRegistry(.standard(homeDirectory: home.path))
         let index = SessionIndexService(homeDirectory: home.path, store: store, registry: registry, bodyIndexing: { true })
-        let share = DeviceSyncTranscriptService(engine: sender, homeDirectory: home.path, clock: { now })
+        let share = DeviceSyncTranscriptService(engine: sender, homeDirectory: home.path, clock: { now },
+                                                sessionReader: SessionReviewIndex(databaseURL: database))
         let read = DeviceSyncTranscriptService(engine: receiver, homeDirectory: home.path, clock: { now })
         let metadata = DeviceSyncSessionService(engine: sender, homeDirectory: home.path)
         let peer = DeviceSyncSessionService(engine: receiver, homeDirectory: home.path)
@@ -1503,15 +1505,31 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             let refreshed = await index.refreshIndexFully()
             XCTAssertEqual(refreshed.written, 1)
             try await metadata.publish(index: store, generation: generation, preferences: policy, shareTranscripts: true, now: now)
-            try await share.synchronize(index: store, generation: generation, preferences: policy)
+            for _ in 0..<12 {
+                try await share.synchronize(index: store, generation: generation, preferences: policy)
+                if await !share.hasPendingPublication() { break }
+            }
             try await receiver.pull()
             _ = try await peer.indexRemote(enabled: true)
             let summary = try await peer.remoteSummary(sessionID: id, provider: .grok, device: credential.device, now: now)
             XCTAssertEqual(summary?.effectiveHarness, .grokBuild)
             let received = await read.remoteTranscript(sessionID: id, device: credential.device, waitUpTo: .zero, provider: .grok)
-            guard case let .available(transcript) = received else { return XCTFail("Expected peer transcript") }
+            guard case let .available(transcript) = received else { return XCTFail("Expected peer transcript for generation \(generation), received \(received)") }
             XCTAssertEqual(transcript.messages.map(\.text), [text])
         }
+        let archived = try String(contentsOf: card, encoding: .utf8)
+            .replacingOccurrences(of: "\"isArchived\":false", with: "\"isArchived\":true")
+        try archived.write(to: card, atomically: true, encoding: .utf8)
+        _ = await index.refreshIndexFully()
+        try await metadata.publish(index: store, generation: 3, preferences: policy, shareTranscripts: true, now: now)
+        try await share.synchronize(index: store, generation: 3, preferences: policy)
+        try await receiver.pull()
+        _ = try await peer.indexRemote(enabled: true)
+        let archivedSummary = try await peer.remoteSummary(sessionID: id, provider: .grok, device: credential.device, now: now)
+        let remainingBodies = try await receiver.visibleRecords(owner: credential.device, collection: "transcript")
+        XCTAssertNil(archivedSummary)
+        XCTAssertTrue(remainingBodies.isEmpty)
+
         await sender.stop()
         await receiver.stop()
     }

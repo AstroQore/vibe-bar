@@ -24,7 +24,7 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         let (index, _) = try makeIndex()
         let refresh = await index.refreshIndexFully()
         XCTAssertFalse(refresh.failed)
-        let page = try await SessionVisibleRows.page(index)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: home.appendingPathComponent("index.sqlite3")))
         XCTAssertEqual(Set(page.summaries.map(\.sourcePath)), Set([cli.path, desktop.path]))
         let found = try await SessionVisibleRows.search(index, query: "quokka")
         XCTAssertEqual(Set(found.hits.map(\.hit.summary.sourcePath)), Set([cli.path, desktop.path]))
@@ -151,10 +151,10 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         _ = await index.refreshIndexFully()
         let indexed = try await index.allSummaries()
         XCTAssertEqual(indexed.first { $0.sessionID == "archived-cli" }?.isArchived, true)
-        let page = try await SessionVisibleRows.page(index, limit: 1)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: home.appendingPathComponent("index.sqlite3")), limit: 1)
         XCTAssertEqual(page.totalCount, 1)
         XCTAssertEqual(page.summaries.map(\.sessionID), ["visible-cli"])
-        let next = try await SessionVisibleRows.page(index, offset: 1, limit: 1)
+        let next = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: home.appendingPathComponent("index.sqlite3")), offset: 1, limit: 1)
         XCTAssertTrue(next.summaries.isEmpty)
         let found = try await SessionVisibleRows.search(index, query: "marmot")
         XCTAssertEqual(found.hits.map(\.hit.summary.sessionID), ["visible-cli"])
@@ -165,8 +165,11 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
     func testTruncatedDiscoveryKeepsOmittedIndexedRowAndSearchExcerpt() async throws {
         let locator = try card("unified-cli", store: "agent-host")
         _ = try body("unified-cli", store: "agent-host", text: "platypus fixture")
+        let missing = try card("removed-cli", store: "agent-host")
+        _ = try body("removed-cli", store: "agent-host", text: "platypus removed")
         let (index, database) = try makeIndex()
         _ = await index.refreshIndexFully()
+        try FileManager.default.removeItem(at: missing)
 
         XCTAssertTrue(SessionIndexReparse.markAllForReread(databaseURL: database))
         // Exercise the host's wrapper at a synthetic discovery cap without
@@ -177,9 +180,70 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         let limited = SessionIndexService(homeDirectory: home.path, store: reopened, registry: registry, bodyIndexing: { true })
         let refresh = await limited.refreshIndexFully()
         XCTAssertTrue(refresh.discoveryTruncated)
-        XCTAssertEqual(refresh.pruned, 0)
+        XCTAssertEqual(refresh.pruned, 1)
         let hits = try await limited.search("platypus")
         XCTAssertEqual(hits.map(\.summary.sourcePath), [locator.path])
+    }
+
+    func testArchivedRowsAreFilteredAcrossMultiplePages() async throws {
+        let database = home.appendingPathComponent("paged.sqlite")
+        let store = try SessionIndexStore(url: database)
+        for n in 0..<1_210 {
+            let archived = n.isMultiple(of: 2)
+            let id = "paged-\(n)"
+            _ = try await store.upsertSession(.init(
+                provider: .grok, sessionID: id, providerVariant: archived ? "grok-host:archived" : "grok-host:active",
+                sourcePath: home.appendingPathComponent(id).path
+            ))
+        }
+        let reader = SessionReviewIndex(databaseURL: database)
+        for offset in [0, 200, 400, 600, 605] {
+            let page = try await SessionVisibleRows.page(reader: reader, offset: offset, limit: 200)
+            XCTAssertEqual(page.totalCount, 605)
+            let expected = (offset..<min(offset + 200, 605)).map { "paged-\(1209 - 2 * $0)" }
+            XCTAssertEqual(page.summaries.map(\.sessionID), expected)
+        }
+    }
+
+    func testOversizedHostLineMarksDecodedTranscriptPartial() throws {
+        let locator = try card("large", store: "agent-host")
+        let transcript = try body("large", store: "agent-host", text: "first message")
+        let file = try FileHandle(forWritingTo: transcript)
+        try file.seekToEnd()
+        try file.write(contentsOf: Data(line(String(repeating: "x", count: (2 << 20) + 1)).utf8))
+        try file.close()
+        let read = try SessionIndexingBounds.readTranscript(
+            adapter: GrokSessionAdapter(), fileURL: locator, headByteLimit: nil
+        )
+        XCTAssertFalse(read.isHeadTruncated)
+        XCTAssertTrue(read.document.truncated)
+        XCTAssertEqual(read.document.messages.map(\.text), ["first message"])
+    }
+
+    func testSyncLookupPrefersHostWhenLegacyWasIndexedLastInTheSameSecond() async throws {
+        let database = home.appendingPathComponent("sync-lookup.sqlite")
+        let store = try SessionIndexStore(url: database)
+        let active = Date(timeIntervalSince1970: 1_800_000_000)
+        let host = SessionSummary(provider: .cursor, sessionID: id, providerVariant: "grok-host:active",
+                                  lastActiveAt: active, sourcePath: home.appendingPathComponent("host").path)
+        let legacy = SessionSummary(provider: .cursor, sessionID: id,
+                                    lastActiveAt: active, sourcePath: home.appendingPathComponent("legacy").path)
+        _ = try await store.upsertSession(host)
+        _ = try await store.upsertSession(legacy)
+        let preferred = try await SessionReviewIndex(databaseURL: database).preferredSyncSummary(provider: .cursor, id: id)
+        XCTAssertEqual(preferred?.sourcePath, host.sourcePath)
+    }
+
+    func testRebuildRemovesConfirmedMissingOrphanButKeepsPresentOrphan() async throws {
+        let present = try write("fixture", to: "present.jsonl")
+        let database = home.appendingPathComponent("rebuild.sqlite")
+        let store = try SessionIndexStore(url: database)
+        _ = try await store.upsertSession(.init(provider: .grok, sessionID: "missing",
+                                               sourcePath: home.appendingPathComponent("missing.jsonl").path))
+        _ = try await store.upsertSession(.init(provider: .grok, sessionID: "present", sourcePath: present.path))
+        XCTAssertTrue(SessionIndexReparse.markAllForReread(databaseURL: database))
+        let rows = try await store.allSummaries()
+        XCTAssertEqual(rows.map(\.sessionID), ["present"])
     }
 
     private struct TruncatedGrokDiscovery: SessionProviderAdapter {
