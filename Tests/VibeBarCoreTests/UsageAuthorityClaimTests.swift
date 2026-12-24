@@ -659,6 +659,27 @@ extension UsageAuthorityClaimTests {
         }
     }
 
+    func testLiveUnchangedClaimRetriesTheSameSignedEnvelope() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let a = try await claim(nodes[0])
+        try await publish(nodes[0], key: a)
+        let b = try await plan(nodes[1])
+        await transport.dropNextCommit()
+        do {
+            _ = try await nodes[1].debugCommitUsageClaim(b, currentPricing: { [price] in price })
+            XCTFail("Expected an unknown delivery outcome")
+        } catch {}
+        let before = try await nodes[1].store.pending(SyncCollection.usageSummary)
+        let signed = try SyncHead(XCTUnwrap(SyncJSON.parse(XCTUnwrap(before.first).body)["head"]))
+        try await nodes[1].pull()
+        let writer = try await nodes[1].store.head(signed.scope, phase: .writer)
+        XCTAssertEqual(writer?.checkpoint, signed.checkpoint)
+        let accepted = try await SyncViewer(engine: nodes[1]).usageSummary()?.authority
+        XCTAssertEqual(accepted?.digest, b.key.claimDigest)
+    }
+
     func testUndeliveredSiblingDoesNotPublishAfterAnotherMacTakesOver() async throws {
         let transport = ClaimReviewTransport()
         let (relay, nodes) = try await group(3, secondTransport: { try await transport.send($0) })

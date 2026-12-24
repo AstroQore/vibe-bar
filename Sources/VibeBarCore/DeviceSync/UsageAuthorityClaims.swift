@@ -350,7 +350,19 @@ extension DeviceSyncEngine {
             let pending = try await makeCommit(SyncCollection.usageSummary, work: work, stageRecord: stageRecord,
                                                authorizeUsageAuthority: authorization)
             try await store.save(pending)
+            usageClaimRetry = (pending.body, { [weak self] in
+                guard let self, let loaded = try? await self.usageClaimMember(writing: true),
+                      loaded.workspace == plan.key.workspace, loaded.device == plan.key.device,
+                      loaded.pin?.latest?.version == plan.claim.rosterVersion else { return false }
+                let matches = try await self.store.matchesUsageClaimPreview(plan)
+                guard matches, try currentPricing() == plan.pricing else { return false }
+                if let generation = plan.priceGeneration {
+                    return (try? PricingResolver.withAuthorityPriceGeneration(generation) { true }) == true
+                }
+                return true
+            })
             try await send(pending)
+            usageClaimRetry = nil
             try await catchUp()
             return plan.key
         }

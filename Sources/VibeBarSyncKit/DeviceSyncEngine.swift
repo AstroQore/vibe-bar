@@ -90,6 +90,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
     package var usageAuthorityReadsPaused = false
+    #if DEBUG
+    package var usageClaimRetry: (body: Data, validate: @Sendable () async throws -> Bool)?
+    #endif
     package var legacyUsageDebugScope: (workspace: String, owner: String)?
     package var legacyUsageEnabled: Bool {
         guard let scope = legacyUsageDebugScope, let context,
@@ -1117,8 +1120,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
-    /// A persisted envelope can prove a completed write, but a previous
-    /// debug action cannot authorize a first write in a later sync round.
+    /// Observe the Relay's outcome first. A first delivery after that
+    /// requires a still-valid, in-memory authorization from the debug action.
     private func settleUsageAuthorityEnvelope(_ pending: SyncStore.Pending) async throws {
         let body = try SyncJSON.parse(pending.body)
         let head = try SyncHead(body["head"]!)
@@ -1140,7 +1143,21 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 throw SyncProtocolError("usage_authority_outcome_pending")
             }
         }
+        #if DEBUG
+        if confirmed != head.checkpoint, let grant = usageClaimRetry, grant.body == pending.body {
+            if current.pin?.latest?.devices[current.device]?.active == true, try await grant.validate() {
+                try await send(pending)
+                usageClaimRetry = nil
+                try await catchUp()
+                return
+            }
+            usageClaimRetry = nil
+        }
+        #endif
         if confirmed == head.checkpoint {
+            #if DEBUG
+            if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
+            #endif
             let records = try body["records"]!.items!.map(SyncRecord.init)
             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
         } else {
