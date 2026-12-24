@@ -129,6 +129,7 @@ public final class QuotaService: ObservableObject {
             self.isolatedPersistence = nil
         }
         let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
+        for quota in cached.values { QuotaAmountText.prepare(quota) }
         self.lastSuccessByAccount = cached
         self.lastUpdatedByAccount = cached.mapValues(\.queriedAt)
         // A cache entry is by definition the last thing that succeeded, so at
@@ -395,6 +396,7 @@ public final class QuotaService: ObservableObject {
         })
         var buckets: [SubscriptionHistoryKey: QuotaBucket] = [:]
         for (id, quota) in synchronizedQuotas {
+            QuotaAmountText.prepare(quota)
             for bucket in quota.buckets { buckets[.init(accountId: id, bucketId: bucket.id)] = bucket }
         }
         synchronizedBuckets = buckets
@@ -656,6 +658,7 @@ public final class QuotaService: ObservableObject {
 
     private func store(success: AccountQuota, now: Date = Date()) {
         let restored = clearedSyncAccounts.remove(success.accountId) != nil
+        QuotaAmountText.prepare(success)
         lastSuccessByAccount[success.accountId] = success
         if restored || selectedSyncSnapshot(for: success.accountId) != nil { updateVisibleSyncQuota() }
         lastErrorByAccount.removeValue(forKey: success.accountId)

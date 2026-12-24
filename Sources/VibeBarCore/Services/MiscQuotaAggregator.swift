@@ -187,7 +187,8 @@ public enum MiscQuotaAggregator {
                     rawWindowSeconds: template.rawWindowSeconds,
                     groupTitle: template.groupTitle,
                     quantity: count == 1 ? template.quantity : nil,
-                    notStarted: count == 1 && template.notStarted
+                    notStarted: count == 1 && template.notStarted,
+                    amount: count == 1 ? template.amount : nil
                 )
             }
     }

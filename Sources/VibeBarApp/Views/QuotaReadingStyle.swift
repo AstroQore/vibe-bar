@@ -38,14 +38,16 @@ extension View {
 
     /// A mini window's reading: neutral once stale, with the age in the
     /// tooltip because a cell has no room for a freshness line.
-    func miniQuotaReading(tool: ToolType, help: String, now: Date) -> some View {
-        modifier(MiniQuotaReadingModifier(tool: tool, help: help, now: now))
+    /// `detail` goes on its own line below that.
+    func miniQuotaReading(tool: ToolType, help: String, detail: String? = nil, now: Date) -> some View {
+        modifier(MiniQuotaReadingModifier(tool: tool, help: help, detail: detail, now: now))
     }
 }
 
 private struct MiniQuotaReadingModifier: ViewModifier {
     let tool: ToolType
     let help: String
+    let detail: String?
     /// The layout's clock tick: a new date is what makes an ageing reading
     /// turn neutral without waiting for the next quota update.
     let now: Date
@@ -56,8 +58,9 @@ private struct MiniQuotaReadingModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let reading = environment.quotaReading(accountId: environment.account(for: tool)?.id, now: now)
+        let status = reading.note.map { "\(help) · \($0)" } ?? help
         content
             .quotaReading(reading)
-            .help(reading.note.map { "\(help) · \($0)" } ?? help)
+            .help(detail.map { "\(status)\n\($0)" } ?? status)
     }
 }
