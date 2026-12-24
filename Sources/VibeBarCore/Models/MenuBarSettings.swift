@@ -465,15 +465,6 @@ public enum MenuBarFieldCatalog {
         option(.codex, "gpt_5_3_codex_spark_weekly", "GPT-5.3 Codex Spark · Weekly", "Spark Weekly")
     ]
 
-    public static let chatGPTChatFields: [MenuBarFieldOption] = [
-        option(.chatgptChat, "image_gen", "Image Generation", "Image Generation"),
-        option(.chatgptChat, "deep_research", "Deep Research", "Deep Research"),
-        option(.chatgptChat, "gpt6_pro_weekly", "GPT-6 Astra Pro · Weekly", "Astra Pro"),
-        option(.chatgptChat, "sol_pro_daily", "GPT-5.6 Sol Pro · Daily", "Sol Pro"),
-        option(.chatgptChat, "pro_daily", "Pro Models · Daily", "Pro Daily"),
-        option(.chatgptChat, "pro_weekly", "Pro Models · Weekly", "Pro Weekly")
-    ]
-
     public static let claudeFields: [MenuBarFieldOption] = [
         option(.claude, "five_hour", "5 Hours", "5 Hours"),
         option(.claude, "weekly", "All Models · Weekly", "Weekly"),
@@ -544,7 +535,7 @@ public enum MenuBarFieldCatalog {
     ]
 
     public static let allFields: [MenuBarFieldOption] =
-        chatGPTChatFields + codexFields + claudeFields + geminiFields + antigravityFields
+        codexFields + claudeFields + geminiFields + antigravityFields
             + grokFields + cursorFields + grokBotFields + museFields
             + museAgentFields + devinFields + mistralVibeFields
 

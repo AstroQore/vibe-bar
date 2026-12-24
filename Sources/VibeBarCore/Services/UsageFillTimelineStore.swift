@@ -23,7 +23,7 @@ public actor UsageFillTimelineStore {
         legacyJSONURL: VibeBarLocalStore.fillTimelineURL
     )
 
-    private struct LegacyStorage: Codable {
+    private struct LegacyStorage: Decodable {
         var schemaVersion: Int
         var points: [FillTimelinePoint]
     }
@@ -47,10 +47,8 @@ public actor UsageFillTimelineStore {
     /// Defensive cap on the legacy import: a JSON file past this size is
     /// corrupt, not legitimate history.
     private static let maxLegacyFileBytes = 24 * 1024 * 1024
-    /// The providers with a dedicated card, ChatGPT Chat included. The list
-    /// used to be written out by hand and missed a provider twice: Cursor
-    /// when it was promoted, and Chat from the day it was added, whose
-    /// learned and counted buckets never reached the Workbench timelines.
+    /// The current dedicated-card providers. Retired rows remain readable
+    /// for compatibility with the persisted timeline.
     private static let supportedTools = Set(ToolType.dedicatedCardProviders)
 
     public init(fileURL: URL = UsageFillTimelineStore.defaultFileURL(), legacyJSONURL: URL? = nil) {
@@ -266,12 +264,6 @@ public actor UsageFillTimelineStore {
         guard let legacyJSONURL, let database,
               FileManager.default.fileExists(atPath: legacyJSONURL.path)
         else { return }
-        defer {
-            // One shot either way: a file that failed to decode is corrupt or
-            // from a future build, and leaving it would only re-run this on
-            // every launch. The new database is the source of truth now.
-            try? FileManager.default.removeItem(at: legacyJSONURL)
-        }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: legacyJSONURL.path),
            let size = (attrs[.size] as? NSNumber)?.intValue,
            size > Self.maxLegacyFileBytes {
@@ -280,7 +272,10 @@ public actor UsageFillTimelineStore {
         guard let data = try? Data(contentsOf: legacyJSONURL),
               let legacy = try? JSONDecoder().decode(LegacyStorage.self, from: data),
               legacy.schemaVersion <= Self.legacyJSONSchemaVersion
-        else { return }
+        else {
+            SafeLog.warn("Preserving unreadable legacy fill timeline")
+            return
+        }
         let upsert = database.prepare("""
             INSERT OR REPLACE INTO fill_points(
                 account_id, tool, bucket_id, slot_start, used_percent,
@@ -289,7 +284,9 @@ public actor UsageFillTimelineStore {
             """)
         guard let upsert else { return }
         defer { sqlite3_finalize(upsert) }
-        database.exec("BEGIN IMMEDIATE")
+        guard database.exec("BEGIN IMMEDIATE") else { return }
+        var committed = false
+        defer { if !committed { database.exec("ROLLBACK") } }
         for point in legacy.points {
             sqlite3_reset(upsert)
             database.bindText(upsert, 1, point.accountId)
@@ -300,9 +297,11 @@ public actor UsageFillTimelineStore {
             database.bindDouble(upsert, 6, point.sampledAt.timeIntervalSince1970)
             database.bindOptionalDouble(upsert, 7, point.resetAt?.timeIntervalSince1970)
             database.bindOptionalInt(upsert, 8, point.rawWindowSeconds)
-            sqlite3_step(upsert)
+            guard sqlite3_step(upsert) == SQLITE_DONE else { return }
         }
-        database.exec("COMMIT")
+        guard database.exec("COMMIT") else { return }
+        committed = true
+        try? FileManager.default.removeItem(at: legacyJSONURL)
         setSidecarPermissionsIfNeeded()
     }
 

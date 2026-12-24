@@ -890,6 +890,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         settings: AppSettings
     ) {
         let strip = composedStrip(composition, itemSettings: itemSettings, settings: settings)
+        guard !strip.plan.needsIconFallback(for: composition) else {
+            installIconOnlyContent(in: button, item: item, kind: kind)
+            return
+        }
         let drawing = MenuBarNativeRenderer.render(
             plan: strip.plan, quotas: strip.quotas, template: composition.template,
             displayMode: settings.displayMode, appearance: button.effectiveAppearance

@@ -52,7 +52,7 @@ final class EInkSlotLabelTests: XCTestCase {
     func testADiscoveredBucketIsNamedFromTheRegistry() {
         let registry = QuotaFieldRegistry(fields: [
             DiscoveredQuotaField(
-                tool: .chatgptChat,
+                tool: .claude,
                 bucketId: "reserve_weekly",
                 title: "Weekly",
                 groupTitle: "Reserve Pool",
@@ -62,8 +62,8 @@ final class EInkSlotLabelTests: XCTestCase {
             )
         ])
         XCTAssertEqual(
-            EInkSlotLabel.default(for: "chatgptChat.reserve_weekly", registry: registry),
-            "ChatGPT Chat · Reserve Pool · Weekly"
+            EInkSlotLabel.default(for: "claude.reserve_weekly", registry: registry),
+            "Claude · Reserve Pool · Weekly"
         )
     }
 
