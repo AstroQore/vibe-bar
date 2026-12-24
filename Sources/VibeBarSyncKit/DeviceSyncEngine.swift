@@ -89,6 +89,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
+    package var usageAuthorityReadsPaused = false
+    package var legacyUsageDebugScope: (workspace: String, owner: String)?
+    package var legacyUsageEnabled: Bool {
+        guard let scope = legacyUsageDebugScope, let context,
+              context.configuration.origin.url.host == "127.0.0.1" else { return false }
+        return scope.workspace == context.workspace && scope.owner == context.device
+    }
     package var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
 
     private struct QueuedOperation {
@@ -380,6 +387,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard !disabled() else { return .notConfigured }
         return try await exclusive(reportFailures: false) {
             if automaticPull, loop != nil { return snapshot.local }
+            usageAuthorityReadsPaused = false
             do {
                 guard try await restore() != nil else {
                     publish(.notConfigured, devices: [:], details: [])
@@ -418,7 +426,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     public func stop() async {
-        guard !disabled() else { return }
+        usageAuthorityReadsPaused = true
+        await store.closeUsageReadConnections()
         try? await exclusive {
             endPolling()
             keyCleanup?.task.cancel()
@@ -719,7 +728,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let previous = current.pin!
         do {
             current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
-                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
         } catch let error as SyncProtocolError {
             if error.code == "roster_fork" {
                 stoppedWriting = true
@@ -754,9 +763,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 }
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
                 _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
-                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
-                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
+                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) }))
                 let joinChanges = try await store.metadata(Self.joinDrainCollections)
                 if let names = joinChanges?.items, !names.isEmpty, notifiedJoinAccount != current.configuration.account {
                     noteCollectionChanges(names.compactMap(\.text))
@@ -924,6 +933,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// Whether the host's switch has turned every read and write off.
     package func isDisabled() -> Bool { disabled() }
 
+    package var usageReadDisabled: @Sendable () -> Bool { disabled }
+
     /// A read capped in count and payload size, behind the same switch as
     /// `visibleRecords`: nil, not an empty list, when the host turned it off,
     /// so a caller can tell "nothing published" from "not reading".
@@ -971,13 +982,23 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     public func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
                        complete: Bool = true) async throws {
         try await exclusive {
-            _ = try await member(writing: true)
+            let current = try await member(writing: true)
             try await flush(collection)
+            if collection == "usage", !reset, try await store.hasBlockingLegacyUsageJournal(
+                in: SyncScope(workspace: current.workspace, collection: collection, owner: current.device)) {
+                throw SyncProtocolError("legacy_publication_pending")
+            }
             let work = Self.plaintext(changes, reset: reset, complete: complete)
             let pending = try await makeCommit(collection, work: work)
             try await store.save(pending)
             try await send(pending)
         }
+    }
+
+    package func hasBlockingLegacyUsageJournal() async throws -> Bool {
+        let current = try await member(writing: true)
+        return try await store.hasBlockingLegacyUsageJournal(
+            in: SyncScope(workspace: current.workspace, collection: "usage", owner: current.device))
     }
 
     package static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
@@ -1063,7 +1084,18 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     throw error
                 case .staleGeneration, .rosterConflict:
                     try await catchUp()
-                    pending = try await makeCommit(pending.collection, work: SyncJSON.parse(pending.plaintext))
+                    let work = try SyncJSON.parse(pending.plaintext)
+                    if pending.collection == "usage",
+                       work["changes"]?.items?.contains(where: { change in
+                           guard let id = change["id"]?.text else { return false }
+                           return Self.legacyUsageVia(id) != nil
+                       }) == true {
+                        // A refused envelope may not be re-signed here. Any
+                        // replacement must go through the Mac sharing gate.
+                        try await store.discardRefused(pending)
+                        throw error
+                    }
+                    pending = try await makeCommit(pending.collection, work: work)
                     try await store.save(pending)
                 case let .headConflict(wire):
                     if let wire {
@@ -1088,6 +1120,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
         }
         throw SyncRelayError.staleGeneration
+    }
+
+    package static func legacyUsageVia(_ identifier: String) -> String? {
+        let path = identifier.split(separator: "/", omittingEmptySubsequences: false)
+        guard (path.count == 5 && path[0] == "v1") || (path.count == 2 && path[0] == "v1cov") else { return nil }
+        let via = String(path[1])
+        return (try? SyncJSON.string(via).uuid()) == via ? via : nil
     }
 
     private static func isUsageSummaryPublication(_ pending: SyncStore.Pending) -> Bool {

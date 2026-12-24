@@ -3327,6 +3327,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         return tools
     }
 
+#if DEBUG
+    func debugSetSyncPricingInProgress(_ inProgress: Bool) { repricingForSync = inProgress }
+#endif
+
     func syncPricingState() throws -> (ready: Bool, revision: String?) {
         (ready: !repricingForSync, revision: try scalarText(
             "SELECT value FROM ledger_meta WHERE key = ?", [.text(Self.pricingRevisionKey)]))

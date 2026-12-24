@@ -90,10 +90,14 @@ public struct SyncIdentity: Sendable {
     }
 
     public func decrypt(_ record: SyncRecord) throws -> SyncJSON? {
+        try decrypt(record, preserveLegacyRejection: false)
+    }
+
+    package func decrypt(_ record: SyncRecord, preserveLegacyRejection: Bool) throws -> SyncJSON? {
         guard SyncRecord.known(record.scope.collection) else { return nil }
         guard let raw = keys[.generation(record.scope.collection, record.generation)] else {
             throw SyncProtocolError("keys_unavailable")
         }
-        return try record.open(.init(rawRepresentation: raw))
+        return try record.open(.init(rawRepresentation: raw), preserveLegacyRejection: preserveLegacyRejection)
     }
 }

@@ -432,6 +432,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
         for task in tasks { task?.cancel() }
         for task in tasks { await task?.value }
@@ -922,7 +923,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         refreshLoop = Task { [weak self] in
             while !Task.isCancelled {
                 self?.requestRefresh()
-                try? await Task.sleep(for: .seconds(60))
+                let pendingBackfill = await self?.usage?.hasPendingLegacyBackfill() ?? false
+                try? await Task.sleep(for: .seconds(pendingBackfill ? 2 : 60))
             }
         }
         scheduleTranscripts()
