@@ -2660,7 +2660,6 @@ in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
 | L1 company | L2 SubProvider        | L3 quota / model groups                  |
 | ---------- | --------------------- | ---------------------------------------- |
 | OpenAI     | ChatGPT Agentic       | All Models, Codex Spark …                 |
-| OpenAI     | ChatGPT Chat          | Image Generation · Daily, Deep Research · Monthly, GPT-6 Astra Pro · Weekly, GPT-5.6 Sol Pro · Daily, Pro Models · Daily/Weekly |
 | Anthropic  | Claude                | All Models, Sonnet, Opus, Fable …         |
 | Google AI  | Gemini Web            | 5 Hours, Weekly                           |
 | Google AI  | AntiGravity           | Gemini Models, Claude & GPT Models        |
@@ -2907,7 +2906,7 @@ name, and there is no per-provider proxy setting.
 
 Muse (`ToolType.museAgent`, stored as `museAgent`) is Meta AI's personal agent
 — muse.ai and the Muse Mac app, one account — and the company's second
-SubProvider, beside Muse Code the way ChatGPT Chat sits beside ChatGPT Agentic.
+SubProvider alongside Muse Code.
 Its one Weekly bucket comes from the web app's Next.js server action
 `fetchSubscriptionAction`: `POST https://muse.ai/` with `Next-Action: <id>`,
 `Accept: text/x-component` and the literal body `[]`, authorised by the muse.ai
@@ -2992,115 +2991,20 @@ tooltip where the surface has one). The ledger and the pricing tables
 keep whatever the provider wrote, because rates are matched on those
 upstream labels — canonicalize the display, never the stored value.
 
-### ChatGPT Chat allowances
+### ChatGPT Chat retirement
 
-`ToolType.chatgptChat` is an independent, quota-only source that appears
-with Codex under one ChatGPT product heading on the native Overview and
-OpenAI quota page. Overview's company and SubProvider views use a single
-card; model groups, forecasts, reset credits, and history still belong to
-the source account. It reads Image Generation and Deep Research remainders
-through the Codex CLI's OAuth bearer first (`ChatGPTChatOAuthTransport`: the
-same `~/.codex/auth.json` / Keychain credential and headers the Codex quota
-uses — chatgpt.com accepts it for `/backend-api/conversation/init`, verified
-live 2026-09-06), then the existing Cookie/WebView login. A Codex login is
-therefore a Chat login; the web session is only needed when there is no Codex
-credential. Plan identity comes from the same `/wham/usage` `plan_type` parser
-used by Agentic, through the Chat account's own transport. Every transport
-sends a browser user agent (`ChatGPTChatRequestPolicy.userAgent`): chatgpt.com's
-edge serves the saved-history endpoints only to one, and accepts it everywhere
-else (verified live 2026-09-07).
+Vibe Bar tracks OpenAI subscription quota through ChatGPT Agentic (Codex).
+ChatGPT Chat account detection, feature allowances, and conversation reads
+are retired. The app also stops refreshing the separate quota-limits table.
 
-The GPT-6 Pro and GPT-5.6 Sol Pro allowances have no service count.
-`conversation/init` names a model in `model_limits` only once it is exhausted
-(`model_slug`, `resets_after`, `using_default_model_slug` — the ChatGPT
-client's own schema), and `/backend-api/models` carries no allowance field.
-With `ChatGPTChatSettings.trackProModels` on (the default) and a usable verified
-allowance supplying a counting window, the client counts the account's saved
-conversations instead: `ChatGPTChatHistoryReader`
-walks `/backend-api/conversations` newest first inside a one-week window,
-skips Work rows and temporary chats, fetches only changed revisions (24 per
-refresh, 25 s), and `ChatGPTChatParser.conversation` charges each user turn
-to the model of its final answer, once. Every Chat bucket files under what it meters as its L3 group — Image
-Generation, Deep Research, GPT-6 Astra Pro, GPT-5.6 Sol Pro, Pro Models —
-with its window as the row (`ChatGPTChatWindow.label(seconds:)` names one
-from its length, tolerantly, because the service reports "now + window" on
-an untouched allowance). A feature with no known window keeps the feature
-name as its row and no group. A Pro bucket's reset is the oldest message
-still inside its window plus the window, or a whole window from now when
-nothing was spent — the rolling shape the service reports for the features
-it does time — so the Pro rows pace and forecast like every other row. Such
-a bucket sets `QuotaBucket.hasRollingReset`, which keeps
-`SubscriptionHistoryStore` out of it: a message ageing out returns one unit
-and moves the date, and reading that as a completed cycle would fill the
-reset history with cycles nothing ever reset. Every Chat field is
-`isBranchStyleField`, since each carries an L3 group; `shortLabel` stays the
-feature or model name, because the menu bar prints that one and "Daily"
-alone does not say daily what. OpenAI's help article 20001354 no longer
-publishes numeric Pro-model caps (re-verified 2026-09-30), and new and
-grandfathered Pro $200 subscriptions have different allowances while sharing
-the raw `pro` plan. Vibe Bar bundles no numeric Pro allowance.
-The remote totals live in the public repo `AstroQore/vibebar-quota-limits`
-(`limits.json`, with `schema.json`).
-`QuotaLimitsCatalog` fetches it on the pricing refresh loop
-(`AppEnvironment.refreshPricing`, ≤ 256 KiB, 15 s, HTTPS only), keeps the last
-valid copy in `~/.vibebar/quota_limits.json` (status beside it in
-`quota_limits_status.json`) and an in-memory snapshot loaded from that cache
-once; `ChatGPTChatProAllowances.allowances(plan:)` reads only the snapshot.
-Validation: `schemaVersion` 1 or the whole document is ignored; each row needs
-a valid `verifiedAt` date of 2026-09-30 or later. Rows with an unknown provider
-or any malformed field (`limit > 0`, `windowSeconds ≥ 3600`, `unit` "messages",
-slugs passing `ChatGPTChatParser.validModel`) are skipped alone. Freshness
-cannot identify a subscription cohort: Pro $200 rows and their known plan
-aliases are refused until both the schema and account lookup support a reliable
-cohort discriminator. Adding an unsupported cohort field cannot make a row
-usable. The same gate applies when consuming an in-memory table. Other plans
-may use their own verified rows; a plan with no usable rows has no assumed
-total or window. The bundled table stays empty, and cache reads apply the same
-validation. A valid document with no usable rows replaces the earlier table
-with an empty one.
-Counts against usable totals are trailing-window estimates with a rolling
-reset; a throttled model overrides its bucket with the service's exhausted
-state and reset. With no usable total, service-reported throttles still carry
-zero remaining and the reported reset, with unknown total, used count and
-window, no percentage and no forecast. Known Astra and Sol throttles reuse
-`gpt6_pro_weekly` and `sol_pro_daily` so existing field selections and grouping
-still match; those historical ID suffixes never supply a window duration.
-An empty `model_limits` list makes no full-quota claim. Partial coverage shows
-the count without a percentage. Only hashed ids, times and model slugs are cached, in
-`~/.vibebar/chatgpt_chat_history.json`. `ChatGPTChatRequestPolicy` admits the
-list with paging fields only and single conversations by UUID; nothing else.
-
-`ChatGPTChatAllowanceStore` shows an *estimated* total from the first read —
-the largest remainder ever reported for the account and plan — and
-*confirms* it after three consistent observed reset boundaries, which
-takes the estimate mark off. The provisional window is the longest distance
-seen to the *same* deadline (`ChatGPTChatWindowAnchor`, persisted), as the
-smallest standard window (1, 7, 30 days) that holds it, so a fixed monthly
-deadline stays "Monthly" as it approaches; a confirmed window snaps to the
-standard window it is within 15 minutes of (86 521 s → a day). An untouched
-allowance (remainder = known total) sets `hasRollingReset`, because its
-reset is "now + window" on every read; `SubscriptionHistoryStore` lets a
-rolling read *end* an open cycle (the refill of a spent allowance) but never
-begin or extend one, and drops Chat feature cycles that never saw usage at
-launch (`isUntouchedFeatureCycle`). A remainder above the total raises the estimate
-and withdraws the confirmation; an account/plan change starts over; a read
-that could not name the plan keeps what is known. No plan has a hardcoded
-feature total. The state lives under `~/.vibebar/chatgpt_chat_learning.json`.
-Both Chat switches default on (`ChatGPTChatSettings.defaultsVersion` applies
-new defaults once to older files); the Chat account is created only when a
-Codex OAuth login or a chatgpt.com web session exists
-(`AccountStore.hasChatGPTChatCredential`).
-
-`QuotaBucket.quantity` carries the count and learned total. Once the total and
-window are learned, the bucket enters the same percentage forecast, pace and
-history pipeline as other primary providers, including the Workbench fill and
-forecast timelines (`UsageFillTimelineStore` / `UsageForecastTimelineStore`
-take every `dedicatedCardProviders` member; buckets without a percentage are
-never stored as zero). Learning is a state of the standard
-quota row, not a separate Chat card implementation. Completed reset
-cycles retain `resetDetails` in `SubscriptionHistoryStore`. The shared reset
-journal is reachable from the strip and comparison card in both popover and
-Workbench.
+`RetiredQuotaProviders` in VibeBarSyncKit is the shared list for cache and
+sync consumers. The `chatgptChat` wire value and the `chatgpt-chat` catalogue
+ID still identify historical quota data. The Mac and iOS quota readers omit
+that account, even from an older publishing Mac. Mac publishers withdraw
+the account and keep its ID in `hidden_providers` while older clients are
+supported. Saved layout positions, field IDs, caches and historical samples
+remain available for compatibility. The settings writer explicitly persists
+`enabled: false` and `trackProModels: false` for downgrade compatibility.
 
 Subscription balances use `ProviderExtras.subscriptionCredits` and
 `SubscriptionCreditRows` once per quota source in Overview and provider pages.
@@ -3142,7 +3046,7 @@ lies inside the interval the refill was observed in and the credit clears that
 bucket: any refill within 15 minutes, and within three hours only an early
 refill with exactly one credit inside — which is how cycles rebuilt from the
 retired hourly timeline, with no `resetDetails`, still get their receipt.
-See [docs/chatgpt-chat.md](docs/chatgpt-chat.md) for setup and review validation.
+See [docs/chatgpt-chat.md](docs/chatgpt-chat.md) for the behavior of older releases.
 
 **ChatGPT Agentic usage breakdown.** chatgpt.com's Usage › Analytics page reads
 `GET /backend-api/wham/usage/daily-token-usage-breakdown?start_date=…&end_date=…&group_by=day`

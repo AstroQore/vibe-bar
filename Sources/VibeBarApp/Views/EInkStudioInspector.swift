@@ -178,11 +178,8 @@ struct EInkStudioInspector: View {
         }
     }
 
-    /// The bucket a new quota slot binds to: the one the slide already draws,
-    /// else the first the account offers. A slot bound to nothing is a dashed
-    /// placeholder, which is a worse first impression than a bound one.
     private var preferredFieldID: String? {
-        slide.orderedQuotaFieldIDs.first ?? options.first?.id
+        EInkStudioModules.defaultQuotaSlotFieldID(for: slide, fallback: options.first?.id)
     }
 
     // MARK: - Properties

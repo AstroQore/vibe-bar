@@ -91,7 +91,7 @@ public enum MCPToolCatalog {
 
     // MARK: - Shared vocabularies
 
-    public static var toolValues: [String] { ToolType.quotaProviderCases.map(\.rawValue) }
+    public static var toolValues: [String] { ToolType.quotaProviderCases.filter { !RetiredQuotaProviders.contains($0) }.map(\.rawValue) }
     public static var harnessValues: [String] { Harness.allCases.map(\.rawValue) }
     public static var sessionProviderValues: [String] { SessionProvider.allCases.map(\.rawValue) }
 

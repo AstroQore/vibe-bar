@@ -228,7 +228,7 @@ public struct EInkDataAssembler: Sendable {
     func quotaRows(now: Date) async -> [EInkQuotaRow] {
         var byTool: [ToolType: AccountQuota?] = [:]
         var rows: [EInkQuotaRow] = []
-        for selector in quotaPriority {
+        for selector in quotaPriority where !RetiredQuotaProviders.contains(selector.tool) {
             let account: AccountQuota?
             if let cached = byTool[selector.tool] {
                 account = cached

@@ -396,11 +396,7 @@ struct QuotaGroupCard: View {
     private var unavailableChatGPTSources: some View {
         let tools = chatGPTPresentation.connectedTools
         if tools.isEmpty, module.rows.isEmpty {
-            if settingsStore.settings.chatGPTChat.enabled {
-                ChatGPTQuotaSetupRow(density: density)
-            } else {
-                emptyText(ProviderQuotaCard.loginHint(for: .codex))
-            }
+            emptyText(ProviderQuotaCard.loginHint(for: .codex))
         }
         ForEach(tools, id: \.self) { tool in
             if environment.quota(for: tool)?.buckets.isEmpty ?? true {

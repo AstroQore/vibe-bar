@@ -19,13 +19,13 @@ final class PartialPrimaryToolTypeTests: XCTestCase {
     }
 
     func testPartialPrimaryProvidersIncludeCursor() {
-        XCTAssertEqual(ToolType.partialPrimaryProviders, [.chatgptChat, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe])
+        XCTAssertEqual(ToolType.partialPrimaryProviders, [.gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe])
     }
 
     func testDedicatedCardProvidersIncludePrimaryAndPartialPrimary() {
         XCTAssertEqual(
             ToolType.dedicatedCardProviders,
-            [.chatgptChat, .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe]
+            [.codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe]
         )
     }
 
