@@ -1786,6 +1786,204 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    func testGrokHostMetadataAndBodyEditsReachPeerThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let sender = engine(root, "host-sender", vault: DeviceSyncTestVault())
+        let receiver = engine(root, "host-receiver", vault: DeviceSyncTestVault())
+        let draft = try await sender.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await sender.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await sender.announcePairing()
+        let check = try await receiver.join(code: code, name: "Host receiver")
+        _ = try await sender.approvePairing(code: code, matchingCheck: check)
+        try await receiver.completeJoin()
+        try await sender.ensureCollections(["session", "transcript", "request"])
+        try await receiver.pull()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let home = root.appendingPathComponent("fixture-home")
+        let id = "host-fixture"
+        let card = home.appendingPathComponent(".grok/agent-host/sessions/\(id)/meta.json")
+        let body = home.appendingPathComponent(".grok/agent-host/projects/example/agent-transcripts/\(id)/\(id).jsonl")
+        for file in [card, body] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try """
+        {"schemaVersion":1,"sessionId":"host-fixture","origin":"host-native","createdAtMs":1799999900000,
+        "title":"Synthetic host session","isArchived":false,"latestRootBlobIdHex":"abcd"}
+        """.write(to: card, atomically: true, encoding: .utf8)
+
+        let database = root.appendingPathComponent("host-fixture.sqlite3")
+        let store = try SessionIndexStore(url: database)
+        let registry = SessionIndexingBounds.boundedRegistry(.standard(homeDirectory: home.path))
+        let index = SessionIndexService(homeDirectory: home.path, store: store, registry: registry, bodyIndexing: { true })
+        let share = DeviceSyncTranscriptService(engine: sender, homeDirectory: home.path, clock: { now },
+                                                sessionReader: SessionReviewIndex(databaseURL: database))
+        let read = DeviceSyncTranscriptService(engine: receiver, homeDirectory: home.path, clock: { now })
+        let metadata = DeviceSyncSessionService(engine: sender, homeDirectory: home.path)
+        let peer = DeviceSyncSessionService(engine: receiver, homeDirectory: home.path)
+        let policy = DeviceSyncPreferences(syncSessions: true, shareTranscripts: true, prepushTranscripts: true)
+
+        for (generation, text) in [(UInt64(1), "first quokka excerpt"), (UInt64(2), "updated quokka excerpt")] {
+            try (#"{"role":"assistant","message":{"content":[{"type":"text","text":"\#(text)"}]}}"# + "\n")
+                .write(to: body, atomically: true, encoding: .utf8)
+            let refreshed = await index.refreshIndexFully()
+            XCTAssertEqual(refreshed.written, 1)
+            try await metadata.publish(index: store, generation: generation, preferences: policy, shareTranscripts: true, now: now)
+            for _ in 0..<12 {
+                try await share.synchronize(index: store, generation: generation, preferences: policy)
+                if await !share.hasPendingPublication() { break }
+            }
+            try await receiver.pull()
+            _ = try await peer.indexRemote(enabled: true)
+            let summary = try await peer.remoteSummary(sessionID: id, provider: .grok, device: credential.device, now: now)
+            XCTAssertEqual(summary?.effectiveHarness, .grokBuild)
+            let received = await read.remoteTranscript(sessionID: id, device: credential.device, waitUpTo: .zero, provider: .grok)
+            guard case let .available(transcript) = received else { return XCTFail("Expected peer transcript for generation \(generation), received \(received)") }
+            XCTAssertEqual(transcript.messages.map(\.text), [text])
+        }
+        let archived = try String(contentsOf: card, encoding: .utf8)
+            .replacingOccurrences(of: "\"isArchived\":false", with: "\"isArchived\":true")
+        try archived.write(to: card, atomically: true, encoding: .utf8)
+        _ = await index.refreshIndexFully()
+        try await metadata.publish(index: store, generation: 3, preferences: policy, shareTranscripts: true, now: now)
+        try await share.synchronize(index: store, generation: 3, preferences: policy)
+        try await receiver.pull()
+        _ = try await peer.indexRemote(enabled: true)
+        let archivedSummary = try await peer.remoteSummary(sessionID: id, provider: .grok, device: credential.device, now: now)
+        let remainingBodies = try await receiver.visibleRecords(owner: credential.device, collection: "transcript")
+        XCTAssertNil(archivedSummary)
+        XCTAssertTrue(remainingBodies.isEmpty)
+
+        await sender.stop()
+        await receiver.stop()
+    }
+
+    private final class TranscriptFixtureClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date
+        init(_ date: Date) { self.date = date }
+        var now: Date { lock.withLock { date } }
+        func advance() { lock.withLock { date = date.addingTimeInterval(61) } }
+    }
+
+    func testRepresentativeAndPathRevalidationThroughRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let sender = engine(root, "host-sender", vault: DeviceSyncTestVault())
+        let receiver = engine(root, "host-receiver", vault: DeviceSyncTestVault())
+        let draft = try await sender.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await sender.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await sender.announcePairing()
+        let check = try await receiver.join(code: code, name: "Host receiver")
+        _ = try await sender.approvePairing(code: code, matchingCheck: check)
+        try await receiver.completeJoin()
+        try await sender.ensureCollections(["session", "transcript", "request"])
+        try await receiver.pull()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let legacyID = "aabbccdd-0000-4000-8000-000000000042"
+        let clock = TranscriptFixtureClock(now)
+        let home = root.resolvingSymlinksInPath().appendingPathComponent("source")
+        let old = home.appendingPathComponent(".cursor/projects/example/agent-transcripts/\(legacyID)/\(legacyID).jsonl")
+        let card = home.appendingPathComponent(".grok/agent-host-daemon/sessions/\(legacyID)/meta.json")
+        for url in [old, card] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try #"{"role":"assistant","message":{"content":[{"type":"text","text":"legacy excerpt"}]}}"#
+            .write(to: old, atomically: true, encoding: .utf8)
+        try """
+        {"schemaVersion":1,"sessionId":"\(legacyID)","origin":"host-native","createdAtMs":1799999900000,
+        "title":"Archived duplicate","isArchived":true,"latestRootBlobIdHex":"abcd"}
+        """.write(to: card, atomically: true, encoding: .utf8)
+        let database = root.appendingPathComponent("representatives.sqlite")
+        let index = try SessionIndexStore(url: database)
+        let reader = SessionReviewIndex(databaseURL: database)
+        let host = try CursorSessionAdapter().extractMetadata(fileURL: card)
+        let legacy = SessionSummary(provider: .cursor, sessionID: legacyID, title: "Current legacy row",
+                                    lastActiveAt: now.addingTimeInterval(-1), sourcePath: old.path)
+        _ = try await index.upsertSession(host)
+        _ = try await index.upsertSession(legacy)
+        let share = DeviceSyncTranscriptService(engine: sender, homeDirectory: home.path, clock: { clock.now },
+                                               sessionReader: reader, prepushBudget: .zero)
+        let metadata = DeviceSyncSessionService(engine: sender, homeDirectory: home.path)
+        let policy = DeviceSyncPreferences(excludedDirectories: ["~/.cursor/projects/blocked"], syncSessions: true,
+                                           shareTranscripts: true, prepushTranscripts: true)
+        for generation in [UInt64(1), 2] {
+            try await metadata.publish(index: index, generation: generation, preferences: policy, shareTranscripts: true, now: now)
+            try await share.synchronize(index: index, generation: generation, preferences: policy)
+            try await receiver.pull()
+            let records = try await receiver.visibleRecords(owner: credential.device, collection: "transcript")
+            XCTAssertEqual(records.count, 1, "The older archived duplicate must not retract the representative.")
+        }
+        // Publish a host body through an allowed export, then move the same export.
+        let hostExport = home.appendingPathComponent(".grok/agent-host-daemon/projects/open/agent-transcripts/\(legacyID)/\(legacyID).jsonl")
+        let excludedExport = home.appendingPathComponent(".grok/agent-host-daemon/projects/blocked/agent-transcripts/\(legacyID)/\(legacyID).jsonl")
+        try FileManager.default.createDirectory(at: hostExport.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: excludedExport.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(contentsOf: old).write(to: hostExport)
+        let activeCard = try String(contentsOf: card, encoding: .utf8)
+            .replacingOccurrences(of: "\"isArchived\":true", with: "\"isArchived\":false")
+            .replacingOccurrences(of: "1799999900000", with: "1800000000000")
+        try activeCard.write(to: card, atomically: true, encoding: .utf8)
+        _ = try await index.upsertSession(CursorSessionAdapter().extractMetadata(fileURL: card))
+        let hostPolicy = DeviceSyncPreferences(excludedDirectories: ["~/.grok/agent-host-daemon/projects/blocked"],
+                                               syncSessions: true, shareTranscripts: true, prepushTranscripts: true)
+        try await share.synchronize(index: index, generation: 3, preferences: hostPolicy)
+        try await FileManager.default.moveItem(at: hostExport, to: excludedExport)
+        try await share.synchronize(index: index, generation: 4, preferences: hostPolicy)
+        try await receiver.pull()
+        let afterMove = try await receiver.visibleRecords(owner: credential.device, collection: "transcript")
+        XCTAssertTrue(afterMove.isEmpty, "A published body moved into an excluded folder must be retracted.")
+        let restoredID = "aabbccdd-0000-4000-8000-000000000044"
+        let missingCard = home.appendingPathComponent(".grok/agent-host-daemon/sessions/\(restoredID)/meta.json")
+        let fallback = home.appendingPathComponent(".cursor/projects/example/agent-transcripts/\(restoredID)/\(restoredID).jsonl")
+        for url in [missingCard, fallback] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try activeCard.replacingOccurrences(of: legacyID, with: restoredID)
+            .replacingOccurrences(of: "host-native", with: "migrated-from-renderer-cas")
+            .write(to: missingCard, atomically: true, encoding: .utf8)
+        let missingRow = try CursorSessionAdapter().extractMetadata(fileURL: missingCard)
+        _ = try await index.upsertSession(missingRow)
+        func drain(_ generation: UInt64) async throws {
+            for _ in 0..<10 {
+                try await share.synchronize(index: index, generation: generation, preferences: hostPolicy)
+                if await !share.hasPendingPublication() { return }
+            }
+            XCTFail("Zero-budget prepush did not advance its cursor")
+        }
+        try await drain(5)
+        try #"{"role":"assistant","message":{"content":[{"type":"text","text":"fallback A"}]}}"#
+            .write(to: fallback, atomically: true, encoding: .utf8)
+        // Leave the metadata row untouched when the fallback is restored.
+        try await drain(6)
+        try await receiver.pull()
+        let fallbackRecords = try await receiver.visibleRecords(owner: credential.device, collection: "transcript")
+        XCTAssertEqual(fallbackRecords.count, 1)
+        let stamp = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: fallback.path)[.modificationDate] as? Date)
+        let file = try FileHandle(forWritingTo: fallback)
+        try file.write(contentsOf: Data(#"{"role":"assistant","message":{"content":[{"type":"text","text":"fallback B"}]}}"#.utf8))
+        try file.close()
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: fallback.path)
+        clock.advance()
+        try await drain(6)
+        try await receiver.pull()
+        let restoredReader = DeviceSyncTranscriptService(engine: receiver, homeDirectory: home.path, clock: { clock.now })
+        let updated = await restoredReader.remoteTranscript(sessionID: restoredID, device: credential.device, waitUpTo: .zero, provider: .cursor)
+        guard case let .available(transcript) = updated else { return XCTFail("The fallback body was lost") }
+        XCTAssertEqual(transcript.messages.map(\.text), ["fallback B"])
+
+        await sender.stop()
+        await receiver.stop()
+    }
+
     func testUncachedTranscriptWakesBothLoopsWithoutWaitingForIdleMaintenance() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)
@@ -1857,6 +2055,95 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         guard case let .available(body) = result else { return XCTFail("No transcript arrived within the on-demand wait") }
         XCTAssertEqual(body.messages.map(\.text), ["Example transcript"])
         print("Uncached loopback transcript: \(elapsed)")
+    }
+
+    func testLargeIndexPrepushBuffersOnlySharedWindowAndYieldsAfterOneRowAtZeroBudget() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let device = engine(root, "bounded-prepush", vault: DeviceSyncTestVault())
+        let draft = try await device.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await device.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        try await device.ensureCollections(["transcript", "request"])
+
+        actor Reads {
+            var ids: [String] = []
+            func record(_ id: String) { ids.append(id) }
+        }
+        let reads = Reads()
+        let database = root.appendingPathComponent("bounded-index.sqlite3")
+        let index = try SessionIndexStore(url: database)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for start in stride(from: 0, to: 20_000, by: 500) {
+            let batch: [SessionIndexStore.IndexBatchEntry] = (start..<start + 500).map { number in
+                let id = "fixture-\(number)"
+                let path = "/Users/example/sessions/\(id).jsonl"
+                let activity = number < 300 ? now.addingTimeInterval(-Double(number)) : now.addingTimeInterval(-100 * 86_400)
+                let row = SessionSummary(provider: .codex, sessionID: id, lastActiveAt: activity, sourcePath: path)
+                return .init(summary: row, pathHash: id, path: path, provider: .codex,
+                             mtimeNanos: 1, size: 1, excerpts: nil)
+            }
+            try await index.applyIndexBatch(batch)
+        }
+
+        let service = DeviceSyncTranscriptService(engine: device, homeDirectory: "/Users/example", clock: { now },
+            load: { row in await reads.record(row.sessionID); return nil },
+            sessionReader: SessionReviewIndex(databaseURL: database), prepushBudget: .zero)
+        let policy = DeviceSyncPreferences(shareTranscripts: true, prepushTranscripts: true)
+        let timer = ContinuousClock()
+        let start = timer.now
+        try await service.synchronize(index: index, generation: 1, preferences: policy)
+        let elapsed = start.duration(to: timer.now)
+        let buffered = await service.prepushBufferedCandidates
+        let first = await reads.ids
+        print("Prepush 20000/300 first tick: \(elapsed), \(buffered) buffered summaries, \(first.count) body reads")
+        XCTAssertLessThanOrEqual(buffered, 300)
+        let prepared = await service.prepushPreparedCandidates
+        XCTAssertEqual(prepared, 300)
+        XCTAssertEqual(first, ["fixture-0"])
+
+        try await service.synchronize(index: index, generation: 2, preferences: policy)
+        let second = await reads.ids
+        XCTAssertEqual(second, ["fixture-0", "fixture-1"], "The next tick must resume without starting over.")
+        let afterGeneration = await service.prepushBufferedCandidates
+        XCTAssertLessThanOrEqual(afterGeneration, 300)
+        let preparedAfterGeneration = await service.prepushPreparedCandidates
+        XCTAssertEqual(preparedAfterGeneration, prepared, "Resume from the buffered page rather than loading it again.")
+        let budgetReads = Reads()
+        let budgeted = DeviceSyncTranscriptService(engine: device, homeDirectory: "/Users/example", clock: { now },
+            load: { row in await budgetReads.record(row.sessionID); return nil },
+            sessionReader: SessionReviewIndex(databaseURL: database), prepushBudget: .nanoseconds(1))
+        try await budgeted.synchronize(index: index, generation: 1, preferences: policy)
+        let afterPreparation = await budgetReads.ids
+        XCTAssertEqual(afterPreparation, [], "The index read used the slice; defer body work to the next tick.")
+        let pending = await budgeted.hasPendingPublication()
+        XCTAssertTrue(pending)
+        try await budgeted.synchronize(index: index, generation: 1, preferences: policy)
+        let afterResume = await budgetReads.ids
+        XCTAssertEqual(afterResume, ["fixture-0"])
+        // Move another 250 rows into the window to exercise a genuine
+        // second SQL page, without creating files or invoking the body loader.
+        for number in 300..<550 {
+            let id = "fixture-\(number)"
+            _ = try await index.upsertSession(.init(provider: .codex, sessionID: id,
+                lastActiveAt: now.addingTimeInterval(-Double(number)),
+                sourcePath: "/Users/example/sessions/\(id).jsonl"))
+        }
+        let paged = DeviceSyncTranscriptService(engine: device, homeDirectory: "/Users/example", clock: { now },
+                                               sessionReader: SessionReviewIndex(databaseURL: database))
+        let excluded = DeviceSyncPreferences(excludedDirectories: ["/Users/example"],
+                                             shareTranscripts: true, prepushTranscripts: true)
+        for _ in 0..<8 {
+            try await paged.synchronize(index: index, generation: 3, preferences: excluded)
+            let retained = await paged.prepushBufferedCandidates
+            XCTAssertLessThanOrEqual(retained, 500)
+            if await !paged.hasPendingPublication() { break }
+        }
+        let acrossPages = await paged.prepushPreparedCandidates
+        XCTAssertEqual(acrossPages, 550)
+        await device.stop()
     }
 
     func testTranscriptPrepush500LogsChecksOnlyFiveChangedLogs() async throws {

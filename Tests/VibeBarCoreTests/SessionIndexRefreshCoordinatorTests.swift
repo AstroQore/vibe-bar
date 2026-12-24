@@ -150,6 +150,22 @@ final class SessionIndexRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(observed, [.full])
     }
 
+    func testTruncatedFullRefreshAllowsPreparationToRequestAnotherPass() async throws {
+        let passes = Passes([
+            .init(changed: true, completedDiscovery: true, discoveryTruncated: true),
+            .init(changed: false, completedDiscovery: true),
+        ])
+        let coordinator = SessionIndexRefreshCoordinator(gate: SessionIndexMaintenanceGate()) {
+            pass, _ in await passes.run(pass)
+        }
+        let first = try XCTUnwrap(coordinator.requestRefresh())
+        _ = await first.value
+        await coordinator.refreshAfterPreparation()
+        await coordinator.refreshAfterPreparation()
+        let observed = await passes.observed
+        XCTAssertEqual(observed, [.full, .full])
+    }
+
     func testBudgetContinuationBacksOffThenResumesWithoutAChangeNotification() async {
         let power = Power()
         let passes = Passes([
@@ -300,7 +316,7 @@ extension SessionIndexRefreshCoordinatorTests {
 
         let read = expectation(description: "cached first page returned")
         let page = Task {
-            let page = try await SessionVisibleRows.page(index)
+            let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: directory.appendingPathComponent("index.sqlite3")))
             read.fulfill()
             return page
         }
@@ -352,7 +368,7 @@ extension SessionIndexRefreshCoordinatorTests {
         XCTAssertEqual(result.written, 1)
         XCTAssertEqual(result.deferred, 0)
         XCTAssertLessThan(result.bytes, 9 * 1024 * 1024)
-        let page = try await SessionVisibleRows.page(index)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: directory.appendingPathComponent("index.sqlite3")))
         let row = try XCTUnwrap(page.summaries.first)
         XCTAssertEqual(row.sessionID, id)
         XCTAssertGreaterThan(row.sizeBytes, 9 * 1024 * 1024)
@@ -381,7 +397,7 @@ extension SessionIndexRefreshCoordinatorTests {
             homeDirectory: directory.path, store: store, registry: registry, bodyIndexing: { true }
         )
         await index.refreshIndex()
-        let before = try await SessionVisibleRows.page(index)
+        let before = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: directory.appendingPathComponent("index.sqlite3")))
         XCTAssertEqual(before.totalCount, 1)
 
         let archived = try ZstdRawFrame.compressInPlace(existing)
@@ -394,12 +410,12 @@ extension SessionIndexRefreshCoordinatorTests {
         )
         let first = await index.refreshIndexBatch(budget: budget)
         XCTAssertTrue(first.hasMore)
-        let between = try await SessionVisibleRows.page(index)
+        let between = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: directory.appendingPathComponent("index.sqlite3")))
         XCTAssertTrue(between.summaries.contains { $0.sessionID == existingID })
         let second = await index.refreshIndexBatch(budget: budget)
         XCTAssertTrue(second.completedDiscovery)
         XCTAssertEqual(first.deferred + second.deferred, 0)
-        let after = try await SessionVisibleRows.page(index)
+        let after = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: directory.appendingPathComponent("index.sqlite3")))
         let filenames = Set(after.summaries.map { URL(fileURLWithPath: $0.sourcePath).lastPathComponent })
         XCTAssertEqual(after.totalCount, 2)
         XCTAssertEqual(filenames, [archived.lastPathComponent, compressed.lastPathComponent])

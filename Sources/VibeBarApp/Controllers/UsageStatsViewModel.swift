@@ -142,7 +142,7 @@ final class UsageStatsViewModel {
         let shared = sessionIndex()
         let aggregator = UsageDashboardAggregator(
             ledger: ledger,
-            sessions: shared.service.map { SessionIndexDashboardSource(service: $0) },
+            sessions: shared.service.map { _ in SessionIndexDashboardSource(reader: shared.reviews) },
             structures: SessionStructureDashboardSource.live(),
             activity: SessionActivityStore()
         )
@@ -156,7 +156,7 @@ final class UsageStatsViewModel {
         guard pollTask == nil else { return }
         let shared = sessionIndex()
         let aggregator = self.aggregator
-        if let refreshes = shared.refreshes, let service = shared.service {
+        if let refreshes = shared.refreshes {
             if observedIndexGeneration == nil { observedIndexGeneration = refreshes.state.generation }
             indexUpdates = refreshes.$state.removeDuplicates {
                 $0.generation == $1.generation
@@ -167,7 +167,7 @@ final class UsageStatsViewModel {
                 self.indexUpdateTask?.cancel()
                 self.indexUpdateTask = Task { [weak self] in
                     let scanning = state.isDiscovering || state.progress != nil
-                    let page = scanning ? try? await SessionVisibleRows.page(service, limit: 1) : nil
+                    let page = scanning ? try? await SessionVisibleRows.page(limit: 1) : nil
                     guard let self, !Task.isCancelled else { return }
                     let building = page?.totalCount == 0
                     if self.isBuildingIndex != building { self.isBuildingIndex = building }

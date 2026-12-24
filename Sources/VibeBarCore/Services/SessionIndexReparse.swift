@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -216,6 +217,72 @@ public enum SessionIndexReparse {
         }
         guard let reached else { return nil }
         return Outcome(version: reached, cursorsDropped: dropped)
+    }
+
+    // Two set differences preserve a row if either cursor reference links it.
+    // SQLite builds each cursor set once, with no correlated session_files scan.
+    static let orphanCandidatesSQL = """
+        WITH unlinked_ids AS (
+            SELECT id FROM sessions
+            EXCEPT SELECT session_row FROM session_files WHERE session_row IS NOT NULL
+        ), unlinked_paths AS (
+            SELECT source_path FROM sessions
+            EXCEPT SELECT path FROM session_files
+        )
+        SELECT s.id, s.source_path
+          FROM sessions s JOIN unlinked_ids i ON i.id = s.id
+               JOIN unlinked_paths p ON p.source_path = s.source_path
+        """
+
+    /// Force every discovered file to be re-read while retaining the
+    /// cursors that let the kit confirm which sources really disappeared.
+    /// Called under the index maintenance gate.
+    public static func markAllForReread(databaseURL: URL = VibeBarLocalStore.sessionIndexURL) -> Bool {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        defer { if let handle { sqlite3_close_v2(handle) } }
+        guard opened == SQLITE_OK, let handle else { return false }
+        sqlite3_busy_timeout(handle, 5_000)
+        func dataVersion() -> Int32? {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, "PRAGMA data_version", -1, &statement, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(statement) }
+            return sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int(statement, 0) : nil
+        }
+        guard let version = dataVersion() else { return false }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, orphanCandidatesSQL, -1, &statement, nil) == SQLITE_OK else { return false }
+        var missing: [Int64] = []
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let path = sqlite3_column_text(statement, 1), path[0] == 47 {
+                var info = stat()
+                if lstat(String(cString: path), &info) != 0, errno == ENOENT {
+                    missing.append(sqlite3_column_int64(statement, 0))
+                }
+            }
+            result = sqlite3_step(statement)
+        }
+        sqlite3_finalize(statement)
+        guard result == SQLITE_DONE,
+              sqlite3_exec(handle, "PRAGMA foreign_keys = ON; BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK
+        else { return false }
+        defer { sqlite3_exec(handle, "ROLLBACK", nil, nil, nil) }
+        guard dataVersion() == version else { return false }
+        statement = nil
+        guard sqlite3_prepare_v2(handle, "DELETE FROM sessions WHERE id = ?", -1, &statement, nil) == SQLITE_OK else {
+            return false
+        }
+        defer { sqlite3_finalize(statement) }
+        for id in missing {
+            sqlite3_bind_int64(statement, 1, id)
+            guard sqlite3_step(statement) == SQLITE_DONE else { return false }
+            sqlite3_reset(statement)
+        }
+        return sqlite3_exec(handle, """
+            UPDATE session_files SET mtime_ns = -9223372036854775808, size = -9223372036854775808;
+            COMMIT;
+            """, nil, nil, nil) == SQLITE_OK
     }
 
     /// One step's deletes. False as soon as one does not report
