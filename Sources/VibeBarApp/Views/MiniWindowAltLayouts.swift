@@ -331,7 +331,7 @@ struct MiniLedgerLayout: View {
         }
         .padding(.leading, MiniLedgerMetrics.rowIndent)
         .frame(height: MiniLedgerMetrics.rowHeight)
-        .help(miniEntryHelp(entry))
+        .miniQuotaReading(tool: entry.tool, help: miniEntryHelp(entry), now: now)
         .surfaceItem(entry.id)
     }
 }
@@ -427,12 +427,18 @@ struct MiniStripLayout: View {
     @EnvironmentObject var settingsStore: SettingsStore
 
     var body: some View {
+        StableClock(interval: 30) { tickDate in
+            content(now: tickDate)
+        }
+    }
+
+    private func content(now: Date) -> some View {
         Group {
             if entries.isEmpty {
                 MiniEmptyHint()
                     .frame(width: MiniStripMetrics.emptyWidth)
             } else if density == .twoLine {
-                pairedColumns
+                pairedColumns(now: now)
             } else {
                 let cellWidth = MiniStripMetrics.chipWidth(density)
                 let perBand = MiniStripMetrics.cellsPerBand(
@@ -444,7 +450,7 @@ struct MiniStripLayout: View {
                     ForEach(Array(entries.chunked(into: perBand).enumerated()), id: \.offset) { _, band in
                         HStack(spacing: MiniStripMetrics.chipSpacing(density)) {
                             ForEach(band) { entry in
-                                lineCell(entry, width: cellWidth)
+                                lineCell(entry, width: cellWidth, now: now)
                             }
                         }
                         .frame(height: MiniStripMetrics.rowHeight(density))
@@ -459,7 +465,7 @@ struct MiniStripLayout: View {
     /// The menu bar's two-row layout, as a mini window: entries pair into
     /// stacked columns in window order — every entry gets a cell, label
     /// beside its colored number, nothing summarized away.
-    private var pairedColumns: some View {
+    private func pairedColumns(now: Date) -> some View {
         let mode = settingsStore.displayMode
         let pairs = stride(from: 0, to: entries.count, by: 2).map { index in
             (top: entries[index], bottom: index + 1 < entries.count ? entries[index + 1] : nil)
@@ -474,9 +480,9 @@ struct MiniStripLayout: View {
                 HStack(spacing: MiniStripMetrics.pairedColumnSpacing) {
                     ForEach(Array(band.enumerated()), id: \.offset) { _, pair in
                         VStack(alignment: .leading, spacing: MiniStripMetrics.pairedRowSpacing) {
-                            pairedCell(pair.top, mode: mode)
+                            pairedCell(pair.top, mode: mode, now: now)
                             if let bottom = pair.bottom {
-                                pairedCell(bottom, mode: mode)
+                                pairedCell(bottom, mode: mode, now: now)
                             }
                         }
                         .frame(width: MiniStripMetrics.pairedColumnWidth, alignment: .leading)
@@ -489,7 +495,7 @@ struct MiniStripLayout: View {
         .padding(.trailing, MiniStripMetrics.trailingPadding)
     }
 
-    private func pairedCell(_ entry: MiniEntry, mode: DisplayMode) -> some View {
+    private func pairedCell(_ entry: MiniEntry, mode: DisplayMode, now: Date) -> some View {
         let percent = entryPercent(entry, mode: mode)
         let color = entryColor(entry, mode: mode)
         return HStack(spacing: 5) {
@@ -502,12 +508,14 @@ struct MiniStripLayout: View {
                 .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(color)
         }
-        .help(
-            L10n.Quota.Mini.rowHelp(
+        .miniQuotaReading(
+            tool: entry.tool,
+            help: L10n.Quota.Mini.rowHelp(
                 subProvider: entry.subProviderDisplayName,
                 row: entry.rowLabel,
                 percent: Int(percent.rounded())
-            )
+            ),
+            now: now
         )
         .surfaceItem(entry.id)
     }
@@ -515,7 +523,7 @@ struct MiniStripLayout: View {
     /// The menu bar's single-line style, one cell per bucket: full label
     /// beside its colored number. Narrow is the compact variant — the same
     /// pieces at the menu bar's small size.
-    private func lineCell(_ entry: MiniEntry, width: CGFloat) -> some View {
+    private func lineCell(_ entry: MiniEntry, width: CGFloat, now: Date) -> some View {
         let mode = settingsStore.displayMode
         let percent = entryPercent(entry, mode: mode)
         let color = entryColor(entry, mode: mode)
@@ -531,12 +539,14 @@ struct MiniStripLayout: View {
                 .foregroundStyle(color)
         }
         .frame(width: width, alignment: .leading)
-        .help(
-            L10n.Quota.Mini.rowHelp(
+        .miniQuotaReading(
+            tool: entry.tool,
+            help: L10n.Quota.Mini.rowHelp(
                 subProvider: entry.subProviderDisplayName,
                 row: entry.rowLabel,
                 percent: Int(percent.rounded())
-            )
+            ),
+            now: now
         )
         .surfaceItem(entry.id)
     }
@@ -577,6 +587,12 @@ struct MiniTileLayout: View {
     @EnvironmentObject var settingsStore: SettingsStore
 
     var body: some View {
+        StableClock(interval: 30) { tickDate in
+            content(now: tickDate)
+        }
+    }
+
+    private func content(now: Date) -> some View {
         Group {
             if entries.isEmpty {
                 MiniEmptyHint()
@@ -588,7 +604,7 @@ struct MiniTileLayout: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         HStack(spacing: MiniTileMetrics.spacing) {
                             ForEach(row) { entry in
-                                tile(entry)
+                                tile(entry, now: now)
                             }
                         }
                     }
@@ -600,7 +616,7 @@ struct MiniTileLayout: View {
         }
     }
 
-    private func tile(_ entry: MiniEntry) -> some View {
+    private func tile(_ entry: MiniEntry, now: Date) -> some View {
         let mode = settingsStore.displayMode
         let percent = entryPercent(entry, mode: mode)
         let color = entryColor(entry, mode: mode)
@@ -657,7 +673,7 @@ struct MiniTileLayout: View {
             .padding(.leading, 4)
         }
         .frame(width: MiniTileMetrics.tileWidth, height: MiniTileMetrics.tileHeight)
-        .help(miniTileHelp(entry))
+        .miniQuotaReading(tool: entry.tool, help: miniTileHelp(entry), now: now)
         .surfaceItem(entry.id)
     }
 }
@@ -740,12 +756,15 @@ struct MiniFocusLayout: View {
                         .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(color)
                 }
+                .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
                 .padding(.top, 2)
                 otherBucketsLine(page: page, headline: headline, mode: mode)
+                    .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
                 Text(forecast.map { miniForecastLine($0, now: now) } ?? resetLine(headline, now: now))
                     .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(miniForecastColor(forecast))
                     .lineLimit(1)
+                    .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
                 HStack(spacing: 6) {
                     if pages.count <= 8 {
                         ForEach(0..<pages.count, id: \.self) { dot in
@@ -840,6 +859,9 @@ struct MiniRailLayout: View {
 
     @EnvironmentObject var settingsStore: SettingsStore
 
+    @EnvironmentObject private var environment: AppEnvironment
+    @EnvironmentObject private var quotaService: QuotaService
+
     var body: some View {
         StableClock(interval: 60) { tickDate in
             content(now: tickDate)
@@ -892,7 +914,8 @@ struct MiniRailLayout: View {
                     events: events,
                     now: now,
                     horizonDays: MiniRailMetrics.horizonDays,
-                    laneHeight: MiniRailMetrics.laneHeight
+                    laneHeight: MiniRailMetrics.laneHeight,
+                    staleTools: environment.staleTools(in: events, now: now)
                 )
                 .frame(width: MiniRailMetrics.railWidth)
                 VStack(spacing: 0) {
@@ -922,6 +945,7 @@ struct MiniRailLayout: View {
             Text(L10n.Quota.Upcoming.gain(gain: Int(event.gainPercent.rounded())))
                 .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Theme.barColor(percent: event.remainingPercent, mode: .remaining))
+                .miniQuotaReading(tool: event.tool, help: event.label, now: now)
             Text(ResetCountdownFormatter.string(from: event.resetAt, now: now) ?? "—")
                 .font(.system(size: 9, design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)

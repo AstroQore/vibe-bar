@@ -106,7 +106,8 @@ Overview and provider pages show Codex credit balances separately from limit
 resets. Claude can report promotional Cloud and Duet credits, including the
 24-hour limit within Duet's weekly allowance, and monthly extra usage. With
 Claude Web, Vibe Bar also reads the same organization's USD balance from
-`/prepaid/credits`. Privacy mode hides these figures.
+`/prepaid/credits`: an empty balance shows as 0, and when it cannot be read the
+last balance stays with its age and the reason. Privacy mode hides these figures.
 
 Provider contracts change without notice. Vibe Bar keeps refresh errors
 visible, keeps the last known good snapshot, and never presents stale data as

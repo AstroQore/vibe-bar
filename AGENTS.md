@@ -510,12 +510,21 @@ The small JSON files nothing can rebuild — `cost_history.json`,
 (`Sources/VibeBarCore/Storage/`): before each write the valid generation
 it replaces is kept as `<file>.bak` (a hard link, no byte copy), an
 invalid one is copied aside as `<file>.bad-<UTC yyyyMMddTHHmmssZ>` (the
-newest three are kept), a read of a damaged file returns the `.bak`, and
-when that is unusable too the store keeps working in memory but writes
-nothing over the file. A *missing* file is a legitimate empty start and
-never looks at the `.bak`. Caches a refresh rebuilds (`quotas/`,
-`cost_snapshots/`, `scan_cache/`, pricing, service status) do not use it:
-a damaged cache is simply rebuilt, and a write there costs nothing extra.
+newest three are kept). A failed quarantine copy or an existing primary
+that cannot be read within the size limit blocks replacement. A read of a
+damaged file can recover the `.bak`. Subscription history uses that backup
+in memory only when the primary exceeds the size limit, cannot be read,
+or has a newer schema. When neither generation decodes, the store keeps
+working in memory and leaves the primary in place. A *missing* file is a
+legitimate empty start and never looks at the `.bak`.
+Quota refreshes use the same quarantine helper for undecodable current
+and legacy caches, with a shared three-copy limit under the hashed name.
+A failed copy stops the refresh from replacing or removing the old files.
+Other rebuildable caches (`cost_snapshots/`, `scan_cache/`, pricing,
+service status) rebuild directly. The forecast timeline quarantines
+unusable SQLite databases and their sidecars in up to three sibling
+directories before rebuilding. A read-only probe leaves newer schemas
+in place, including their WAL, and disables the timeline for that run.
 A new store that holds unrebuildable state should read with
 `StateFileRead` and refuse to write on `.unreadable`; the shape to avoid
 is `(try? load()) ?? []` followed by a save. `settings.json` has its own
@@ -3031,7 +3040,13 @@ Subscription balances use `ProviderExtras.subscriptionCredits` and
 Codex `credits.balance` is in native credits, outside USD alerts. Claude
 `maple_sundial` (Duet weekly and nested 24-hour limit) and `iguana_necktie`
 (Cloud) are in dollars. The Web session's optional `/prepaid/credits` balance
-and `extra_usage` spend are in minor units. Only the typed balance and promotion
+and `extra_usage` spend are in minor units. `PrepaidCredits` keeps that wallet's
+three outcomes apart: a balance, an empty wallet (drawn as 0), and unread (no
+figure; a failed request shows its reason, an OAuth refresh never asked). An
+unread refresh keeps the last balance under its own read time
+(`ProviderExtras.keepingPrepaidReading`), 401, 403 and 404 draw no failure
+line, and MCP `quota.get` reports all three states as `prepaidCredits`.
+Only the typed balance and promotion
 snapshot enters the quota cache. Duet contributes two ordinary quota buckets,
 `duet_daily` and `duet_weekly`, in `claude.duet`. Their percentages drive the
 usual pace and history. Only their dollar captions come from the grant.

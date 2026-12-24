@@ -262,12 +262,12 @@ public enum ClaudeResponseParser {
 
     /// Monthly spend and the prepaid wallet are in cents. Promotional amounts
     /// are already dollars and can be present when extra usage is disabled.
-    public static func parseExtraUsage(data: Data, prepaidUSD: Double? = nil) -> ProviderExtras? {
+    public static func parseExtraUsage(data: Data, prepaid: PrepaidCredits = .unread(.notRequested)) -> ProviderExtras? {
         guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else { return nil }
         var promotions = duetWindows(in: json)
         if let cloud = cloudCredit(in: json) { promotions.append(cloud) }
-        let credits: SubscriptionCredits? = prepaidUSD == nil && promotions.isEmpty
-            ? nil : .claude(prepaidUSD: prepaidUSD, promotions: promotions)
+        let credits: SubscriptionCredits? = prepaid == .unread(.notRequested) && promotions.isEmpty
+            ? nil : .claude(prepaid: prepaid, promotions: promotions)
         let extra = json["extra_usage"] as? [String: Any] ?? [:]
         func dollars(_ keys: [String]) -> Double? {
             guard ((extra["currency"] as? String)?.uppercased() ?? "USD") == "USD" else { return nil }
@@ -290,11 +290,13 @@ public enum ClaudeResponseParser {
         )
     }
 
-    static func prepaidBalanceUSD(data: Data) -> Double? {
+    /// Zero needs no currency: an account without credits reports 0 and null.
+    static func prepaidCredits(data: Data) -> PrepaidCredits {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (json["currency"] as? String)?.uppercased() == "USD",
-              let cents = SubscriptionCredits.amount(json["amount"]) else { return nil }
-        return cents / 100
+              let cents = SubscriptionCredits.amount(json["amount"]) else { return .unread(.unrecognized) }
+        if cents == 0 { return .empty }
+        guard (json["currency"] as? String)?.uppercased() == "USD" else { return .unread(.unrecognized) }
+        return .available(usd: cents / 100)
     }
 
     private static func duetWindows(in json: [String: Any]) -> [SubscriptionCredits.Promotion] {

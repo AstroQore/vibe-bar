@@ -10,13 +10,16 @@ public enum QuotaCacheStore {
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
         var subscriptionCredits: SubscriptionCredits?
+        /// When `subscriptionCredits` was read. `queriedAt` also moves when a
+        /// single bucket is replaced. Older caches lack it and use `queriedAt`.
+        var subscriptionCreditsReadAt: Date?
         /// The daily usage split (ChatGPT Agentic). Decoded leniently: a
         /// copy this build cannot read is dropped, never the quota.
         var usageBreakdown: QuotaUsageBreakdown?
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
-            case subscriptionCredits
+            case subscriptionCredits, subscriptionCreditsReadAt
         }
 
         init(from decoder: Decoder) throws {
@@ -29,6 +32,7 @@ public enum QuotaCacheStore {
             resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
             subscriptionCredits = try? c.decodeIfPresent(SubscriptionCredits.self, forKey: .subscriptionCredits)
+            subscriptionCreditsReadAt = try? c.decodeIfPresent(Date.self, forKey: .subscriptionCreditsReadAt)
             usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
         }
 
@@ -41,6 +45,7 @@ public enum QuotaCacheStore {
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
             self.subscriptionCredits = quota.providerExtras?.subscriptionCredits
+            self.subscriptionCreditsReadAt = subscriptionCredits == nil ? nil : quota.providerExtras?.updatedAt
             self.usageBreakdown = quota.usageBreakdown
         }
 
@@ -54,7 +59,8 @@ public enum QuotaCacheStore {
                 queriedAt: queriedAt,
                 error: nil,
                 providerExtras: subscriptionCredits.map {
-                    ProviderExtras(tool: tool, updatedAt: queriedAt, subscriptionCredits: $0)
+                    ProviderExtras(tool: tool, updatedAt: subscriptionCreditsReadAt ?? queriedAt,
+                                   subscriptionCredits: $0)
                 } ?? ollamaCredits.map {
                     ProviderExtras(tool: .ollama, updatedAt: queriedAt, ollamaCredits: $0)
                 },
@@ -114,13 +120,36 @@ public enum QuotaCacheStore {
     }
 
     public static func save(_ quota: AccountQuota, base: URL = VibeBarLocalStore.baseDirectory) throws {
-        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: url(for: quota.accountId, base: base), base: base)
-        try? VibeBarLocalStore.deleteFile(at: legacyURL(for: quota.accountId, base: base))
+        let currentURL = url(for: quota.accountId, base: base)
+        let legacyURL = legacyURL(for: quota.accountId, base: base)
+        let quarantine = LastGoodStateFile(url: currentURL, maxBytes: .max)
+        let now = Date()
+        try preserveUndecodable(StoredQuota.self, at: currentURL, in: quarantine, now: now)
+        try preserveUndecodable(AccountQuota.self, at: legacyURL, in: quarantine, now: now)
+        try VibeBarLocalStore.writeJSON(StoredQuota(quota), to: currentURL, base: base)
+        try? VibeBarLocalStore.deleteFile(at: legacyURL)
+    }
+
+    private static func preserveUndecodable<T: Decodable>(
+        _ type: T.Type, at url: URL, in quarantine: LastGoodStateFile, now: Date
+    ) throws {
+        do {
+            _ = try VibeBarLocalStore.readJSON(type, from: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            // There is no previous generation to preserve.
+        } catch {
+            try quarantine.copyToQuarantine(from: url, now: now)
+        }
     }
 
     public static func delete(accountId: String, base: URL = VibeBarLocalStore.baseDirectory) throws {
-        try VibeBarLocalStore.deleteFile(at: url(for: accountId, base: base))
+        let currentURL = url(for: accountId, base: base)
+        try VibeBarLocalStore.deleteFile(at: currentURL)
         try VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId, base: base))
+        let directory = currentURL.deletingLastPathComponent()
+        for name in LastGoodStateFile(url: currentURL, maxBytes: .max).quarantinedNames() {
+            try VibeBarLocalStore.deleteFile(at: directory.appendingPathComponent(name))
+        }
     }
 
     /// Remove `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` files: the

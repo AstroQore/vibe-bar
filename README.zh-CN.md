@@ -104,7 +104,8 @@ claude mcp add --scope user vibebar -- "/Applications/Vibe Bar.app/Contents/MacO
 
 概览和服务商详情页分开显示 Codex 点数余额与限额重置次数。Claude 按接口返回情况显示
 Cloud 赠送额度、Duet 每周赠送额度及其 24 小时上限，以及每月额外用量。
-使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额。
+使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额：
+余额为空时显示 0；读取失败时保留上次的余额，并注明更新时间和失败原因。
 隐私模式会隐藏这些金额和点数。
 
 服务商的接口随时可能变化。Vibe Bar 会明确显示刷新错误，保留上一次成功的快照，
