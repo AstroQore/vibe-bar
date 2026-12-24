@@ -193,8 +193,7 @@ struct LegacyUsageForwarding: Sendable {
             let groups = scan.groups.sorted { ($0.key.hour, $0.key.tool) < ($1.key.hour, $1.key.tool) }
             let budget = partBudget
             let next = try await engine.store.withUsageEvidence { isolatedStore in
-                let observed = try isolatedStore.usageObservedWithdrawals(workspace: binding.workspace)
-                try syncRequire(observed[subject.subject] == withdrawal, "legacy_sharing_changed")
+                try isolatedStore.requireLegacyConsent(workspace: binding.workspace, subject: subject.subject, observed: withdrawal)
                 return try groups.flatMap { group, facts in
                     try Self.parts(facts, group: group, via: via, subject: subject.subject, budget: budget)
                 }
@@ -264,19 +263,24 @@ struct LegacyUsageForwarding: Sendable {
                 "backfill_pending": .bool(continues), "history_backfill": .bool(backfill && continues), "hour_reports": .object(reports),
                 "difference": Self.sumReports(reports)
             ])
-            guard let coverage = Self.coverage(via: via, subject: subject.subject,
-                state: continues ? "backfilling" : (gaps.isEmpty ? "complete" : "gap"),
-                first: snapshot.firstSequence, snapshot: prior?.snapshotSequence ?? snapshot.sequence,
-                imported: continues ? prior?.importedThrough : snapshot.sequence, frontier: nextFrontier,
-                evidence: evidence, excluded: excluded, gaps: gaps, now: now) else {
-                throw SyncProtocolError("legacy_coverage")
+            let coverageGaps = gaps
+            let coverage = try await engine.store.withUsageEvidence { isolatedStore in
+                try isolatedStore.requireLegacyConsent(workspace: binding.workspace, subject: subject.subject, observed: withdrawal)
+                guard let coverage = Self.coverage(via: via, subject: subject.subject,
+                    state: continues ? "backfilling" : (coverageGaps.isEmpty ? "complete" : "gap"),
+                    first: snapshot.firstSequence, snapshot: prior?.snapshotSequence ?? snapshot.sequence,
+                    imported: continues ? prior?.importedThrough : snapshot.sequence, frontier: nextFrontier,
+                    evidence: evidence, excluded: excluded, gaps: coverageGaps, now: now) else {
+                    throw SyncProtocolError("legacy_coverage")
+                }
+                return coverage
             }
             let accepted = try await execute(changes: mutations, coverage: coverage, writer: writer, progress: progress,
                 source: snapshot.isCorrection && continues
                     ? .array([.string(server.uuidString), .string(producer.uuidString), .int(snapshot.revision),
                               .array(snapshot.readHours.sorted().map(SyncJSON.int))])
                     : continues ? nil : .array([.string(server.uuidString), .string(producer.uuidString), .int(snapshot.revision)]),
-                from: snapshot.readHours.min() ?? Self.hour(now), previous: prior, now: now)
+                from: snapshot.readHours.min() ?? Self.hour(now), previous: prior, now: now, observed: withdrawal)
             if !accepted || continues { return }
             writer = try await engine.legacyForwardingWriter(now: now)
         }
@@ -304,7 +308,8 @@ struct LegacyUsageForwarding: Sendable {
     }
 
     private func execute(changes: [SyncMutation], coverage: SyncJSON, writer: Writer, progress: SyncJSON?,
-                         source: SyncJSON?, from: Int64, previous: UsageSummaryInput.Coverage?, now: Int64) async throws -> Bool {
+                         source: SyncJSON?, from: Int64, previous: UsageSummaryInput.Coverage?, now: Int64,
+                         observed: String? = nil) async throws -> Bool {
         let via = coverage["via"]!.text!
         let id = "v1cov/\(via)"
         let mutations = changes + [SyncMutation(identifier: id, payload: coverage)]
@@ -313,24 +318,30 @@ struct LegacyUsageForwarding: Sendable {
         // for tombstones, rather than the smaller ordinary fact-page budget.
         let budget = coverage["state"] == .string("withdrawn")
             ? max(batchBudget, SyncUsagePublisher.batchBudget) : batchBudget
-        var chunks: [[SyncMutation]] = [[]]
-        var size = 0
-        for mutation in mutations {
-            let bytes = try Self.size(mutation)
-            if size + bytes > budget, !chunks[chunks.count - 1].isEmpty {
-                size = 0
-                chunks.append([])
+        let intent = try await engine.store.withUsageEvidence { isolatedStore in
+            if coverage["state"] != .string("withdrawn"), let subject = coverage["subject"]?.text {
+                try isolatedStore.requireLegacyConsent(workspace: writer.binding.workspace, subject: subject, observed: observed)
             }
-            chunks[chunks.count - 1].append(mutation)
-            size += bytes
+            var chunks: [[SyncMutation]] = [[]]
+            var size = 0
+            for mutation in mutations {
+                let bytes = try Self.size(mutation)
+                if size + bytes > budget, !chunks[chunks.count - 1].isEmpty {
+                    size = 0
+                    chunks.append([])
+                }
+                chunks[chunks.count - 1].append(mutation)
+                size += bytes
+            }
+            let intent = SyncJSON.object([
+                "binding": writer.binding.wire, "start": .int(writer.head ?? 0), "via": .string(via),
+                "from": .int(from), "coverage": coverage, "previous": Self.checkpoint(previous),
+                "chunks": .array(chunks.map { DeviceSyncEngine.plaintext($0, reset: false, complete: false)["changes"]! }),
+                "progress": progress ?? .null, "source": source ?? .null
+            ])
+            try isolatedStore.beginLegacyUsageJournal(intent)
+            return intent
         }
-        let intent = SyncJSON.object([
-            "binding": writer.binding.wire, "start": .int(writer.head ?? 0), "via": .string(via),
-            "from": .int(from), "coverage": coverage, "previous": Self.checkpoint(previous),
-            "chunks": .array(chunks.map { DeviceSyncEngine.plaintext($0, reset: false, complete: false)["changes"]! }),
-            "progress": progress ?? .null, "source": source ?? .null
-        ])
-        try await engine.store.beginLegacyUsageJournal(intent)
         return try await recover(intent, writer: writer, now: now)
     }
 

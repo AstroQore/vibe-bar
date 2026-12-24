@@ -14,6 +14,10 @@ extension SyncStore {
         return result
     }
 
+    package func requireLegacyConsent(workspace: String, subject: String, observed: String?) throws {
+        try syncRequire(usageObservedWithdrawals(workspace: workspace)[subject] == observed, "legacy_sharing_changed")
+    }
+
     package func recordUsageWithdrawal(workspace: String, subject: String, digest: String) throws {
         var withdrawals = try usageObservedWithdrawals(workspace: workspace)
         guard withdrawals[subject] != digest else { return }
