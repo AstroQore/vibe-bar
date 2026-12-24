@@ -78,13 +78,40 @@ struct SyncSessionIdentity: Hashable, Sendable {
     let provider: SessionProvider
     let sessionID: String
 
+    init(provider: SessionProvider, id: String) {
+        self.provider = provider
+        self.sessionID = id
+    }
+
     init(_ row: SessionSummary) {
-        provider = row.provider
-        sessionID = row.sessionID
+        self.init(provider: row.provider, id: row.sessionID)
     }
 }
 
 enum SyncSession {
+    /// One representative per wire identity. Archive and exclusion policy are
+    /// evaluated after this choice, so sibling rows cannot republish a body.
+    static func representatives(_ rows: [SessionSummary]) -> [SyncSessionIdentity: SessionSummary] {
+        var selected: [SyncSessionIdentity: SessionSummary] = [:]
+        for row in rows {
+            if row.provider == .codex, row.providerVariant?.hasPrefix(SessionVisibleRows.hiddenVariantPrefix) == true { continue }
+            let key = SyncSessionIdentity(row)
+            if let prior = selected[key], !precedes(row, prior) { continue }
+            selected[key] = row
+        }
+        return selected
+    }
+
+    private static func precedes(_ lhs: SessionSummary, _ rhs: SessionSummary) -> Bool {
+        let left = (lhs.lastActiveAt ?? lhs.createdAt).flatMap(SyncQuota.seconds) ?? .min
+        let right = (rhs.lastActiveAt ?? rhs.createdAt).flatMap(SyncQuota.seconds) ?? .min
+        if left != right { return left > right }
+        let leftHost = SessionVisibleRows.isHostSource(provider: lhs.provider, path: lhs.sourcePath, sessionID: lhs.sessionID)
+        let rightHost = SessionVisibleRows.isHostSource(provider: rhs.provider, path: rhs.sourcePath, sessionID: rhs.sessionID)
+        if leftHost != rightHost { return leftHost }
+        return lhs.sourcePath < rhs.sourcePath
+    }
+
     static let collection = "session"
     static let retainedSeconds: Int64 = 90 * 86_400
     static let maximumRows = 64

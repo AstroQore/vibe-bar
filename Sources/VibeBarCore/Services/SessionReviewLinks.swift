@@ -20,7 +20,37 @@ public enum SessionVisibleRows {
 
     /// True when a row appears on its own in the active session list.
     public static func isListed(_ summary: SessionSummary) -> Bool {
-        summary.isArchived != true && !(summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false)
+        !isArchivedHost(summary) && !(summary.provider == .codex
+            && (summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false))
+    }
+
+    public static func isHostSource(provider: SessionProvider, path: String, sessionID: String) -> Bool {
+        let store: String
+        switch provider {
+        case .grok: store = "agent-host"
+        case .cursor: store = "agent-host-daemon"
+        default: return false
+        }
+        return path.hasSuffix("/.grok/\(store)/sessions/\(sessionID)/meta.json")
+    }
+
+    public static func isHost(_ summary: SessionSummary) -> Bool {
+        isHostSource(provider: summary.provider, path: summary.sourcePath, sessionID: summary.sessionID)
+    }
+
+    public static func displayVariant(_ summary: SessionSummary) -> String? {
+        guard !isHost(summary), !ClaudeSubagentFiles.isSubagentSummary(summary), summary.parentSessionID == nil,
+              let variant = summary.providerVariant, !variant.isEmpty else { return nil }
+        return variant
+    }
+
+    public static func sourceFileURL(_ summary: SessionSummary, registry: SessionProviderRegistry) -> URL? {
+        if summary.provider == .grok || isHost(summary) { return registry.transcriptFileURL(for: summary) }
+        return URL(fileURLWithPath: summary.sourcePath)
+    }
+
+    public static func isArchivedHost(_ summary: SessionSummary) -> Bool {
+        summary.isArchived == true && isHost(summary)
     }
 
     /// The session an Auto Review row belongs to, or `nil` for anything else.
@@ -132,7 +162,7 @@ public enum SessionVisibleRows {
         var seen: Set<String> = []
         out.reserveCapacity(hits.count)
         for hit in hits {
-            if hit.summary.isArchived == true || isSelfLinkedReview(hit.summary) { continue }
+            if isArchivedHost(hit.summary) || isSelfLinkedReview(hit.summary) { continue }
             if let parentID = reviewParentID(of: hit.summary),
                let parent = parents[parentID],
                isListed(parent) {

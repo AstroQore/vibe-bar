@@ -67,7 +67,8 @@ public actor DeviceSyncSessionService {
         if let cached = indexedMetadata, cached.generation == generation, cached.day == revision.day {
             rows = cached.rows
         } else {
-            rows = try await Self.sessionPages(index, filter: .init(from: since))
+            rows = Array(SyncSession.representatives(try await Self.sessionPages(index, filter: .init(from: since),
+                                                                               includeHidden: true)).values)
             indexedMetadata = (generation, revision.day, rows)
         }
         let old = !rules.hasExclusions && lastRevision?.rules == rules && lastRevision?.shareTranscripts == shareTranscripts
@@ -76,7 +77,7 @@ public actor DeviceSyncSessionService {
         var projected: [SyncSessionIdentity: Projected] = [:]
         for row in rows {
             try Task.checkCancellation()
-            guard let active = (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds),
+            guard SessionVisibleRows.isListed(row), let active = (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds),
                   active >= time - SyncSession.retainedSeconds, active <= time + 300 else { continue }
             let id = SyncSessionIdentity(row)
             guard projected[id] == nil else { continue }
@@ -226,15 +227,15 @@ public actor DeviceSyncSessionService {
                                       devices: filter.devices, offset: offset, limit: limit, now: now, order: order)
     }
 
-    private static func sessionPages(_ index: SessionIndexStore, filter: SessionQueryFilter) async throws -> [SessionSummary] {
+    private static func sessionPages(_ index: SessionIndexStore, filter: SessionQueryFilter, includeHidden: Bool = false) async throws -> [SessionSummary] {
         var rows: [SessionSummary] = []
         var offset = 0
         while true {
             try Task.checkCancellation()
             let page = try await index.summaryPage(providers: filter.providers, harnesses: filter.harnesses,
-                since: filter.from, projectIncludes: filter.projectIncludes, excludingProviderVariantPrefix: "auto-review:",
+                since: filter.from, projectIncludes: filter.projectIncludes, excludingProviderVariantPrefix: nil,
                 offset: offset, limit: 500)
-            rows.append(contentsOf: page.summaries.filter(SessionVisibleRows.isListed))
+            rows.append(contentsOf: includeHidden ? page.summaries : page.summaries.filter(SessionVisibleRows.isListed))
             offset += page.summaries.count
             if page.summaries.isEmpty || offset >= page.totalCount { return rows }
         }

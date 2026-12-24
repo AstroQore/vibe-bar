@@ -89,42 +89,48 @@ public actor SessionReviewIndex {
             SELECT substr(provider_variant, ?1) AS parent, COUNT(*)
               FROM sessions
              WHERE provider = ?2
-               AND provider_variant LIKE ?3 ESCAPE '\\'
+               AND substr(provider_variant, 1, ?1 - 1) = ?3
                AND substr(provider_variant, ?1) <> session_id
              GROUP BY parent
             """,
-            [.integer(parentStart), .text(SessionProvider.codex.rawValue), .text(Self.likePrefix(prefix))]
+            [.integer(parentStart), .text(SessionProvider.codex.rawValue), .text(prefix)]
         ) { statement in
             guard let parent = Self.text(statement, 0), !parent.isEmpty else { return }
             overview.countsByParent[parent] = Int(sqlite3_column_int64(statement, 1))
         }
-        // Count archives and reviews through the list's visibility rule.
-        try query(
-            """
-            SELECT harness, provider, provider_variant, COUNT(*)
-              FROM sessions
-             WHERE harness IS NOT NULL
-             GROUP BY harness, provider, provider_variant
-            """,
-            []
-        ) { statement in
-            guard let raw = Self.text(statement, 0), let harness = Harness(rawValue: raw),
-                  let name = Self.text(statement, 1), let provider = SessionProvider(rawValue: name) else { return }
-            let summary = SessionSummary(provider: provider, sessionID: "", providerVariant: Self.text(statement, 2),
-                                         sourcePath: "")
-            let count = Int(sqlite3_column_int64(statement, 3))
-            if SessionVisibleRows.isListed(summary) {
-                overview.listedRowsByHarness[harness, default: 0] += count
-            } else {
-                overview.hiddenRowsByHarness[harness, default: 0] += count
-                overview.listedRowsByHarness[harness, default: 0] += 0
-            }
+        try query("""
+            SELECT harness, SUM(CASE WHEN \(Self.visibilitySQL) THEN 1 ELSE 0 END), COUNT(*)
+              FROM sessions WHERE harness IS NOT NULL GROUP BY harness
+            """, []) { statement in
+            guard let raw = Self.text(statement, 0), let harness = Harness(rawValue: raw) else { return }
+            let visible = Int(sqlite3_column_int64(statement, 1))
+            let hidden = Int(sqlite3_column_int64(statement, 2)) - visible
+            overview.listedRowsByHarness[harness] = visible
+            if hidden > 0 { overview.hiddenRowsByHarness[harness] = hidden }
         }
         return overview
     }
 
-    // Both visibility predicates run before LIMIT/OFFSET. The window count
-    // shares the same snapshot without decoding rows outside the requested page.
+    // The page retains the kit's activity index ordering. Count separately
+    // so LIMIT can stop the page scan without materializing the result set.
+    static let visibilitySQL = """
+        (provider != 'codex' OR COALESCE(substr(provider_variant, 1, 12), '') != 'auto-review:')
+        AND (COALESCE(provider_variant, '') != 'grok-host:archived' OR NOT (
+            (provider = 'grok' AND substr(source_path, -length('/.grok/agent-host/sessions/' || session_id || '/meta.json'))
+                = '/.grok/agent-host/sessions/' || session_id || '/meta.json')
+            OR (provider = 'cursor' AND substr(source_path, -length('/.grok/agent-host-daemon/sessions/' || session_id || '/meta.json'))
+                = '/.grok/agent-host-daemon/sessions/' || session_id || '/meta.json')
+        ))
+        """
+
+    static func listedPageSQL(predicate: String, sort: String) -> String {
+        """
+        SELECT provider, session_id, provider_variant, title, summary, project_dir,
+               created_at, last_active_at, source_path, size_bytes, message_count, harness, model
+          FROM sessions WHERE \(predicate) ORDER BY \(sort) LIMIT ? OFFSET ?
+        """
+    }
+
     func listedPage(
         providers: [SessionProvider]?, harnesses: [Harness]?, since: Date?,
         projectIncludes: [String], projectExcludes: [String], order: SessionSummaryOrder,
@@ -132,8 +138,8 @@ public actor SessionReviewIndex {
     ) throws -> SessionSummaryPage {
         let offset = max(0, offset)
         let limit = min(max(1, limit), 500)
-        var clauses = ["(provider_variant IS NULL OR (provider_variant != ? AND provider_variant NOT LIKE ? ESCAPE '\\'))"]
-        var args: [Binding] = [.text("grok-host:archived"), .text(Self.likePrefix(SessionVisibleRows.hiddenVariantPrefix))]
+        var clauses = [Self.visibilitySQL]
+        var args: [Binding] = []
         for (column, values) in [("provider", providers?.map(\.rawValue)), ("harness", harnesses?.map(\.rawValue))] {
             guard let values else { continue }
             if values.isEmpty { return SessionSummaryPage(summaries: [], totalCount: 0, offset: offset, limit: limit) }
@@ -164,55 +170,34 @@ public actor SessionReviewIndex {
         }
         var summaries: [SessionSummary] = []
         var total = 0
-        try query("""
-            SELECT provider, session_id, provider_variant, title, summary, project_dir,
-                   created_at, last_active_at, source_path, size_bytes, message_count, harness, model, COUNT(*) OVER ()
-              FROM sessions WHERE \(predicate)
-              ORDER BY \(sort) LIMIT ? OFFSET ?
-            """, args + [.integer(Int64(limit)), .integer(Int64(offset))]) { statement in
-            total = Int(sqlite3_column_int64(statement, 13))
+        try query(Self.listedPageSQL(predicate: predicate, sort: sort),
+                  args + [.integer(Int64(limit)), .integer(Int64(offset))]) { statement in
             if let summary = Self.summary(statement) { summaries.append(summary) }
         }
-        if total == 0, offset > 0 {
-            try query("SELECT COUNT(*) FROM sessions WHERE \(predicate)", args) {
-                total = Int(sqlite3_column_int64($0, 0))
-            }
+        try query("SELECT COUNT(*) FROM sessions WHERE \(predicate)", args) {
+            total = Int(sqlite3_column_int64($0, 0))
         }
         return SessionSummaryPage(summaries: summaries, totalCount: total, offset: offset, limit: limit)
     }
 
-    func archivedTranscriptKeys() throws -> Set<SyncTranscript.Key> {
-        var keys: Set<SyncTranscript.Key> = []
-        try query("""
-            SELECT provider, session_id FROM sessions
-             WHERE provider_variant = 'grok-host:archived'
-            """, []) { statement in
-            guard let raw = Self.text(statement, 0), let provider = SessionProvider(rawValue: raw),
-                  let id = Self.text(statement, 1) else { return }
-            keys.insert(.init(provider: provider, id: id))
-        }
-        return keys
-    }
-
     func preferredSyncSummary(provider: SessionProvider, id: String) throws -> SessionSummary? {
-        var result: SessionSummary?
+        var rows: [SessionSummary] = []
         try query("""
             SELECT provider, session_id, provider_variant, title, summary, project_dir,
                    created_at, last_active_at, source_path, size_bytes, message_count, harness, model
               FROM sessions WHERE provider = ? AND session_id = ?
-              ORDER BY COALESCE(last_active_at, created_at) DESC,
-                       CASE WHEN provider_variant IN ('grok-host:active', 'grok-host:archived') THEN 0 ELSE 1 END,
-                       id DESC LIMIT 1
-            """, [.text(provider.rawValue), .text(id)]) { result = Self.summary($0) }
-        return result
+            """, [.text(provider.rawValue), .text(id)]) {
+            if let row = Self.summary($0) { rows.append(row) }
+        }
+        return SyncSession.representatives(rows).values.first
     }
 
     /// The indexed path can disappear while the original file remains after migration.
     public func containsListedSession(sourcePath: String) throws -> Bool {
         var listed = false
-        try query("SELECT provider, provider_variant FROM sessions WHERE source_path = ?", [.text(sourcePath)]) { statement in
+        try query("SELECT provider, provider_variant, session_id FROM sessions WHERE source_path = ?", [.text(sourcePath)]) { statement in
             guard let name = Self.text(statement, 0), let provider = SessionProvider(rawValue: name) else { return }
-            let row = SessionSummary(provider: provider, sessionID: "", providerVariant: Self.text(statement, 1),
+            let row = SessionSummary(provider: provider, sessionID: Self.text(statement, 2) ?? "", providerVariant: Self.text(statement, 1),
                                      sourcePath: sourcePath)
             listed = SessionVisibleRows.isListed(row)
         }
@@ -237,7 +222,7 @@ public actor SessionReviewIndex {
                    harness, model
               FROM sessions
              WHERE provider = ?1
-               AND provider_variant LIKE ?2 ESCAPE '\\'
+               AND substr(provider_variant, 1, ?3 - 1) = ?2
                AND substr(provider_variant, ?3) IN (SELECT value FROM json_each(?4))
                AND substr(provider_variant, ?3) <> session_id
              ORDER BY COALESCE(created_at, last_active_at) ASC, id ASC
@@ -245,7 +230,7 @@ public actor SessionReviewIndex {
             """,
             [
                 .text(SessionProvider.codex.rawValue),
-                .text(Self.likePrefix(prefix)),
+                .text(prefix),
                 .integer(Int64(prefix.utf8.count + 1)),
                 .text(String(decoding: ids, as: UTF8.self)),
                 .integer(Int64(max(1, limit)))
