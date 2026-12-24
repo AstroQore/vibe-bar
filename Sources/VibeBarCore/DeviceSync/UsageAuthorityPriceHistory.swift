@@ -10,6 +10,17 @@ enum UsageAuthorityPriceHistory {
     private static let lock = NSLock()
     private static let limit = 8 * 1_024 * 1_024
 
+    private static func quarantine(_ url: URL) throws {
+        let files = FileManager.default
+        let bad = url.appendingPathExtension("bad")
+        if files.fileExists(atPath: bad.path) { try files.removeItem(at: bad) }
+        // Keep one diagnostic copy and reserve space for resolved prices.
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        if try handle.seekToEnd() > UInt64(limit / 2) { try handle.truncate(atOffset: UInt64(limit / 2)) }
+        try files.moveItem(at: url, to: bad)
+    }
+
     private static func load(_ url: URL) throws -> [Entry] {
         do {
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -19,22 +30,31 @@ enum UsageAuthorityPriceHistory {
             return entries
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return []
+        } catch is DecodingError {
+            try quarantine(url)
+            return []
+        } catch let error as SyncProtocolError where error.code.hasPrefix("usage_price_history_") {
+            try quarantine(url)
+            return []
         }
     }
 
     static func remember(_ table: PricingDataSet, identity: UsageSummaryInput.Pricing, at url: URL) throws {
         try lock.withLock {
             var entries = try load(url)
+            let bad = url.appendingPathExtension("bad")
+            let diagnosticBytes = (try? bad.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let available = limit - diagnosticBytes
             entries.removeAll { $0.digest == identity.digest }
             entries.insert(.init(digest: identity.digest, table: table), at: 0)
             entries = Array(entries.prefix(5))
             let encoder = JSONEncoder()
             var bytes = try encoder.encode(entries)
-            while bytes.count > limit && entries.count > 1 {
+            while bytes.count > available && entries.count > 1 {
                 entries.removeLast()
                 bytes = try encoder.encode(entries)
             }
-            try syncRequire(bytes.count <= limit, "usage_price_history_size")
+            try syncRequire(bytes.count <= available, "usage_price_history_size")
             try bytes.write(to: url, options: .atomic)
         }
     }
@@ -44,8 +64,11 @@ enum UsageAuthorityPriceHistory {
             guard let entry = try load(url).first(where: { $0.digest == manifest.pricingDigest }) else { return nil }
             let identity = try UsageAuthorityPricing.identity(revision: PricingResolver.revision(of: entry.table),
                                                                rows: entry.table.effectiveModelPrices)
-            try syncRequire(identity.revision == manifest.pricingRevision && identity.digest == manifest.pricingDigest,
-                            "usage_price_history_digest")
+            if identity.digest != manifest.pricingDigest {
+                try quarantine(url)
+                return nil
+            }
+            try syncRequire(identity.revision == manifest.pricingRevision, "usage_price_history_digest")
             return entry.table
         }
     }
