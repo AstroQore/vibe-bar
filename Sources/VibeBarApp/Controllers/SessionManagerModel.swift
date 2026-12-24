@@ -81,12 +81,15 @@ final class SessionManagerModel: ObservableObject {
         let matchedSeq: Int?
         let matchedRelated: SessionSummary?
         let reviewCount: Int
+        let canDelete: Bool
         /// Where the session sits, project-wise, decided once when the row
         /// is built (`SessionProjectScope`) — never per render.
         let project: ProjectBucket
         /// The device the session ran on, for a row from another device;
         /// `nil` for this Mac's own.
         let device: DeviceSyncOrigin?
+
+        private static let deletionRegistry = SessionProviderRegistry.standard(homeDirectory: RealHomeDirectory.path)
 
         var id: String { summary.id }
         var isRemote: Bool { device?.isRemote == true }
@@ -106,6 +109,7 @@ final class SessionManagerModel: ObservableObject {
             self.matchedSeq = matchedSeq
             self.matchedRelated = matchedRelated
             self.reviewCount = reviewCount
+            self.canDelete = device?.isRemote != true && SessionManagerModel.canDelete(summary, registry: Self.deletionRegistry)
             self.project = SessionManagerModel.projectBucket(
                 for: summary,
                 signals: signals ?? SessionProjectlessSignalsCache.shared.current
@@ -170,6 +174,7 @@ final class SessionManagerModel: ObservableObject {
     struct TranscriptTruncation: Equatable, Sendable {
         let shownMessages: Int
         let parsedBytes: Int64
+        let canLoadAll: Bool
         let fileBytes: Int64
     }
 
@@ -396,6 +401,7 @@ final class SessionManagerModel: ObservableObject {
     }
 
     @Published private(set) var selection: SessionSummary?
+    @Published private(set) var selectionCanDelete = false
     /// The session `transcript` is of. The selection, unless the
     /// conversation pane opened a thread from it (`loadTranscript(for:)`).
     @Published private(set) var transcriptSubject: SessionSummary?
@@ -781,9 +787,7 @@ final class SessionManagerModel: ObservableObject {
             var total: Int?
             repeat {
                 guard !Task.isCancelled else { return }
-                guard let page = try? await SessionVisibleRows.page(
-                    service,
-                    harnesses: harnesses,
+                guard let page = try? await SessionVisibleRows.page(harnesses: harnesses,
                     since: since,
                     projectIncludes: includes,
                     projectExcludes: excludes,
@@ -816,13 +820,8 @@ final class SessionManagerModel: ObservableObject {
             }
             if !preservingLoadedRows {
                 self.reconcileSelection()
-            } else if let selected = self.selection,
-                      selected.provider == .cursor || selected.provider == .grok,
-                      !self.summaries.contains(where: { $0.id == selected.id }),
-                      let listed = try? await self.reviewIndex.containsListedSession(sourcePath: selected.sourcePath),
-                      !listed, !Task.isCancelled,
-                      generation == self.summaryGeneration, self.selection?.id == selected.id {
-                self.select(nil)
+            } else {
+                await self.reconcileReplacedSelection(generation: generation)
             }
 
             // The first page has landed. Whole-index aggregates are an
@@ -862,6 +861,15 @@ final class SessionManagerModel: ObservableObject {
 
     /// A rebuild or a delete can retire the selected row; keep the transcript
     /// pane pointed at something that still exists.
+    private func reconcileReplacedSelection(generation: UInt64) async {
+        guard let selected = selection, selected.provider == .cursor || selected.provider == .grok,
+              !summaries.contains(where: { $0.id == selected.id }),
+              let listed = try? await reviewIndex.containsListedSession(sourcePath: selected.sourcePath),
+              !listed, !Task.isCancelled, generation == summaryGeneration, selection?.id == selected.id
+        else { return }
+        select(nil)
+    }
+
     private func reconcileSelection() {
         guard let selection else { return }
         guard !summaries.contains(where: { $0.id == selection.id }) else { return }
@@ -920,7 +928,6 @@ final class SessionManagerModel: ObservableObject {
             limit: Self.labelHitLimit
         )
         async let labels = Self.scanLabels(
-            service: service,
             needle: needle,
             harnesses: harnesses,
             since: dateRange.start(),
@@ -979,7 +986,6 @@ final class SessionManagerModel: ObservableObject {
     /// next page instead of leaving it to contend with the search that
     /// replaced it. Nonisolated, so the matching never runs on the main actor.
     private nonisolated static func scanLabels(
-        service: SessionIndexService,
         needle: String,
         harnesses: [Harness]?,
         since: Date?,
@@ -990,9 +996,7 @@ final class SessionManagerModel: ObservableObject {
         var out: [SessionSummary] = []
         var offset = 0
         while out.count < labelHitLimit, !Task.isCancelled {
-            guard let page = try? await SessionVisibleRows.page(
-                service,
-                harnesses: harnesses,
+            guard let page = try? await SessionVisibleRows.page(harnesses: harnesses,
                 since: since,
                 projectIncludes: projectIncludes,
                 projectExcludes: projectExcludes,
@@ -1388,7 +1392,7 @@ final class SessionManagerModel: ObservableObject {
     /// this is the read that can show it, and it has to know which review the
     /// hit's seq counts.
     func loadEntireTranscript() {
-        guard let transcriptRequest, transcriptTruncation != nil else { return }
+        guard let transcriptRequest, transcriptTruncation?.canLoadAll == true else { return }
         let whole = transcriptRequest.wholeLog()
         if whole.summary.id == selectionRequest?.summary.id { selectionRequest = whole }
         read(whole, force: true)
@@ -1429,6 +1433,7 @@ final class SessionManagerModel: ObservableObject {
     /// wants it on selection).
     private func load(_ request: SessionTranscriptMerge.Request?) {
         selectionRequest = request
+        selectionCanDelete = request.map { isDeletable($0.summary) } ?? false
         selection = request?.summary
         focusSeq = request?.focus.seq
         read(request, force: false)
@@ -1474,6 +1479,7 @@ final class SessionManagerModel: ObservableObject {
             ? summary.sessionID : nil
         let reviewIndex = self.reviewIndex
         let scratch = VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
+        let hostHome = summary.isArchived != nil ? homeDirectory : nil
         isLoadingTranscript = true
         transcriptTask = Task { [weak self] in
             var related: [SessionSummary] = []
@@ -1497,7 +1503,8 @@ final class SessionManagerModel: ObservableObject {
                 related: related,
                 focus: focus,
                 headByteLimit: headByteLimit,
-                scratchDirectory: scratch
+                scratchDirectory: scratch,
+                hostHomeDirectory: hostHome
             )
             guard let self, !Task.isCancelled, generation == self.transcriptGeneration else { return }
             self.transcriptTask = nil
@@ -1544,7 +1551,8 @@ final class SessionManagerModel: ObservableObject {
             related: [],
             focus: SessionTranscriptMerge.Focus(),
             headByteLimit: SessionIndexingBounds.viewerHeadParseByteLimit,
-            scratchDirectory: VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
+            scratchDirectory: VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory),
+            hostHomeDirectory: summary.isArchived != nil ? homeDirectory : nil
         )
         guard !Task.isCancelled, let document = parsed.document else { return nil }
         return (document, parsed.truncation)
@@ -1569,7 +1577,7 @@ final class SessionManagerModel: ObservableObject {
         var out = SessionListedPaths()
         var offset = 0
         while !Task.isCancelled {
-            guard let page = try? await SessionVisibleRows.page(service, offset: offset, limit: 2_000) else { break }
+            guard let page = try? await SessionVisibleRows.page(offset: offset, limit: 2_000) else { break }
             for summary in page.summaries {
                 out.paths[summary.effectiveHarness, default: []].insert(summary.sourcePath)
                 if summary.parentSessionID != nil {
@@ -1614,7 +1622,8 @@ final class SessionManagerModel: ObservableObject {
         related: [SessionSummary],
         focus: SessionTranscriptMerge.Focus,
         headByteLimit: Int64?,
-        scratchDirectory: URL
+        scratchDirectory: URL,
+        hostHomeDirectory: String?
     ) async -> ParsedTranscript {
         let handle = Task.detached(priority: .userInitiated) {
             do {
@@ -1625,10 +1634,13 @@ final class SessionManagerModel: ObservableObject {
                     scratchDirectory: scratchDirectory
                 )
                 let root = read.document
-                let truncation = read.isHeadTruncated
+                let incompleteDiscovery = root.messages.isEmpty && read.fileByteSize == 0
+                    && (hostHomeDirectory.map { adapter.discoverSessionFilesWithStatus(homeDirectory: $0).truncated } ?? false)
+                let truncation = read.isHeadTruncated || root.truncated || incompleteDiscovery
                     ? TranscriptTruncation(
                         shownMessages: root.messages.count,
                         parsedBytes: headByteLimit ?? read.fileByteSize,
+                        canLoadAll: read.isHeadTruncated,
                         fileBytes: read.fileByteSize
                     )
                     : nil
@@ -1790,8 +1802,23 @@ final class SessionManagerModel: ObservableObject {
     /// second click while that probe runs is dropped.
     func revealInFinder(_ summary: SessionSummary) {
         guard !Self.isRemote(summary) else { return }
-        let path = summary.sourcePath
-        Task { [revealer] in await revealer.reveal(sourcePath: path) }
+        Task { [revealer] in
+            if let path = await sessionSourcePath(summary) { await revealer.reveal(sourcePath: path) }
+        }
+    }
+
+    func copySessionSourcePath(_ summary: SessionSummary) {
+        Task {
+            guard let path = await sessionSourcePath(summary) else { return }
+            copyToClipboard(path, note: L10n.Workbench.Sessions.Toast.sourcePathCopied)
+        }
+    }
+
+    private func sessionSourcePath(_ summary: SessionSummary) async -> String? {
+        guard summary.isArchived != nil else { return summary.sourcePath }
+        return await Task.detached(priority: .userInitiated) { [registry] in
+            registry.transcriptFileURL(for: summary)?.path
+        }.value
     }
 
     private func report(_ result: TerminalLauncher.Result) {
@@ -1821,7 +1848,10 @@ final class SessionManagerModel: ObservableObject {
     // MARK: - Deletion
 
     func isDeletable(_ summary: SessionSummary) -> Bool {
-        // A subagent transcript goes with the session that wrote it.
+        Self.canDelete(summary, registry: registry)
+    }
+
+    private nonisolated static func canDelete(_ summary: SessionSummary, registry: SessionProviderRegistry) -> Bool {
         !Self.isRemote(summary) && !ClaudeSubagentFiles.isSubagentSummary(summary)
             && registry.supportsDeletion(for: summary)
     }

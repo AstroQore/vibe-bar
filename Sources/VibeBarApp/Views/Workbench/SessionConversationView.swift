@@ -468,7 +468,7 @@ private struct SessionConversationHeader: View {
     private var providerLine: String {
         // A sub-agent's `subagent:<parent id>` variant is a link, not a
         // flavour: the kind badge already says what the row is.
-        guard let variant = summary.providerVariant, !variant.isEmpty,
+        guard summary.isArchived == nil, let variant = summary.providerVariant, !variant.isEmpty,
               !ClaudeSubagentFiles.isSubagentSummary(summary),
               summary.parentSessionID == nil
         else { return summary.effectiveHarness.displayName }
@@ -495,7 +495,7 @@ private struct SessionConversationHeader: View {
             Menu {
                 Button(L10n.Workbench.Sessions.Meta.revealLog) { manager.revealInFinder(summary) }
                 Button(L10n.Workbench.Sessions.copySourcePath) {
-                    manager.copyToClipboard(summary.sourcePath, note: L10n.Workbench.Sessions.Toast.sourcePathCopied)
+                    manager.copySessionSourcePath(summary)
                 }
                 if let project = summary.projectDir {
                     Button(L10n.Workbench.Sessions.copyWorkingDirectory) {
@@ -520,10 +520,14 @@ private struct SessionConversationHeader: View {
                         .disabled(!SessionManagerModel.isConvertible(summary) || manager.isConverting)
                 }
                 Divider()
-                if manager.isDeletable(summary) {
+                if manager.selection?.id == summary.id, manager.selectionCanDelete {
                     Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
                         manager.requestDelete([summary])
                     }
+                } else if ClaudeSubagentFiles.isSubagentSummary(summary) {
+                    Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {}.disabled(true)
+                } else if summary.isArchived != nil {
+                    Text(L10n.Workbench.Library.readOnlySource)
                 } else {
                     Text(SessionDeleteError.providerIsReadOnly(summary.provider).message)
                 }

@@ -471,6 +471,7 @@ final class SessionListModel {
 
         var id: String { row.id }
         var summary: SessionSummary { row.summary }
+        var canDelete: Bool { row.canDelete }
         var kind: SessionStructureKind? { listing?.stats.kind }
     }
 

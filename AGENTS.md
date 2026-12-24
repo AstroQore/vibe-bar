@@ -624,23 +624,14 @@ is written to a hidden `.<name>.<uuid>.partial` file beside the chosen one
 and moved over it only if the export was not cancelled
 (`UsageRequestCSV.write`); a cancelled or failed write removes that file.
 
-**Four providers are listed and readable but never deletable**, because
-another app owns the store and removing from underneath it corrupts
-rather than cleans:
-
-| Provider        | Store                                              | Why it is refused                               |
-| --------------- | -------------------------------------------------- | ----------------------------------------------- |
-| `antigravity`   | `~/.gemini/antigravity{,-cli,-ide}/conversations`   | The CLI and IDE hold live WAL handles.          |
-| `cursor`        | `~/.cursor/chats/**/store.db`                       | Cursor keeps the agent store open.              |
-| `claudeCowork`  | `…/Application Support/Claude/local-agent-mode-sessions` | The files are inside Claude.app's own container. |
-| `grokBot`       | `…/Application Support/Grok Bot/sand-client-persistence` | It is Grok Bot's own cache of conversations that live on xAI's servers. |
-
-`SessionProvider.supportsDeletion` is the single source of truth: those
-adapters throw `SessionDeleteError.providerIsReadOnly(provider)` — which
-carries a per-provider message naming the app to delete from — and the
-Sessions page asks the same property before offering the action, so the
-gate and the adapters cannot drift. A new read-only provider adds a case
-there and nowhere else. Read-only also means read-only in the small: these
+**Deletion is a per-session decision.** The Sessions page and Trash
+ask the owning adapter's supportsDeletion(for:) before offering or
+performing a removal. Provider-wide defaults still apply to adapters
+whose stores share one policy. Grok Build's unified CLI and desktop
+host sessions are read-only, and legacy Grok CLI sessions can still
+be removed under their original roots. The deletion plan, root fence,
+symlink check, and session-ID revalidation also apply to permanent deletion.
+For read-only stores, these
 adapters open the SQLite stores through the package's
 `LiveSQLiteReader`, which only ever
 opens the real file `SQLITE_OPEN_READONLY` and falls back to a private

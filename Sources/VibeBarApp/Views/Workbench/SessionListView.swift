@@ -106,7 +106,7 @@ struct SessionListView: View {
             deviceChip: chip,
             modelLabel: model.displayModel(for: row.summary),
             isSelected: displayedID == row.id,
-            canDelete: model.isDeletable(row.summary),
+            canDelete: row.canDelete,
             isDeleteMode: model.isDeleteMode,
             isChecked: model.checkedIDs.contains(row.id),
             actions: SessionRow.Actions(
@@ -154,10 +154,14 @@ struct SessionListView: View {
                 .disabled(!SessionManagerModel.isConvertible(row.summary) || model.isConverting)
         }
         Divider()
-        if model.isDeletable(row.summary) {
+        if row.canDelete {
             Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
                 model.requestDelete([row.summary])
             }
+        } else if ClaudeSubagentFiles.isSubagentSummary(row.summary) {
+            Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {}.disabled(true)
+        } else if row.summary.isArchived != nil {
+            Text(L10n.Workbench.Library.readOnlySource)
         } else {
             Text(SessionDeleteError.providerIsReadOnly(row.summary.provider).message)
         }
@@ -488,7 +492,11 @@ struct SessionRow: View, Equatable {
             .padding(.top, 1)
             .help(canDelete
                 ? L10n.Workbench.Sessions.Row.includeInDeletion
-                : SessionDeleteError.providerIsReadOnly(summary.provider).message)
+                : (ClaudeSubagentFiles.isSubagentSummary(summary)
+                    ? L10n.Workbench.Sessions.Row.select
+                    : summary.isArchived != nil
+                        ? L10n.Workbench.Library.readOnlySource
+                        : SessionDeleteError.providerIsReadOnly(summary.provider).message))
             .accessibilityLabel(L10n.Workbench.Sessions.Row.select)
     }
 

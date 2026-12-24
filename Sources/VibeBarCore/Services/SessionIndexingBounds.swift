@@ -648,12 +648,6 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
         inner.discoverSessionFiles(homeDirectory: homeDirectory)
     }
 
-    /// The kit's metadata, with two host-side corrections. A Claude row
-    /// takes the desktop app's title (`ClaudeTitleRepair`). And an old Codex
-    /// guardian rollout that the kit linked to itself is re-pointed at its
-    /// real parent, or unlinked when it never recorded one. See
-    /// `CodexReviewLinkRepair`. Only the indexer sees this; the deleter's
-    /// re-parse compares session ids, which the repair never changes.
     func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
         inner.discoverSessionFilesWithStatus(homeDirectory: homeDirectory)
     }
@@ -666,6 +660,12 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
         inner.supportsDeletion(for: summary)
     }
 
+    /// The kit's metadata, with two host-side corrections. A Claude row
+    /// takes the desktop app's title (`ClaudeTitleRepair`). And an old Codex
+    /// guardian rollout that the kit linked to itself is re-pointed at its
+    /// real parent, or unlinked when it never recorded one. See
+    /// `CodexReviewLinkRepair`. Only the indexer sees this; the deleter's
+    /// re-parse compares session ids, which the repair never changes.
     func extractMetadata(fileURL: URL) throws -> SessionSummary {
         let summary = CodexReviewLinkRepair.repaired(try inner.extractMetadata(fileURL: fileURL), fileURL: fileURL)
         return ClaudeTitleRepair.repaired(summary)
