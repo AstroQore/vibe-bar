@@ -190,20 +190,55 @@ current probe is withdrawn, including when its credentials are temporarily
 unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
 from their fetched_at.
 
-A viewer folds copies of one `device-local` account that two devices
-publish under different HMACs only when they are provably one
-subscription; anything short of that stays separate:
+### Display folding
 
-- only accounts their writer flagged `device_local: true` are candidates;
-  an account from a writer too old to flag is never folded;
-- candidates with the same provider, plan and set of bucket IDs fold only
-  when they come from more than one device and every contributing device
-  has exactly one candidate under that key;
-- their readings must corroborate: every bucket ID whose `reset_at` any
-  candidate carries must carry one on every candidate, all within 60
-  seconds of each other.
+`SyncQuotaLayout.folded` first compares readings with the same provider,
+plan and bucket IDs. A pair corroborates only when all comparable resets
+agree within 60 seconds and at least one bucket agrees. Rolling and
+not-started buckets are skipped. A window that starts or ends between
+observations can explain a missing or changed reset. Two adjacent
+boundaries may overlap by up to 60 seconds to allow for rounding.
+The observation interval also allows 60 seconds of rounding at either end.
+A crossed window supplies no evidence of agreement, even for short windows
+or when a window length is missing. Equal observation times are ordered by
+account ID for comparison. Otherwise eligible readings from distinct accounts
+with the same plan, quota buckets and calendar-aligned resets fold into one
+row, even if one device slept through a window, because those readings are
+indistinguishable from two readings of one account.
 
-The newest reading stays (the lower device UUID breaks a tie).
+Each connected component folds only if every pair corroborates and
+each account's reader devices are disjoint from the others, including
+devices whose readings lost snapshot selection. A component can contain
+at most one portable tag, recognized by an unflagged reading from a device
+that sends a `presentation` object and has reader-device provenance.
+Use `SyncViewQuota.with(accounts:)` when filtering the snapshot to preserve
+that provenance. Without it, the portable reading stays separate. Local
+readings are flagged `device_local: true`. An outside reading also blocks
+a fold if it cannot be ruled out and shares a reader device with the
+component or would introduce a second portable tag. Different resets for
+two still-active windows can rule out an outside reading.
+
+Rows are ordered by account ID and draw the newest reading (the lower
+device ID breaks a tie). The display tag is the portable tag when present,
+otherwise the smallest local tag. Group membership changes can change
+the display ID. Resolve saved limit IDs through `resolveLimitID` on the
+current layout (or on a fold before layout) using any tag the group still
+contains. `allAccountIDs` exposes the available aliases.
+
+Pass filtered folds to `make(foldedAccounts:...)` to preserve the original
+readings. `Member.sharedPool` gives the applied pool and
+`matchesAccountID` matches its references through any alias.
+For forecasts use `Member.forecast`: it uses the identity reading and that
+reading's own bucket with its lanes. For a local row or a different
+displayed window it uses the newer bucket for a cold start with no lanes.
+Cold starts use the caller's activity data. A failed fallback preserves
+the portable reading's history for details. For other account-level
+quantities use the original `identityReading`.
+
+When iPhone upgrades the kernel pin, remove `QuotaReadings.folded` in the
+same change and apply folding once through the kernel. Use
+`resolveLimitID` for saved selections, `Member.forecast` for predictions,
+and `matchesAccountID` for shared-pool references.
 
 ### Shared pool
 
@@ -231,7 +266,7 @@ the same record does not carry. The `row` account shows that row alone.
 When several devices publish one, a viewer applies them in the
 presentation's rank order and skips a decision that names an account an
 earlier one already claimed, or whose `row` it does not hold. It is
-applied before duplicate accounts fold.
+applied after duplicate accounts fold, resolving references through the folded account IDs.
 
 The HMAC key is the generation-1 quota scalar. The message uses v2
 length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of

@@ -516,7 +516,24 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         await relaunched.stop()
     }
 
-    // MARK: Review — duplicate accounts fold only when provably one
+    // MARK: Display folding
+
+    func testSnapshotDedupRetainsBothReadersAndPreventsSameDeviceFold() {
+        let weekly = [bucket("weekly", "Weekly", short: "wk")]
+        let older = account("gemini", tag: 1, fetched: now - 90, plan: "Pro", buckets: weekly)
+        let local = account("gemini", tag: 2, fetched: now - 50, plan: "Pro", buckets: weekly,
+                            extra: ["device_local": .bool(true)])
+        let newer = account("gemini", tag: 1, fetched: now - 20, plan: "Pro", buckets: weekly)
+        let quota = SyncViewerPayloads.quotaSnapshot([
+            mac: [snapshot([older, local], presentation: .object([:]))],
+            server: [snapshot([newer], presentation: .object([:]))],
+        ], now: now)
+        let portableID = "gemini/" + hash(1)
+        XCTAssertEqual(quota.accounts.first { $0.id == portableID }?.device, server)
+        XCTAssertEqual(quota.readingDevicesByAccountID[portableID], [mac, server])
+        XCTAssertEqual(SyncQuotaLayout.folded(quota).count, 2)
+        XCTAssertEqual(SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now))).primary.first?.members.count, 2)
+    }
 
     func testTwoOlderMacsWithDifferentSamePlanAccountsStayTwo() {
         let weekly = [row("weekly", "Weekly", short: "wk", reset: now + 3_600)]
@@ -719,7 +736,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertNil(plain["accounts"]?.items?.first?["device_local"])
         let plainView = SyncViewerPayloads.quotaSnapshot([mac: [plain]], now: now)
         XCTAssertEqual(plainView.accounts.count, 1, "every reading still reaches a viewer")
-        XCTAssertEqual(plainView.accounts.first?.isDeviceLocal, false, "never folded without the flag")
+        XCTAssertEqual(plainView.accounts.first?.isDeviceLocal, false, "the legacy writer did not flag this reading")
         XCTAssertEqual(plainView.annotatingDevices, [])
         // Past that, refused.
         XCTAssertNil(try record.fittedWire(limit: plainSize - 1))
@@ -1046,7 +1063,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(plainRows.filter { $0.tool == .grok }.first?.bucket.usedPercent, 40)
         XCTAssertEqual(plainRows.filter { $0.bucket.id == "models" }.count, 1, "one Cursor")
         XCTAssertEqual(plainRows.filter { $0.bucket.id == "grok_bot_weekly" }.count, 1, "the server's reading stays whole")
-        XCTAssertTrue(plainRows.filter { $0.tool == .cursor }.allSatisfy { $0.id.hasPrefix("cursor/" + hash(7)) })
+        XCTAssertTrue(plainRows.filter { $0.tool == .cursor }.allSatisfy { $0.id.hasPrefix("cursor/" + min(hash(6), hash(7))) })
     }
 
     // MARK: Review — the quota publisher commits only what a viewer can read
