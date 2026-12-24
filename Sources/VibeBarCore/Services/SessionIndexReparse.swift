@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -227,8 +228,24 @@ public enum SessionIndexReparse {
         defer { if let handle { sqlite3_close_v2(handle) } }
         guard opened == SQLITE_OK, let handle else { return false }
         sqlite3_busy_timeout(handle, 5_000)
+        guard sqlite3_create_function_v2(handle, "vb_confirmed_missing", 1, SQLITE_UTF8, nil, { context, _, args in
+            guard let path = args?[0].flatMap(sqlite3_value_text), path[0] == 47 else {
+                sqlite3_result_int(context, 0)
+                return
+            }
+            var info = stat()
+            let missing = lstat(String(cString: path), &info) != 0 && errno == ENOENT
+            sqlite3_result_int(context, missing ? 1 : 0)
+        }, nil, nil, nil) == SQLITE_OK else { return false }
         return sqlite3_exec(handle, """
-            UPDATE session_files SET mtime_ns = -9223372036854775808, size = -9223372036854775808
+            PRAGMA foreign_keys = ON;
+            BEGIN IMMEDIATE;
+            DELETE FROM sessions
+             WHERE NOT EXISTS (SELECT 1 FROM session_files
+                                WHERE session_row = sessions.id OR path = sessions.source_path)
+               AND vb_confirmed_missing(source_path);
+            UPDATE session_files SET mtime_ns = -9223372036854775808, size = -9223372036854775808;
+            COMMIT;
             """, nil, nil, nil) == SQLITE_OK
     }
 

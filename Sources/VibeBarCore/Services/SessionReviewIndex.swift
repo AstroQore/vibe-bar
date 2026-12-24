@@ -123,6 +123,90 @@ public actor SessionReviewIndex {
         return overview
     }
 
+    // Both visibility predicates run before LIMIT/OFFSET. The window count
+    // shares the same snapshot without decoding rows outside the requested page.
+    func listedPage(
+        providers: [SessionProvider]?, harnesses: [Harness]?, since: Date?,
+        projectIncludes: [String], projectExcludes: [String], order: SessionSummaryOrder,
+        offset: Int, limit: Int
+    ) throws -> SessionSummaryPage {
+        let offset = max(0, offset)
+        let limit = min(max(1, limit), 500)
+        var clauses = ["(provider_variant IS NULL OR (provider_variant != ? AND provider_variant NOT LIKE ? ESCAPE '\\'))"]
+        var args: [Binding] = [.text("grok-host:archived"), .text(Self.likePrefix(SessionVisibleRows.hiddenVariantPrefix))]
+        for (column, values) in [("provider", providers?.map(\.rawValue)), ("harness", harnesses?.map(\.rawValue))] {
+            guard let values else { continue }
+            if values.isEmpty { return SessionSummaryPage(summaries: [], totalCount: 0, offset: offset, limit: limit) }
+            clauses.append("\(column) IN (\(Array(repeating: "?", count: values.count).joined(separator: ", ")))")
+            args += values.map { .text($0) }
+        }
+        if let since {
+            clauses.append("COALESCE(last_active_at, created_at) >= ?")
+            args.append(.integer(Int64(since.timeIntervalSince1970.rounded(.down))))
+        }
+        let inclusions = projectIncludes.compactMap(SessionParsing.string)
+        if !inclusions.isEmpty {
+            clauses.append("(" + Array(repeating: "project_dir LIKE ? ESCAPE '\\'", count: inclusions.count)
+                .joined(separator: " OR ") + ")")
+            args += inclusions.map { .text("%" + Self.likePrefix($0)) }
+        }
+        for exclusion in projectExcludes.compactMap(SessionParsing.string) {
+            clauses.append("(project_dir IS NULL OR project_dir NOT LIKE ? ESCAPE '\\')")
+            args.append(.text("%" + Self.likePrefix(exclusion)))
+        }
+        let predicate = clauses.joined(separator: " AND ")
+        let sort: String
+        switch order {
+        case .recentFirst: sort = "COALESCE(last_active_at, created_at) DESC, id DESC"
+        case .oldestFirst: sort = "COALESCE(last_active_at, created_at) ASC, id ASC"
+        case .byProject:
+            sort = "project_dir IS NULL, project_dir COLLATE NOCASE ASC, COALESCE(last_active_at, created_at) DESC, id DESC"
+        }
+        var summaries: [SessionSummary] = []
+        var total = 0
+        try query("""
+            SELECT provider, session_id, provider_variant, title, summary, project_dir,
+                   created_at, last_active_at, source_path, size_bytes, message_count, harness, model, COUNT(*) OVER ()
+              FROM sessions WHERE \(predicate)
+              ORDER BY \(sort) LIMIT ? OFFSET ?
+            """, args + [.integer(Int64(limit)), .integer(Int64(offset))]) { statement in
+            total = Int(sqlite3_column_int64(statement, 13))
+            if let summary = Self.summary(statement) { summaries.append(summary) }
+        }
+        if total == 0, offset > 0 {
+            try query("SELECT COUNT(*) FROM sessions WHERE \(predicate)", args) {
+                total = Int(sqlite3_column_int64($0, 0))
+            }
+        }
+        return SessionSummaryPage(summaries: summaries, totalCount: total, offset: offset, limit: limit)
+    }
+
+    func archivedTranscriptKeys() throws -> Set<SyncTranscript.Key> {
+        var keys: Set<SyncTranscript.Key> = []
+        try query("""
+            SELECT provider, session_id FROM sessions
+             WHERE provider_variant = 'grok-host:archived'
+            """, []) { statement in
+            guard let raw = Self.text(statement, 0), let provider = SessionProvider(rawValue: raw),
+                  let id = Self.text(statement, 1) else { return }
+            keys.insert(.init(provider: provider, id: id))
+        }
+        return keys
+    }
+
+    func preferredSyncSummary(provider: SessionProvider, id: String) throws -> SessionSummary? {
+        var result: SessionSummary?
+        try query("""
+            SELECT provider, session_id, provider_variant, title, summary, project_dir,
+                   created_at, last_active_at, source_path, size_bytes, message_count, harness, model
+              FROM sessions WHERE provider = ? AND session_id = ?
+              ORDER BY COALESCE(last_active_at, created_at) DESC,
+                       CASE WHEN provider_variant IN ('grok-host:active', 'grok-host:archived') THEN 0 ELSE 1 END,
+                       id DESC LIMIT 1
+            """, [.text(provider.rawValue), .text(id)]) { result = Self.summary($0) }
+        return result
+    }
+
     /// The indexed path can disappear while the original file remains after migration.
     public func containsListedSession(sourcePath: String) throws -> Bool {
         var listed = false

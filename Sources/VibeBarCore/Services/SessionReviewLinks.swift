@@ -55,8 +55,10 @@ public enum SessionVisibleRows {
 
     /// A page of active sessions. Apply visibility before slicing the
     /// public page so its count and offsets refer to the rows people see.
+    private static let liveReader = SessionReviewIndex()
+
     public static func page(
-        _ index: SessionIndexService,
+        reader: SessionReviewIndex? = nil,
         providers: [SessionProvider]? = nil,
         harnesses: [Harness]? = nil,
         since: Date? = nil,
@@ -66,50 +68,11 @@ public enum SessionVisibleRows {
         offset: Int = 0,
         limit: Int = 250
     ) async throws -> SessionSummaryPage {
-        func rawPage(providers: [SessionProvider]?, offset: Int, limit: Int) async throws -> SessionSummaryPage {
-            try await index.summaryPage(
-                providers: providers, harnesses: harnesses, since: since,
-                projectIncludes: projectIncludes, projectExcludes: projectExcludes,
-                excludingProviderVariantPrefix: hiddenVariantPrefix, order: order, offset: offset, limit: limit
-            )
-        }
-
-        // Count archived rows among the providers that supply archive status.
-        // The ordinary SQL page still applies when none match the filters.
-        let archiveProviders: [SessionProvider] = [.grok, .cursor].filter { provider in
-            (providers?.contains(provider) ?? true) && (harnesses?.contains(provider.defaultHarness) ?? true)
-        }
-        var archivedCount = 0
-        var cursor = 0
-        while !archiveProviders.isEmpty {
-            try Task.checkCancellation()
-            let page = try await rawPage(providers: archiveProviders, offset: cursor, limit: 500)
-            archivedCount += page.summaries.lazy.filter { $0.isArchived == true }.count
-            cursor += page.summaries.count
-            if page.summaries.isEmpty || cursor >= page.totalCount { break }
-        }
-        guard archivedCount > 0 else {
-            return try await rawPage(providers: providers, offset: offset, limit: limit)
-        }
-
-        let offset = max(0, offset)
-        let limit = min(max(1, limit), 500)
-        var total = 0
-        var visible = 0
-        var rows: [SessionSummary] = []
-        cursor = 0
-        repeat {
-            try Task.checkCancellation()
-            let page = try await rawPage(providers: providers, offset: cursor, limit: 500)
-            total = max(0, page.totalCount - archivedCount)
-            for summary in page.summaries where isListed(summary) {
-                if visible >= offset, rows.count < limit { rows.append(summary) }
-                visible += 1
-            }
-            cursor += page.summaries.count
-            if page.summaries.isEmpty || cursor >= page.totalCount { break }
-        } while rows.count < limit
-        return SessionSummaryPage(summaries: rows, totalCount: total, offset: offset, limit: limit)
+        try await (reader ?? liveReader).listedPage(
+            providers: providers, harnesses: harnesses, since: since,
+            projectIncludes: projectIncludes, projectExcludes: projectExcludes,
+            order: order, offset: offset, limit: limit
+        )
     }
 
     // MARK: - Searching

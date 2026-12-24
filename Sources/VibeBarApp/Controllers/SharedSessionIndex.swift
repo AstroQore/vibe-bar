@@ -86,7 +86,7 @@ final class SharedSessionIndex {
             let runner = PassRunner(store: opened, service: service)
             refreshes = SessionIndexRefreshCoordinator(
                 hasCachedRows: {
-                    let page = try? await SessionVisibleRows.page(service, limit: 1)
+                    let page = try? await SessionVisibleRows.page(limit: 1)
                     return page.map { $0.totalCount > 0 } ?? true
                 },
                 prepare: { _ = await startupPreparation?.value }

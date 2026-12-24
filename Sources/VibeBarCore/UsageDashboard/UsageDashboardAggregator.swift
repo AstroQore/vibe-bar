@@ -41,8 +41,7 @@ public struct SessionIndexDashboardSource: UsageDashboardSessionSource {
         var out: [SessionSummary] = []
         var offset = 0
         while out.count < limit {
-            guard let page = try? await SessionVisibleRows.page(
-                service, since: since, order: .recentFirst, offset: offset, limit: 500
+            guard let page = try? await SessionVisibleRows.page(since: since, order: .recentFirst, offset: offset, limit: 500
             ) else { break }
             out.append(contentsOf: page.summaries)
             offset += page.summaries.count
@@ -52,7 +51,7 @@ public struct SessionIndexDashboardSource: UsageDashboardSessionSource {
     }
 
     public func totalSessionCount() async -> Int {
-        (try? await SessionVisibleRows.page(service, offset: 0, limit: 1))?.totalCount ?? 0
+        (try? await SessionVisibleRows.page(offset: 0, limit: 1))?.totalCount ?? 0
     }
 }
 
