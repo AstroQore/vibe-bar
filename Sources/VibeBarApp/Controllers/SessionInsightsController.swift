@@ -327,7 +327,7 @@ final class SessionInsightsController: ObservableObject {
         trackedFetchedAt = now
         guard let service = sessionIndex().service else { return trackedFromIndex }
         let since = now.addingTimeInterval(-SessionAttentionRules.endedAfter)
-        let page = try? await SessionVisibleRows.page(service, providers: [.claude, .codex], since: since, limit: 40)
+        let page = try? await SessionVisibleRows.page(providers: [.claude, .codex], since: since, limit: 40)
         trackedFromIndex = page?.summaries ?? trackedFromIndex
         return trackedFromIndex
     }
@@ -641,7 +641,7 @@ final class SessionInsightsController: ObservableObject {
                 var truncated = false
                 var offset = 0
                 while !Task.isCancelled {
-                    guard let page = try? await SessionVisibleRows.page(indexService, since: since, offset: offset, limit: Self.skillPageSize) else {
+                    guard let page = try? await SessionVisibleRows.page(since: since, offset: offset, limit: Self.skillPageSize) else {
                         truncated = offset > 0
                         break
                     }

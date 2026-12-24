@@ -88,10 +88,10 @@ final class SessionCountsConsistencyTests: XCTestCase {
 
         // Harness column = `sessions.list` (`SessionVisibleRows`): the index
         // counts less the Auto Review rows it hides.
-        let page = try await SessionVisibleRows.page(index, limit: 100)
+        let page = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: indexURL), limit: 100)
         let overview = try await reviews.overview()
         let railCodex = overview.listedRowsByHarness[.codex]
-        let listed = try await SessionVisibleRows.page(index, harnesses: [.codex], limit: 100)
+        let listed = try await SessionVisibleRows.page(reader: SessionReviewIndex(databaseURL: indexURL), harnesses: [.codex], limit: 100)
         XCTAssertEqual(railCodex, listed.totalCount)
         XCTAssertEqual(railCodex, 3, "parent, subagent, headless run; the two reviews are not rows")
         let summaries = page.summaries

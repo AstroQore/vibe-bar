@@ -18,11 +18,39 @@ public enum SessionVisibleRows {
     /// applies in SQL when it is handed this prefix.
     public static let hiddenVariantPrefix = CodexSessionAdapter.autoReviewVariantPrefix
 
-    /// True when a row is listed as a session of its own. Mirrors the SQL
-    /// exclusion in `page` exactly, so a host-side check of an index row can
-    /// never disagree with the page it came from.
+    /// True when a row appears on its own in the active session list.
     public static func isListed(_ summary: SessionSummary) -> Bool {
-        !(summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false)
+        !isArchivedHost(summary) && !(summary.provider == .codex
+            && (summary.providerVariant?.hasPrefix(hiddenVariantPrefix) ?? false))
+    }
+
+    public static func isHostSource(provider: SessionProvider, path: String, sessionID: String) -> Bool {
+        let store: String
+        switch provider {
+        case .grok: store = "agent-host"
+        case .cursor: store = "agent-host-daemon"
+        default: return false
+        }
+        return path.hasSuffix("/.grok/\(store)/sessions/\(sessionID)/meta.json")
+    }
+
+    public static func isHost(_ summary: SessionSummary) -> Bool {
+        isHostSource(provider: summary.provider, path: summary.sourcePath, sessionID: summary.sessionID)
+    }
+
+    public static func displayVariant(_ summary: SessionSummary) -> String? {
+        guard !isHost(summary), !ClaudeSubagentFiles.isSubagentSummary(summary), summary.parentSessionID == nil,
+              let variant = summary.providerVariant, !variant.isEmpty else { return nil }
+        return variant
+    }
+
+    public static func sourceFileURL(_ summary: SessionSummary, registry: SessionProviderRegistry) -> URL? {
+        if summary.provider == .grok || isHost(summary) { return registry.transcriptFileURL(for: summary) }
+        return URL(fileURLWithPath: summary.sourcePath)
+    }
+
+    public static func isArchivedHost(_ summary: SessionSummary) -> Bool {
+        summary.isArchived == true && isHost(summary)
     }
 
     /// The session an Auto Review row belongs to, or `nil` for anything else.
@@ -55,12 +83,12 @@ public enum SessionVisibleRows {
 
     // MARK: - Listing
 
-    /// One page of listed sessions. Every product list read goes through
-    /// this — the Workbench page, its label scan, and `sessions.list` — so
-    /// the Auto Review exclusion is applied in SQL, where `totalCount` and
-    /// paging stay exact, rather than filtered out of a page afterwards.
+    /// A page of active sessions. Apply visibility before slicing the
+    /// public page so its count and offsets refer to the rows people see.
+    private static let liveReader = SessionReviewIndex()
+
     public static func page(
-        _ index: SessionIndexService,
+        reader: SessionReviewIndex? = nil,
         providers: [SessionProvider]? = nil,
         harnesses: [Harness]? = nil,
         since: Date? = nil,
@@ -70,16 +98,10 @@ public enum SessionVisibleRows {
         offset: Int = 0,
         limit: Int = 250
     ) async throws -> SessionSummaryPage {
-        try await index.summaryPage(
-            providers: providers,
-            harnesses: harnesses,
-            since: since,
-            projectIncludes: projectIncludes,
-            projectExcludes: projectExcludes,
-            excludingProviderVariantPrefix: hiddenVariantPrefix,
-            order: order,
-            offset: offset,
-            limit: limit
+        try await (reader ?? liveReader).listedPage(
+            providers: providers, harnesses: harnesses, since: since,
+            projectIncludes: projectIncludes, projectExcludes: projectExcludes,
+            order: order, offset: offset, limit: limit
         )
     }
 
@@ -140,7 +162,7 @@ public enum SessionVisibleRows {
         var seen: Set<String> = []
         out.reserveCapacity(hits.count)
         for hit in hits {
-            if isSelfLinkedReview(hit.summary) { continue }
+            if isArchivedHost(hit.summary) || isSelfLinkedReview(hit.summary) { continue }
             if let parentID = reviewParentID(of: hit.summary),
                let parent = parents[parentID],
                isListed(parent) {
@@ -393,7 +415,6 @@ public enum SessionDeletionCascade {
         var out: [String] = []
         for target in targets
         where target.provider == .codex
-            && target.provider.supportsDeletion
             && SessionVisibleRows.reviewParentID(of: target) == nil {
             guard seen.insert(target.sessionID).inserted else { continue }
             out.append(target.sessionID)

@@ -602,7 +602,10 @@ final class SessionIndexingBoundsTests: XCTestCase {
             scratchDirectory: scratchURL
         )
         XCTAssertEqual(bounded.providers, registry.providers)
-        XCTAssertTrue(bounded.adapters.allSatisfy { $0 is BoundedSessionAdapter })
+        XCTAssertTrue(bounded.adapter(for: .grok) is GrokSessionAdapter)
+        XCTAssertTrue(bounded.adapter(for: .cursor) is CursorSessionAdapter)
+        let wrapped = bounded.adapters.filter { $0.provider != .grok && $0.provider != .cursor }
+        XCTAssertTrue(wrapped.allSatisfy { $0 is BoundedSessionAdapter })
     }
     func testCodexIDEEnvelopeIsStrippedBeforeTheCap() {
         // Kilobytes of editor context ahead of the marker: a raw-text cap

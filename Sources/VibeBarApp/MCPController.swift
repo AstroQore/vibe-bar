@@ -596,9 +596,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     ) async throws -> SessionSummaryPage {
         // The Sessions page's own list read: Auto Review rows are excluded in
         // SQL, so `totalCount` and paging describe listed sessions only.
-        try await SessionVisibleRows.page(
-            index,
-            providers: filter.providers,
+        try await SessionVisibleRows.page(providers: filter.providers,
             harnesses: filter.harnesses,
             since: filter.from,
             projectIncludes: filter.projectIncludes,

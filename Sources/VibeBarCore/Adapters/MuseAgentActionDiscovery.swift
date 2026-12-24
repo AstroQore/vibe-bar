@@ -61,6 +61,9 @@ public struct MuseAgentActionDiscovery: Sendable {
     public static let actionName = "fetchSubscriptionAction"
     public static let homeURL = URL(string: "https://muse.ai/")!
     public static let chunkBaseURL = URL(string: "https://muse.ai/_next/static/chunks/")!
+    /// Where the app serves its chunks since late 2026. The page says which
+    /// of the two it uses (`chunkBase(inHTML:)`).
+    public static let immutableChunkBaseURL = URL(string: "https://muse.ai/_next/static/immutable/chunks/")!
 
     /// What the card says when the id cannot be found or a fresh one is
     /// refused too: the page changed shape, not the user's session.
@@ -85,6 +88,7 @@ public struct MuseAgentActionDiscovery: Sendable {
         let html = try await fetchHome(cookieHeader: cookieHeader)
         let deploymentID = Self.deploymentID(inHTML: html)
         var seen: Set<String> = []
+        let base = Self.chunkBase(inHTML: html)
         var level = Self.chunkNames(in: html).filter { seen.insert($0).inserted }
         var files = 0
         var bytes = 0
@@ -92,7 +96,7 @@ public struct MuseAgentActionDiscovery: Sendable {
         while !level.isEmpty, depth <= limits.maxDepth {
             let budget = max(0, limits.maxFiles - files)
             let batch = Array(level.prefix(budget))
-            let outcome = try await scan(batch, started: started, bytesSoFar: bytes)
+            let outcome = try await scan(batch, base: base, started: started, bytesSoFar: bytes)
             files += outcome.filesRead
             bytes += outcome.bytesRead
             if let actionID = outcome.actionID {
@@ -153,14 +157,14 @@ public struct MuseAgentActionDiscovery: Sendable {
 
     /// Reads `names` with at most `limits.concurrency` in flight, and stops
     /// launching new reads the moment one of them holds the action.
-    private func scan(_ names: [String], started: Date, bytesSoFar: Int) async throws -> ScanOutcome {
+    private func scan(_ names: [String], base: URL, started: Date, bytesSoFar: Int) async throws -> ScanOutcome {
         var outcome = ScanOutcome()
         var referenced: Set<String> = []
         try await withThrowingTaskGroup(of: ChunkRead.self) { group in
             var pending = names[...]
             var inFlight = 0
             while inFlight < limits.concurrency, let name = pending.popFirst() {
-                group.addTask { try await self.readChunk(name) }
+                group.addTask { try await self.readChunk(name, base: base) }
                 inFlight += 1
             }
             while inFlight > 0 {
@@ -183,7 +187,7 @@ public struct MuseAgentActionDiscovery: Sendable {
                     return
                 }
                 if let name = pending.popFirst() {
-                    group.addTask { try await self.readChunk(name) }
+                    group.addTask { try await self.readChunk(name, base: base) }
                     inFlight += 1
                 }
             }
@@ -195,9 +199,9 @@ public struct MuseAgentActionDiscovery: Sendable {
     /// its size. A chunk that fails to load is skipped, not fatal — the id is
     /// usually in one of a few dozen, and one CDN hiccup should not cost the
     /// whole search.
-    private func readChunk(_ name: String) async throws -> ChunkRead {
+    private func readChunk(_ name: String, base: URL) async throws -> ChunkRead {
         try Task.checkCancellation()
-        guard let url = Self.chunkURL(name) else { return ChunkRead(actionID: nil, referenced: [], size: 0) }
+        guard let url = Self.chunkURL(name, base: base) else { return ChunkRead(actionID: nil, referenced: [], size: 0) }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 20
@@ -229,6 +233,13 @@ public struct MuseAgentActionDiscovery: Sendable {
         return out
     }
 
+    /// The chunk directory the page loads its scripts from. Only the two
+    /// known directories are ever returned, so the page cannot point the
+    /// downloads anywhere else.
+    public static func chunkBase(inHTML html: String) -> URL {
+        html.contains("static/immutable/chunks/") ? immutableChunkBaseURL : chunkBaseURL
+    }
+
     /// The deployment id the page was rendered by (`dpl_…`), if it says.
     public static func deploymentID(inHTML html: String) -> String? {
         let range = NSRange(html.startIndex..., in: html)
@@ -254,9 +265,9 @@ public struct MuseAgentActionDiscovery: Sendable {
 
     /// Each segment is appended on its own, so a Next.js route segment such
     /// as `(group)` or `[slug]` is percent-encoded rather than parsed.
-    static func chunkURL(_ name: String) -> URL? {
+    static func chunkURL(_ name: String, base: URL = chunkBaseURL) -> URL? {
         guard isSafeChunkName(name) else { return nil }
-        return name.split(separator: "/").reduce(chunkBaseURL) { url, segment in
+        return name.split(separator: "/").reduce(base) { url, segment in
             url.appendingPathComponent(String(segment), isDirectory: false)
         }
     }
@@ -280,7 +291,7 @@ public struct MuseAgentActionDiscovery: Sendable {
         charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.~()[]@"
     )
     private static let chunkPattern = try! NSRegularExpression(
-        pattern: #"static/chunks/([A-Za-z0-9_\-.~()\[\]@/]+?\.js)"#
+        pattern: #"static/(?:immutable/)?chunks/([A-Za-z0-9_\-.~()\[\]@/]+?\.js)"#
     )
     private static let deploymentPattern = try! NSRegularExpression(pattern: #"dpl_[A-Za-z0-9]+"#)
     private static let actionPattern = try! NSRegularExpression(

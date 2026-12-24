@@ -165,6 +165,10 @@ public struct MuseAgentQuotaAdapter: QuotaAdapter {
                 return .actionNotFound
             }
             throw QuotaError.unknown("HTTP 404")
+        case 409:
+            // What muse.ai answers for an id from an older deployment since
+            // late 2026 (it used to be the 404 above): look for the new id.
+            return .actionNotFound
         case 429:
             throw QuotaError.rateLimited
         case 500...599:

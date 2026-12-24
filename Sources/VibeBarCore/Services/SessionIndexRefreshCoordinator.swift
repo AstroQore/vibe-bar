@@ -35,17 +35,20 @@ public final class SessionIndexRefreshCoordinator {
     public struct Report: Sendable {
         public let changed: Bool
         public let completedDiscovery: Bool
+        public let discoveryTruncated: Bool
         public let hasMore: Bool
         public let succeeded: Bool
 
         public init(
             changed: Bool,
             completedDiscovery: Bool = false,
+            discoveryTruncated: Bool = false,
             hasMore: Bool = false,
             succeeded: Bool = true
         ) {
             self.changed = changed
             self.completedDiscovery = completedDiscovery
+            self.discoveryTruncated = discoveryTruncated
             self.hasMore = hasMore
             self.succeeded = succeeded
         }
@@ -323,7 +326,7 @@ public final class SessionIndexRefreshCoordinator {
         if let report {
             if report.completedDiscovery {
                 lastDiscoveryFinishedAt = SuspendingClock().now
-                if kind.showsProgress { didCompleteFullRefresh = true }
+                if kind.showsProgress, !report.discoveryTruncated { didCompleteFullRefresh = true }
             }
             switch kind {
             case .background(let pass): pendingPass = report.hasMore ? pass : nil

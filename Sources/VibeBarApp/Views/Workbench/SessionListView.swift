@@ -106,6 +106,7 @@ struct SessionListView: View {
             deviceChip: chip,
             modelLabel: model.displayModel(for: row.summary),
             isSelected: displayedID == row.id,
+            canDelete: row.canDelete,
             isDeleteMode: model.isDeleteMode,
             isChecked: model.checkedIDs.contains(row.id),
             actions: SessionRow.Actions(
@@ -153,10 +154,17 @@ struct SessionListView: View {
                 .disabled(!SessionManagerModel.isConvertible(row.summary) || model.isConverting)
         }
         Divider()
-        Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
-            model.requestDelete([row.summary])
+        if row.canDelete {
+            Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
+                model.requestDelete([row.summary])
+            }
+        } else if ClaudeSubagentFiles.isSubagentSummary(row.summary) {
+            Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {}.disabled(true)
+        } else if SessionVisibleRows.isHost(row.summary) {
+            Text(L10n.Workbench.Library.readOnlySource)
+        } else {
+            Text(SessionDeleteError.providerIsReadOnly(row.summary.provider).message)
         }
-            .disabled(!SessionManagerModel.isDeletable(row.summary))
     }
 
     /// The list stops at `maximumLoadedSummaries` because a `LazyVStack`
@@ -321,6 +329,7 @@ struct SessionRow: View, Equatable {
     /// learned, and a row must not read a file to draw a chip.
     let modelLabel: String?
     let isSelected: Bool
+    let canDelete: Bool
     let isDeleteMode: Bool
     let isChecked: Bool
     let actions: Actions
@@ -334,6 +343,7 @@ struct SessionRow: View, Equatable {
             && lhs.deviceChip == rhs.deviceChip
             && lhs.modelLabel == rhs.modelLabel
             && lhs.isSelected == rhs.isSelected
+            && lhs.canDelete == rhs.canDelete
             && lhs.isDeleteMode == rhs.isDeleteMode
             && lhs.isChecked == rhs.isChecked
             && lhs.density.profile == rhs.density.profile
@@ -478,11 +488,15 @@ struct SessionRow: View, Equatable {
         Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
             .font(.system(size: density.subtitleFontSize + 3))
             .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-            .opacity(SessionManagerModel.isDeletable(summary) ? 1 : 0.3)
+            .opacity(canDelete ? 1 : 0.3)
             .padding(.top, 1)
-            .help(SessionManagerModel.isDeletable(summary)
+            .help(canDelete
                 ? L10n.Workbench.Sessions.Row.includeInDeletion
-                : SessionDeleteError.providerIsReadOnly(summary.provider).message)
+                : (ClaudeSubagentFiles.isSubagentSummary(summary)
+                    ? L10n.Workbench.Sessions.Row.select
+                    : SessionVisibleRows.isHost(summary)
+                        ? L10n.Workbench.Library.readOnlySource
+                        : SessionDeleteError.providerIsReadOnly(summary.provider).message))
             .accessibilityLabel(L10n.Workbench.Sessions.Row.select)
     }
 

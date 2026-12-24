@@ -165,7 +165,9 @@ final class SessionMarkdownExporter {
             throw ExportFailure(message: L10n.Workbench.Sessions.Export.unreadable)
         }
         if let truncation = read.truncation {
-            metadata.partialNote = L10n.Workbench.Sessions.Export.partial(count: AppLocale.number(truncation.shownMessages))
+            metadata.partialNote = truncation.canLoadAll
+                ? L10n.Workbench.Sessions.Export.partial(count: AppLocale.number(truncation.shownMessages))
+                : L10n.Workbench.Sessions.Remote.excerptHead(head: truncation.shownMessages)
         }
         let messages = read.document.messages
         let header = metadata

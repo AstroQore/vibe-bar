@@ -81,15 +81,15 @@ struct TranscriptView: View {
                     } else if let error = model.transcriptError {
                         message(error, systemImage: "exclamationmark.triangle")
                     } else if let document = model.transcript {
+                        if let truncation = model.transcriptTruncation {
+                            truncationBanner(truncation)
+                        }
                         if document.messages.isEmpty {
                             message(
                                 L10n.Workbench.Sessions.Transcript.noMessages,
                                 systemImage: "text.alignleft"
                             )
                         } else {
-                            if let truncation = model.transcriptTruncation {
-                                truncationBanner(truncation)
-                            }
                             transcriptPager(document: document, proxy: proxy)
                                 .id(Self.pageAnchorID)
                             let range = TranscriptPageWindow.range(
@@ -208,20 +208,24 @@ struct TranscriptView: View {
                 .font(.system(size: density.subtitleFontSize))
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 5) {
-                Text(L10n.Workbench.Sessions.Transcript.truncatedTitle(
-                    count: truncation.shownMessages
-                ))
-                    .font(.system(size: density.subtitleFontSize, weight: .semibold))
-                Text(L10n.Workbench.Sessions.Transcript.truncatedDetail(
-                    parsed: Self.bytes(truncation.parsedBytes),
-                    file: Self.bytes(truncation.fileBytes)
-                ))
-                    .font(.system(size: max(10, density.resetCountdownFontSize)))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(L10n.Workbench.Sessions.Transcript.loadAll) { model.loadEntireTranscript() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                if truncation.canLoadAll {
+                    Text(L10n.Workbench.Sessions.Transcript.truncatedTitle(
+                        count: truncation.shownMessages
+                    ))
+                        .font(.system(size: density.subtitleFontSize, weight: .semibold))
+                    Text(L10n.Workbench.Sessions.Transcript.truncatedDetail(
+                        parsed: Self.bytes(truncation.parsedBytes),
+                        file: Self.bytes(truncation.fileBytes)
+                    ))
+                        .font(.system(size: max(10, density.resetCountdownFontSize)))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(L10n.Workbench.Sessions.Transcript.loadAll) { model.loadEntireTranscript() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                } else {
+                    Text(L10n.Workbench.Sessions.Remote.excerptHead(head: truncation.shownMessages))
+                }
             }
             Spacer(minLength: 0)
         }

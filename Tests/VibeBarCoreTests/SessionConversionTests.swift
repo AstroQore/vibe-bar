@@ -257,6 +257,39 @@ final class SessionConversionTests: XCTestCase {
 
     // MARK: - Safety
 
+    func testConversionReadsResolvedTranscriptInsteadOfLocator() throws {
+        try makeRoots()
+        let body = try writeClaudeSource()
+        let location = URL(fileURLWithPath: body.sourcePath).deletingLastPathComponent()
+            .appendingPathComponent("metadata.jsonl")
+        try Data("fixture metadata".utf8).write(to: location)
+        let summary = SessionSummary(provider: .claude, sessionID: body.sessionID, projectDir: body.projectDir,
+                                     sourcePath: location.path)
+        let adapter = SeparateClaudeTranscript(summary: summary, body: URL(fileURLWithPath: body.sourcePath))
+        let registry = SessionProviderRegistry(adapters: [adapter, CodexSessionAdapter()])
+        let result = try SessionConverter(homeDirectory: home.path, registry: registry).convert(summary)
+        let read = try CodexSessionAdapter().parseTranscript(fileURL: URL(fileURLWithPath: result.summary.sourcePath))
+        XCTAssertTrue(conversation(read).contains { $0.contains("Please list the files.") })
+    }
+
+    private struct SeparateClaudeTranscript: SessionProviderAdapter {
+        let provider = SessionProvider.claude
+        let summary: SessionSummary
+        let body: URL
+        let adapter = ClaudeSessionAdapter()
+
+        func roots(homeDirectory: String) -> [URL] { adapter.roots(homeDirectory: homeDirectory) }
+        func discoverSessionFiles(homeDirectory: String) -> [URL] { [] }
+        func extractMetadata(fileURL: URL) throws -> SessionSummary { summary }
+        func transcriptFileURL(for fileURL: URL) -> URL? { body }
+        func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
+            try adapter.parseTranscript(fileURL: body, range: range)
+        }
+        func deletionPlan(for summary: SessionSummary, homeDirectory: String) throws -> SessionDeletionPlan {
+            try adapter.deletionPlan(for: summary, homeDirectory: homeDirectory)
+        }
+    }
+
     func testAMissingTargetRootIsRefusedAndNothingIsCreated() throws {
         try makeRoots(claude: true, codex: false)
         let source = try writeClaudeSource()
