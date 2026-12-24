@@ -2904,6 +2904,84 @@ normative until folded into its section.
    definite or an ambiguous `507`, a complete or incomplete head, a page
    boundary and a crash. The restructuring into explicit state types follows
    the merge.
+19. **Sharing consent is its own record (§ 4.6, replaces the `sharing` flag as
+   the authority).** A grant generation G is created by the decision that
+   turns sharing on: the legacy root creates G1, a restore creates the next.
+   `usage_summary_consent` records live under
+   `withdraw/<subject>/<grant>` and `restore/<subject>/<grant>`. Any eligible
+   full Mac may withdraw G, in its own record space, whatever subject
+   revision it had seen; every withdrawal of G closes the same generation.
+   Only the fixed importer restores, once per G, naming one verified
+   withdrawal of G; the restore's digest is the next generation. A restore
+   whose named withdrawal cannot be read is not accepted: sharing stays
+   paused for missing evidence. A late withdrawal of G does not touch a later
+   generation. A reader that receives the whole chain at once adopts the
+   latest valid generation directly. While G is closed, a subject edit is
+   invalid on both ends.
+20. **A withdrawal takes effect locally first.** On confirmation the Mac
+   writes the withdrawal intent and the closed latch for (workspace, device,
+   subject, root, grant, operation) in one local transaction, before any
+   network, catch-up, flush, authority or restart-conflict check. From then
+   on nothing of that generation is built or signed here, and after a restart
+   the latch is loaded before any forwarding runs. Applying a feed page that
+   carries a withdrawal sets the latch in the same transaction, so a build
+   never depends on some reader having resolved consent. The intent is
+   retried against the same grant only: satisfied once any withdrawal of G is
+   verified, finished once G was restored, never moved to a later
+   generation. A new device identity does not inherit an old intent.
+21. **Record identity is separate from revision depth.** A subject revision's
+   id is `subject/<subject>/<revision>/<operation-id>`; the operation id is
+   made and stored once per user action, a retry keeps it, a replanned
+   action gets a new one. Two branches may hold the same revision number.
+22. **One settlement for every `usage-summary` envelope.** Settling answers
+   only whether a signed envelope landed: committed, definitely refused,
+   displaced (a verified different commit at that head), unknown, or waiting
+   for evidence. An unknown envelope is kept; it is never dropped because the
+   business reason for it lapsed. What happens next is the operation's own
+   policy (claim, subject decision, handoff decision, withdrawal, projection
+   batch, projection manifest): resend the same bytes while its evidence
+   holds, otherwise stop pushing it. V1 adds no Relay call for an atomic
+   cancel, so an envelope whose evidence lapsed and whose outcome stays
+   unknown freezes that owner's `usage-summary` outbox until evidence or an
+   explicit recovery settles it; another full Mac can take the statistics
+   over. A blocked collection blocks only itself: other collections and the
+   heartbeat keep going. Stage 4D uses this entry point and adds no second
+   resender; its journal says which plan an envelope belongs to, and a plan
+   that lapsed signs nothing new but does not clear the outbox.
+23. **A confirmed handoff is durable evidence (§ 9.2, § 9.3).** Resolution
+   order: the contract already confirmed, then whether readable decisions
+   continue it, then a valid resolution, and only then unconfirmed markers
+   and other tips. A lost decision keeps its (writer, H) and is marked as
+   awaiting evidence; a remaining readable bind is never promoted over it and
+   a changed marker never moves H. The state carries the binding's content
+   (via, subject, writer, hour, start, decision digest, authority claim), and
+   an immutable `binding/<subject>/<decision-digest>` receipt, published by
+   the projector that applied the contract, lets a new device reach the same
+   (writer, H). Reconfirming a lost decision creates such a receipt for the
+   same writer, H and kind and nothing else. With no decision, receipt or
+   verifiable state the answer is recovery, not a guess. A conflict exists
+   only when one writer's tips disagree on binding or hour, or two writers
+   hold valid binds; a resolution must cite a set that meets this, and may
+   change an adopted contract only if that contract is in the set. Confirming
+   a decision binds the marker's content (writer, via, hour, eligibility),
+   not the writer's device head. When two v1 workspaces share a producer, a
+   new bind by that producer is refused and nothing is cut off by `via`
+   alone.
+24. **A writer root names its claim; adoption checks continuity (§ 4.6, § 5
+   A8).** A writer's revision 1 carries `authority_claim`: a structurally
+   valid claim published by the same owner, at or before the root in that
+   owner's stream. A claim that later loses does not void the root; a root
+   already pinned is not replaced. A result is adopted only if, besides
+   authority, completeness and the floor, it continues every pin: a pinned
+   root that became unreadable may appear as paused with its context kept,
+   never swapped for another root or left out; a contract and a closed
+   generation carry over the same way. The pins (root, last verified
+   revision, legacy identity, accounting zone, grant, binding evidence) are
+   stored apart from the displayed result, so a lost accepted row means
+   recovery, not a first start. Adoption re-checks the feed mark, the
+   previous manifest, the pins and the local latch and writes the result,
+   the adoption mark and the pins in one transaction; every business
+   signature compares the adopted manifest too.
 
 ### 13.2 Still open
 
