@@ -42,7 +42,7 @@ final class AppEnvironment: ObservableObject {
         return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),
             quota: DeviceSyncQuotaService(engine: engine),
             sessions: DeviceSyncSessionService(engine: engine, ledger: usageLedger),
-            transcripts: DeviceSyncTranscriptService(engine: engine),
+            transcripts: DeviceSyncTranscriptService(engine: engine, sessionReader: SessionReviewIndex()),
             localSessionIndex: { [weak self] in
                 guard let index = self?.sessionIndexStorage else { return (nil, 0) }
                 return (index.store, index.refreshes?.state.generation ?? 0)

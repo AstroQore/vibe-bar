@@ -12,6 +12,7 @@ struct DeviceSyncTranscriptPreparation {
         let indexedSize: Int64
         let indexedActivity: Date?
         let indexFallback: UInt64
+        let isHost: Bool
 
         init(_ row: SessionSummary, generation: UInt64, registry: SessionProviderRegistry) {
             path = row.sourcePath
@@ -21,9 +22,17 @@ struct DeviceSyncTranscriptPreparation {
             transcriptFile = resolved == path ? file : resolved.flatMap(FileStamp.init)
             // Summary details are the fallback for non-file locators.
             // A metadata-only index update cannot invalidate a real log.
-            indexedSize = file == nil ? row.sizeBytes : 0
-            indexedActivity = file == nil ? row.lastActiveAt ?? row.createdAt : nil
+            isHost = row.isArchived != nil
+            indexedSize = file == nil || isHost ? row.sizeBytes : 0
+            indexedActivity = file == nil || isHost ? row.lastActiveAt ?? row.createdAt : nil
             indexFallback = file == nil ? generation : 0
+        }
+        func matchesIndexedHostRow(_ row: SessionSummary, allowingMissingBody: Bool = false) -> Bool {
+            guard isHost, row.isArchived == false, path == row.sourcePath,
+                  indexedSize == row.sizeBytes, indexedActivity == (row.lastActiveAt ?? row.createdAt),
+                  file == FileStamp(path) else { return false }
+            guard let transcriptPath, let transcriptFile else { return allowingMissingBody && file != nil }
+            return transcriptFile == FileStamp(transcriptPath)
         }
 
     }

@@ -22,6 +22,7 @@ public actor DeviceSyncTranscriptService {
     private let engine: DeviceSyncEngine
     private let homeDirectory: String
     private let registry: SessionProviderRegistry
+    private let sessionReader: SessionReviewIndex?
     private let byteBudget: Int
     private let clock: @Sendable () -> Date
     private let load: Loader
@@ -31,10 +32,13 @@ public actor DeviceSyncTranscriptService {
         let index: ObjectIdentifier
         let generation: UInt64
         var offset: Int?
+        var hostExports: [SessionProvider: Set<String>] = [:]
     }
 
     private var lastValidatedRules: DeviceSyncPreferences.ProjectRules?
     private var pruneHour: Int64?
+    private var prunedGeneration: UInt64?
+    private var preferredHostActivity: [SyncTranscript.Key: Int64] = [:]
     private var bodyHeads: UInt64?
     private var expiryHour: Int64?
     private var bodyPeers: Set<String> = []
@@ -54,8 +58,10 @@ public actor DeviceSyncTranscriptService {
     private var synchronizationObservers: [UUID: AsyncStream<SynchronizationEvent>.Continuation] = [:]
 
     public init(engine: DeviceSyncEngine, homeDirectory: String = RealHomeDirectory.path, byteBudget: Int = DeviceSyncTranscriptService.defaultByteBudget,
-                clock: @escaping @Sendable () -> Date = { Date() }, load: Loader? = nil) {
+                clock: @escaping @Sendable () -> Date = { Date() }, load: Loader? = nil,
+                sessionReader: SessionReviewIndex? = nil) {
         self.engine = engine
+        self.sessionReader = sessionReader
         self.homeDirectory = homeDirectory
         self.registry = SessionProviderRegistry.standard(homeDirectory: homeDirectory)
         self.byteBudget = max(0, byteBudget)
@@ -101,6 +107,8 @@ public actor DeviceSyncTranscriptService {
     public func detach() {
         attached = false
         pruneHour = nil
+        prunedGeneration = nil
+        preferredHostActivity = [:]
         lastValidatedRules = nil
         bodyHeads = nil
         expiryHour = nil
@@ -209,10 +217,12 @@ public actor DeviceSyncTranscriptService {
             try await engine.store.expireTranscriptPayloads(before: now - SyncSession.retainedSeconds)
             expiryHour = now / 3600
         }
-        if preferences.shareTranscripts, rulesChanged || pruneHour != now / 3600 {
+        if preferences.shareTranscripts, rulesChanged || pruneHour != now / 3600 || prunedGeneration != generation {
             try await prune(index: index, rules: rules, now: now, rulesChanged: rulesChanged)
             preparation.expire(before: now - SyncSession.retainedSeconds)
             pruneHour = now / 3600
+            if index != nil { prunedGeneration = generation }
+            preferredHostActivity = preferredHostActivity.filter { $0.value >= now - SyncSession.retainedSeconds }
             if index != nil { lastValidatedRules = rules }
         }
         // Feed changes should never accelerate speculative file reads,
@@ -321,7 +331,7 @@ public actor DeviceSyncTranscriptService {
                 guard responseExpiry[response.identifier] == nil else { continue }
                 if sharing {
                     guard let index else { continue }
-                    let summary = try await index.summary(provider: request.key.provider, sessionID: request.key.id)
+                    let summary = try await preferredSummary(index: index, key: request.key)
                     let available: Bool
                     if let summary {
                         available = try await publish(summary, generation: generation, rules: rules, now: now,
@@ -344,19 +354,25 @@ public actor DeviceSyncTranscriptService {
 
     private func prune(index: SessionIndexStore?, rules: DeviceSyncPreferences.ProjectRules,
                        now: Int64, rulesChanged: Bool) async throws {
+        let archived = if let sessionReader, index != nil {
+            try await sessionReader.archivedTranscriptKeys()
+        } else { Set<SyncTranscript.Key>() }
         var expired: Set<SyncTranscript.Key> = []
         for (key, body) in bodies {
-            if body.active < now - SyncSession.retainedSeconds {
+            if body.active < now - SyncSession.retainedSeconds || archived.contains(key) {
                 expired.insert(key)
-            } else if rulesChanged {
-                if let index {
-                    if let summary = try await index.summary(provider: key.provider, sessionID: key.id),
+            } else if rulesChanged || (sessionReader == nil && (key.provider == .grok || key.provider == .cursor)) {
+                let summary = if let index { try await preferredSummary(index: index, key: key) } else { nil as SessionSummary? }
+                if let summary, summary.isArchived == true {
+                    expired.insert(key)
+                } else if rulesChanged, index != nil {
+                    if let summary,
                        rules.allowsSession(summary, home: homeDirectory),
                        registry.transcriptFileURL(for: summary).map({ rules.allowsSessionPath($0.path) }) ?? true {
                         continue
                     }
                     expired.insert(key)
-                } else if rules.hasExclusions {
+                } else if rulesChanged, rules.hasExclusions {
                     expired.insert(key)
                 }
             }
@@ -392,15 +408,40 @@ public actor DeviceSyncTranscriptService {
         let deadline = ContinuousClock.now + .milliseconds(250)
         var attempts = 0
         var visited = 0
+        for row in page.summaries where row.isArchived == false {
+            if let target = target(row, rules: rules, now: now), preparation.canTrack(target.key) {
+                preferredHostActivity[target.key] = max(preferredHostActivity[target.key] ?? 0, target.active)
+            }
+        }
         for summary in page.summaries {
             try Task.checkCancellation()
-            if let target = target(summary, rules: rules, now: now), preparation.canTrack(target.key) {
-                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation, registry: registry)
+            guard ContinuousClock.now < deadline else { break }
+            if let target = target(summary, rules: rules, now: now), preparation.canTrack(target.key),
+               !prefersHost(over: summary, key: target.key, active: target.active) {
                 let check = preparation.checked[target.key]
+                if check?.revision.matchesIndexedHostRow(summary) == true {
+                    visited += 1
+                    continue
+                }
+                if summary.isArchived == nil, summary.provider == .grok || summary.provider == .cursor,
+                   let sessionReader,
+                   let preferred = try await sessionReader.preferredSyncSummary(provider: target.key.provider, id: target.key.id),
+                   preferred.sourcePath != summary.sourcePath {
+                    visited += 1
+                    continue
+                }
+                if summary.provider == .grok, summary.isArchived == false,
+                   let check, check.revision.transcriptPath == nil,
+                   check.revision.matchesIndexedHostRow(summary, allowingMissingBody: true),
+                   knownMissingHostExport(summary, deadline: deadline) {
+                    visited += 1
+                    continue
+                }
+                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation, registry: registry)
                 if revision.transcriptPath.map(rules.allowsSessionPath) ?? true,
                    check?.revision != revision, check.map({ $0.active <= target.active }) ?? true {
                     // Leave the first unprocessed row for the next tick.
-                    guard attempts < 8, attempts == 0 || ContinuousClock.now < deadline else { break }
+                    guard attempts < 8 else { break }
                     let requestRevision = await engine.collectionRevision(SyncTranscript.requestCollection)
                     guard queued.isEmpty, requestHeads == requestRevision else { break }
                     attempts += 1
@@ -414,6 +455,37 @@ public actor DeviceSyncTranscriptService {
         scan?.offset = end < page.totalCount ? end : nil
     }
 
+    private func preferredSummary(index: SessionIndexStore, key: SyncTranscript.Key) async throws -> SessionSummary? {
+        if (key.provider == .grok || key.provider == .cursor), let sessionReader {
+            return try await sessionReader.preferredSyncSummary(provider: key.provider, id: key.id)
+        }
+        return try await index.summary(provider: key.provider, sessionID: key.id)
+    }
+
+    /// Negative hints only suppress checks for previously unreadable CLI
+    /// rows with unchanged index metadata. Positive reads always use the kit
+    /// for path validation, duplicate detection, and desktop legacy fallback.
+    private func knownMissingHostExport(_ row: SessionSummary, deadline: ContinuousClock.Instant) -> Bool {
+        if let ids = scan?.hostExports[row.provider] { return !ids.contains(row.sessionID) }
+        let root = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/agent-host/projects")
+        guard let projects = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil),
+              projects.count <= 10_000 else { return false }
+        var ids: Set<String> = []
+        for project in projects {
+            guard ContinuousClock.now < deadline else { return false }
+            let transcripts = project.appendingPathComponent("agent-transcripts")
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: transcripts.path) else { continue }
+            ids.formUnion(entries)
+            guard ids.count <= DeviceSyncTranscriptPreparation.maximumTracked else { return false }
+        }
+        scan?.hostExports[row.provider] = ids
+        return !ids.contains(row.sessionID)
+    }
+
+    private func prefersHost(over row: SessionSummary, key: SyncTranscript.Key, active: Int64) -> Bool {
+        row.isArchived == nil && preferredHostActivity[key] == active
+    }
+
     private func target(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
                         now: Int64) -> (key: SyncTranscript.Key, active: Int64)? {
         guard row.isArchived != true, let id = SyncSession.sessionID(row.sessionID),
@@ -425,7 +497,8 @@ public actor DeviceSyncTranscriptService {
 
     private func publish(_ row: SessionSummary, generation: UInt64, rules: DeviceSyncPreferences.ProjectRules,
                          now: Int64, requestedUntil: Int64) async throws -> Bool {
-        guard let target = target(row, rules: rules, now: now) else { return false }
+        guard let target = target(row, rules: rules, now: now),
+              !prefersHost(over: row, key: target.key, active: target.active) else { return false }
         let revision = DeviceSyncTranscriptPreparation.Revision(row, generation: generation, registry: registry)
         guard revision.transcriptPath.map(rules.allowsSessionPath) ?? true else { return false }
         return try await publish(row, target: target, revision: revision, now: now, requestedUntil: requestedUntil)
@@ -461,7 +534,8 @@ public actor DeviceSyncTranscriptService {
             catch is CancellationError { throw CancellationError() }
             catch { window = nil }
             try Task.checkCancellation()
-            guard DeviceSyncTranscriptPreparation.Revision(row, generation: revision.indexFallback, registry: registry) == revision else { return false }
+            let verified = DeviceSyncTranscriptPreparation.Revision(row, generation: revision.indexFallback, registry: registry)
+            guard verified == revision else { return false }
             excerpt = try window.flatMap {
                 try DeviceSyncTranscriptPreparation.Excerpt(SyncTranscript.Body(key: key, active: active, window: $0).wire)
             }
