@@ -2829,6 +2829,80 @@ normative until folded into its section.
    facts in an hour took one 15.9 s round); a correction that moves facts
    across several hours is one group and can exceed the page budget.
 
+13. **Price difference at a takeover (§ 5 A4 (e), § 6 step 8).** A report is
+   always required before the takeover can be confirmed; what it can say is
+   decided by the evidence, never by the caller. With `A` the predecessor's
+   published amount, `B` the current facts and attribution at the old prices
+   and `C` the same at the new prices, the price effect is `C − B` and the
+   rest is `B − A`. Three levels: complete (old and new tables and enough of
+   both inputs: every class of A4 (e)); price only (a verified old table and
+   the current inputs: the price effect, what else can be identified, and a
+   signed unattributed remainder); result only (no old table: old and new
+   amounts, the range affected, the unattributed difference and why). Only a
+   missing old table lowers the level; a parse error, incomplete input or a
+   digest mismatch does not pass as one. An old table counts only when its
+   `pricing_digest` matches. Each Mac keeps the last few resolved price
+   tables it used, by digest; V1 synchronises none. Final days are never
+   repriced, and a change in unpriced tokens is shown.
+14. **A child checkpoint dominates its parent's (§ 4.10, § 5).** Readers
+   check it, not only the writer: a takeover's `required_inputs` must
+   dominate its own `predecessor_inputs` and, when the parent claim has a
+   checkpoint, the parent's `required_inputs`; the same owner at the same
+   head has the same hash; the omissions § 4.4 allows still apply. A claim
+   whose parent checkpoint or a revoked source's last head has not been read
+   yet is pending evidence, not invalid, so a reader waits instead of letting
+   the predecessor become the authority again. An invalid child is never a
+   root of its own. `initial`, the first takeover after an `initial` with no
+   checkpoint, and both forms of `restart` are checked as before.
+15. **Only an orphan claim is visible (§ 5 A2–A3).** The default is to wait,
+   keeping the last accepted result and saying what is missing. An orphan
+   stops an `initial` but proves no amount and no floor. After a complete
+   drain with nothing left to read (no paging, roster verified, key packets
+   held, no payload awaiting redecoding, no local read error) the user may
+   choose to start the statistics again; they are told what cannot be
+   verified, through which day final results cannot be recovered, which
+   sources can be regenerated, and that devices holding the old result may
+   keep it for a while. No timeout turns waiting into a restart. If the old
+   chain appears later, control does not move on its own: it is a conflict
+   the user resolves (A12), and a projector that had stepped down does not
+   resume writing.
+16. **Stage 4C invariants.** A decision moves only by a new explicit
+   decision (a pinned root is not replaced on a failed read; an observed
+   withdrawal is lifted only by a restore that names it; a fixed H changes
+   only through a valid resolution). Every signature is preceded by a check
+   of the operator's standing and of the exact object the confirmation was
+   shown for (workspace, device, claim digest, subject revision digest,
+   handoff tips and marker evidence, operation). A withdrawal is safe without
+   the remote tombstone: once observed and stored locally, nothing of that
+   consent generation is built or signed again.
+17. **Stage 4D invariants and shape.** The only unit that takes effect is one
+   complete, verified result. Signed, sent, acknowledged and adopted are four
+   states, and a definite refusal is kept apart from an unknown outcome.
+   A plan that stopped being valid signs no new business commit; settling the
+   outcome of an old commit and advancing the old plan use different entry
+   points with different conditions. The publisher is three independent
+   dimensions, not one enum: a persisted phase (idle, planned, writing
+   records, manifest pending, verifying, adopted, retired), a transport state
+   read from the outbox (clear, unresolved, refused for storage), and an
+   eligibility derived each round from the control records. Ordinary new
+   usage lets the running plan finish and schedules the next; an authority
+   change, a withdrawal, a bound attribution change or a stale price
+   confirmation stops it. Each round runs in one order: workspace and roster,
+   the exact outcome of what is in the outbox, progress from acknowledged
+   heads and receipts, authority and consent, invalid plans and storage
+   refusals, the next allowed write, then verification and adoption. It is
+   verified by a small reference model explored exhaustively, the same event
+   sequences run against the implementation with a controllable Relay, and
+   seeded long random runs on the loopback Relay, with one liveness rule:
+   once network, storage, authority and consent settle, an eligible plan
+   reaches adopted or an explicit manual recovery in finitely many steps.
+18. **The forwarder before it merges.** Stage 3's journal gets a state table
+   (which states may complete the incomplete head, who owns it, what a
+   restart handles first) and a small crossed model test: withdrawal, a
+   definite or an ambiguous `507`, a complete or incomplete head, a page
+   boundary and a crash. The restructuring into explicit state types follows
+   the merge.
+
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
