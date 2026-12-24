@@ -1006,16 +1006,24 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let root = UPF.revision(zone: "Asia/Tokyo")
         let contract = UPF.handoff(writer: UPF.w1, hour: h)
         let prior = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
-            timeZone: root.timeZone, handoffs: [contract.digest], link: "bound", writers: [UPF.w1], requestDetail: "partial")
+            timeZone: root.timeZone, handoffs: [contract.digest], link: "bound", writers: [UPF.w1], requestDetail: "partial", legacyVia: UPF.producer)
         var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1)],
             writers: [UPF.w1: [UPF.event(UPF.w1, id: nil, t: h - 1, tokens: 5),
                              UPF.event(UPF.w1, id: nil, t: h, tokens: 9)]],
             subjects: [], handoffs: [contract], reference: .init(states: [prior]))
+        let frozen = UsageSummaryDay(scope: "device", subject: root.subject, tool: .codex, day: "2025-11-20",
+                                     micros: 9, tokens: 11, sources: ["legacy_hour"], final: "frozen")
+        input.reference.days = [frozen]
         let paused = SyncUsageSummary.resolve(input)
+        XCTAssertTrue(paused.subjects.paused.contains(root.subject))
+        XCTAssertNil(paused.subjects.selected[root.subject])
         XCTAssertEqual(paused.writers[UPF.w1]?.zone, root.timeZone)
         XCTAssertEqual(paused.writers[UPF.w1]?.lower, h)
         let during = try UsageProjection.run(input).get()
+        XCTAssertEqual(during.days.first { $0.id == frozen.id }, frozen)
         let state = try XCTUnwrap(during.states.first { $0.subject == root.subject })
+        XCTAssertEqual(state.revision, prior.revision)
+        XCTAssertEqual(state.legacyVia, prior.legacyVia)
         XCTAssertEqual(state.link, prior.link)
         XCTAssertEqual(state.handoffs, prior.handoffs)
         XCTAssertEqual(state.writers, prior.writers)

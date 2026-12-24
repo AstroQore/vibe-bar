@@ -1173,3 +1173,155 @@ extension UsageAuthorityClaimTests {
         XCTAssertNil(missing?.accepted)
     }
 }
+
+extension UsageAuthorityClaimTests {
+    private func createSharedSubject(_ engine: DeviceSyncEngine, producer: UUID = UUID()) async throws -> (String, UUID) {
+        let workspace = UUID()
+        let plan = try await engine.debugPrepareUsageDecision(
+            .legacyRoot(workspace: workspace, producer: producer, name: "Build host", timeZone: "UTC"), now: now)
+        _ = try await engine.debugCommitUsageDecision(plan)
+        return (UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
+                                           producer: producer.uuidString.lowercased()), producer)
+    }
+
+    func testSubjectRenameIsReadByPeerAndStaleConfirmationCannotSign() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        _ = try await claim(nodes[0])
+        let (subject, _) = try await createSharedSubject(nodes[0])
+        let stale = try await nodes[0].debugPrepareUsageDecision(.rename(subject: subject, name: "Stale"), now: now)
+        let rename = try await nodes[0].debugPrepareUsageDecision(.rename(subject: subject, name: "New name"), now: now)
+        _ = try await nodes[0].debugCommitUsageDecision(rename)
+        try await expectProtocolError("usage_decision_changed") {
+            _ = try await nodes[0].debugCommitUsageDecision(stale)
+        }
+        try await nodes[1].pull()
+        let read = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertEqual(read.subjects.selected[subject]?.name, "New name")
+    }
+
+    func testLocalWithdrawalSurvivesRefusalAndRequiresNamedRestore() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let importer = nodes[1]
+        try await importer.debugEnableLegacyUsage()
+        let (subject, producer) = try await createSharedSubject(importer)
+        let withdraw = try await importer.debugPrepareUsageDecision(.withdraw(subject: subject), now: now)
+        await transport.arm(status: 507, code: "storage_pressure")
+        do {
+            _ = try await importer.debugCommitUsageDecision(withdraw)
+            XCTFail("Expected remote refusal")
+        } catch SyncRelayError.storagePressure {}
+        let view = try await importer.legacyForwardingControls(now: now)
+        XCTAssertTrue(view.paused.contains(subject))
+        let via = producer.uuidString.lowercased()
+        let writer = try await importer.legacyForwardingWriter(now: now)
+        let recordID = "v1cov/\(via)"
+        let payload: SyncJSON = .object(["id": .string(recordID), "kind": .string("usage_legacy_coverage"),
+                                        "subject": .string(subject), "via": .string(via)])
+        try await expectProtocolError("legacy_sharing_changed") {
+            try await importer.submitLegacyUsage([.init(identifier: recordID, payload: payload)],
+                boundTo: writer.binding, expectedHead: writer.head ?? 0, complete: true)
+        }
+        try await nodes[0].pull()
+        let remote = try await nodes[0].debugUsageDecisions(now: now)
+        XCTAssertEqual(remote.subjects.selected[subject]?.sharing, true)
+        await importer.stop()
+        try await importer.restoreFromDisk()
+        try await importer.debugEnableLegacyUsage()
+        let reopened = try await importer.legacyForwardingControls(now: now)
+        XCTAssertTrue(reopened.paused.contains(subject))
+        try await expectProtocolError("usage_decision_withdrawal") {
+            _ = try await importer.debugPrepareUsageDecision(.restore(subject: subject, withdrawal: self.price.digest), now: self.now)
+        }
+        let retry = try await importer.debugPrepareUsageDecision(.withdraw(subject: subject), now: now + 1)
+        XCTAssertEqual(retry.payload, withdraw.payload)
+        let digest = try await importer.debugCommitUsageDecision(retry)
+        let restore = try await importer.debugPrepareUsageDecision(.restore(subject: subject, withdrawal: digest), now: now + 2)
+        _ = try await importer.debugCommitUsageDecision(restore)
+        let restored = try await importer.legacyForwardingControls(now: now)
+        XCTAssertFalse(restored.paused.contains(subject))
+        XCTAssertTrue(restored.subjects[subject]?.sharing == true)
+    }
+
+    func testExplicitMarkerDecisionAndStaleClaimRefusesSignature() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let a = try await claim(nodes[0])
+        let (subject, producer) = try await createSharedSubject(nodes[0])
+        let (writer, writerID, marker) = try await enrollDecisionWriter(host: nodes[0], producer: producer)
+        let link = try await nodes[0].debugPrepareUsageDecision(.bind(subject: subject, writer: writerID), now: now)
+        _ = try await nodes[0].debugCommitUsageDecision(link)
+        try await nodes[1].pull()
+        let observed = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertEqual(observed.writers[writerID]?.link, "bound")
+        let h = try XCTUnwrap(observed.writers[writerID]?.lower)
+        let bounds = UsageAuthorityBounds(observed)
+        let via = producer.uuidString.lowercased()
+        XCTAssertTrue(bounds.includesLegacy(via: via, timestamp: h - 1))
+        XCTAssertFalse(bounds.includesLegacy(via: via, timestamp: h))
+        XCTAssertFalse(bounds.includesWriter(writerID, timestamp: h - 1))
+        XCTAssertTrue(bounds.includesWriter(writerID, timestamp: h))
+        let named = try await nodes[0].debugPrepareUsageDecision(.rename(subject: subject, name: "Linked host"), now: now)
+        _ = try await nodes[0].debugCommitUsageDecision(named)
+        try await nodes[1].pull()
+        let renamed = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertEqual(renamed.subjects.selected[subject]?.name, "Linked host")
+        XCTAssertEqual(renamed.writers[writerID]?.lower, h)
+        try await writer.sendHeartbeat(marker.setting("replaces", marker["replaces"]!.setting("hour", .string("2026-12-23T20:00:00Z"))))
+        try await nodes[1].pull()
+        let unchanged = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertEqual(unchanged.writers[writerID]?.lower, observed.writers[writerID]?.lower)
+        let rename = try await nodes[0].debugPrepareUsageDecision(.rename(subject: subject, name: "Changed"), now: now)
+        try await publish(nodes[0], key: a)
+        _ = try await claim(nodes[1])
+        try await expectProtocolError("usage_decision_changed") {
+            _ = try await nodes[0].debugCommitUsageDecision(rename)
+        }
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    private func enrollDecisionWriter(host: DeviceSyncEngine, producer: UUID) async throws -> (DeviceSyncEngine, String, SyncJSON) {
+        let temporary = await host.store.databaseURL.deletingLastPathComponent().deletingLastPathComponent()
+        let writer = DeviceSyncEngine(store: SyncStore(homeDirectory: temporary.appendingPathComponent("writer").path),
+            vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 1)
+        let code = try await host.announcePairing()
+        let check = try await writer.join(code: code, name: "Writer", role: .source)
+        _ = try await host.approvePairing(code: code, matchingCheck: check, sourceGrants: ["device": .write, "usage": .write])
+        try await writer.completeJoin()
+        let writerID = try await owner(writer)
+        let marker: SyncJSON = .object(["name": .string("Writer"), "platform": .string("linux"),
+            "app_version": .string("0"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false),
+            "replaces": .object(["via": .string(producer.uuidString.lowercased()), "hour": .string("2026-12-23T14:00:00Z")])])
+        try await writer.sendHeartbeat(marker)
+        return (writer, writerID, marker)
+    }
+
+    func testCompetingBindRejectRequiresResolutionAndRetiresOldTips() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let a = try await claim(nodes[0])
+        let (subject, producer) = try await createSharedSubject(nodes[0])
+        let (_, writer, _) = try await enrollDecisionWriter(host: nodes[0], producer: producer)
+        try await publish(nodes[0], key: a)
+        let bind = try await nodes[0].debugPrepareUsageDecision(.bind(subject: subject, writer: writer), now: now)
+        let bindDigest = try await nodes[0].debugCommitUsageDecision(bind) {
+            _ = try await self.claim(nodes[1])
+            let reject = try await nodes[1].debugPrepareUsageDecision(.reject(subject: subject, writer: writer), now: self.now)
+            _ = try await nodes[1].debugCommitUsageDecision(reject)
+        }
+        try await nodes[1].pull()
+        let via = producer.uuidString.lowercased()
+        let conflict = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertTrue(conflict.vias[via]?.conflict == true)
+        let resolve = try await nodes[1].debugPrepareUsageDecision(.resolve(subject: subject, keep: bindDigest), now: now)
+        XCTAssertEqual(resolve.payload["hour"], bind.payload["hour"])
+        _ = try await nodes[1].debugCommitUsageDecision(resolve)
+        try await expectProtocolError("usage_decision_changed") { _ = try await nodes[1].debugCommitUsageDecision(resolve) }
+        let resolved = try await nodes[1].debugUsageDecisions(now: now)
+        XCTAssertFalse(resolved.vias[via]?.conflict ?? true)
+        XCTAssertEqual(resolved.writers[writer]?.lower, bind.payload["hour"]?.text.flatMap(UsageSummaryInput.hourValue))
+    }
+}
