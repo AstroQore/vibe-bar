@@ -192,11 +192,20 @@ extension SyncStore {
         return stops.first
     }
 
-    private static func requireNoOrphanPublicationPlan(_ db: SyncDatabase, runID: String) throws {
-        let prefix = runID + "/"
+    private static func requireNoOrphanPublicationEvidence(_ db: SyncDatabase, key: UsagePublicationKey) throws {
+        let owner = "\(key.workspace)/\(key.device)"
+        // An owner mirror can exist before the first plan. Plan-scoped
+        // evidence must still have its claim's run.
         guard try db.all("""
-            SELECT 1 FROM usage_publication_journal WHERE category IN ('plan','target','receipt','fingerprints','terminal') AND id>=? AND id<? LIMIT 1
-            """, [.text(prefix), .text(runID + "0")]).isEmpty else {
+            SELECT 1 FROM usage_publication_journal AS evidence
+            WHERE evidence.category IN ('plan','target','receipt','fingerprints','terminal')
+                AND evidence.id>=? AND evidence.id<?
+                AND NOT EXISTS (
+                    SELECT 1 FROM usage_publication_journal AS run
+                    WHERE run.category='run' AND run.id=substr(evidence.id,1,?)
+                )
+            LIMIT 1
+            """, [.text(owner + "/"), .text(owner + "0"), .int(Int64(key.runID.utf8.count))]).isEmpty else {
             throw UsagePublicationRecovery.damagedJournal
         }
     }
@@ -208,7 +217,7 @@ extension SyncStore {
             let db = try db()
             guard let state = try Self.journalRead(db, category: "run", id: probe.runID, as: UsagePublicationRun.self)
             else {
-                try Self.requireNoOrphanPublicationPlan(db, runID: probe.runID)
+                try Self.requireNoOrphanPublicationEvidence(db, key: probe)
                 return .idle
             }
             guard state.plan.runID == probe.runID else { throw UsagePublicationRecovery.damagedJournal }
@@ -244,6 +253,7 @@ extension SyncStore {
                 }
                 return
             }
+            try Self.requireNoOrphanPublicationEvidence(db, key: plan.key)
             for prior in runs { _ = try Self.journalHeader(db, key: prior.plan) }
             guard try db.all("SELECT 1 FROM outbox WHERE collection=?", [.text(SyncCollection.usageSummary)]).isEmpty,
                   runs.allSatisfy({ ($0.phase == .retired || $0.phase == .adopted) && $0.storageStop == nil })
@@ -252,8 +262,6 @@ extension SyncStore {
                 // A damaged prior target is not a recoverable empty run.
                 _ = try Self.journalPlan(db, key: current.plan)
                 try Self.journalWrite(db, category: "terminal", id: current.plan.storageID, value: current)
-            } else {
-                try Self.requireNoOrphanPublicationPlan(db, runID: plan.key.runID)
             }
             guard try Self.journalRead(db, category: "plan", id: plan.key.storageID, as: UsagePublicationPlan.Header.self) == nil
             else { throw UsagePublicationJournalError.invalidTransition }

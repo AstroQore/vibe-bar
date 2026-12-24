@@ -156,6 +156,10 @@ final class UsagePublicationJournalTests: XCTestCase {
         let (unchanged, _) = try await loaded(store)
         XCTAssertEqual(confirmed, record)
         XCTAssertEqual(unchanged.phase, .writingRecords)
+        let clearedOutbox = try await store.pending(SyncCollection.usageSummary)
+        XCTAssertTrue(clearedOutbox.isEmpty)
+        XCTAssertEqual(UsagePublicationAction.select(phase: unchanged.phase, transport: .clear,
+            eligibility: .eligible, triggered: true, nextBatchConfirmed: confirmed != nil), .advanceConfirmed)
     }
 
     func testManifestConfirmationAndAdoptionSurviveSeparateCrashes() async throws {
@@ -178,6 +182,9 @@ final class UsagePublicationJournalTests: XCTestCase {
         await store.close()
         let (resumed, _) = try await loaded(store)
         XCTAssertEqual(resumed.phase, .manifestPending)
+        let confirmedManifest = try await store.usagePublicationReceipt(for: plan.key, batch: plan.batches.count)
+        XCTAssertEqual(UsagePublicationAction.select(phase: resumed.phase, transport: .clear,
+            eligibility: .eligible, triggered: true, nextBatchConfirmed: confirmedManifest != nil), .advanceConfirmed)
         var verifying = resumed
         verifying.phase = .verifying
         try await store.saveUsagePublicationRun(verifying, replacing: resumed)
@@ -308,6 +315,16 @@ extension UsagePublicationJournalTests {
         try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
         let (initial, _) = try await loaded(store)
         let db = try await store.db()
+        // Shadow only this connection's journal so the exact capacity
+        // fixture does not write hundreds of MiB to disk or WAL.
+        try db.exec("""
+            PRAGMA temp_store=MEMORY;
+            CREATE TEMP TABLE usage_publication_journal (
+                category TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(category, id)
+            ) WITHOUT ROWID;
+            INSERT INTO temp.usage_publication_journal SELECT * FROM main.usage_publication_journal;
+            """)
         let used = try XCTUnwrap(db.all("""
             SELECT SUM(LENGTH(body)) FROM usage_publication_journal
             WHERE category IN ('plan','target','fingerprints','mirror')
@@ -452,6 +469,22 @@ extension UsagePublicationJournalTests {
             try await store.installUsagePublicationPlan(old, fingerprints: fingerprints(old))
             XCTFail("A retired plan cannot be reinstalled")
         } catch UsagePublicationJournalError.invalidTransition {}
+    }
+
+    func testNewClaimCannotBypassOrphanedEvidenceFromOldClaim() async throws {
+        let store = try await fixtureStore()
+        let old = try plan()
+        let next = try plan(term: 2)
+        try await store.installUsagePublicationPlan(old, fingerprints: fingerprints(old))
+        let db = try await store.db()
+        try db.run("DELETE FROM usage_publication_journal WHERE category IN ('run','plan','target')")
+        guard case .recovery(.damagedJournal) = try await store.usagePublicationJournal(for: run(2)) else {
+            return XCTFail("A new claim must detect orphaned evidence from the same owner")
+        }
+        do {
+            try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
+            XCTFail("Orphaned evidence must be recovered before installation")
+        } catch UsagePublicationRecovery.damagedJournal {}
     }
 
     func testFirstInstallChecksOutboxAndTerminalPreventsReinstallAfterReclamation() async throws {
