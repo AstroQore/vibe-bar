@@ -7,15 +7,18 @@ struct DeviceSyncTranscriptPreparation {
     struct Revision: Equatable {
         let path: String
         let file: FileStamp?
+        let transcriptPath: String?
         let transcriptFile: FileStamp?
         let indexedSize: Int64
         let indexedActivity: Date?
         let indexFallback: UInt64
 
-        init(_ row: SessionSummary, generation: UInt64) {
+        init(_ row: SessionSummary, generation: UInt64, registry: SessionProviderRegistry) {
             path = row.sourcePath
             file = FileStamp(path)
-            transcriptFile = Self.separateLog(for: row).flatMap { FileStamp($0.path) }
+            let resolved = registry.transcriptFileURL(for: row)?.path
+            transcriptPath = resolved
+            transcriptFile = resolved == path ? file : resolved.flatMap(FileStamp.init)
             // Summary details are the fallback for non-file locators.
             // A metadata-only index update cannot invalidate a real log.
             indexedSize = file == nil ? row.sizeBytes : 0
@@ -23,10 +26,6 @@ struct DeviceSyncTranscriptPreparation {
             indexFallback = file == nil ? generation : 0
         }
 
-        static func separateLog(for row: SessionSummary) -> URL? {
-            guard row.provider == .grok else { return nil }
-            return URL(fileURLWithPath: row.sourcePath).deletingLastPathComponent().appendingPathComponent("chat_history.jsonl")
-        }
     }
 
     struct FileStamp: Equatable {
@@ -92,6 +91,7 @@ struct DeviceSyncTranscriptPreparation {
 
     mutating func record(_ check: Check, for key: SyncTranscript.Key) {
         guard canTrack(key) else { return }
+        prepared.removeAll { $0.0 == key && $0.1 != check.revision }
         checked[key] = check
     }
 

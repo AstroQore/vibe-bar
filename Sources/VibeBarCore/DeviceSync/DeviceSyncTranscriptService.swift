@@ -21,6 +21,7 @@ public actor DeviceSyncTranscriptService {
 
     private let engine: DeviceSyncEngine
     private let homeDirectory: String
+    private let registry: SessionProviderRegistry
     private let byteBudget: Int
     private let clock: @Sendable () -> Date
     private let load: Loader
@@ -56,6 +57,7 @@ public actor DeviceSyncTranscriptService {
                 clock: @escaping @Sendable () -> Date = { Date() }, load: Loader? = nil) {
         self.engine = engine
         self.homeDirectory = homeDirectory
+        self.registry = SessionProviderRegistry.standard(homeDirectory: homeDirectory)
         self.byteBudget = max(0, byteBudget)
         self.clock = clock
         self.load = load ?? { summary in try await Self.localBody(summary, homeDirectory: homeDirectory) }
@@ -349,7 +351,10 @@ public actor DeviceSyncTranscriptService {
             } else if rulesChanged {
                 if let index {
                     if let summary = try await index.summary(provider: key.provider, sessionID: key.id),
-                       rules.allowsSession(summary, home: homeDirectory) { continue }
+                       rules.allowsSession(summary, home: homeDirectory),
+                       registry.transcriptFileURL(for: summary).map({ rules.allowsSessionPath($0.path) }) ?? true {
+                        continue
+                    }
                     expired.insert(key)
                 } else if rules.hasExclusions {
                     expired.insert(key)
@@ -390,9 +395,10 @@ public actor DeviceSyncTranscriptService {
         for summary in page.summaries {
             try Task.checkCancellation()
             if let target = target(summary, rules: rules, now: now), preparation.canTrack(target.key) {
-                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation)
+                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation, registry: registry)
                 let check = preparation.checked[target.key]
-                if check?.revision != revision, check.map({ $0.active <= target.active }) ?? true {
+                if revision.transcriptPath.map(rules.allowsSessionPath) ?? true,
+                   check?.revision != revision, check.map({ $0.active <= target.active }) ?? true {
                     // Leave the first unprocessed row for the next tick.
                     guard attempts < 8, attempts == 0 || ContinuousClock.now < deadline else { break }
                     let requestRevision = await engine.collectionRevision(SyncTranscript.requestCollection)
@@ -410,7 +416,8 @@ public actor DeviceSyncTranscriptService {
 
     private func target(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
                         now: Int64) -> (key: SyncTranscript.Key, active: Int64)? {
-        guard let id = SyncSession.sessionID(row.sessionID), rules.allowsSession(row, home: homeDirectory),
+        guard row.isArchived != true, let id = SyncSession.sessionID(row.sessionID),
+              rules.allowsSession(row, home: homeDirectory),
               let active = (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds),
               (now - SyncSession.retainedSeconds...now + 300).contains(active) else { return nil }
         return (.init(provider: row.provider, id: id), active)
@@ -419,8 +426,9 @@ public actor DeviceSyncTranscriptService {
     private func publish(_ row: SessionSummary, generation: UInt64, rules: DeviceSyncPreferences.ProjectRules,
                          now: Int64, requestedUntil: Int64) async throws -> Bool {
         guard let target = target(row, rules: rules, now: now) else { return false }
-        return try await publish(row, target: target, revision: .init(row, generation: generation),
-                                 now: now, requestedUntil: requestedUntil)
+        let revision = DeviceSyncTranscriptPreparation.Revision(row, generation: generation, registry: registry)
+        guard revision.transcriptPath.map(rules.allowsSessionPath) ?? true else { return false }
+        return try await publish(row, target: target, revision: revision, now: now, requestedUntil: requestedUntil)
     }
 
     private func publish(_ row: SessionSummary, target: (key: SyncTranscript.Key, active: Int64),
@@ -453,7 +461,7 @@ public actor DeviceSyncTranscriptService {
             catch is CancellationError { throw CancellationError() }
             catch { window = nil }
             try Task.checkCancellation()
-            guard DeviceSyncTranscriptPreparation.Revision(row, generation: revision.indexFallback) == revision else { return false }
+            guard DeviceSyncTranscriptPreparation.Revision(row, generation: revision.indexFallback, registry: registry) == revision else { return false }
             excerpt = try window.flatMap {
                 try DeviceSyncTranscriptPreparation.Excerpt(SyncTranscript.Body(key: key, active: active, window: $0).wire)
             }
@@ -518,12 +526,24 @@ public actor DeviceSyncTranscriptService {
             let url = URL(fileURLWithPath: summary.sourcePath)
             let scratch = VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
             let limit = TranscriptWindowRequest.findScanByteLimit
-            guard SessionParsing.fileSize(url) <= limit
-                    || SessionIndexingBounds.headTruncatableProviders.contains(summary.provider) else { return nil }
-            if let transcript = DeviceSyncTranscriptPreparation.Revision.separateLog(for: summary) {
-                guard SessionPathFence.isContained(transcript.path, in: roots),
-                      let file = DeviceSyncTranscriptPreparation.FileStamp(transcript.path), file.bytes <= limit else { return nil }
+            guard let transcript = adapter.transcriptFileURL(for: summary) else { return nil }
+            let isSeparate = transcript.path != url.path
+            if isSeparate {
+                // Export roots authorize reading only. The metadata locator
+                // above and deletion targets keep their own containment checks.
+                let home = URL(fileURLWithPath: homeDirectory).resolvingSymlinksInPath().standardizedFileURL
+                let exports: [String]
+                switch summary.provider {
+                case .grok: exports = [home.appendingPathComponent(".grok/agent-host/projects").path]
+                case .cursor: exports = [home.appendingPathComponent(".grok/agent-host-daemon/projects").path]
+                default: exports = []
+                }
+                guard SessionPathFence.isContained(transcript.path, in: roots + exports),
+                      DeviceSyncTranscriptPreparation.FileStamp(transcript.path) != nil else { return nil }
             }
+            guard SessionParsing.fileSize(transcript) <= limit
+                    || (!isSeparate && SessionIndexingBounds.headTruncatableProviders.contains(summary.provider))
+            else { return nil }
             let metadata: SessionSummary
             switch adapter {
             case let codex as CodexSessionAdapter:
@@ -547,7 +567,7 @@ public actor DeviceSyncTranscriptService {
             let truncated = read.isHeadTruncated || read.document.truncated
             return TranscriptWindow(messages: messages, textTruncated: Array(repeating: false, count: messages.count),
                 textBytes: messages.map { $0.text.utf8.count }, totalMessageCount: truncated ? nil : messages.count,
-                nextFrom: nil, reasons: [], bytesRead: min(read.fileByteSize, limit), fileBytes: read.fileByteSize)
+                nextFrom: nil, reasons: truncated ? [.readCeiling] : [], bytesRead: min(read.fileByteSize, limit), fileBytes: read.fileByteSize)
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }

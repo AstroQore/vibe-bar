@@ -215,7 +215,7 @@ public actor DeviceSyncSessionService {
             if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let hits = try await index.search(text: text, providers: filter.providers, harnesses: filter.harnesses,
                                                   projectIncludes: filter.projectIncludes, limit: 500)
-                local = hits.map(\.summary).filter { !($0.providerVariant?.hasPrefix("auto-review:") ?? false) }
+                local = hits.map(\.summary).filter(SessionVisibleRows.isListed)
             } else {
                 local = try await Self.sessionPages(index, filter: filter)
             }
@@ -228,13 +228,15 @@ public actor DeviceSyncSessionService {
 
     private static func sessionPages(_ index: SessionIndexStore, filter: SessionQueryFilter) async throws -> [SessionSummary] {
         var rows: [SessionSummary] = []
+        var offset = 0
         while true {
             try Task.checkCancellation()
             let page = try await index.summaryPage(providers: filter.providers, harnesses: filter.harnesses,
                 since: filter.from, projectIncludes: filter.projectIncludes, excludingProviderVariantPrefix: "auto-review:",
-                offset: rows.count, limit: 500)
-            rows.append(contentsOf: page.summaries)
-            if page.summaries.isEmpty || rows.count >= page.totalCount { return rows }
+                offset: offset, limit: 500)
+            rows.append(contentsOf: page.summaries.filter(SessionVisibleRows.isListed))
+            offset += page.summaries.count
+            if page.summaries.isEmpty || offset >= page.totalCount { return rows }
         }
     }
 

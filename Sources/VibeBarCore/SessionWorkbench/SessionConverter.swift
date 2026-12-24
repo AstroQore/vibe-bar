@@ -177,7 +177,11 @@ public struct SessionConverter: Sendable {
         guard let reparsed = try? adapter.extractMetadata(fileURL: url),
               reparsed.sessionID == summary.sessionID
         else { throw SessionConversionError.sourceNotVerified }
-        return url
+        guard let transcript = adapter.transcriptFileURL(for: reparsed),
+              SessionPathFence.isContained(transcript.path, in: roots),
+              !SessionPathFence.isSymbolicLink(transcript.path)
+        else { throw SessionConversionError.sourceNotVerified }
+        return transcript
     }
 
     /// A resumed Codex thread must carry the provider Codex runs on now, or
