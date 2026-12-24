@@ -9,6 +9,250 @@ final class LegacyUsageForwardingTests: XCTestCase {
     private let producer = UUID(uuidString: "00000000-0000-4000-8000-000000000020")!
     private let now = Date(timeIntervalSince1970: 1_786_000_000)
 
+    func testRestoredConsentDiscardsDeferredWithdrawalBeforeSigning() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        let seconds = Int64(now.timeIntervalSince1970)
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: seconds)
+        await f.transport.inject(.storagePressure(after: 0))
+        try await f.publisher.publish()
+        let deferred = try await f.engine.store.legacyUsageJournal()
+        XCTAssertEqual(deferred?["deferred_withdrawal"], .bool(true))
+
+        typealias Model = LegacyForwardingReferenceModel
+        let sequence: [Model.Event] = [
+            .plan, .send, .ack, .send, .ack, .withdraw, .pull, .plan, .send,
+            .definite507, .restore, .pull, .plan, .send
+        ]
+        let trace = sequence.map(\.rawValue).joined(separator: " → ")
+        var model = Model.State()
+        var lastSignature: Model.Packet?
+        for event in sequence {
+            let step = try XCTUnwrap(Model.transition(model, event), trace)
+            model = step.state
+            if let signed = step.signed { lastSignature = signed }
+        }
+        XCTAssertEqual(lastSignature?.plan.kind, .history, trace)
+        XCTAssertEqual(lastSignature?.plan.epoch, .restored, trace)
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: true, now: seconds)
+        let before = await f.transport.usageBodies.count
+        try await f.publisher.publish()
+        let context = await f.engine.context
+        let identity = try XCTUnwrap(context?.identity)
+        let envelopes = await f.transport.usageBodies
+        for body in envelopes.dropFirst(before) {
+            let records = try XCTUnwrap(SyncJSON.parse(body)["records"]?.items)
+            for wire in records {
+                let record = try SyncRecord(wire)
+                XCTAssertFalse(record.deleted)
+                let payload = try identity.decrypt(record)
+                XCTAssertNotEqual(payload?["state"], .string("withdrawn"))
+            }
+        }
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.state, "complete")
+        XCTAssertEqual(parts.flatMap(\.facts).count, 1)
+    }
+
+    func testReferenceFaultTracesMatchLoopbackSignedOutboxAndVisibleCoverage() async throws {
+        typealias Model = LegacyForwardingReferenceModel
+        // Each prefix stops at its first fault. The visible head and pending
+        // signed bytes can be observed there, before the reliable continuation.
+        let faults: [Model.Event] = [.timeoutBeforeAcceptance, .timeoutAfterAcceptance, .ambiguous507]
+        for fault in faults {
+            var model = Model.State()
+            let prefix: [Model.Event] = [.plan, .send, fault]
+            let label = prefix.map(\.rawValue).joined(separator: " → ")
+            for event in prefix { model = try XCTUnwrap(Model.transition(model, event), label).state }
+
+            let f = try await fixture()
+            try await seed(f.remote, sequence: 1, count: 8)
+            try await enable(f, partBudget: 900, batchBudget: 2300)
+            switch fault {
+            case .timeoutBeforeAcceptance: await f.transport.inject(.stopBeforeSend)
+            case .timeoutAfterAcceptance: await f.transport.inject(.loseReceipt(complete: false))
+            case .ambiguous507: await f.transport.inject(.ambiguousStoragePressure)
+            default: XCTFail("Unsupported fault"); return
+            }
+            let before = await f.transport.usageEnvelopes
+            do {
+                try await f.publisher.publish()
+                XCTFail("Expected injected fault: \(label)")
+            } catch is CancellationError {
+                XCTAssertNotEqual(fault, .ambiguous507, label)
+            } catch SyncRelayError.httpStatus(507) {
+                XCTAssertEqual(fault, .ambiguous507, label)
+            }
+            let after = await f.transport.usageEnvelopes
+            XCTAssertEqual(after - before, 1, label)
+            let pending = try await f.engine.store.pending("usage")
+            XCTAssertEqual(!pending.isEmpty, model.outbox != nil, label)
+            let initial = try await f.engine.visibleRecords(owner: f.owner, collection: "usage")
+            XCTAssertEqual(initial.compactMap(UsageSummaryInput.coverage).isEmpty, model.coverage == .absent, label)
+
+            // Cold restart. The checked publication triggers exact signed
+            // replay, and only the completing batch exposes coverage.
+            await f.engine.stop()
+            let store = SyncStore(homeDirectory: f.home)
+            let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: f.vault.backend),
+                allowLoopback: true, attempts: 1, transport: { try await f.transport.send($0) })
+            _ = try await engine.restoreFromDisk()
+            let restarted = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+            try await restarted.debugConfigureLegacyForwarding(ledger: f.remote, partBudget: 900, batchBudget: 2300)
+            let beforeRecovery = await f.transport.usageBodies.count
+            let suffix: [Model.Event] = [.crash, .restart, .send, .ack, .send, .ack, .pull]
+            for event in suffix { model = try XCTUnwrap(Model.transition(model, event), label).state }
+            try await restarted.publish()
+            let envelopes = await f.transport.usageBodies
+            let replayAndCompletion = Array(envelopes.dropFirst(beforeRecovery))
+            XCTAssertEqual(replayAndCompletion.first, pending.first?.body, label)
+            let rest = replayAndCompletion.dropFirst()
+            XCTAssertFalse(rest.isEmpty, label)
+            let context = await engine.context
+            let identity = try XCTUnwrap(context?.identity, label)
+            for (index, envelope) in rest.enumerated() {
+                let body = try SyncJSON.parse(envelope)
+                let last = index == rest.count - 1
+                XCTAssertEqual(body["head"]?["complete"], .bool(last), label)
+                let records = try XCTUnwrap(body["records"]?.items, label)
+                for wire in records {
+                    let record = try SyncRecord(wire)
+                    XCTAssertFalse(record.deleted, label)
+                    let payload = try XCTUnwrap(identity.decrypt(record), label)
+                    let kind = payload["kind"]?.text
+                    XCTAssertTrue(kind == "usage_legacy_hour" || (last && kind == "usage_legacy_coverage"), label)
+                }
+            }
+            let recovered = try await store.pending("usage")
+            XCTAssertEqual(!recovered.isEmpty, model.outbox != nil, label)
+            try await engine.pull()
+            let visible = try await engine.visibleRecords(owner: f.owner, collection: "usage")
+            let coverage = try XCTUnwrap(visible.compactMap(UsageSummaryInput.coverage).first, label)
+            let facts = visible.compactMap(UsageSummaryInput.legacyHour).flatMap(\.facts)
+            XCTAssertEqual(coverage.state == "complete", model.coverage == .completeOld, label)
+            XCTAssertEqual(coverage.importedThrough, 1, label)
+            XCTAssertTrue(SyncUsageSummary.coverageMatches(coverage, facts: facts), label)
+            await engine.stop()
+        }
+    }
+
+    func testReferenceCrossesWithdrawalPressurePaginationAndColdRestart() async throws {
+        typealias Model = LegacyForwardingReferenceModel
+        let trace: [Model.Event] = [
+            .plan, .send, .timeoutAfterAcceptance, .send, .ack, .withdraw, .pull,
+            .crash, .restart, .nativeUpdate, .plan, .send, .definite507,
+            .plan, .send, .ack, .plan, .send, .ack, .send, .ack, .pull
+        ]
+        let label = trace.map(\.rawValue).joined(separator: " → ")
+        var model = Model.State()
+        var expectedClosures = 0
+        for event in trace {
+            let step = try XCTUnwrap(Model.transition(model, event), label)
+            if step.signed?.plan.kind == .withdrawal { expectedClosures += 1 }
+            model = step.state
+        }
+
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        let seconds = Int64(now.timeIntervalSince1970)
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: seconds)
+        let previous = try await f.engine.usagePublicationState()
+        XCTAssertFalse(previous.complete, label)
+        await f.engine.stop()
+
+        let store = SyncStore(homeDirectory: f.home)
+        let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: f.vault.backend),
+            allowLoopback: true, attempts: 1, transport: { try await f.transport.send($0) })
+        _ = try await engine.restoreFromDisk()
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote, partBudget: 900, batchBudget: 2300)
+        try await ingestLocal(f, input: 199, revision: 1)
+        await f.transport.inject(.storagePressure(after: 0))
+        let before = await f.transport.usageBodies.count
+        try await publisher.publish()
+        let envelopes = await f.transport.usageBodies
+        let context = await engine.context
+        let identity = try XCTUnwrap(context?.identity, label)
+        var closures = 0
+        for envelope in envelopes.dropFirst(before) {
+            let rows = try XCTUnwrap(SyncJSON.parse(envelope)["records"]?.items, label)
+            for row in rows {
+                let payload = try identity.decrypt(SyncRecord(row))
+                XCTAssertNotEqual(payload?["kind"], .string("usage_legacy_hour"), label)
+                if payload?["kind"] == .string("usage_legacy_coverage") {
+                    XCTAssertEqual(payload?["state"], .string("withdrawn"), label)
+                    closures += 1
+                }
+            }
+        }
+        XCTAssertEqual(closures, expectedClosures, label)
+        let outbox = try await store.pending("usage")
+        XCTAssertEqual(!outbox.isEmpty, model.outbox != nil, label)
+        try await engine.pull()
+        let visible = try await engine.visibleRecords(owner: f.owner, collection: "usage")
+        XCTAssertEqual(visible.contains { $0["kind"] == .string("usage_hour") }, model.nativePublished, label)
+        XCTAssertEqual(visible.compactMap(UsageSummaryInput.coverage).first?.state == "withdrawn",
+                       model.coverage == .withdrawn, label)
+        XCTAssertTrue(visible.compactMap(UsageSummaryInput.legacyHour).isEmpty, label)
+        await engine.stop()
+    }
+
+    func testReferenceNativeHeadTracePreventsForwarderCompletion() async throws {
+        typealias Model = LegacyForwardingReferenceModel
+        let prefix: [Model.Event] = [.nativeUpdate, .plan, .send, .ack]
+        var model = Model.State()
+        for event in prefix { model = try XCTUnwrap(Model.transition(model, event)).state }
+        XCTAssertEqual(model.stagedOwner, .native)
+
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.engine.submit(collection: "usage", changes: [], complete: false)
+        let before = await f.transport.usageEnvelopes
+        try await f.publisher.publish()
+        let after = await f.transport.usageEnvelopes
+        XCTAssertEqual(after, before)
+        let staged = try await f.engine.usagePublicationState()
+        XCTAssertFalse(staged.complete)
+        let outbox = try await f.engine.store.pending("usage")
+        XCTAssertTrue(outbox.isEmpty)
+        let earlyCoverage = try await f.coverage()
+        XCTAssertNil(earlyCoverage)
+
+        for event in [Model.Event.send, .ack, .plan, .send, .ack, .send, .ack, .pull] {
+            model = try XCTUnwrap(Model.transition(model, event)).state
+        }
+        try await ingestLocal(f, input: 197, revision: 1)
+        try await f.publisher.publish()
+        let envelopes = await f.transport.usageBodies
+        let context = await f.engine.context
+        let identity = try XCTUnwrap(context?.identity)
+        var nativeCompleted = false
+        for envelope in envelopes.dropFirst(before) {
+            let body = try SyncJSON.parse(envelope)
+            let records = try XCTUnwrap(body["records"]?.items)
+            var historical = false
+            for wire in records {
+                let payload = try identity.decrypt(SyncRecord(wire))
+                if payload?["kind"] == .string("usage_legacy_hour") ||
+                    payload?["kind"] == .string("usage_legacy_coverage") { historical = true }
+            }
+            if historical { XCTAssertTrue(nativeCompleted) }
+            else if body["head"]?["complete"] == .bool(true) { nativeCompleted = true }
+        }
+        XCTAssertEqual(nativeCompleted, model.nativePublished)
+        let settled = try await f.coverage()
+        XCTAssertEqual(settled?.state == "complete", model.coverage == .completeOld)
+    }
+
     func testWithdrawalWithOne507StillAllowsNativePublication() async throws {
         try await checkWithdrawalPressureAllowsNativePublication(refusals: 1)
     }
