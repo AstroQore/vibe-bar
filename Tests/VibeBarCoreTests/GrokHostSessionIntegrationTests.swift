@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import VibeBarCore
 
@@ -193,7 +194,7 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
             let id = "paged-\(n)"
             _ = try await store.upsertSession(.init(
                 provider: .grok, sessionID: id, providerVariant: archived ? "grok-host:archived" : "grok-host:active",
-                sourcePath: home.appendingPathComponent(id).path
+                sourcePath: home.appendingPathComponent(".grok/agent-host/sessions/\(id)/meta.json").path
             ))
         }
         let reader = SessionReviewIndex(databaseURL: database)
@@ -240,7 +241,7 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         let store = try SessionIndexStore(url: database)
         let active = Date(timeIntervalSince1970: 1_800_000_000)
         let host = SessionSummary(provider: .cursor, sessionID: id, providerVariant: "grok-host:active",
-                                  lastActiveAt: active, sourcePath: home.appendingPathComponent("host").path)
+                                  lastActiveAt: active, sourcePath: home.appendingPathComponent(".grok/agent-host-daemon/sessions/\(id)/meta.json").path)
         let legacy = SessionSummary(provider: .cursor, sessionID: id,
                                     lastActiveAt: active, sourcePath: home.appendingPathComponent("legacy").path)
         _ = try await store.upsertSession(host)
@@ -261,6 +262,83 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         XCTAssertEqual(rows.map(\.sessionID), ["present"])
     }
 
+    func testListedPageUsesActivityIndexWithoutTemporarySort() throws {
+        let database = home.appendingPathComponent("plan.sqlite")
+        _ = try SessionIndexStore(url: database)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(database.path, &handle, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let sql = SessionReviewIndex.listedPageSQL(
+            predicate: SessionReviewIndex.visibilitySQL,
+            sort: "COALESCE(last_active_at, created_at) DESC, id DESC"
+        )
+        func plan(_ query: String) throws -> [String] {
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(handle, "EXPLAIN QUERY PLAN " + query, -1, &statement, nil), SQLITE_OK)
+            let prepared = try XCTUnwrap(statement)
+            defer { sqlite3_finalize(prepared) }
+            var lines: [String] = []
+            while sqlite3_step(prepared) == SQLITE_ROW {
+                lines.append(String(cString: sqlite3_column_text(prepared, 3)))
+            }
+            return lines
+        }
+        let page = try plan(sql)
+        XCTAssertTrue(page.contains { $0.contains("sessions_effective_active_idx") }, "\(page)")
+        XCTAssertFalse(page.contains { $0.contains("TEMP B-TREE") }, "\(page)")
+        let orphans = try plan(SessionIndexReparse.orphanCandidatesSQL)
+        XCTAssertFalse(orphans.contains { $0.contains("CORRELATED") }, "\(orphans)")
+    }
+
+    func testLegacyVariantsDoNotHideListedRowsOrSkewCounts() async throws {
+        let database = home.appendingPathComponent("visibility.sqlite")
+        let store = try SessionIndexStore(url: database)
+        for (provider, variant, name) in [(SessionProvider.cursor, "grok-host:archived", "legacy"),
+                                           (.cursor, "auto-review:parent", "cursor-mode"),
+                                           (.codex, "AUTO-REVIEW:parent", "upper"),
+                                           (.codex, "auto-review:parent", "review")] {
+            _ = try await store.upsertSession(.init(provider: provider, sessionID: name, providerVariant: variant,
+                                                    sourcePath: home.appendingPathComponent(name).path))
+        }
+        let reader = SessionReviewIndex(databaseURL: database)
+        let page = try await SessionVisibleRows.page(reader: reader)
+        XCTAssertEqual(Set(page.summaries.map(\.sessionID)), ["legacy", "cursor-mode", "upper"])
+        let overview = try await reader.overview()
+        XCTAssertEqual(overview.listedRowsByHarness.values.reduce(0, +), page.totalCount)
+    }
+
+    func testHostSubtitleHidesMarkerAndGrokSourceActionFindsLegacyBody() throws {
+        let host = try card("header", store: "agent-host")
+        let adapter = GrokSessionAdapter()
+        let row = try adapter.extractMetadata(fileURL: host)
+        XCTAssertNil(SessionVisibleRows.displayVariant(row))
+        let legacy = try write("{}", to: ".grok/sessions/legacy/summary.json")
+        let body = try write("{}", to: ".grok/sessions/legacy/chat_history.jsonl")
+        let summary = SessionSummary(provider: .grok, sessionID: "legacy", providerVariant: "legacy-mode",
+                                     sourcePath: legacy.path)
+        XCTAssertEqual(SessionVisibleRows.displayVariant(summary), "legacy-mode")
+        let registry = SessionProviderRegistry.standard(homeDirectory: home.path)
+        XCTAssertEqual(SessionVisibleRows.sourceFileURL(summary, registry: registry)?.path, body.path)
+    }
+
+    func testLiveArchivedCardCannotSendBodyWithStaleActiveSummary() async throws {
+        let locator = try card("live", store: "agent-host")
+        _ = try body("live", store: "agent-host", text: "private after archive")
+        let summary = try GrokSessionAdapter().extractMetadata(fileURL: locator)
+        _ = try card("live", store: "agent-host", archived: true)
+        let body = try await DeviceSyncTranscriptService.localBody(summary, homeDirectory: home.path)
+        XCTAssertNil(body)
+    }
+
+    func testAgentWindowDoesNotReportEOFWhenHostDiscoveryWasCapped() throws {
+        let locator = try card("omitted", store: "agent-host")
+        let window = try SessionIndexingBounds.readTranscriptWindow(
+            adapter: TruncatedGrokDiscovery(), fileURL: locator, request: TranscriptWindowRequest()
+        )
+        XCTAssertNil(window.totalMessageCount)
+        XCTAssertTrue(window.isTruncated)
+    }
+
     private struct TruncatedGrokDiscovery: SessionProviderAdapter {
         let provider = SessionProvider.grok
         let adapter = GrokSessionAdapter()
@@ -270,6 +348,7 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         func discoverSessionFilesWithStatus(homeDirectory: String) -> SessionDiscoveryResult {
             SessionDiscoveryResult(files: [], truncated: true)
         }
+        func transcriptFileURL(for url: URL) -> URL? { adapter.transcriptFileURL(for: url) }
         func extractMetadata(fileURL: URL) throws -> SessionSummary { try adapter.extractMetadata(fileURL: fileURL) }
         func parseTranscript(fileURL: URL, range: Range<Int>?) throws -> TranscriptDocument {
             try adapter.parseTranscript(fileURL: fileURL, range: range)

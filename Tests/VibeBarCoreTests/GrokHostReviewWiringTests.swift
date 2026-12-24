@@ -13,10 +13,6 @@ final class GrokHostReviewWiringTests: XCTestCase {
         throw CocoaError(.fileNoSuchFile)
     }
 
-    func testHostSubtitleHidesInternalVariant() throws {
-        XCTAssertTrue(try source("SessionConversationView.swift").contains("summary.isArchived == nil"))
-    }
-
     func testHostPartialTranscriptWiresTheRawBannerAndExport() throws {
         XCTAssertTrue(try source("SessionManagerModel.swift").contains("root.truncated"))
         XCTAssertTrue(try source("TranscriptView.swift").contains("if truncation.canLoadAll"))
@@ -37,40 +33,13 @@ final class GrokHostReviewWiringTests: XCTestCase {
         XCTAssertTrue(try source("SessionPageModels.swift").contains("conversationCanDelete = summary.map"))
     }
 
-    func testSourceActionsUseResolvedTranscript() throws {
-        XCTAssertTrue(try source("SessionConversationView.swift").contains("copySessionSourcePath(summary)"))
-        XCTAssertTrue(try source("SessionManagerModel.swift").contains("transcriptFileURL(for: summary)"))
-    }
-
     func testWrappedAdapterMetadataDocumentationIsAttachedToMetadata() throws {
         let source = try source("SessionIndexingBounds.swift")
         let documentation = try XCTUnwrap(source.range(of: "The kit's metadata"))
         XCTAssertTrue(source[documentation.upperBound...].split(separator: "\\n")
             .first { $0.contains("func ") }?.contains("func extractMetadata") == true)
     }
-    func testPagesFilterArchivesBeforeSQLLimit() throws {
-        XCTAssertTrue(try source("SessionReviewIndex.swift").contains("COUNT(*) OVER ()"))
-        XCTAssertFalse(try source("SessionReviewLinks.swift").contains("archivedCount"))
-    }
-
-    func testPrepushChecksDeadlineBeforeResolvingAndPrefiltersCurrentHostRows() throws {
-        let source = try source("DeviceSyncTranscriptService.swift")
-        XCTAssertTrue(source.contains("guard ContinuousClock.now < deadline"))
-        XCTAssertTrue(source.contains("matchesIndexedHostRow"))
-    }
-
-    func testArchiveReconciliationTracksIndexGeneration() throws {
-        let source = try source("DeviceSyncTranscriptService.swift")
-        XCTAssertTrue(source.contains("prunedGeneration != generation"))
-        XCTAssertTrue(source.contains("archivedTranscriptKeys()"))
-    }
-
-    func testDuplicatePublicationsPreferHostAtSameActivity() throws {
-        XCTAssertTrue(try source("DeviceSyncTranscriptService.swift").contains("prefersHost"))
-    }
-
-    func testMigrationSelectionUsesIndexedPathAndPartialRefreshDoesNotSetCompletedFullRefresh() throws {
+    func testMigrationSelectionUsesIndexedPath() throws {
         XCTAssertTrue(try source("SessionManagerModel.swift").contains("reconcileReplacedSelection"))
-        XCTAssertTrue(try source("SessionIndexRefreshCoordinator.swift").contains("!report.discoveryTruncated"))
     }
 }
