@@ -367,7 +367,13 @@ public struct SyncReader: Sendable {
             staged = candidate
             changed.removeAll()
             verified = head
-            guard head.complete else { return ("incomplete", nil) }
+            guard head.complete else {
+                if pin.latest?.devices[scope.owner]?.last?[scope.collection] == head.checkpoint {
+                    visible = SyncRecordState()
+                    visibleHead = nil
+                }
+                return ("incomplete", nil)
+            }
             visibleHead = head
             visible = candidate
             return ("current", nil)
