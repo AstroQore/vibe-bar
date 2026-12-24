@@ -2349,7 +2349,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
         _ = try await second.start(automaticPull: false)
         let baseline = await second.snapshot
-        XCTAssertEqual(baseline.devices[sourceID], .unknown)
+        XCTAssertEqual(baseline.devices[sourceID], .current)
         let sourceVisible = try await source.visibleRecords(owner: sourceID, collection: "usage")
         XCTAssertTrue(sourceVisible.isEmpty)
 

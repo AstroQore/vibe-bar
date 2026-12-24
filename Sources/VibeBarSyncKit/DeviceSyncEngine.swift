@@ -112,6 +112,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         package var head: Int64?
         package var freshAt: Duration?
         package let since: Duration
+        var sleeping = false
     }
 
     private var operating = false
@@ -131,6 +132,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var awakeSince: Duration?
     private var connectedBefore: Duration = .zero
     private var observed: [String: Observation] = [:]
+    private var expiredHeads: [String: Int64] = [:]
     private var heartbeat: SyncJSON?
     private var lastHeartbeat: Duration?
     private var pendingCollectionChanges: Set<String> = []
@@ -354,11 +356,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// (`.keysUnavailable` is published and the error thrown). Only then are
     /// the device list and its states computed from verified, visible
     /// records — the reads `devices()` and `SyncViewer` serve — exactly as
-    /// `start()` does when its first network request cannot connect. Device
-    /// states read `.unknown` until a synchronization observes them, and
-    /// nothing read here counts as an observation: the first synchronization
-    /// after it sets the freshness baseline, exactly as after a plain
-    /// `start()`.
+    /// `start()` does when its first network request cannot connect. Peer
+    /// presence uses the heartbeat timestamp only after a successful feed drain.
     ///
     /// Safe to call before or after `start()`: once the device list is known
     /// it is left alone. A device still joining, or one with no stored
@@ -372,10 +371,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return .notConfigured
             }
             guard current.configuration.phase == .member, current.pin?.latest != nil else { return snapshot.local }
-            // The heads read here are not observations: the first real
-            // synchronization sets the freshness baseline, as after `start()`
-            // alone, so a backlog published while this device was offline
-            // never reads as current merely because the disk was read first.
+            // The first synchronization establishes its own baseline using
+            // the heartbeats available after draining the feed.
             if snapshot.details.isEmpty {
                 _ = try await refreshStates(current, revision: pollRevision, observing: false)
             }
@@ -406,7 +403,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if snapshot.details.isEmpty, let current = context, current.configuration.phase == .member,
                    let relay = error as? SyncRelayError,
                    relay == .unavailable || relay == .workspaceSuspended || relay.rateLimitDelay != nil {
-                    _ = try? await refreshStates(current, revision: pollRevision)
+                    _ = try? await refreshStates(current, revision: pollRevision, observing: false)
                 }
                 await report(error)
                 if (error as? SyncProtocolError)?.code == "keys_unavailable" {
@@ -454,6 +451,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         endPolling()
         context = nil
         disconnect()
+        expiredHeads.removeAll()
         heartbeat = nil
         lastHeartbeat = nil
         connectedBefore = .zero
@@ -885,29 +883,48 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// - Parameter observing: false computes the states from disk without
     ///   recording anything about them: no head is remembered and no
     ///   freshness baseline is set, so the next synchronization classifies
-    ///   every device exactly as if this call had not happened. Nothing is
-    ///   counted as fresh in this mode.
+    ///   every device exactly as if this call had not happened.
     private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
         if let hook = Self.beforePresenceRefresh { await hook() }
-        let baseline = awakeSince == nil || !observing
+        let baseline = observing && awakeSince == nil
         var nextObserved = observed
+        var nextExpiredHeads = expiredHeads
         let latest = current.pin!.latest!
         let streamStates = try await store.streamStates()
         let checkpoints = try await store.checkpoints()
         var states: [String: SyncDeviceState] = [:]
         var details: [SyncDeviceInfo] = []
         let now = timing.now()
+        let wallNow = baseline ? Duration.seconds(timing.wallSeconds()) : nil
         for owner in latest.devices.values.sorted(by: { $0.id < $1.id }) {
             let scope = SyncScope(workspace: current.workspace, collection: "device", owner: owner.id)
             let payload = try await store.visible(owner: owner.id, collection: "device").first
             let visibleHead = try await store.head(scope, phase: .visible)?.number
+            let maxAge = Duration.seconds(2 * min(payload?["interval"]?.number ?? 600, 3_600))
+            let sleep = payload?["sleep"] == .bool(true)
             var observation = nextObserved[owner.id] ?? Observation(head: nil, freshAt: nil, since: now)
-            if !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
+            if let wallNow, owner.id != current.device, let at = payload?["at"]?.number {
+                let wallAge = wallNow - .seconds(at)
+                if wallAge >= .seconds(-60) {
+                    // Spend the remaining freshness budget on the monotonic clock.
+                    observation.freshAt = now - max(.zero, wallAge)
+                    observation.sleeping = sleep
+                }
+            } else if observing, !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
                 observation.freshAt = now
+                observation.sleeping = sleep
             }
             observation.head = visibleHead
             nextObserved[owner.id] = observation
+
+            var expired = now - (observation.freshAt ?? observation.since) > maxAge
+            if observing, owner.id != current.device, let visibleHead {
+                // Keep the expired watermark across disconnects and wall-clock rollback.
+                let previous = nextExpiredHeads[owner.id] ?? 0
+                expired = expired || visibleHead <= previous
+                if expired { nextExpiredHeads[owner.id] = max(previous, visibleHead) }
+            }
 
             let stream = streamStates[owner.id]?.values.map { $0 } ?? []
             let claimed = payload?["heads"]?.dictionary ?? [:]
@@ -915,7 +932,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 latest.devices[current.device]?.reads(key.text) == true &&
                     (checkpoints[owner.id]?[key.text]?.number ?? 0) < (value.number ?? 0)
             }
-            let interval = Duration.seconds(2 * (payload?["interval"]?.number ?? 600))
             let state: SyncDeviceState
             if !owner.active {
                 state = .revoked
@@ -923,12 +939,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 state = .conflict
             } else if stream.contains("incomplete") || withheld {
                 state = .incomplete
-            } else if let fresh = observation.freshAt, now - fresh <= interval {
-                state = .current
-            } else if now - (observation.freshAt ?? observation.since) <= interval {
+            } else if !observing {
                 state = .unknown
+            } else if expired {
+                state = sleep ? .asleep : .stale
+            } else if observation.sleeping {
+                state = .asleep
             } else {
-                state = payload?["sleep"] == .bool(true) ? .asleep : .stale
+                state = observation.freshAt == nil ? .unknown : .current
             }
             states[owner.id] = state
             var sources: [String: SyncDeviceSourceState] = [:]
@@ -945,6 +963,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard revision == pollRevision, !sleeping else { return false }
         if observing {
             observed = nextObserved
+            expiredHeads = nextExpiredHeads
             if baseline { awakeSince = now }
         }
         let ownState = states[current.device] ?? .unknown
