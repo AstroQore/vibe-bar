@@ -44,25 +44,6 @@ public actor SubscriptionHistoryStore {
         var featureObservations: [String: FeatureObservation]?
         var featureResets: [SubscriptionWindowSample]?
 
-        private enum CodingKeys: String, CodingKey {
-            case schemaVersion, legacyTimelineImported, resetSignalRepairVersion, promotedProviderBackfillVersion
-            case samples, redemptions, resetCreditGrants, resetCreditInventories, featureObservations, featureResets
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
-            legacyTimelineImported = try c.decode(Bool.self, forKey: .legacyTimelineImported)
-            resetSignalRepairVersion = try c.decodeIfPresent(Int.self, forKey: .resetSignalRepairVersion)
-            promotedProviderBackfillVersion = try c.decodeIfPresent(Int.self, forKey: .promotedProviderBackfillVersion)
-            samples = try c.decode([LossyHistoryEntry<SubscriptionWindowSample>].self, forKey: .samples).compactMap(\.value)
-            redemptions = try c.decodeIfPresent([LossyHistoryEntry<QuotaResetRedemption>].self, forKey: .redemptions)?.compactMap(\.value)
-            resetCreditGrants = try c.decodeIfPresent([LossyHistoryEntry<QuotaResetRedemption>].self, forKey: .resetCreditGrants)?.compactMap(\.value)
-            resetCreditInventories = try c.decodeIfPresent([String: LossyHistoryEntry<ResetCreditInventory>].self, forKey: .resetCreditInventories)?.compactMapValues(\.value)
-            featureObservations = try c.decodeIfPresent([String: LossyHistoryEntry<FeatureObservation>].self, forKey: .featureObservations)?.compactMapValues(\.value)
-            featureResets = try c.decodeIfPresent([LossyHistoryEntry<SubscriptionWindowSample>].self, forKey: .featureResets)?.compactMap(\.value)
-        }
-
         init(
             schemaVersion: Int = SubscriptionHistoryStore.storageSchemaVersion,
             legacyTimelineImported: Bool = false,

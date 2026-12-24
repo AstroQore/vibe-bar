@@ -1277,7 +1277,7 @@ extension SubscriptionHistoryStoreTests {
         XCTAssertTrue(resets.isEmpty)
     }
 
-    func testLegacyChatHistorySurvivesStartupBesideValidAndUnknownRows() async throws {
+    func testUnreadableSubscriptionHistoryIsNotOverwritten() async throws {
         let directory = try makeTemporaryVibeBarHome()
         let url = directory.appendingPathComponent("history.json")
         let start = Date()
@@ -1296,10 +1296,22 @@ extension SubscriptionHistoryStoreTests {
             "schemaVersion": 2, "legacyTimelineImported": false,
             "samples": [oldChat, unknown, codex], "featureResets": [unknown, oldChat]
         ]
-        try JSONSerialization.data(withJSONObject: history).write(to: url)
+        let original = try JSONSerialization.data(withJSONObject: history)
+        try original.write(to: url)
         let store = SubscriptionHistoryStore(fileURL: url)
         await store.importLegacyTimeline([])
+        await store.observe(.init(accountId: "other-account", tool: .codex, buckets: [
+            .init(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: 55,
+                  resetAt: start.addingTimeInterval(3600), rawWindowSeconds: 3600)
+        ], queriedAt: start), now: start)
         await store.flushPendingWrites()
+        XCTAssertEqual(try Data(contentsOf: url), original)
+
+        let readable: [String: Any] = [
+            "schemaVersion": 2, "legacyTimelineImported": false,
+            "samples": [oldChat, codex], "featureResets": [oldChat]
+        ]
+        try JSONSerialization.data(withJSONObject: readable).write(to: url)
         let reopened = SubscriptionHistoryStore(fileURL: url)
         let samples = await reopened.allSamples()
         let featureResets = await reopened.allFeatureResets()

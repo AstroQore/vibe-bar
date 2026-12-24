@@ -208,6 +208,23 @@ final class UsageFillTimelineStoreTests: XCTestCase {
         XCTAssertEqual(points.first?.tool, .claude)
     }
 
+    func testUnreadableLegacyFillTimelineIsPreserved() async throws {
+        let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("unreadable.json")
+        let point = FillTimelinePoint(accountId: "fixture", tool: .codex, bucketId: "weekly",
+            slotStart: Date(), usedPercent: 42, sampledAt: Date())
+        let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(point)) as? [String: Any])
+        var unknown = valid
+        unknown["tool"] = "futureProvider"
+        let data = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "points": [valid, unknown]])
+        try data.write(to: legacyURL)
+        defer { try? FileManager.default.removeItem(at: legacyURL) }
+
+        let store = UsageFillTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)
+        let points = await store.allPoints()
+        XCTAssertTrue(points.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: legacyURL), data)
+    }
+
     func testLegacyJSONImportsOnceAndIsRemoved() async throws {
         let sampledAt = Date(timeIntervalSince1970: 1_780_000_000)
         // Schema-1 points lack reset metadata; both legacy schemas import.
@@ -225,10 +242,8 @@ final class UsageFillTimelineStoreTests: XCTestCase {
         chat["tool"] = "chatgptChat"
         chat["accountId"] = "web-chatgpt-chat"
         chat["bucketId"] = "image_gen"
-        var unknown = codex
-        unknown["tool"] = "futureProvider"
         let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("legacy.json")
-        let json = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "points": [codex, unknown, chat]])
+        let json = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "points": [codex, chat]])
         try json.write(to: legacyURL, options: .atomic)
 
         let store = UsageFillTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)

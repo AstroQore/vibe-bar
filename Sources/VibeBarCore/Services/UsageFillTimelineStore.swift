@@ -25,7 +25,7 @@ public actor UsageFillTimelineStore {
 
     private struct LegacyStorage: Decodable {
         var schemaVersion: Int
-        var points: [LossyHistoryEntry<FillTimelinePoint>]
+        var points: [FillTimelinePoint]
     }
 
     private let fileURL: URL
@@ -264,12 +264,6 @@ public actor UsageFillTimelineStore {
         guard let legacyJSONURL, let database,
               FileManager.default.fileExists(atPath: legacyJSONURL.path)
         else { return }
-        defer {
-            // One shot either way: a file that failed to decode is corrupt or
-            // from a future build, and leaving it would only re-run this on
-            // every launch. The new database is the source of truth now.
-            try? FileManager.default.removeItem(at: legacyJSONURL)
-        }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: legacyJSONURL.path),
            let size = (attrs[.size] as? NSNumber)?.intValue,
            size > Self.maxLegacyFileBytes {
@@ -278,7 +272,10 @@ public actor UsageFillTimelineStore {
         guard let data = try? Data(contentsOf: legacyJSONURL),
               let legacy = try? JSONDecoder().decode(LegacyStorage.self, from: data),
               legacy.schemaVersion <= Self.legacyJSONSchemaVersion
-        else { return }
+        else {
+            SafeLog.warn("Preserving unreadable legacy fill timeline")
+            return
+        }
         let upsert = database.prepare("""
             INSERT OR REPLACE INTO fill_points(
                 account_id, tool, bucket_id, slot_start, used_percent,
@@ -287,9 +284,10 @@ public actor UsageFillTimelineStore {
             """)
         guard let upsert else { return }
         defer { sqlite3_finalize(upsert) }
-        database.exec("BEGIN IMMEDIATE")
-        for entry in legacy.points {
-            guard let point = entry.value else { continue }
+        guard database.exec("BEGIN IMMEDIATE") else { return }
+        var committed = false
+        defer { if !committed { database.exec("ROLLBACK") } }
+        for point in legacy.points {
             sqlite3_reset(upsert)
             database.bindText(upsert, 1, point.accountId)
             database.bindText(upsert, 2, point.tool.rawValue)
@@ -299,9 +297,11 @@ public actor UsageFillTimelineStore {
             database.bindDouble(upsert, 6, point.sampledAt.timeIntervalSince1970)
             database.bindOptionalDouble(upsert, 7, point.resetAt?.timeIntervalSince1970)
             database.bindOptionalInt(upsert, 8, point.rawWindowSeconds)
-            sqlite3_step(upsert)
+            guard sqlite3_step(upsert) == SQLITE_DONE else { return }
         }
-        database.exec("COMMIT")
+        guard database.exec("COMMIT") else { return }
+        committed = true
+        try? FileManager.default.removeItem(at: legacyJSONURL)
         setSidecarPermissionsIfNeeded()
     }
 
