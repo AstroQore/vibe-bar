@@ -14,37 +14,14 @@ extension SyncStore {
         return result
     }
 
-    package func requireLegacyConsent(workspace: String, subject: String, observed: String?) throws {
+    package func requireLegacyConsent(workspace: String, subject: String, observed: String?, generation: String? = nil) throws {
         try syncRequire(usageObservedWithdrawals(workspace: workspace)[subject] == observed, "legacy_sharing_changed")
+        try requireLegacyGrant(workspace: workspace, generation: generation)
     }
 
-    package func recordUsageWithdrawal(workspace: String, subject: String, digest: String) throws {
-        var withdrawals = try usageObservedWithdrawals(workspace: workspace)
-        guard withdrawals[subject] != digest else { return }
-        withdrawals[subject] = digest
-        try setMetadata("usage_summary_withdrawals", .object([
-            "workspace": .string(workspace),
-            "subjects": .object(Dictionary(uniqueKeysWithValues: withdrawals.map { (SyncJSONKey($0.key), .string($0.value)) }))
-        ]))
-    }
-
-    package func localUsageWithdrawalIntents(workspace: String) throws -> [String: SyncJSON] {
-        let value = try metadata("usage_summary_withdrawal_intents")
-        guard value?["workspace"] == .string(workspace) else { return [:] }
-        return Dictionary(uniqueKeysWithValues: (value?["subjects"]?.dictionary ?? [:]).map { ($0.key.text, $0.value) })
-    }
-
-    package func recordLocalUsageWithdrawal(workspace: String, subject: String, digest: String, payload: SyncJSON) throws {
-        let db = try db()
-        try db.transaction {
-            try recordUsageWithdrawal(workspace: workspace, subject: subject, digest: digest)
-            var intents = try localUsageWithdrawalIntents(workspace: workspace)
-            intents[subject] = payload
-            try setMetadata("usage_summary_withdrawal_intents", .object([
-                "workspace": .string(workspace),
-                "subjects": .object(Dictionary(uniqueKeysWithValues: intents.map { (SyncJSONKey($0.key), $0.value) }))
-            ]))
-        }
+    package func requireLegacyGrant(workspace: String, generation: String?) throws {
+        let closed = try closedUsageGrants(workspace: workspace)
+        try syncRequire(generation.map { !closed.contains($0) } ?? closed.isEmpty, "legacy_sharing_changed")
     }
 
     #if DEBUG
@@ -64,15 +41,7 @@ extension SyncStore {
               try metadata("configuration")?["workspace"] == .string(workspace) else { return nil }
         var evidenced = input
         evidenced.observedWithdrawals = try usageObservedWithdrawals(workspace: workspace)
-        let selected = SyncUsageSummary.selectSubjects(evidenced)
-        for (subject, chain) in selected.chains {
-            guard let last = chain.last(where: { !$0.sharing }) else { continue }
-            if let known = evidenced.observedWithdrawals[subject] {
-                guard known == last.digest || chain.contains(where: { $0.sharing && $0.previous == known }) else { continue }
-            }
-            try recordUsageWithdrawal(workspace: workspace, subject: subject, digest: last.digest)
-        }
-        evidenced.observedWithdrawals = try usageObservedWithdrawals(workspace: workspace)
+        evidenced.closedGrants = try closedUsageGrants(workspace: workspace)
         return evidenced
     }
 }

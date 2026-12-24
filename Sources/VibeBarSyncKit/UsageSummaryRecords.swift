@@ -93,11 +93,14 @@ public struct UsageSummaryState: Sendable, Equatable {
     public var forwardedThrough: Int64?
     /// Recovery context when the subject revision and its handoffs are unavailable.
     public var legacyVia: String?
+    public var grant: String?
+    public var bindingEvidence: SyncUsageSummary.BindingEvidence?
 
     public init(subject: String, revision: Revision? = nil, timeZone: String? = nil, handoffs: [String] = [],
                 history: String? = nil, historyReason: String? = nil, earlierMissing: Bool = false,
                 link: String = "none", writers: [String] = [], partialFrom: String? = nil, gaps: [DayRange] = [],
-                requestDetail: String, forwardedThrough: Int64? = nil, legacyVia: String? = nil) {
+                requestDetail: String, forwardedThrough: Int64? = nil, legacyVia: String? = nil,
+                grant: String? = nil, bindingEvidence: SyncUsageSummary.BindingEvidence? = nil) {
         self.subject = subject
         self.revision = revision
         self.timeZone = timeZone
@@ -112,6 +115,8 @@ public struct UsageSummaryState: Sendable, Equatable {
         self.requestDetail = requestDetail
         self.forwardedThrough = forwardedThrough
         self.legacyVia = legacyVia
+        self.grant = grant
+        self.bindingEvidence = bindingEvidence
     }
 
     public var id: String { "state/\(subject)" }
@@ -138,5 +143,6 @@ public struct UsageSummaryState: Sendable, Equatable {
             "request_detail": .string(requestDetail),
             "forwarded_through": forwardedThrough.map { .string(Self.hourText($0)) } ?? .null
         ]).setting("legacy_via", legacyVia.map(SyncJSON.string))
+            .setting("grant", grant.map(SyncJSON.string)).setting("binding_evidence", bindingEvidence?.payload)
     }
 }

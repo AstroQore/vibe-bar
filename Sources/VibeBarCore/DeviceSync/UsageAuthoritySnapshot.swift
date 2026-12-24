@@ -36,12 +36,17 @@ package struct UsageAuthorityMetadata: Sendable {
     fileprivate let scope: UsageSummaryInput.Scope
     fileprivate let pricing: UsageSummaryInput.Pricing
     fileprivate let withdrawals: [String: String]
+    fileprivate let closedGrants: Set<String>
 
     func input(controls: SyncViewer.UsageSummaryControls) -> UsageSummaryInput {
-        UsageSummaryInput(now: now, scope: scope, pricing: pricing, devices: devices, full: full,
+        var input = UsageSummaryInput(now: now, scope: scope, pricing: pricing, devices: devices, full: full,
             legacyFeeds: legacyFeeds, subjects: controls.revisions, handoffs: controls.handoffs,
             validClaims: controls.authority.validClaims, reference: reference, term: term,
             unavailableSummaryOwners: controls.unavailableSummaryOwners, observedWithdrawals: withdrawals)
+        input.consents = controls.consents
+        input.bindingReceipts = controls.bindingReceipts
+        input.closedGrants = closedGrants
+        return input
     }
 }
 
@@ -478,7 +483,8 @@ extension SyncStore {
         }
         let catalogue = UsageAuthorityMetadata(devices: devices, full: full, legacyFeeds: legacyFeeds,
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
-            withdrawals: try withdrawals.merging(usageObservedWithdrawals(workspace: workspace)) { _, durable in durable })
+            withdrawals: try withdrawals.merging(usageObservedWithdrawals(workspace: workspace)) { _, durable in durable },
+            closedGrants: try closedUsageGrants(workspace: workspace))
         let evidence = try usageAuthorityLocalEvidence(roster: roster, mark: mark)
         return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted, evidence)
     }

@@ -91,8 +91,17 @@ extension SyncUsageSummary {
         } else {
             legacyVia = nil
         }
+        let bindingEvidence = try value["binding_evidence"].map(BindingEvidence.init)
+        try syncRequire(bindingEvidence == nil || bindingEvidence?.subject == id, "usage_binding_subject")
+        let grant: String?
+        if let raw = value["grant"], raw != .null {
+            guard let digest = raw.text, digestText(digest) else { throw SyncProtocolError("grant") }
+            grant = digest
+        } else {
+            grant = nil
+        }
         return .init(subject: id, revision: revision, timeZone: timeZone, handoffs: handoffs, history: history,
                      historyReason: historyReason, earlierMissing: earlierMissing, link: link, writers: writers,
-                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded, legacyVia: legacyVia)
+                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded, legacyVia: legacyVia, grant: grant, bindingEvidence: bindingEvidence)
     }
 }

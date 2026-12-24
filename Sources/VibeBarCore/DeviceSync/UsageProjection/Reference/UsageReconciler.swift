@@ -422,7 +422,9 @@ private final class Pass {
                     named.append(found)
                 }
             }
-            let keys = Set(named.map { "\($0.binding)|\($0.writer)|\($0.hour)" })
+            let conflicting = Dictionary(grouping: named, by: \.writer).values.contains {
+                Set($0.map { "\($0.binding)|\($0.hour)" }).count > 1
+            } || Set(named.filter { $0.binding == "bind" }.map(\.writer)).count > 1
             let keeps = named.contains {
                 $0.writer == r.writer && $0.binding == r.binding && $0.hour == r.hour && $0.start == r.start
                     && $0.markerHead == r.markerHead && $0.markerHash == r.markerHash
@@ -441,7 +443,7 @@ private final class Pass {
             let reused = named.contains { hasCitedAncestor($0.resolves) }
             let top = named.reduce(Int64(0)) { max($0, $1.decision) }
             ok = named.count == r.resolves.count && Set(r.resolves).count == r.resolves.count && r.sequence == 1
-                && named.allSatisfy { $0.via == r.via && $0.sequence == 1 } && keys.count >= 2 && keeps
+                && named.allSatisfy { $0.via == r.via && $0.sequence == 1 } && conflicting && keeps
                 && r.decision == top + 1 && !reused
         }
         handoffMemo[key] = ok
@@ -1652,6 +1654,19 @@ private final class Pass {
             } else {
                 revision = pinned?.revision
             }
+            var grant = pinned?.grant
+            var binding = pinned?.bindingEvidence
+            if let live = s.revision, live.operationID != nil {
+                var root = live
+                while let parent = root.previous, let row = input.subjects.first(where: { $0.digest == parent }) { root = row }
+                let owners = Set(input.devices.filter { $0.kind == .full && !input.unavailableSummaryOwners.contains($0.id) }.map(\.id))
+                grant = SyncUsageSummary.resolveGrant(root: root, records: input.consents,
+                                                     fullOwners: owners, closed: input.closedGrants).generation
+                if let writer = vstate?.contract?.writer,
+                   let record = input.handoffs.first(where: { $0.writer == writer && vstate?.applied.contains($0.digest) == true }) {
+                    binding = SyncUsageSummary.BindingEvidence(record)
+                }
+            }
             out.append(UsageSummaryState(
                 subject: id, revision: revision,
                 timeZone: pinned?.timeZone ?? (contributes ? s.revision?.timeZone : nil),
@@ -1661,7 +1676,7 @@ private final class Pass {
                     ?? Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
                 requestDetail: plans.contains { $0.value.link == "bound" } && s.on ? "partial" : "none",
                 forwardedThrough: s.on ? s.forwarded : nil,
-                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via)))
+                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via), grant: grant, bindingEvidence: binding))
         }
         for (id, plan) in writerPlans {
             if missingSubjectPins.contains(id), let prior = input.reference.states.first(where: { $0.subject == id }) {

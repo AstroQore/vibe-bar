@@ -1,0 +1,115 @@
+import Foundation
+
+extension SyncUsageSummary {
+    /// Independently retained control evidence for every pinned subject.
+    package struct AdoptionPin: Sendable {
+        let state: UsageSummaryState
+        let root: String?
+
+        package init(state: UsageSummaryState, root: String?) {
+            self.state = state
+            self.root = root
+        }
+
+        var wire: SyncJSON {
+            .object(["subject": .string(state.subject), "state": state.payload, "root": root.map(SyncJSON.string) ?? .null])
+        }
+
+        init(_ wire: SyncJSON) throws {
+            guard let state = wire["state"] else { throw SyncProtocolError("usage_summary_continuity") }
+            self.init(state: try SyncUsageSummary.state(state), root: wire["root"]?.text)
+        }
+    }
+
+    package static func continuePins(_ prior: [AdoptionPin], states: [UsageSummaryState],
+                                    roots: [String: String], grants: [String: Grant], closed: Set<String>,
+                                    validResolutions: [String: UsageSummaryInput.HandoffRecord]) -> [AdoptionPin]? {
+        var proof: [SyncJSONKey: SyncJSON] = [:]
+        let oldBySubject = Dictionary(prior.map { ($0.state.subject, $0) }, uniquingKeysWith: { first, _ in first })
+        for state in states {
+            let old = oldBySubject[state.subject]?.state
+            let root = state.revision.flatMap { roots[$0.digest] }
+            var proofRow: SyncJSON = .object(["root": root.map(SyncJSON.string) ?? .null,
+                "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
+                "revision": state.payload["revision"] ?? .null,
+                "continues_revision": .bool(root != nil && root == oldBySubject[state.subject]?.root)])
+            if let previous = old?.bindingEvidence, let evidence = state.bindingEvidence,
+               let resolution = validResolutions[evidence.decisionDigest], resolution.resolves.contains(previous.decisionDigest),
+               BindingEvidence(resolution) == evidence {
+                proofRow = proofRow.setting("binding", evidence.payload).setting("resolved_binding", .string(previous.decisionDigest))
+            }
+            if let oldGrant = old?.grant, let grant = grants[state.subject],
+               grant.status == .open, grant.previousGenerations.contains(oldGrant) {
+                proofRow = proofRow.setting("grant", .string(grant.generation)).setting("restored_from", .string(oldGrant))
+            }
+            proof[SyncJSONKey(state.subject)] = proofRow
+        }
+        let pins = prior.map { pin -> SyncJSON in
+            if let grant = pin.state.grant, closed.contains(grant) { return pin.wire.setting("closed_grant", .string(grant)) }
+            return pin.wire
+        }
+        for state in states {
+            if let grant = grants[state.subject], grant.status != .open {
+                guard state.grant == grant.generation, state.history == "withdrawn" else { return nil }
+            }
+        }
+        guard continuityVerdict(pins: pins, states: states.map(\.payload), verified: .object(proof)) == nil else { return nil }
+        return states.compactMap { state in
+            guard let revision = state.revision else { return nil }
+            return .init(state: state, root: roots[revision.digest] ?? oldBySubject[state.subject]?.root)
+        }
+    }
+}
+
+extension SyncUsageSummary {
+    /// Verdict over authenticated controls and a candidate state set. An
+    /// unread root permits only an exact paused carry-forward.
+    package static func continuityVerdict(pins: [SyncJSON], states: [SyncJSON], verified: SyncJSON,
+                                          closedLatches: SyncJSON = .object([:]), missingAccepted: Bool = false) -> String? {
+        let bySubject = Dictionary(states.compactMap { state in state["subject"]?.text.map { ($0, state) } },
+                                   uniquingKeysWith: { first, _ in first })
+        func restores(_ candidate: SyncJSON, evidence: SyncJSON?, old: SyncJSON?) -> Bool {
+            let grant = candidate["grant"]?.text
+            return grant != nil && evidence?["grant"]?.text == grant && evidence?["restored_from"] == old
+        }
+        for pin in pins {
+            guard let subject = pin["subject"]?.text, let before = pin["state"], let after = bySubject[subject] else {
+                return "continuity"
+            }
+            let checked = verified[subject]
+            let paused = after["history"] == .string("withdrawn") && after["history_reason"] == .string("sharing_paused")
+            if checked?["root_unread"] == .bool(true), !paused { return "continuity_pending" }
+            if let root = checked?["root"], root != .null && root != pin["root"] { return "continuity" }
+            if before["revision"] != .null, before["revision"] != after["revision"] {
+                if checked?["root"] != pin["root"] || checked?["revision"] != after["revision"] ||
+                    checked?["continues_revision"] != .bool(true) { return "continuity" }
+            }
+            if paused {
+                let fields = ["revision", "time_zone", "legacy_via", "handoffs", "link"]
+                if fields.contains(where: { before[$0] != after[$0] }) { return "continuity" }
+                let old = Set(before["writers"]?.items?.compactMap(\.text) ?? [])
+                let moved = Set(checked?["moved_writers"]?.items?.compactMap(\.text) ?? [])
+                if old.subtracting(moved) != Set(after["writers"]?.items?.compactMap(\.text) ?? []) { return "continuity" }
+            }
+            if let binding = before["binding_evidence"], binding != .null, binding != after["binding_evidence"] {
+                guard let new = after["binding_evidence"], checked?["binding"] == new,
+                      checked?["resolved_binding"] == binding["decision_digest"] else { return "continuity" }
+            }
+            if let old = before["grant"], old != .null, old != after["grant"], !restores(after, evidence: checked, old: old) {
+                return "continuity"
+            }
+            if let closed = pin["closed_grant"] {
+                if after["grant"] == closed {
+                    if after["history"] != .string("withdrawn") || after["revision"] != before["revision"] { return "continuity" }
+                } else if !restores(after, evidence: checked, old: closed) { return "continuity" }
+            }
+        }
+        for (subject, grant) in closedLatches.dictionary ?? [:] {
+            guard let after = bySubject[subject.text] else { continue }
+            if after["grant"] == grant {
+                if after["history"] != .string("withdrawn") { return "continuity" }
+            } else if !restores(after, evidence: verified[subject.text], old: grant) { return "continuity" }
+        }
+        return missingAccepted ? "recovery_required" : nil
+    }
+}

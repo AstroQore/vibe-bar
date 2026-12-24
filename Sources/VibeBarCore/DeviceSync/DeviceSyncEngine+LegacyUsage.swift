@@ -5,6 +5,7 @@ extension DeviceSyncEngine {
         let subjects: [String: UsageSummaryInput.SubjectRevision]
         let chains: [String: [UsageSummaryInput.SubjectRevision]]
         let paused: Set<String>
+        let grants: [String: SyncUsageSummary.Grant]
         let handoffs: [String: Int64]
     }
 
@@ -37,7 +38,10 @@ extension DeviceSyncEngine {
             let authorization = UsageAuthorityAuthorization.legacyConsent { isolatedStore, sign in
                 let mark = try isolatedStore.usageSummaryReadMark(includeDevice: true)
                 let observed = try isolatedStore.usageObservedWithdrawals(workspace: current.workspace)
-                try syncRequire(mark == state.mark && observed == state.input.observedWithdrawals,
+                let accepted = try isolatedStore.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest
+                let closed = try isolatedStore.closedUsageGrants(workspace: current.workspace)
+                try syncRequire(mark == state.mark && accepted == state.accepted && observed == state.input.observedWithdrawals &&
+                    closed == state.input.closedGrants,
                                 "legacy_sharing_changed")
                 return try sign()
             }
@@ -53,7 +57,7 @@ extension DeviceSyncEngine {
         let state = try await usageDecisionState(current, now: timing.wallSeconds())
         let selected = state.resolved
         let controls = LegacyForwardingControls(subjects: selected.subjects.selected, chains: selected.subjects.chains,
-                                                paused: selected.subjects.paused, handoffs: selected.vias.compactMapValues(\.bound))
+                                                paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: selected.vias.compactMapValues(\.bound))
         let journal = try await store.legacyUsageJournal()
         let planned = journal?["coverage"]
         let cleanupPlan = planned.flatMap(UsageSummaryInput.coverage)
@@ -99,8 +103,7 @@ extension DeviceSyncEngine {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
             let selected = controls.subjects[subject]
-            let chain = controls.chains[subject]
-            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            let epoch = controls.grants[subject]?.generation
             if selected?.importer == current.device, selected?.legacyProducer == via, selected?.sharing == true,
                !controls.paused.contains(subject), shareEpoch == nil || epoch == shareEpoch { continue }
 
@@ -133,8 +136,7 @@ extension DeviceSyncEngine {
                   selected.sharing, !controls.paused.contains(selected.subject) else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            let chain = controls.chains[selected.subject]
-            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            let epoch = controls.grants[selected.subject]?.generation
             try syncRequire(shareEpoch == nil || epoch == shareEpoch, "legacy_sharing_changed")
         }
         return state
@@ -142,7 +144,7 @@ extension DeviceSyncEngine {
 
     private func legacyForwardingMember(writing: Bool = true) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && allowLoopback &&
+        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused && allowLoopback &&
             current.configuration.origin.url.host == "127.0.0.1", "legacy_forwarding_disabled")
         try Self.requireFull(current)
         return current
@@ -152,7 +154,7 @@ extension DeviceSyncEngine {
         let current = try await legacyForwardingMember(writing: false)
         let selected = try await usageDecisionState(current, now: now).resolved
         return .init(subjects: selected.subjects.selected, chains: selected.subjects.chains,
-                     paused: selected.subjects.paused, handoffs: selected.vias.compactMapValues(\.bound))
+                     paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: selected.vias.compactMapValues(\.bound))
     }
 
 #if DEBUG
@@ -162,6 +164,7 @@ extension DeviceSyncEngine {
                         "legacy_forwarding_requires_loopback")
         try Self.requireFull(current)
         legacyUsageDebugScope = (current.workspace, current.device)
+        usageAuthorityReadsPaused = false
         do { try await ensureCurrentCollections() }
         catch {
             legacyUsageDebugScope = nil
@@ -179,7 +182,7 @@ extension DeviceSyncEngine {
         let operation: UsageDecisionOperation
         if let selected {
             if enabled {
-                guard let withdrawal, withdrawal == selected.digest else { throw SyncProtocolError("usage_decision_withdrawal") }
+                guard let withdrawal else { throw SyncProtocolError("usage_decision_withdrawal") }
                 operation = .restore(subject: subject, withdrawal: withdrawal)
             } else {
                 operation = .withdraw(subject: subject)

@@ -23,6 +23,7 @@ extension UsageProjectionContext {
     func buildStates() {
         guard isGroup else { return }
         let linkOrder = ["conflict", "confirm_again", "needs_recovery", "waiting", "bound", "rejected", "own"]
+        let selectedGrants = SyncUsageSummary.selectSubjects(input).grants
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id] else { continue }
             let pinned = subject.paused && subject.revision == nil
@@ -64,7 +65,9 @@ extension UsageProjectionContext {
                 partialFrom: open, gaps: Self.ranges(Array(closed), cap: 16),
                 requestDetail: bound && subject.sharing ? "partial" : "none",
                 forwardedThrough: subject.sharing ? subject.forwardedThrough : nil,
-                legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via)))
+                legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via),
+                grant: subject.revision?.operationID != nil ? selectedGrants[id]?.generation : pinned?.grant,
+                bindingEvidence: subject.revision?.operationID != nil ? state?.evidence : pinned?.bindingEvidence))
         }
         for id in writers.keys.sorted(by: Self.less) {
             guard let plan = writers[id] else { continue }

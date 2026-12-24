@@ -8,6 +8,7 @@ extension SyncUsageSummary {
         public let valid: [String: UsageSummaryInput.SubjectRevision]
         public let conflicts: Set<String>
         public let diagnostics: [String]
+        public let grants: [String: SyncUsageSummary.Grant]
     }
 
     public struct WriterPlan: Sendable {
@@ -24,6 +25,8 @@ extension SyncUsageSummary {
         public fileprivate(set) var via: String?
     }
     public struct ViaState: Sendable {
+        public fileprivate(set) var evidence: SyncUsageSummary.BindingEvidence?
+        public fileprivate(set) var awaitingEvidence = false
         public fileprivate(set) var contractWriter: String?
         public fileprivate(set) var contractStart: Int64?
         /// Legacy facts of the via count only for `t < bound`.
@@ -109,6 +112,15 @@ private final class UsageSummaryDecisions {
     private func validateRevisions() -> (valid: [String: Input.SubjectRevision], orphaned: Set<String>) {
         var valid: [String: Input.SubjectRevision] = [:]
         var orphaned: Set<String> = []
+        let raw = Dictionary(input.subjects.map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
+        var pinnedLineage = Set<String>()
+        for state in input.reference.states {
+            var next = state.revision?.digest
+            while let digest = next, pinnedLineage.insert(digest).inserted {
+                next = raw[digest]?.previous
+            }
+        }
+        let full = Set(input.devices.filter { ownerIsFull($0.id) }.map(\.id))
         let ordered = input.subjects.sorted {
             ($0.revision, $0.subject, $0.owner, $0.digest) < ($1.revision, $1.subject, $1.owner, $1.digest)
         }
@@ -123,6 +135,8 @@ private final class UsageSummaryDecisions {
             guard valid[revision.digest] == nil else { continue }
             if revision.revision == 1 {
                 if revision.origin == "legacy", revision.importer != revision.owner { continue }
+                if revision.origin == "writer", revision.operationID != nil,
+                   revision.authorityClaim.flatMap({ input.validClaims[revision.owner]?.contains($0) }) != true { continue }
                 valid[revision.digest] = revision
                 continue
             }
@@ -136,6 +150,14 @@ private final class UsageSummaryDecisions {
             let shared = parent.sharing != revision.sharing
             guard renamed != shared else { continue }
             if renamed {
+                if revision.origin == "legacy", revision.operationID != nil, !pinnedLineage.contains(revision.digest) {
+                    var root = parent
+                    while let digest = root.previous, let earlier = valid[digest] { root = earlier }
+                    let grant = SyncUsageSummary.resolveGrant(root: root, records: input.consents,
+                                                              fullOwners: full, closed: input.closedGrants)
+                    guard grant.status == .open, revision.grant == grant.generation ||
+                        revision.grant.map(grant.previousGenerations.contains) == true else { continue }
+                }
                 if revision.origin == "legacy" ? revision.owner != revision.importer : !ownerIsFull(revision.owner) {
                     continue
                 }
@@ -165,6 +187,7 @@ private final class UsageSummaryDecisions {
         var paused = orphaned
         var chains: [String: [Input.SubjectRevision]] = [:]
         var conflicts = Set<String>()
+        var grants: [String: SyncUsageSummary.Grant] = [:]
         var pinned: [String: String] = [:]
         var missingPinned = Set<String>()
         for state in input.reference.states {
@@ -186,6 +209,11 @@ private final class UsageSummaryDecisions {
             }
             guard var selected = pinned[subject].flatMap({ valid[$0] }) ?? roots.first else { continue }
             var chain = [selected]
+            if selected.origin == "legacy" {
+                let full = Set(input.devices.filter { ownerIsFull($0.id) }.map(\.id))
+                grants[subject] = SyncUsageSummary.resolveGrant(root: selected, records: input.consents,
+                                                               fullOwners: full, closed: input.closedGrants)
+            }
             if roots.count > 1 { conflicts.insert(subject); diagnostics.append("subject_conflict subject=\(subject)") }
             while true {
                 let children = revisions.filter { $0.previous == selected.digest }
@@ -201,11 +229,15 @@ private final class UsageSummaryDecisions {
                    !chain.contains(where: { $0.sharing && $0.previous == withdrawal })) {
                 paused.insert(subject)
             }
+            if let grant = grants[subject], grant.status != .open {
+                selected.sharing = false
+                if grant.status == .waiting || grant.status == .conflict || grant.verifiedWithdrawals.isEmpty { paused.insert(subject) }
+            }
             selectedBySubject[subject] = selected
             chains[subject] = chain
         }
         return .init(selected: selectedBySubject, paused: paused, chains: chains, valid: valid,
-                     conflicts: conflicts, diagnostics: diagnostics)
+                     conflicts: conflicts, diagnostics: diagnostics, grants: grants)
     }
 
     /// § 4.7 validation, in decision order so every record a resolution
@@ -230,7 +262,7 @@ private final class UsageSummaryDecisions {
             }
             guard named.count == record.resolves.count, Set(record.resolves).count == record.resolves.count,
                   record.sequence == 1, named.allSatisfy({ $0.via == record.via && $0.sequence == 1 }),
-                  Set(named.map { "\($0.binding)|\($0.writer)|\($0.hour)" }).count >= 2,
+                  SyncUsageSummary.handoffConflict(named),
                   named.contains(where: {
                       $0.writer == record.writer && $0.binding == record.binding && $0.hour == record.hour
                           && $0.start == record.start && $0.markerHead == record.markerHead
@@ -238,6 +270,9 @@ private final class UsageSummaryDecisions {
                   }),
                   record.decision == (named.map(\.decision).max() ?? 0) + 1,
                   !citesAncestor else { continue }
+            if let fixed = input.reference.states.first(where: { $0.subject == record.subject })?.bindingEvidence,
+               !record.resolves.contains(fixed.decisionDigest),
+               (record.writer != fixed.writer || record.hour != fixed.hour || record.binding != fixed.binding) { continue }
             valid[record.digest] = record
         }
         return valid
@@ -267,6 +302,7 @@ private final class UsageSummaryDecisions {
                 for writer in byWriter.keys.sorted(by: Self.less) {
                     guard let first = byWriter[writer]?.first else { continue }
                     if first.binding == "bind" {
+                        state.evidence = SyncUsageSummary.BindingEvidence(first)
                         state.contractWriter = writer
                         state.contractStart = first.start
                         state.bound = first.hour
@@ -314,6 +350,50 @@ private final class UsageSummaryDecisions {
         }
     }
 
+    private func preserveContracts(_ valid: [String: Input.HandoffRecord]) {
+        let receipts = input.bindingReceipts.filter { receipt in
+            guard input.validClaims[receipt.owner]?.contains(receipt.attestedClaim) == true,
+                  input.validClaims.values.contains(where: { $0.contains(receipt.evidence.authorityClaim) }),
+                  !input.unavailableSummaryOwners.contains(receipt.owner) else { return false }
+            return valid[receipt.evidence.decisionDigest].map { SyncUsageSummary.BindingEvidence($0) == receipt.evidence } ?? true
+        }
+        let confirmed = Dictionary(grouping: input.reference.states.compactMap(\.bindingEvidence), by: \.via)
+        let candidates = Dictionary(grouping: receipts.map(\.evidence), by: \.via)
+        for via in Set(confirmed.keys).union(candidates.keys) {
+            let evidence = confirmed[via] ?? candidates[via] ?? []
+            guard let first = evidence.first, evidence.allSatisfy({ $0 == first }) else { continue }
+            var current = vias[via] ?? ViaState()
+            let replacement = current.tips.compactMap { valid[$0] }.first {
+                $0.resolves.contains(first.decisionDigest)
+            }
+            if let replacement, !current.conflict {
+                current.evidence = SyncUsageSummary.BindingEvidence(replacement)
+                vias[via] = current
+                continue
+            }
+            let competing = current.tips.compactMap { valid[$0] }.filter { $0.decision != 0 && $0.digest != first.decisionDigest }
+            if competing.contains(where: { record in
+                (record.writer == first.writer && (record.binding != first.binding || record.hour != first.hour)) ||
+                    (record.writer != first.writer && record.binding == "bind" && first.binding == "bind")
+            }) { current.conflict = true }
+            current.evidence = first
+            current.awaitingEvidence = valid[first.decisionDigest] == nil && !receipts.contains { $0.evidence == first }
+            if first.binding == "bind" {
+                current.contractWriter = first.writer
+                current.contractStart = first.start
+                current.bound = first.hour
+            } else {
+                current.contractWriter = nil
+                current.contractStart = nil
+                current.bound = nil
+                current.rejected.insert(first.writer)
+                current.rejectHours[first.writer] = first.hour
+            }
+            current.applied = [first.decisionDigest]
+            vias[via] = current
+        }
+    }
+
     static func validZone(_ zone: String?) -> String? {
         guard let zone, !zone.isEmpty, zone.utf8.count <= 64, TimeZone(identifier: zone) != nil else { return nil }
         return zone
@@ -353,6 +433,22 @@ private final class UsageSummaryDecisions {
         let valid = validHandoffs()
         readableHandoffs = Set(valid.keys)
         decideVias(valid)
+        preserveContracts(valid)
+        for state in input.reference.states where state.bindingEvidence == nil &&
+            (state.link == "bound" || state.link == "confirm_again") &&
+            !state.handoffs.isEmpty && state.handoffs.contains(where: { valid[$0] == nil }) {
+            guard let via = state.legacyVia ?? selection.selected[state.subject]?.legacyProducer,
+                  !(vias[via]?.evidence.map { state.handoffs.contains($0.decisionDigest) } ?? false) else { continue }
+            vias[via]?.bound = nil
+            vias[via]?.contractWriter = nil
+            vias[via]?.contractStart = nil
+            vias[via]?.awaitingEvidence = true
+        }
+        let identities = Dictionary(grouping: selection.selected.values.filter { $0.legacyProducer != nil },
+                                    by: { $0.legacyProducer ?? "" })
+        for (via, subjects) in identities where subjects.count > 1 {
+            vias[via]?.bound = nil
+        }
         var sharedByVia: [String: Subject] = [:]
         var anyByVia: [String: Subject] = [:]
         for id in subjects.keys.sorted(by: Self.less) {
@@ -405,7 +501,7 @@ private final class UsageSummaryDecisions {
                 continue
             }
             if let via = contracts[id], let state = vias[via] {
-                plan.link = "bound"
+                plan.link = state.awaitingEvidence ? "confirm_again" : "bound"
                 plan.lower = state.contractStart
                 plan.via = via
                 plan.handoffs = state.applied

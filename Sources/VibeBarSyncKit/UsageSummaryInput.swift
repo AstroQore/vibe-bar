@@ -321,6 +321,9 @@ public struct UsageSummaryInput: Sendable {
         public var timeZone: String
         public var sharing: Bool
         public var digest: String
+        public var grant: String? = nil
+        public var authorityClaim: String? = nil
+        public var operationID: String? = nil
     }
 
     /// `usage_summary_handoff` (§ 4.7) with its owner and digest.
@@ -389,6 +392,9 @@ public struct UsageSummaryInput: Sendable {
     public var trusted: [TrustedLegacySet]
     public var subjects: [SubjectRevision]
     public var handoffs: [HandoffRecord]
+    public var bindingReceipts: [SyncUsageSummary.BindingReceipt] = []
+    public var consents: [SyncUsageSummary.Consent] = []
+    public var closedGrants: Set<String> = []
     /// Per owner, the claim digests of that owner's valid claims (A1). A
     /// handoff record is valid only under one of them (§ 4.7).
     public var validClaims: [String: Set<String>]
@@ -668,17 +674,32 @@ extension UsageSummaryInput {
 
     /// Field validation of § 4.6 that needs no other record. Chain rules
     /// (parent, permissions) are applied when a revision is selected.
+    private static func validSubjectRevisionID(_ id: String, subject: String, revision: Int64) -> Bool {
+        let prefix = "subject/\(subject)/\(revision)"
+        if id == prefix { return true } // pre-generation records already on disk
+        guard id.hasPrefix(prefix + "/") else { return false }
+        return isUUID(String(id.dropFirst(prefix.count + 1)))
+    }
+
     public static func subjectRevision(_ value: SyncJSON, owner: String) -> SubjectRevision? {
         guard value["schema"] == .int(1), value["kind"] == .string("usage_summary_subject"),
               let subject = value["subject"]?.text, isSubjectID(subject),
               let revision = try? value["revision"]?.integer(1),
-              value["id"] == .string("subject/\(subject)/\(revision)"),
+              let id = value["id"]?.text, validSubjectRevisionID(id, subject: subject, revision: revision),
               let origin = value["origin"]?.text, origin == "legacy" || origin == "writer",
               let name = value["name"]?.text, plainText(name, limit: 256),
               let zone = value["time_zone"]?.text, zone.utf8.count <= 64, !zone.isEmpty,
               TimeZone(identifier: zone) != nil,
-              let sharing = value["sharing"]?.boolean, value["created_at"]?.number != nil,
+              value["created_at"]?.number != nil,
               let digest = digest(subjectLabel, value) else { return nil }
+        let operationID = id.split(separator: "/").count == 4 ? id.split(separator: "/").last.map(String.init) : nil
+        guard operationID != nil || value["sharing"]?.boolean != nil else { return nil }
+        let sharing = value["sharing"]?.boolean ?? true
+        if operationID != nil {
+            if origin == "legacy", revision > 1, value["grant"]?.text.map(isDigest) != true { return nil }
+            if origin == "writer", revision == 1, value["authority_claim"]?.text.map(isDigest) != true { return nil }
+            if !sharing { return nil }
+        }
         var previous: String?
         switch value["previous"] {
         case .null?: previous = nil
@@ -707,7 +728,9 @@ extension UsageSummaryInput {
         }
         return SubjectRevision(owner: owner, subject: subject, revision: revision, previous: previous, origin: origin,
                                legacyWorkspace: workspace, legacyProducer: producer, importer: importer,
-                               writer: writer, name: name, timeZone: zone, sharing: sharing, digest: digest)
+                               writer: writer, name: name, timeZone: zone, sharing: sharing, digest: digest,
+                               grant: value["grant"]?.text, authorityClaim: value["authority_claim"]?.text,
+                               operationID: operationID)
     }
 
     /// Field validation of § 4.7 that needs no other record.
