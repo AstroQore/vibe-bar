@@ -765,3 +765,28 @@ extension ResetDerivationTests {
         XCTAssertEqual(actual, batch)
     }
 }
+
+extension ResetDerivationTests {
+    func testClockRewindsPastCompactedSeed() async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        for day in 0...10 {
+            let r = row((day*86400,30,14*86400), window: 14*86400, tool: .codex)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            await store.flushPendingWrites()
+        }
+        let corrected = row((86400,45,14*86400), window: 14*86400, tool: .codex)
+        await store.observe(quota(corrected, credits: []), now: corrected.at, retentionDays: 3650)
+        let live = await store.allSamples()
+        XCTAssertEqual(live.last?.lastSeenAt, corrected.at)
+        XCTAssertEqual(live.last?.lastUsedPercent, 45)
+        let crash = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(crash.last?.lastUsedPercent, 45)
+        await store.flushPendingWrites()
+        let reopened = SubscriptionHistoryStore(fileURL: file)
+        let next = row((86700,46,14*86400), window: 14*86400, tool: .codex)
+        await reopened.observe(quota(next, credits: []), now: next.at)
+        let resumed = await reopened.allSamples()
+        XCTAssertEqual(resumed.last?.lastUsedPercent, 46)
+    }
+}

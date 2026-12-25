@@ -16,6 +16,7 @@ struct ResetReading: Codable, Equatable, Sendable {
     let rolling: Bool
     var plan: String? = nil
     var pollSeconds: Int? = nil
+    var clockCorrected: Bool? = nil
 
     var key: SubscriptionHistoryKey { .init(accountId: account, bucketId: bucket) }
     var idle: Bool {

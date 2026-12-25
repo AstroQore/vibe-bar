@@ -88,6 +88,7 @@ final class ResetReadingJournal {
                let original = rows[row.key]?[i] {
                 // An enriched response is still the original observation.
                 row.at = original.at
+                row.clockCorrected = original.clockCorrected
                 guard original != row else { continue }
                 rows[row.key]?[i] = row
                 replaced.append(original)
@@ -96,6 +97,7 @@ final class ResetReadingJournal {
                 // JSON can still be throttled when this journal is reopened.
                 let ceiling = row.at.addingTimeInterval(3600)
                 while let last = rows[row.key]?.last, last.at > ceiling {
+                    row.clockCorrected = true
                     replaced.append(last)
                     rows[row.key]?.removeLast()
                 }

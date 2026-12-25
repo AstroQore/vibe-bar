@@ -194,8 +194,7 @@ public actor SubscriptionHistoryStore {
         var additions: [SubscriptionWindowSample] = []
         if storage.checkpoints == nil { storage.checkpoints = [:] }
         for key in keys.sorted(by: { ($0.accountId, $0.bucketId) < ($1.accountId, $1.bucketId) }) {
-            guard let rows = journal.rows[key], !rows.isEmpty else { continue }
-            if now == nil, let cutoff = storage.retentionCutoff, let last = rows.last, last.at < cutoff { continue }
+            guard let rows = journal.rows[key], let newestRow = rows.last else { continue }
             let positions = index[key] ?? []
             let active = positions.map { storage.samples[$0] }.filter { !$0.isCompleted }
                 .max { $0.lastSeenAt < $1.lastSeenAt }
@@ -204,6 +203,17 @@ public actor SubscriptionHistoryStore {
             var checkpoint = storage.checkpoints?[key] ?? Checkpoint(
                 through: active?.lastSeenAt ?? positions.compactMap { storage.samples[$0].derivedAt }.max() ?? .distantPast,
                 open: active)
+            // A clock reset can predate the compacted seed. Only a correction
+            // committed in this lane can invalidate a newer saved projection.
+            // A merely truncated or copied journal must preserve the JSON.
+            let projectionEnd = max(checkpoint.through, active?.lastSeenAt ?? .distantPast)
+            let rewind = projectionEnd.timeIntervalSince(newestRow.at) > 3600
+                ? rows.last(where: { $0.clockCorrected == true }) : nil
+            if let rewind, rewind.at <= checkpoint.through {
+                let before = Date(timeIntervalSinceReferenceDate: rewind.at.timeIntervalSinceReferenceDate.nextDown)
+                checkpoint = Checkpoint(through: before, open: nil)
+            }
+            if now == nil, rewind == nil, let cutoff = storage.retentionCutoff, newestRow.at < cutoff { continue }
             if let last = rows.last, last.at > ceiling {
                 var ignored = checkpoint.ignoredFuture ?? []
                 ignored.formUnion(rows.reversed().prefix { $0.at > ceiling }.map(\.id))
