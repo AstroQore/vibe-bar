@@ -5,6 +5,7 @@ import VibeBarCore
 
 @MainActor
 final class AppEnvironment: ObservableObject {
+    let grokDesktopHook = GrokDesktopHookController()
     let accountStore: AccountStore
     let settingsStore: SettingsStore
     @Published var consoleCreditReadings: [ConsoleCreditProvider: ConsoleCreditReading] = [:]
@@ -360,6 +361,7 @@ final class AppEnvironment: ObservableObject {
             }
         )
         self.scheduler = scheduler
+        grokDesktopHook.start(settings, cost: costService)
 
         // Re-schedule + reload accounts when interval / mock / usage mode
         // changes. Quota refresh is cheap (in-memory + a couple of HTTPS
@@ -433,7 +435,10 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData)
             .removeDuplicates()
             .sink { [weak self] costData in
+                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled)
                 Task { @MainActor in
+                    // Publish the privacy switch to the separate hook process before erasure.
+                    if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {
                         await self?.costService.refreshAll()

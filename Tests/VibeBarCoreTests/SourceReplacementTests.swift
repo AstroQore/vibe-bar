@@ -239,6 +239,46 @@ final class SourceReplacementTests: XCTestCase {
             try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
             [["1000"], ["300000"]]
         )
+
+        // Simulate the old detail floor surviving migration. Only the
+        // rebuilt day has a share; the other must keep its opaque total.
+        try execute(directory, "INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('grok_share_floor','2099-01-01')")
+        for size in 3...4 {
+            try await upgraded.ingest(batch(.grok, path: path, size: Int64(size), sourceKey: "grok-s1", [
+                event(covered, input: 1_200, model: "grok-build", messageId: "t1"),
+                event(uncovered, input: 80, model: "grok-build", messageId: "old"),
+                event(recent, input: 60, model: "grok-build", messageId: "t2")
+            ]))
+            XCTAssertEqual(
+                try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
+                [["1200"], ["300000"]]
+            )
+        }
+    }
+
+    func testGrokRebuildPublishesOnlyCommittedCLIIdentities() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokTurnRebuild")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let day = afterCursorEra.addingTimeInterval(-60 * 86_400)
+        let path = "/synthetic/desktop/usage.json"
+        try await ledger.ingest(batch(.grok, path: path, size: 1, [
+            event(day, input: 500, model: "grok-build")
+        ]))
+        try await ledger.rollupAndPrune(now: afterCursorEra, detailDays: 30, retentionDays: 365)
+        try execute(directory, "DELETE FROM ledger_meta WHERE key = '\(UsageEventLedger.grokTurnUsageReingestKey)'")
+        let upgraded = try UsageEventLedger(url: directory.appendingPathComponent("usage_events.sqlite3"))
+        try await upgraded.runReingestMigrationsIfNeeded()
+        for (size, id) in ["stale", "turn"].enumerated() {
+            let turn = UsageLedgerFixtures.event(date: day, model: "grok-build", input: 60, output: 0,
+                                                 sessionId: "desktop", messageId: id)
+            try await upgraded.ingest(batch(.grok, path: path, size: Int64(size + 2), sourceKey: "owner", [turn]))
+            await upgraded.scanPassFinished(tool: .grok, complete: false)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM grok_cli_turns"), [["0"]])
+        }
+        await upgraded.scanPassFinished(tool: .grok, complete: true)
+        XCTAssertEqual(try ledgerRows(directory, "SELECT source, owner FROM grok_cli_turns"),
+                       [[GrokDesktopTurn.source("desktop", "turn"), "owner"]])
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM grok_rebuild_turns"), [["0"]])
     }
 
     /// A pass in which one of the tool's batches failed to ingest does not
@@ -433,6 +473,15 @@ final class SourceReplacementTests: XCTestCase {
             try ledgerRows(directory, "SELECT day, fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
             [["2026-07-20", "4000"], ["2026-09-10", "90"]]
         )
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT day FROM usage_source_rollups WHERE tool = 'grok'"),
+            [["2026-09-10"]]
+        )
+        try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 2, sourceKey: "grok-s1", []))
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' AND day = '2026-07-20'"),
+            [["4000"]]
+        )
     }
 
     // MARK: - Mistral Vibe end to end
@@ -514,6 +563,31 @@ final class SourceReplacementTests: XCTestCase {
         try await ledger.ingest(session(5_000, size: 3))
         XCTAssertEqual(try ledgerRows(directory, "SELECT requests, fresh_input FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
                        [["2", "5007"]])
+    }
+
+    func testFoldedSharesRespectScanCutoff() async throws {
+        for tool in [ToolType.grok, .mistralVibe] {
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("FoldedCutoff")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let path = tool == .grok ? "/synthetic/session/usage.json" : "/synthetic/session/meta.json"
+            let today = Calendar.current.startOfDay(for: afterCursorEra)
+            let cutoff = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -29, to: today))
+            let old = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: cutoff))
+            let turn = UsageLedgerFixtures.event(date: old, model: "m", input: 70, output: 0,
+                                                 sessionId: "session", messageId: "old")
+            try await ledger.ingest(batch(tool, path: path, size: 1, [turn, event(cutoff, input: 30)]))
+            try await ledger.rollupAndPrune(now: afterCursorEra, detailDays: 10, retentionDays: 365)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT SUM(fresh_input) FROM usage_daily_rollups"), [["100"]])
+            try await ledger.ingest(batch(tool, path: path, size: 2, retainedSince: cutoff,
+                                          [event(afterCursorEra, input: 10)]))
+            for table in ["usage_daily_rollups", "usage_source_rollups"] {
+                XCTAssertEqual(try ledgerRows(directory, "SELECT day, fresh_input FROM \(table)"),
+                               [[dayKey(old), "70"]], tool.rawValue)
+            }
+            if tool == .grok {
+                XCTAssertEqual(try ledgerRows(directory, "SELECT day FROM grok_cli_turns"), [[dayKey(old)]])
+            }
+        }
     }
 
     /// Two Devin sessions with an identical response in the same second:

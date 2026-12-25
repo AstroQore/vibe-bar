@@ -1776,6 +1776,8 @@ public enum CostUsageScanner {
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
         // A turn copied into a second session (a fork whose summary lost its
         // `created_at`, a restored session) still counts once.
+        let epoch = GrokDesktopHook.epoch(homeDirectory)
+        var cliTurns = Set<String>()
         var countedTurns: Set<String> = []
 
         for file in files {
@@ -1835,6 +1837,10 @@ public enum CostUsageScanner {
                     priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                 }
                 guard event.requestStatus != .failed else { continue }
+                if emitBatch, !(eventSink is UsageEventLedger),
+                   let session = event.sessionId, let id = event.messageId {
+                    cliTurns.insert(GrokDesktopTurn.source(session, id))
+                }
                 aggregator.add(at: event.date, model: event.model, input: event.input,
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }
@@ -1846,13 +1852,19 @@ public enum CostUsageScanner {
                     return "\(id.utf8.count):\(id)\(row.event.model.utf8.count):\(row.event.model)"
                 }.joined()
                 let digest = PrivacyPreservingHash.fileComponent(
-                    prefix: "grok-batch-v1", rawValue: "\(size)|\(signature)")
+                    prefix: hostUsage ? "grok-host-batch-v2" : "grok-batch-v1", rawValue: "\(size)|\(signature)")
                 let value = Int64(bitPattern: UInt64(digest.suffix(16), radix: 16) ?? 0)
                 let ownedSize = value == UsageEventFileBatch.staleFallbackSize ? -2 : value
                 await emit(eventSink, tool: .grok, file: file, mtime: mtime, size: ownedSize, events: priced,
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
+        let drained = await drainGrokDesktop(homeDirectory: homeDirectory, now: now, cutoff: cutoff,
+            pricing: pricing, eventSink: eventSink, epoch: epoch, version: projection.version,
+            initial: aggregator, cliTurns: cliTurns, summarize: true)
+        let (desktopDays, hasDesktop) = (drained.days, drained.hasDesktop)
+        aggregator = drained.aggregator
+        allSessionsRead = allSessionsRead && drained.complete
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = grokParserVersion
@@ -1860,9 +1872,69 @@ public enum CostUsageScanner {
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
+        snapshot.scanCoverage?.grokDesktopShares = desktopDays
         return snapshot
+    }
+
+    // A final pass during shutdown consumes only the inbox, without starting
+    // another CLI discovery pass or publishing an incomplete daily snapshot.
+    @discardableResult
+    static func drainBeforeDisabling(home: String, ledger: UsageEventLedger, retentionDays: Int) async -> Bool {
+        let now = Date()
+        let result = await drainGrokDesktop(homeDirectory: home, now: now,
+            cutoff: retentionCutoff(now: now, retentionDays: retentionDays), pricing: CostPricingContext(),
+            eventSink: ledger, epoch: GrokDesktopHook.epoch(home), version: UsageIdentityProjection(.grok, now: now).version,
+            initial: CostAggregator(tool: .grok, now: now), cliTurns: [], summarize: false)
+        return result.complete
+    }
+
+    private static func drainGrokDesktop(
+        homeDirectory: String, now: Date, cutoff: Date?, pricing: CostPricingContext,
+        eventSink: (any CostUsageEventSink)?, epoch: UInt64, version: Int,
+        initial: CostAggregator, cliTurns: Set<String>, summarize: Bool
+    ) async -> (aggregator: CostAggregator, days: [Date: DailyCostPoint], hasDesktop: Bool, complete: Bool) {
+        var aggregator = initial
+        var complete = true
+        var desktopDays: [Date: DailyCostPoint] = [:]
+        var hasDesktop = false
+        var cursor: Int64 = 0
+        repeat {
+            let page = GrokDesktopHook.pending(home: homeDirectory, after: cursor, now: now)
+            if page.recovered { SafeLog.warn("Quarantined damaged Grok desktop inbox and requested rebuild") }
+            if !summarize && !page.complete { complete = false }
+            cursor = page.next
+            var rows: [PricedUsageEvent] = []
+            var loops: [String: Int] = [:]
+            for record in page.records where isRetained(record.date, cutoff: cutoff) {
+                loops[record.turn.source] = record.turn.loop_count ?? 0
+                let event = record.turn.event(at: record.date)
+                rows.append(.init(event: event, costUSD: costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)))
+            }
+            hasDesktop = hasDesktop || !rows.isEmpty
+            if let ledger = eventSink as? UsageEventLedger {
+                do {
+                    let result = try await ledger.reconcileGrokDesktop(
+                        rows, home: homeDirectory, epoch: epoch, now: now, cutoff: cutoff,
+                        version: version, summarize: summarize && cursor == 0, loops: loops
+                    )
+                    if let result { (aggregator, desktopDays) = result }
+                    let expired = GrokDesktopHook.acknowledge(page, home: homeDirectory)
+                    if expired > 0 { SafeLog.warn("Expired unverified Grok desktop stops: \(expired)") }
+                } catch {
+                    complete = false
+                    break
+                }
+            } else {
+                for row in rows where !cliTurns.contains(row.event.sourceKey ?? "") {
+                    let event = row.event
+                    aggregator.add(at: event.date, model: event.model, input: event.input, output: event.output,
+                                   cache: event.cache, costUSD: Double(row.costMicros ?? 0) / 1e6)
+                }
+            }
+        } while cursor != 0 && !Task.isCancelled
+        return (aggregator, desktopDays, hasDesktop, complete && cursor == 0 && !Task.isCancelled)
     }
 
     /// The order sessions are read in, which decides who keeps a turn two
@@ -4501,25 +4573,26 @@ public enum CostUsageScanner {
             self.monthCutoff = cal.date(byAdding: .day, value: -29, to: startOfToday) ?? now
         }
 
-        mutating func add(at date: Date, model: String, input: Int, output: Int, cache: Int, costUSD: Double) {
+        mutating func add(at date: Date, model: String, input: Int, output: Int, cache: Int, costUSD: Double,
+                          requests: Int = 1, dailyOnly: Bool = false) {
             let tokens = input + output + cache
             totalCost += costUSD
             totalTokens += tokens
-            totalRequests += 1
+            totalRequests += requests
             if date >= startOfToday {
                 todayCost += costUSD
                 todayTokens += tokens
-                todayRequests += 1
+                todayRequests += requests
             }
             if date >= weekCutoff {
                 weekCost += costUSD
                 weekTokens += tokens
-                weekRequests += 1
+                weekRequests += requests
             }
             if date >= monthCutoff {
                 monthCost += costUSD
                 monthTokens += tokens
-                monthRequests += 1
+                monthRequests += requests
             }
             let (dayKey, weekday) = dayBucket(for: date)
             var bucket = byDay[dayKey] ?? (0, 0)
@@ -4530,7 +4603,7 @@ public enum CostUsageScanner {
             // One hourly lane for the whole retained window. Events dated after
             // today are clock skew rather than history, and a future bucket
             // would push the lane past the chart's domain, so they stay out.
-            let hourKey: Date? = (date >= hourlyCutoff && dayKey <= startOfToday)
+            let hourKey: Date? = (!dailyOnly && date >= hourlyCutoff && dayKey <= startOfToday)
                 ? hourBucketStart(for: date)
                 : nil
             if let hourKey {
@@ -4542,7 +4615,7 @@ public enum CostUsageScanner {
             }
 
             let hour = calendar.component(.hour, from: date)
-            if weekday >= 0 && weekday < 7 && hour >= 0 && hour < 24 {
+            if !dailyOnly, weekday >= 0 && weekday < 7 && hour >= 0 && hour < 24 {
                 heatmap[weekday][hour] += tokens
             }
             var allTimeModelEntry = byModelAllTime[model] ?? (0, 0)
