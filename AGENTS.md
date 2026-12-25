@@ -2865,6 +2865,9 @@ switch and one connection block, and off means drawn nowhere.
 - Off is display only. The account is still polled, cached, recorded and
   answered over MCP; it raises no alert. API credits are the exception:
   their reader stops, because nothing else rides on that request.
+- Usage reports read from the ledger (the Workbench Usage page and the E-ink
+  usage slides) count every harness on this Mac, whatever is hidden. The
+  popover's cost cards and totals follow `showsUsage`.
 - A saved menu bar strip, mini window, canvas or E-ink slide is filtered
   when drawn (`DisplayVisibility+Layouts.swift`), never edited, and an
   editor that reorders what it shows keeps the rest in place
