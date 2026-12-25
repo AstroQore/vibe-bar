@@ -2550,6 +2550,9 @@ struct ProviderQuotaCard: View {
             } else {
                 messageRow(text: emptyMessage, color: .secondary)
             }
+            if showsResetCreditInventory, !embedded {
+                ProviderConsoleCreditRows(tool: tool, density: density)
+            }
         }
         .padding(embedded ? 0 : density.cardPadding)
         .background(

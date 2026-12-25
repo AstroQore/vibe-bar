@@ -260,6 +260,9 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
+            if module.showsProviderHeader {
+                ProviderConsoleCreditRows(tool: module.pageTool, density: density)
+            }
             if module.showsSourceMetadata, let remote = environment.syncedQuota(accountID: module.accountId) {
                 PageClock(interval: 30) { now in
                     Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),

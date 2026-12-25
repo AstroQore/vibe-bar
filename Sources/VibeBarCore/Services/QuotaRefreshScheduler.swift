@@ -22,7 +22,7 @@ public final class QuotaRefreshScheduler {
     /// uses it to stop polling Cursor's duplicate reading of Grok's pool.
     private let automaticAccountFilter: ([AccountIdentity]) -> [AccountIdentity]
     private let intervalProvider: () -> Int
-    private let onRefreshTriggered: @MainActor () -> Void
+    package var onRefreshTriggered: @MainActor () -> Void
     private var timer: Timer?
     private var boundaryTimer: Timer?
     private var boundaryAccountIds: Set<String> = []
@@ -75,6 +75,7 @@ public final class QuotaRefreshScheduler {
         scheduleTimer()
         scheduleBoundaryTimer()
         installSystemObservers()
+        onRefreshTriggered()
     }
 
     public func stop() {
