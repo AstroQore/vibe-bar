@@ -27,6 +27,43 @@ final class AntigravityCLIQuotaFetcherTests: XCTestCase {
         XCTAssertNil(snapshot.buckets[3].resetAt)
     }
 
+    func testPrintModeUsageChoosesHighestUtilizationAcrossDuplicateSlots() throws {
+        let low = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.97,"reset_time":"2026-11-26T08:05:33Z"}"#
+        let high = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.93,"reset_time":"2026-11-26T09:05:33Z"}"#
+        for rows in [[low, high], [high, low]] {
+            let output = """
+            {"status":"SUCCESS","command":{"data":{"groups":[
+             {"name":"Gemini Models","buckets":[\(rows.joined(separator: ","))]}]}}}
+            """
+            let snapshot = try AntigravityResponseParser.parseCLIUsage(data: Data(output.utf8))
+            let bucket = try XCTUnwrap(snapshot.buckets.first)
+            XCTAssertEqual(snapshot.buckets.count, 1)
+            XCTAssertEqual(bucket.usedPercent, 7, accuracy: 0.001)
+            XCTAssertEqual(bucket.resetAt, ISO8601DateFormatter().date(from: "2026-11-26T09:05:33Z"))
+        }
+    }
+
+    func testPrintModeUsageKeepsLatestDeadlineWhenHighestUsageRowChanges() throws {
+        let earlyHigh = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.93,"reset_time":"2026-11-26T08:05:33Z"}"#
+        let lateLow = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.97,"reset_time":"2026-11-26T09:05:33Z"}"#
+        let lateHigh = lateLow.replacingOccurrences(of: "0.97", with: "0.93")
+        let earlyLow = earlyHigh.replacingOccurrences(of: "0.93", with: "0.97")
+        let noDeadline = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.93}"#
+        for pair in [[earlyHigh, lateLow], [earlyLow, lateHigh], [noDeadline, lateHigh]] {
+            for rows in [pair, Array(pair.reversed())] {
+                let output = """
+                {"status":"SUCCESS","command":{"data":{"groups":[
+                 {"name":"Gemini Models","buckets":[\(rows.joined(separator: ","))]}]}}}
+                """
+                let snapshot = try AntigravityResponseParser.parseCLIUsage(data: Data(output.utf8))
+                let bucket = try XCTUnwrap(snapshot.buckets.first)
+                XCTAssertEqual(snapshot.buckets.count, 1)
+                XCTAssertEqual(bucket.usedPercent, 7, accuracy: 0.001)
+                XCTAssertEqual(bucket.resetAt, ISO8601DateFormatter().date(from: "2026-11-26T09:05:33Z"))
+            }
+        }
+    }
+
     func testPrintModeUsageSurfacesFailureInsteadOfEmptyQuota() {
         XCTAssertThrowsError(try AntigravityResponseParser.parseCLIUsage(
             data: Data(#"{"status":"ERROR","error":"You are not signed in."}"#.utf8)
