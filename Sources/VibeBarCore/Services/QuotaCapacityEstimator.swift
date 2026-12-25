@@ -278,7 +278,8 @@ public enum QuotaCapacityEstimator {
     ///
     /// - `observations`: the bucket's used-percent reads
     ///   (`QuotaService.observationsByAccountBucket`); a fall of
-    ///   `refillDropPoints` between two reads is a refill in between.
+    ///   `refillDropPoints` between two reads is a refill in between. Antigravity
+    ///   uses a stronger usage-only signal shared with subscription history.
     /// - `cycles`: the bucket's inferred cycles (`SubscriptionHistoryStore`);
     ///   one that completed inside the window is a refill, bracketed by its
     ///   `resetDetails`, or exact when a credit receipt is attached.
@@ -319,14 +320,18 @@ public enum QuotaCapacityEstimator {
         let points = observations
             .filter { $0.accountId == accountId && $0.bucketId == bucketId && $0.sampledAt <= now }
             .sorted { $0.sampledAt < $1.sampledAt }
-        for (previous, next) in zip(points, points.dropFirst())
-        where previous.usedPercent - next.usedPercent >= refillDropPoints {
-            guard !opensWindow(previousReset: previous.resetAt, nextReset: next.resetAt,
+        for (previous, next) in zip(points, points.dropFirst()) {
+            let isRefill = next.tool == .antigravity
+                ? AntigravityRefillEvidence.isDecisiveDrop(previous: previous.usedPercent, current: next.usedPercent)
+                : previous.usedPercent - next.usedPercent >= refillDropPoints
+            guard isRefill, !opensWindow(previousReset: previous.resetAt, nextReset: next.resetAt,
                                after: previous.sampledAt, before: next.sampledAt) else { continue }
             refills.append(Refill(lower: previous.sampledAt, upper: next.sampledAt, baseline: next.usedPercent))
         }
         for cycle in cycles where cycle.accountId == accountId && cycle.bucketId == bucketId {
-            guard let completedAt = cycle.completedAt else { continue }
+            guard let completedAt = cycle.completedAt,
+                  !AntigravityRefillEvidence.isUncorroboratedStoredRefill(cycle)
+            else { continue }
             if let credit = cycle.creditRedemptionDate, !cycle.creditRedemptionInferred {
                 refills.append(Refill(lower: credit, upper: credit, baseline: 0))
             } else if let details = cycle.resetDetails {
