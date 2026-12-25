@@ -305,6 +305,7 @@ final class ResetCreditParityTests: XCTestCase {
         spent.buckets[0].resetAt = base.addingTimeInterval(600 + 18_000)
         spent.buckets[1].resetAt = base.addingTimeInterval(600 + 604_800)
         await store.observe(spent, now: base.addingTimeInterval(600))
+        await store.observe(spent, now: base.addingTimeInterval(660))
         await store.flushPendingWrites()
 
         let reloaded = SubscriptionHistoryStore(fileURL: url)
@@ -359,6 +360,7 @@ final class ResetCreditParityTests: XCTestCase {
         await store.observe(grokQuota(used: 70, resetAt: reset, tokens: [token]), now: base)
         let restarted = base.addingTimeInterval(300 + 604_800)
         await store.observe(grokQuota(used: 0, resetAt: restarted, tokens: []), now: base.addingTimeInterval(300))
+        await store.observe(grokQuota(used: 1, resetAt: restarted, tokens: []), now: base.addingTimeInterval(360))
         let receipts = await store.allRedemptions()
         XCTAssertEqual(receipts.count, 1)
         let cycle = await store.allSamples().first(where: \.isCompleted)

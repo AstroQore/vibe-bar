@@ -20,8 +20,12 @@ public final class QuotaService: ObservableObject {
     /// `SubscriptionHistoryStore`. Hydrated asynchronously on init and
     /// kept in sync as each `refresh` succeeds; views read this
     /// dictionary directly via the `@Published` projection.
-    @Published public private(set) var historyByAccountBucket: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:]
-    @Published public private(set) var resetRedemptions: [QuotaResetRedemption] = []
+    @Published public private(set) var historyByAccountBucket: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:] {
+        didSet { resetJournalRevision &+= 1 }
+    }
+    @Published public private(set) var resetRedemptions: [QuotaResetRedemption] = [] {
+        didSet { resetJournalRevision &+= 1 }
+    }
     /// Newest-first credit record (spent and received) per account id,
     /// derived whenever the store's credit lists change.
     @Published public private(set) var resetCreditLedger: [String: [ResetCreditLedgerEntry]] = [:]
@@ -30,8 +34,12 @@ public final class QuotaService: ObservableObject {
     @Published public private(set) var resetCreditSummary: [String: ResetCreditLedgerSummary] = [:]
     /// Credits received, as stored. The reset journal lists them with their
     /// tool, which the per-account ledger does not carry.
-    @Published public private(set) var resetCreditGrants: [QuotaResetRedemption] = []
-    @Published public private(set) var featureResetHistory: [SubscriptionWindowSample] = []
+    @Published public private(set) var resetCreditGrants: [QuotaResetRedemption] = [] {
+        didSet { resetJournalRevision &+= 1 }
+    }
+    @Published public private(set) var featureResetHistory: [SubscriptionWindowSample] = [] {
+        didSet { if oldValue != featureResetHistory { resetJournalRevision &+= 1 } }
+    }
     /// Adaptive point samples for every independently resettable quota. These
     /// power personal pace forecasts; completed-cycle summaries remain in
     /// `historyByAccountBucket` for Fill History and reset outcomes.
@@ -44,13 +52,46 @@ public final class QuotaService: ObservableObject {
     @Published public private(set) var capacityEvidenceRevision: UInt64 = 0
     private var settledCapacityReadings: [String: QuotaCapacityReading] = [:]
 
+    /// Changes only when an input to the journal projection is published.
+    public private(set) var resetJournalRevision = 0
+
     public func capacityEvidenceIsSettled(for quota: AccountQuota) -> Bool {
         settledCapacityReadings[quota.accountId] == QuotaCapacityReading(quota)
+    }
+
+    /// Deduplication only. Thresholds and expiry always use the actual reading.
+    public func alertEpochs(_ quota: AccountQuota) -> [String: Date] {
+        var epochs: [String: Date] = [:]
+        for bucket in quota.buckets where !bucket.hasRollingReset { epochs[bucket.id] = bucket.resetAt }
+        return epochs
+    }
+
+    public func redemptionStarts(_ quota: AccountQuota) -> [String: Date] {
+        var starts: [String: Date] = [:]
+        for bucket in quota.buckets {
+            let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+            guard let end = bucket.resetAt, let cycles = historyByAccountBucket[key] else { continue }
+            starts[bucket.id] = cycles.compactMap { cycle -> Date? in
+                guard let details = cycle.resetDetails, cycle.creditRedemptionDate != nil,
+                      SubscriptionHistoryStore.deadlinesMatch(end, details.previousResetAt),
+                      SubscriptionHistoryStore.deadlinesMatch(end, details.nextResetAt) else { return nil }
+                return cycle.completedAt
+            }.max()
+        }
+        return starts
     }
 
     public func capacityCountingStart(for quota: AccountQuota, bucket: QuotaBucket,
                                       windowStart: Date) -> QuotaCapacityEstimator.CountingStart {
         let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+        if let open = historyByAccountBucket[key]?.first(where: { !$0.isCompleted }),
+           open.estimatePaused == true || open.lastUsedPercent != bucket.usedPercent ||
+           bucket.resetAt.map({ abs($0.timeIntervalSince(open.windowEnd)) >= 120 }) == true {
+            // A raw deadline can already imply a new window to preflight
+            // while the store still has its predecessor open. Withhold the
+            // query until the numerator and denominator belong to one window.
+            return .refillTimeUnknown
+        }
         let sampled = sampledReadings[quota.accountId]
         let acceptedAt = sampled.flatMap { $0.id == quota.readingID ? $0.at : nil }
         let queriedAt = quota.queriedAt
@@ -65,17 +106,18 @@ public final class QuotaService: ObservableObject {
             slotStart: queriedAt, usedPercent: bucket.usedPercent, sampledAt: queriedAt,
             resetAt: bucket.resetAt, rawWindowSeconds: bucket.rawWindowSeconds))
         var cycles = historyByAccountBucket[key] ?? []
-        if let acceptedAt, acceptedAt != queriedAt {
-            for index in cycles.indices where cycles[index].completedAt == acceptedAt {
-                cycles[index].completedAt = queriedAt
-                if cycles[index].resetDetails?.observedBefore == acceptedAt {
-                    cycles[index].resetDetails?.observedBefore = queriedAt
-                }
+        for index in cycles.indices {
+            guard let completedAt = cycles[index].completedAt, cycles[index].hasObservationGap != true,
+                  let readingAt = cycles[index].resetDetails?.observedReadingAt
+                    ?? (completedAt == acceptedAt ? queriedAt : nil),
+                  readingAt != completedAt else { continue }
+            cycles[index].completedAt = readingAt
+            if cycles[index].resetDetails?.observedBefore == completedAt {
+                cycles[index].resetDetails?.observedBefore = readingAt
             }
         }
         return QuotaCapacityEstimator.countingStart(accountId: quota.accountId, bucketId: bucket.id,
-            windowStart: windowStart, now: queriedAt, observations: observations, cycles: cycles,
-            redemptions: resetRedemptions.filter { $0.accountId == quota.accountId }.map(\.credit))
+            windowStart: windowStart, now: queriedAt, observations: observations, cycles: cycles)
     }
     /// Invalidates presentation consumers when the synchronized read model
     /// changes, independently of this Mac's refresh and alert publishers.
@@ -160,6 +202,7 @@ public final class QuotaService: ObservableObject {
     private let adapters: [ToolType: any QuotaAdapter]
     let exitRegionGuard: ExitRegionGuard
     private let mockProvider: () -> Bool
+    private let pollInterval: () -> Int
     private let retentionProvider: () -> Int
     private let refreshTimeoutSeconds: Double
     /// A timed-out adapter may ignore cancellation and keep running. Do not
@@ -172,6 +215,7 @@ public final class QuotaService: ObservableObject {
     public convenience init(
         adapters: [ToolType: any QuotaAdapter],
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -180,7 +224,7 @@ public final class QuotaService: ObservableObject {
         persistQuotaSubjects: @escaping () -> Bool = { false },
         exitRegionGuard: ExitRegionGuard = .shared
     ) {
-        self.init(adapters: adapters, mockProvider: mockProvider, retentionProvider: retentionProvider,
+        self.init(adapters: adapters, mockProvider: mockProvider, pollInterval: pollInterval, retentionProvider: retentionProvider,
                   initialAccountIds: initialAccountIds, initialSubjectAccountIDs: initialSubjectAccountIDs,
                   refreshTimeoutSeconds: refreshTimeoutSeconds,
                   homeDirectory: homeDirectory, subjectStore: homeDirectory == nil ? .vault : nil,
@@ -190,6 +234,7 @@ public final class QuotaService: ObservableObject {
     init(
         adapters: [ToolType: any QuotaAdapter],
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -211,6 +256,7 @@ public final class QuotaService: ObservableObject {
         self.adapters = adapters
         self.exitRegionGuard = exitRegionGuard
         self.mockProvider = mockProvider
+        self.pollInterval = pollInterval
         self.retentionProvider = retentionProvider
         self.refreshTimeoutSeconds = max(0.01, refreshTimeoutSeconds)
         let base = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory ?? RealHomeDirectory.path)
@@ -279,6 +325,7 @@ public final class QuotaService: ObservableObject {
 
     public static func makeDefault(
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -321,7 +368,7 @@ public final class QuotaService: ObservableObject {
                 .warp: WarpQuotaAdapter()
             ],
             mockProvider: mockProvider,
-            retentionProvider: retentionProvider,
+            pollInterval: pollInterval, retentionProvider: retentionProvider,
             initialAccountIds: initialAccountIds,
             initialSubjectAccountIDs: initialSubjectAccountIDs,
             persistQuotaSubjects: persistQuotaSubjects
@@ -1231,6 +1278,7 @@ public final class QuotaService: ObservableObject {
         // the inferred completed cycles used by reset history. Both paths
         // retain every bucket, including model-scoped limits.
         let retention = retentionProvider()
+        let poll = pollInterval()
         let quota = success
         enqueueReading(for: quota.accountId) { [weak self, isolatedPersistence] in
             // Every step below is deliberately actor work rather than main-actor
@@ -1254,7 +1302,7 @@ public final class QuotaService: ObservableObject {
                 sampledAt = now
             }
             await (isolatedPersistence?.fill ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
-            await (isolatedPersistence?.history ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
+            await (isolatedPersistence?.history ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention, pollSeconds: poll)
             if patchedBucket == nil {
                 self.sampledReadings[quota.accountId] = quota.readingID.map { ($0, sampledAt) }
             }
@@ -1310,6 +1358,7 @@ public final class QuotaService: ObservableObject {
         await subjectLoadTask?.value
         await isolatedPersistence.cache.flushPendingWrites()
         await isolatedPersistence.history.flushPendingWrites()
+        await isolatedPersistence.history.closeReadingJournal()
         await isolatedPersistence.fill.close()
         await isolatedPersistence.forecast.close()
     }
@@ -1470,10 +1519,12 @@ public final class QuotaService: ObservableObject {
     }
 
     private func refreshSubscriptionHistory(for quota: AccountQuota) async {
-        let bucketIds = Set(quota.buckets.map(\.id))
-        guard !bucketIds.isEmpty else { return }
+        var bucketIds = Set(quota.buckets.map(\.id))
         let all = await historyStore.allSamples()
         await reloadResetCredits()
+        if quota.resetCredits != nil {
+            bucketIds.formUnion(all.lazy.filter { $0.accountId == quota.accountId }.map(\.bucketId))
+        }
         featureResetHistory = await historyStore.allFeatureResets().filter { !RetiredQuotaProviders.contains($0.tool) }
         var grouped: [String: [SubscriptionWindowSample]] = [:]
         for sample in all
@@ -1489,7 +1540,7 @@ public final class QuotaService: ObservableObject {
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucketId)
             merged[key] = grouped[bucketId] ?? []
         }
-        historyByAccountBucket = merged
+        if historyByAccountBucket != merged { historyByAccountBucket = merged }
     }
 
     /// The store's own sort key for a cycle, mirrored so the batched read

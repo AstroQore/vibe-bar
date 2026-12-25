@@ -22,7 +22,12 @@ final class QuotaResetJournalTests: XCTestCase {
             let url = folder.appendingPathComponent("history.json")
             let store = SubscriptionHistoryStore(fileURL: url)
             await store.observe(quota(80, reset: 18_000), now: base.addingTimeInterval(time - 60))
-            await store.observe(quota(0, reset: nextReset), now: base.addingTimeInterval(time))
+            let credit = expected == .earlyClockUnchanged
+                ? ResetCreditEvent(id: "synthetic", occurredAt: base.addingTimeInterval(time - 15))
+                : nil
+            let resetRead = quota(0, reset: nextReset, receipts: credit.map { [$0] })
+            await store.observe(resetRead, now: base.addingTimeInterval(time))
+            await store.observe(resetRead, now: base.addingTimeInterval(time + 60))
             await store.flushPendingWrites()
             let reloaded = SubscriptionHistoryStore(fileURL: url)
             let records = await reloaded.allSamples().filter(\.isCompleted)
@@ -33,7 +38,7 @@ final class QuotaResetJournalTests: XCTestCase {
             XCTAssertEqual(detail.nextResetAt, base.addingTimeInterval(nextReset))
             XCTAssertEqual(detail.previousUsedPercent, 80)
             XCTAssertEqual(detail.nextUsedPercent, 0)
-            XCTAssertNil(detail.creditRedeemedAt)
+            XCTAssertEqual(detail.creditRedeemedAt, credit?.occurredAt)
         }
     }
 
@@ -84,10 +89,11 @@ final class QuotaResetJournalTests: XCTestCase {
         let store = SubscriptionHistoryStore(fileURL: url)
         await store.observe(quota(80, reset: 18_000), now: base.addingTimeInterval(3590))
         await store.observe(quota(0, reset: 21_600), now: base.addingTimeInterval(3600))
+        await store.observe(quota(0, reset: 21_600), now: base.addingTimeInterval(3660))
         let before = await store.allSamples().first(where: \.isCompleted)
         XCTAssertNil(before?.resetDetails?.creditRedeemedAt)
         let receipt = ResetCreditEvent(id: "synthetic-late", occurredAt: base.addingTimeInterval(3595))
-        await store.observe(quota(1, reset: 21_600, receipts: [receipt]), now: base.addingTimeInterval(3660))
+        await store.observe(quota(1, reset: 21_600, receipts: [receipt]), now: base.addingTimeInterval(3720))
         await store.flushPendingWrites()
         let reloaded = SubscriptionHistoryStore(fileURL: url)
         let recorded = await reloaded.allSamples().filter(\.isCompleted)

@@ -181,7 +181,7 @@ public enum ResetJournalTimeline {
             (accountId == nil || accountId == record.accountId)
                 && (tools == nil || tools!.contains(record.resolvedTool))
         }
-        let matched = Set(samples.compactMap { sample in
+        let matched = Set(samples.filter { $0.resetConfidence != .tentative }.compactMap { sample in
             sample.creditRedemptionDate.map { matchKey(accountId: sample.accountId, date: $0) }
         })
         var out: [ResetJournalCreditEntry] = []

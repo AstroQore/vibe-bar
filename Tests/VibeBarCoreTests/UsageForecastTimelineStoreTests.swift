@@ -549,6 +549,24 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
         XCTAssertEqual(readback.readUserVersion(), 99)
     }
 
+    func testHotRollbackJournalRecoversCommittedResetReading() throws {
+        let history = tempURL.deletingLastPathComponent().appendingPathComponent("history.json")
+        let journal = ResetReadingJournal(history: history)
+        tempURL = journal.url
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let row = ResetReading(id: UUID(), account: "synthetic", tool: .claude, bucket: "5h",
+                               at: time, queried: time, used: 40, deadline: time.addingTimeInterval(18000),
+                               seconds: 18000, notStarted: false, rolling: false)
+        journal.append([row])
+        journal.closeDatabase()
+        let rollback = try leaveHotRollbackJournal(changes: "DELETE FROM readings")
+        let recovered = ResetReadingJournal(history: history)
+        recovered.load()
+        XCTAssertTrue(recovered.isReadable)
+        XCTAssertEqual(recovered.rows[row.key], [row])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rollback.path))
+    }
+
     private func leaveHotRollbackJournal(changes: String) throws -> URL {
         let journalURL = URL(fileURLWithPath: tempURL.path + "-journal")
         let (mainBytes, journalBytes) = try captureUncommittedDatabase(journalURL: journalURL, changes: changes)
