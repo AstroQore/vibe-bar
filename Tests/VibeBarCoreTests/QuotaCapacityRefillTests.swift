@@ -21,13 +21,24 @@ final class QuotaCapacityRefillTests: XCTestCase {
 
     private func start(
         observations: [FillTimelinePoint] = [],
-        cycles: [SubscriptionWindowSample] = [],
-        redemptions: [ResetCreditEvent] = []
+        cycles: [SubscriptionWindowSample] = []
     ) -> QuotaCapacityEstimator.CountingStart {
         QuotaCapacityEstimator.countingStart(
             accountId: "a", bucketId: "weekly", windowStart: windowStart, now: now,
-            observations: observations, cycles: cycles, redemptions: redemptions
+            observations: observations, cycles: cycles
         )
+    }
+
+    private func recordedReset(_ before: Date, _ after: Date, used: Double = 0,
+                               credit: Date? = nil) -> SubscriptionWindowSample {
+        var cycle = SubscriptionWindowSample(accountId: "a", tool: .codex, bucketId: "weekly",
+            windowEnd: after, peakUsedPercent: 85, lastUsedPercent: 85, firstSeenAt: windowStart,
+            lastSeenAt: before, completedAt: after, resetKind: .earlyClockRestarted,
+            resetDetails: QuotaResetDetails(previousResetAt: now, nextResetAt: now,
+                previousUsedPercent: 85, nextUsedPercent: used, observedAfter: before, observedBefore: after),
+            creditResetAt: credit)
+        cycle.resetConfirmedAt = after.addingTimeInterval(60)
+        return cycle
     }
 
     func testOrdinaryWindowCountsFromItsStart() {
@@ -65,18 +76,21 @@ final class QuotaCapacityRefillTests: XCTestCase {
         XCTAssertEqual(start(observations: reads, cycles: [cycle]), .from(windowStart))
     }
 
-    func testObservedDropWithAKnownTimeCountsFromTheReadAfterIt() {
+    func testOnlyConfirmedDropMovesCountingStart() {
         var reads = (0...12).map { point(Double($0) * 2 * hour, Double($0) * 7) } // to 84%
         reads.append(point(24 * hour + 10 * 60, 0))
         reads += (1...12).map { point(24 * hour + 10 * 60 + Double($0) * 4 * hour, Double($0)) }
-        XCTAssertEqual(start(observations: reads), .from(windowStart.addingTimeInterval(24 * hour + 10 * 60)))
+        XCTAssertEqual(start(observations: reads), .from(windowStart))
+        let cycle = recordedReset(reads[12].sampledAt, reads[13].sampledAt)
+        XCTAssertEqual(start(observations: reads, cycles: [cycle]), .from(reads[13].sampledAt))
     }
 
     func testObservedDropWithAnUnknownTimeWithholdsTheEstimate() {
         var reads = (0...12).map { point(Double($0) * 2 * hour, Double($0) * 7) }
         reads.append(point(24 * hour + 3 * hour, 2)) // three hours between the reads around the drop
         reads += (1...10).map { point(27 * hour + Double($0) * 4 * hour, 2 + Double($0)) }
-        XCTAssertEqual(start(observations: reads), .refillTimeUnknown)
+        let cycle = recordedReset(reads[12].sampledAt, reads[13].sampledAt, used: 2)
+        XCTAssertEqual(start(observations: reads, cycles: [cycle]), .refillTimeUnknown)
         let estimate = QuotaCapacityEstimator.estimate(
             tool: .codex,
             bucket: QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 12,
@@ -89,21 +103,21 @@ final class QuotaCapacityRefillTests: XCTestCase {
 
     func testCreditReceiptIsAnExactRefillTime() {
         let spent = windowStart.addingTimeInterval(30 * hour)
-        let receipt = ResetCreditEvent(id: "r1", occurredAt: spent)
-        XCTAssertEqual(start(observations: steadyReads, redemptions: [receipt]), .from(spent))
-        // A credit that clears another bucket does not refill this one.
-        let elsewhere = ResetCreditEvent(id: "r2", occurredAt: spent, clears: ["five_hour"])
-        XCTAssertEqual(start(observations: steadyReads, redemptions: [elsewhere]), .from(windowStart))
-        // An inferred credit bracketed by hours is not a known time.
-        let inferred = ResetCreditEvent(id: "r3", occurredAt: spent, inferred: true,
-                                        observedAfter: spent.addingTimeInterval(-5 * hour))
-        XCTAssertEqual(start(observations: steadyReads, redemptions: [inferred]), .refillTimeUnknown)
+        let cycle = recordedReset(spent.addingTimeInterval(-5 * hour), spent.addingTimeInterval(60), credit: spent)
+        XCTAssertEqual(start(observations: steadyReads, cycles: [cycle]), .from(spent))
+        // A credit affecting a different bucket cannot change this counting start.
+        var elsewhere = cycle
+        elsewhere.bucketId = "five_hour"
+        XCTAssertEqual(start(observations: steadyReads, cycles: [elsewhere]), .from(windowStart))
+        var inferred = cycle
+        inferred.creditResetInferred = true
+        XCTAssertEqual(start(observations: steadyReads, cycles: [inferred]), .refillTimeUnknown)
     }
 
     func testExactCreditShortlyAfterWindowStartStillCountsAsRefill() {
         let spent = windowStart.addingTimeInterval(180)
-        let receipt = ResetCreditEvent(id: "r1", occurredAt: spent)
-        XCTAssertEqual(start(observations: steadyReads, redemptions: [receipt]), .from(spent))
+        let cycle = recordedReset(windowStart, spent, credit: spent)
+        XCTAssertEqual(start(observations: steadyReads, cycles: [cycle]), .from(spent))
     }
 
     func testCycleClosedByACreditInsideTheWindow() {
@@ -117,6 +131,8 @@ final class QuotaCapacityRefillTests: XCTestCase {
         XCTAssertEqual(start(observations: steadyReads, cycles: [cycle]), .from(credit))
         var bracketed = cycle
         bracketed.creditResetAt = nil
+        bracketed.resetKind = .earlyClockRestarted
+        bracketed.resetConfirmedAt = credit.addingTimeInterval(660)
         bracketed.resetDetails = QuotaResetDetails(previousResetAt: now, nextResetAt: now, previousUsedPercent: 70,
                                                    nextUsedPercent: 0, observedAfter: credit,
                                                    observedBefore: credit.addingTimeInterval(10 * 60))
@@ -127,13 +143,12 @@ final class QuotaCapacityRefillTests: XCTestCase {
         let after = 24 * hour + 50 * 60
         var reads = Array(steadyReads.prefix(13))
         let resetRead = point(24 * hour + hour, 0)
-        let credit = ResetCreditEvent(id: "r1", occurredAt: resetRead.sampledAt, inferred: true,
-                                     observedAfter: windowStart.addingTimeInterval(after))
+        let cycle = recordedReset(windowStart.addingTimeInterval(after), resetRead.sampledAt)
         reads.append(resetRead)
         for index in 1...11 {
             reads.append(point(25 * hour + Double(index) * 4 * hour, Double(index)))
         }
-        XCTAssertEqual(start(observations: reads, redemptions: [credit]), .from(resetRead.sampledAt))
+        XCTAssertEqual(start(observations: reads, cycles: [cycle]), .from(resetRead.sampledAt))
     }
 
     func testNonzeroReadAfterDropUsesOnlyTheIncrease() {
@@ -150,7 +165,8 @@ final class QuotaCapacityRefillTests: XCTestCase {
                                            costMicros: 10_000_000, earliestUsageAt: windowStart,
                                            detailFloorDay: nil, windowStartDay: "2023-11-15")
         let result = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
-                                                     privacyMode: false, countingStart: start(observations: reads))
+                                                     privacyMode: false, countingStart: start(observations: reads,
+                                                        cycles: [recordedReset(reads[12].sampledAt, resetRead.sampledAt, used: 20)]))
         XCTAssertEqual(result.tokens, 1_000_000)
         XCTAssertEqual(result.costUSD ?? 0, 100.0, accuracy: 1e-9)
     }
@@ -166,7 +182,8 @@ final class QuotaCapacityRefillTests: XCTestCase {
         let reads = [point(120, 60), point(540, 20), point(1200, 30)]
         let result = QuotaCapacityEstimator.countingStart(
             accountId: "a", bucketId: "weekly", windowStart: windowStart,
-            now: windowStart.addingTimeInterval(1200), observations: reads, cycles: [], redemptions: []
+            now: windowStart.addingTimeInterval(1200), observations: reads,
+            cycles: [recordedReset(reads[0].sampledAt, reads[1].sampledAt, used: 20)]
         )
         XCTAssertEqual(result, .from(windowStart.addingTimeInterval(540), baselineUsedPercent: 20))
     }
@@ -176,8 +193,8 @@ final class QuotaCapacityRefillTests: XCTestCase {
         let reads = [point(3600, 60), point(7800, 5), point(9000, 15)]
         let result = QuotaCapacityEstimator.countingStart(
             accountId: "a", bucketId: "weekly", windowStart: windowStart,
-            now: windowStart.addingTimeInterval(9000), observations: reads, cycles: [],
-            redemptions: [ResetCreditEvent(id: "receipt", occurredAt: spent)]
+            now: windowStart.addingTimeInterval(9000), observations: reads,
+            cycles: [recordedReset(reads[0].sampledAt, reads[1].sampledAt, credit: spent)]
         )
         XCTAssertEqual(result, .from(spent))
     }
@@ -186,14 +203,10 @@ final class QuotaCapacityRefillTests: XCTestCase {
         let before = windowStart.addingTimeInterval(4800)
         let after = windowStart.addingTimeInterval(5100)
         let end = windowStart.addingTimeInterval(9000)
-        let details = QuotaResetDetails(previousResetAt: now, nextResetAt: now, previousUsedPercent: 60,
-                                        nextUsedPercent: 3, observedAfter: before, observedBefore: after)
-        let cycle = SubscriptionWindowSample(accountId: "a", tool: .codex, bucketId: "weekly",
-            windowEnd: now, peakUsedPercent: 60, lastUsedPercent: 60, firstSeenAt: windowStart,
-            lastSeenAt: before, completedAt: after, resetDetails: details)
+        let cycle = recordedReset(before, after, used: 3)
         let result = QuotaCapacityEstimator.countingStart(
             accountId: "a", bucketId: "weekly", windowStart: windowStart, now: end,
-            observations: [point(3600, 60), point(7800, 5), point(9000, 15)], cycles: [cycle], redemptions: []
+            observations: [point(3600, 60), point(7800, 5), point(9000, 15)], cycles: [cycle]
         )
         XCTAssertEqual(result, .from(after, baselineUsedPercent: 3))
     }

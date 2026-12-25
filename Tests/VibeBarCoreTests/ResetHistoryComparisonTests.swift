@@ -610,10 +610,22 @@ final class ResetHistoryComparisonTests: XCTestCase {
 
     // MARK: - Reset kind
 
-    func testEarlyRefillsSurviveOntoTheCycle() {
+    func testUnconfirmedEarlyResetHasNoEarlyDescriptionOrMarker() {
         let input = lane(samples: [
-            sample(bucketId: "weekly", endingDaysAgo: 7, used: 40, resetKind: .earlyClockRestarted),
-            sample(bucketId: "weekly", endingDaysAgo: 14, used: 40, resetKind: .onSchedule)
+            sample(bucketId: "weekly", endingDaysAgo: 7, used: 40, resetKind: .earlyClockRestarted)
+        ])
+        let result = ResetHistoryComparison.build(inputs: [input], window: .all, now: now)
+        let cycle = result.lanes[0].cycles[0]
+        XCTAssertFalse(cycle.refilledEarly)
+        XCTAssertFalse(cycle.hasEarlyResetMarker)
+        XCTAssertEqual(cycle.resetDescription, "")
+    }
+
+    func testEarlyRefillsSurviveOntoTheCycle() {
+        var early = sample(bucketId: "weekly", endingDaysAgo: 7, used: 40, resetKind: .earlyClockRestarted)
+        early.resetConfirmedAt = early.completedAt?.addingTimeInterval(60)
+        let input = lane(samples: [
+            early, sample(bucketId: "weekly", endingDaysAgo: 14, used: 40, resetKind: .onSchedule)
         ])
         let result = ResetHistoryComparison.build(inputs: [input], window: .all, now: now)
         XCTAssertEqual(result.lanes[0].cycles.map(\.refilledEarly), [false, true])

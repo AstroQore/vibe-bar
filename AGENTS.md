@@ -459,6 +459,9 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── scan_cache/
 ├── service_status.json
 ├── cost_history.json
+├── subscription_history.json  (cycle summaries, credit records and replay checkpoints)
+├── subscription_history.json.before-derivation (one pre-upgrade recovery copy)
+├── subscription_history.readings.sqlite3 (per-reading reset journal)
 ├── usage_events.sqlite3        (local usage ledger)
 ├── sync/                       (opt-in device sync state)
 ├── mini_window_geometry.json
@@ -511,6 +514,48 @@ after it returns. A rebuild asked for during a pass is run by that pass.
 paused binding keeping its engine and watcher); note bodies are never
 logged — only counts and timings.
 
+### Subscription resets
+
+The subscription history actor serializes the percentage journal next to
+`VibeBarLocalStore.subscriptionHistoryURL`. SQLite schema 1 has a
+`readings(t REAL, payload TEXT)` table and a time index. Time is seconds
+since the Foundation reference date. Each payload holds the reading UUID,
+account and bucket keys, provider, acceptance and query times, percentage,
+optional deadline and window length, idle and rolling flags and optional
+plan and poll interval. A refresh appends in one transaction. A patch to the
+same lane and UUID replaces the payload at its original acceptance time.
+A clock correction removes invalid future readings in that transaction.
+A writable open recovers interrupted commits. A corrupt journal and its
+sidecars are quarantined together before rebuilding. Future schemas stay in place.
+Missing evidence freezes the saved projection and JSON writes continue. No history writes go through AppSettings.
+
+`ResetDerivation.swift` replays a lane from its open-cycle summary. The
+initial horizon is 72 hours with a day of overlap. Keep transitions that
+straddle the cut together. Verify split replay against full replay before
+advancing a checkpoint, including when capacity is paused. Each lane
+retains all readings after its checkpoint. A successful JSON save precedes compaction
+and incremental vacuum. A prefix without a deadline or seed can advance
+with an empty summary. The JSON retention cutoff fences expired inactive
+lanes until their rows are deleted. A migration that changes an open window
+must also update its checkpoint. Explicit erase removes the journal, its
+quarantined copies and the one-time migration backup. After quitting, rollback
+is possible by restoring the original JSON from the backup and setting the journal aside.
+
+For offline review, build once with `swift build --product ResetAudit`.
+Use a copy of the history and a standalone SQLite backup made with the
+SQLite backup API. Copying just the main database of a live WAL store can
+omit committed rows. Then run this binary directly, offline, from the checkout.
+
+```sh
+.build/debug/ResetAudit /path/to/subscription_history.json /path/to/fill_timeline.sqlite3
+```
+
+The command previews the migration in memory and opens SQLite immutable
+and read-only. CSV bucket numbers are local to the report. Seconds are
+relative to the first history sample in each lane. Missing values stay
+blank. Append `--bucket-hint` to include the provider enum and a coarse
+window class without account or bucket identifiers. The audit cannot recover readings overwritten within a fill slot.
+
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,
 `subscription_history.json`, `chatgpt_chat_learning.json`,
@@ -552,12 +597,13 @@ new balance. The actor uses `LastGoodStateFile` and runs in memory when the
 primary is unreadable. No balance observations are included in device sync.
 
 `quota_alert_state.json` is the quota alerts' record of what was already
-said, owned by `QuotaAlertStateStore` (Core, an actor): one mark per (kind,
-account, bucket or credit, threshold) with the window reset it was said for,
-and the (kind, account) pairs that have had their silent first look. It is
-written only when an evaluation changed it — a refresh that sends nothing and
-re-arms nothing writes nothing — and never holds a setting; the user's choices
-are `AppSettings.quotaAlerts`. It keeps a `.bak` like the files above, but its
+said, owned by `QuotaAlertStateStore` (Core, an actor). It records the silent
+first look and keeps threshold marks by account, bucket and fixed deadline.
+An undated mark carries a nil cycle until usage falls below the threshold.
+For a fixed deadline, a matched redemption or three distinct, materially
+lower readings below the threshold re-arm the alert. Partial counts survive
+a restart. The store writes only on state changes. Settings live in
+`AppSettings.quotaAlerts`. It keeps a `.bak` like the files above, but its
 loss is mild by design: an account with no record gets a silent first look
 again, so the worst case is one missed alert, never a burst of repeats. An
 unreadable file is left alone and the store runs in memory.

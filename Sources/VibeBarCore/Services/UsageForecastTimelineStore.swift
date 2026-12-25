@@ -302,35 +302,7 @@ public actor UsageForecastTimelineStore {
     /// Park the database and its sidecars together. Move the main file last
     /// so a failed sidecar move leaves no opening for a fresh database.
     private func quarantineDatabase(reason: String) -> Bool {
-        let fm = FileManager.default
-        let quarantine = LastGoodStateFile(url: fileURL, maxBytes: .max)
-        let previous = quarantine.quarantinedNames()
-        let destination = quarantine.quarantineDestination(now: Date(), previous: previous)
-        var moved: [(from: URL, to: URL)] = []
-        do {
-            try fm.createDirectory(at: destination, withIntermediateDirectories: false,
-                                   attributes: [.posixPermissions: 0o700])
-            for suffix in Self.databaseSidecars + [""] {
-                let source = URL(fileURLWithPath: fileURL.path + suffix)
-                if !suffix.isEmpty, !fm.fileExists(atPath: source.path) { continue }
-                let target = destination.appendingPathComponent(source.lastPathComponent)
-                try fm.moveItem(at: source, to: target)
-                moved.append((source, target))
-            }
-        } catch {
-            for item in moved.reversed() {
-                try? fm.moveItem(at: item.to, to: item.from)
-            }
-            // If a rollback move failed, keep the sidecar in quarantine.
-            if (try? fm.contentsOfDirectory(atPath: destination.path)) == [] {
-                try? fm.removeItem(at: destination)
-            }
-            SafeLog.warn("Could not quarantine forecast timeline: \(SafeLog.sanitize(error.localizedDescription))")
-            return false
-        }
-        quarantine.trimQuarantine(previous: previous)
-        SafeLog.warn("Quarantined forecast timeline before rebuilding (\(reason))")
-        return true
+        LastGoodStateFile.quarantineSQLite(fileURL, reason: reason)
     }
 
     private func initializeSchema(_ db: TimelineSQLite, version: Int32) -> Int32 {
@@ -502,5 +474,39 @@ public actor UsageForecastTimelineStore {
             )
         }
         sidecarPermissionsSet = allPresentSet
+    }
+}
+
+extension LastGoodStateFile {
+    static func quarantineSQLite(_ fileURL: URL, reason: String) -> Bool {
+        let fm = FileManager.default
+        let quarantine = LastGoodStateFile(url: fileURL, maxBytes: .max)
+        let previous = quarantine.quarantinedNames()
+        let destination = quarantine.quarantineDestination(now: Date(), previous: previous)
+        var moved: [(from: URL, to: URL)] = []
+        do {
+            try fm.createDirectory(at: destination, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            for suffix in ["-wal", "-shm", "-journal"] + [""] {
+                let source = URL(fileURLWithPath: fileURL.path + suffix)
+                if !suffix.isEmpty, !fm.fileExists(atPath: source.path) { continue }
+                let target = destination.appendingPathComponent(source.lastPathComponent)
+                try fm.moveItem(at: source, to: target)
+                moved.append((source, target))
+            }
+        } catch {
+            for item in moved.reversed() {
+                try? fm.moveItem(at: item.to, to: item.from)
+            }
+            // If a rollback move failed, keep the sidecar in quarantine.
+            if (try? fm.contentsOfDirectory(atPath: destination.path)) == [] {
+                try? fm.removeItem(at: destination)
+            }
+            SafeLog.warn("Could not quarantine SQLite database: \(SafeLog.sanitize(error.localizedDescription))")
+            return false
+        }
+        quarantine.trimQuarantine(previous: previous)
+        SafeLog.warn("Quarantined SQLite database before rebuilding (\(reason))")
+        return true
     }
 }

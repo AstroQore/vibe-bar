@@ -16,6 +16,7 @@ struct ResetsPage: View {
     /// Negative pages into recorded history, positive into the forecastable
     /// future.
     @State private var calendarMonthOffset = 0
+    @State private var pastCycles: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:]
 
     var body: some View {
         // One timer for the whole page: countdown text drifts by the minute;
@@ -63,6 +64,11 @@ struct ResetsPage: View {
                         calendarHeader(now: now)
                         subDailyLane(now: now)
                         monthCalendar(now: now)
+                            .onChange(of: quotaService.resetJournalRevision, initial: true) { _, _ in
+                                pastCycles = quotaService.historyByAccountBucket.mapValues { lane in
+                                    lane.filter { $0.isStableCycle && ($0.rawWindowSeconds ?? 86_400) >= 86_400 }
+                                }
+                            }
                     }
                     .frame(maxWidth: .infinity)
                     box {
@@ -415,14 +421,11 @@ struct ResetsPage: View {
         // longer exists keeps just its SubProvider name rather than leaking
         // a raw bucket id into copy.
         let visibility = environment.settingsStore.displayVisibility
-        for (key, samples) in quotaService.historyByAccountBucket {
+        for (key, samples) in pastCycles {
             guard let tool = samples.first?.tool, visibility.showsBucket(tool: tool, id: key.bucketId) else { continue }
             let quota = environment.displayedQuota(accountID: key.accountId)
             for sample in samples {
-                let at = sample.completedAt ?? sample.windowEnd
-                guard at >= monthStart, at < monthEnd, at <= now,
-                      (sample.rawWindowSeconds ?? 86_400) >= 86_400
-                else { continue }
+                guard let at = sample.completedAt, at >= monthStart, at < monthEnd, at <= now else { continue }
                 let sub = sample.tool.nativeQuotaProductName(bucketID: sample.bucketId)
                 let title = quota?.bucket(id: sample.bucketId)?.title
                 let name = title.map { "\(sub) · \(QuotaGroupLabelLocalizer.display($0))" } ?? sub
