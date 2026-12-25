@@ -472,7 +472,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
         return base.mergingSubProvider(
             cursor,
             groupID: ServiceComponentGroup.subProviderID(.cursor),
-            groupName: "Cursor",
+            groupName: "Grok Build",
             breakouts: [
                 SubProviderBreakout(
                     id: "subprovider:grok-bot",

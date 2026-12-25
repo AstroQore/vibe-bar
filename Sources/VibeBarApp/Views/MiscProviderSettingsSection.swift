@@ -22,19 +22,8 @@ struct MiscProviderSettingsSection: View {
     private var instanceID: String { instance.id }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 14)
-                    .help(L10n.Common.dragToReorder)
-                Toggle(isOn: visibilityBinding) {
-                    EmptyView()
-                }
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .help(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: tool.menuTitle))
                 ToolBrandBadge(tool: tool, iconSize: 17, containerSize: 24, tokenPlanVariant: instance.tokenPlanVariant)
                 Text(tool.menuTitle)
                     .font(.system(size: 13, weight: .semibold))
@@ -65,6 +54,16 @@ struct MiscProviderSettingsSection: View {
                     }
                 }
             }
+            Divider()
+            HStack(spacing: 10) {
+                Text(L10n.Settings.Provider.show)
+                    .font(.system(size: 13, weight: .medium))
+                Spacer(minLength: 12)
+                Toggle(L10n.Settings.Provider.show, isOn: visibilityBinding)
+                    .settingsSwitch()
+                    .help(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: tool.menuTitle))
+            }
+            Divider()
             MiscProviderCredentialRows(instance: instance)
         }
         // Removing a copy also deletes its Keychain entries — the API key
@@ -793,7 +792,7 @@ struct CopilotDeviceLoginRow: View {
             HStack(spacing: 6) {
                 Label(
                     hasStoredToken ? L10n.Settings.Misc.githubTokenSaved : L10n.Settings.Misc.githubSignInHint,
-                    systemImage: hasStoredToken ? "checkmark.circle.fill" : "person.crop.circle.badge.key"
+                    systemImage: hasStoredToken ? "checkmark.circle.fill" : "person.badge.key"
                 )
                 .font(.caption)
                 .foregroundStyle(hasStoredToken ? Color.green : Color.secondary)
@@ -1047,14 +1046,11 @@ struct CookieSourceControls: View {
                 }
             case .standard:
                 // The pair the sibling provider on the same page already has:
-                // full-size, named after the provider, import beside delete.
+                // full-size, import beside delete, inside the source they serve.
                 HStack {
                     importButton
                     Button(role: .destructive, action: deleteAllSlots) {
-                        Label(
-                            L10n.Settings.deleteProviderCookies(provider: tool.menuTitle),
-                            systemImage: "trash"
-                        )
+                        Label(L10n.Settings.deleteCookies, systemImage: "trash")
                     }
                     .disabled(slots.isEmpty)
                 }
@@ -1218,10 +1214,7 @@ struct CookieSourceControls: View {
                 .controlSize(.small)
         case .standard:
             Button(action: importNow) {
-                Label(
-                    L10n.Onboarding.Cookies.importProvider(provider: tool.menuTitle),
-                    systemImage: "safari"
-                )
+                Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
             }
         }
     }

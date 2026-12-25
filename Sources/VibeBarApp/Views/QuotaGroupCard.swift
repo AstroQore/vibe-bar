@@ -195,21 +195,24 @@ enum QuotaGroupModuleBuilder {
     /// `gemini-chat`). Reading it from that one function rather than hardcoding
     /// `nil` is what keeps a layout arranged while signed out from being
     /// discarded as a stale identifier once buckets arrive.
-    static func placeholderModule(pageTool: ToolType, accountId: String?) -> QuotaGroupModule {
-        let title = QuotaBucketGrouping.forcedTitle(pageTool: pageTool, itemTool: pageTool)
+    static func placeholderModule(
+        pageTool: ToolType, tool: ToolType? = nil, accountId: String?
+    ) -> QuotaGroupModule {
+        let tool = tool ?? pageTool
+        let title = QuotaBucketGrouping.forcedTitle(pageTool: pageTool, itemTool: tool)
         return QuotaGroupModule(
-            id: QuotaBucketGrouping.moduleID(tool: pageTool, title: title),
+            id: QuotaBucketGrouping.moduleID(tool: tool, title: title),
             groupKey: QuotaBucketGrouping.slug(title: title),
             pageTool: pageTool,
-            tool: pageTool,
+            tool: tool,
             accountId: accountId,
             title: title,
             showsGroupTitle: true,
-            chartKey: QuotaBucketGrouping.key(accountId: nil, itemTool: pageTool, title: title),
+            chartKey: QuotaBucketGrouping.key(accountId: nil, itemTool: tool, title: title),
             rows: [],
-            linkedSectionTitle: pageTool == .codex ? ToolType.chatGPTQuotaTitle : pageTool.quotaSubProviderName(),
+            linkedSectionTitle: pageTool == .codex ? ToolType.chatGPTQuotaTitle : tool.quotaSubProviderName(),
             showsSourceMetadata: true,
-            linkedSectionIconTool: pageTool,
+            linkedSectionIconTool: tool,
             showsProviderHeader: true
         )
     }
@@ -276,13 +279,15 @@ struct QuotaGroupCard: View {
             if module.showsSourceMetadata, let quota = sourceQuota {
                 SubscriptionCreditRows(quota: quota, density: density, now: now)
                     .opacity(needsAccountAction(quota.accountId) ? 0.5 : 1)
-                let ledger = quotaService.resetCreditLedger[quota.accountId] ?? []
+                let ledger = settingsStore.displayVisibility.showsMainQuota(module.tool)
+                    ? quotaService.resetCreditLedger[quota.accountId] ?? [] : []
                 if ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
                     Divider()
                     ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
                 }
             }
-            if module.pageTool == .codex, module.showsProviderHeader {
+            if module.pageTool == .codex, module.showsProviderHeader,
+               settingsStore.displayVisibility.showsMainQuota(.codex) {
                 unavailableChatGPTSources
             }
         }
@@ -300,7 +305,7 @@ struct QuotaGroupCard: View {
     // MARK: - Header
 
     private var sourceQuota: AccountQuota? {
-        if let id = module.accountId { return quotaService.cachedQuota(for: id) }
+        if let id = module.accountId { return environment.displayedQuota(accountID: id) }
         return environment.quota(for: module.tool)
     }
 
@@ -374,7 +379,7 @@ struct QuotaGroupCard: View {
             }
             if module.showsGroupTitle, let title = module.title {
                 HStack(spacing: 5) {
-                    Text(title)
+                    Text(QuotaGroupLabelLocalizer.display(title))
                         .font(.system(size: max(9, density.subtitleFontSize - 1), weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .textCase(.uppercase)
@@ -464,13 +469,13 @@ struct QuotaGroupCard: View {
         guard let account = environment.account(for: module.tool),
               account.source == .notConfigured
         else { return false }
-        return quotaService.cachedQuota(for: account.id)?.buckets.isEmpty ?? true
+        return environment.displayedQuota(accountID: account.id)?.buckets.isEmpty ?? true
     }
 
     private var subProviderPlanBadge: String? {
         if module.pageTool == .codex { return chatGPTPresentation.commonPlanBadge }
         let account = environment.account(for: module.tool)
-        let quotaPlan = account.flatMap { quotaService.cachedQuota(for: $0.id)?.plan }
+        let quotaPlan = account.flatMap { environment.displayedQuota(accountID: $0.id)?.plan }
             ?? environment.quota(for: module.tool)?.plan
         let label = settingsStore.settings.planBadgeLabel(
             for: module.tool,
@@ -640,7 +645,7 @@ struct QuotaGroupCard: View {
             // feature and model (and by surface when the table above is not
             // drawn because the window's days carry no data yet).
             if item.tool == .codex, bucket.id == CodexUsageBreakdownSummarizer.weeklyBucketID,
-               let usage = item.accountId.flatMap({ quotaService.cachedQuota(for: $0) })?.usageBreakdown {
+               let usage = item.accountId.flatMap({ environment.displayedQuota(accountID: $0) })?.usageBreakdown {
                 CodexUsageBreakdownSection(
                     breakdown: usage,
                     showsSurfaces: breakdown == nil,

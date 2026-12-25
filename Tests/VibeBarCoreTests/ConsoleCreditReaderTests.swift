@@ -322,7 +322,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
         hidden.setMiscProviderInstanceVisible(false, forID: ToolType.typeSafe.rawValue)
         let reloaded = SettingsStore.migrated(try decoder.decode(AppSettings.self, from: encoder.encode(hidden)))
         XCTAssertFalse(try XCTUnwrap(reloaded.miscProviderInstance(id: ToolType.typeSafe.rawValue)).isVisible)
-        XCTAssertFalse(reloaded.deviceSyncQuotaPresentation.miscOrder?.contains(.typeSafe) == true)
+        XCTAssertFalse(reloaded.deviceSyncQuotaPresentation(registry: .empty).miscOrder?.contains(.typeSafe) == true)
     }
 
     func testConsoleReadersDefaultOffAndOptInsRoundTripIndependently() throws {

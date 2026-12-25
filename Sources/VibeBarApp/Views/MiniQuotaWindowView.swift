@@ -46,29 +46,49 @@ struct MiniQuotaWindowView: View {
         return config
     }
 
+    private var savedCanvas: MiniCanvasLayout {
+        settingsStore.settings.miniCanvasLayouts[configID.uuidString] ?? MiniCanvasLayout()
+    }
+
     var body: some View {
         let config = self.config
         let displayMode = config.displayMode
+        let visibility = settingsStore.displayVisibility
+        let canvas = canvasOverride ?? visibility.project(savedCanvas)
+        // A window left with nothing says why instead of drawing an empty
+        // panel; its saved fields come back with their sources.
+        let isAllHidden = displayMode == .custom
+            ? canvas.elements.isEmpty && !savedCanvas.elements.isEmpty && canvasOverride == nil
+            : !config.fieldIds.isEmpty && !config.fieldIds.contains(where: visibility.showsField)
 
         ZStack(alignment: .topTrailing) {
             Group {
-                switch displayMode {
-                case .regular, .compact:
-                    ringOrBarBody(config: config, displayMode: displayMode)
-                case .ledger:
-                    MiniLedgerLayout(entries: miniEntries(config: config))
-                case .strip:
-                    MiniStripLayout(entries: miniEntries(config: config), density: config.stripDensity)
-                case .tile:
-                    MiniTileLayout(entries: miniEntries(config: config))
-                case .focus:
-                    MiniFocusLayout(entries: miniEntries(config: config))
-                case .rail:
-                    MiniRailLayout(entries: miniEntries(config: config))
-                case .custom:
-                    MiniCanvasView(layout: canvasOverride ?? settingsStore.settings.miniCanvasLayouts[configID.uuidString] ?? MiniCanvasLayout())
-                        .padding(12)
-                        .padding(.top, 14)
+                if isAllHidden {
+                    Text(L10n.Quota.Empty.hidden)
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    switch displayMode {
+                    case .regular, .compact:
+                        ringOrBarBody(config: config, displayMode: displayMode)
+                    case .ledger:
+                        MiniLedgerLayout(entries: miniEntries(config: config))
+                    case .strip:
+                        MiniStripLayout(entries: miniEntries(config: config), density: config.stripDensity)
+                    case .tile:
+                        MiniTileLayout(entries: miniEntries(config: config))
+                    case .focus:
+                        MiniFocusLayout(entries: miniEntries(config: config))
+                    case .rail:
+                        MiniRailLayout(entries: miniEntries(config: config))
+                    case .custom:
+                        MiniCanvasView(layout: canvas)
+                            .padding(12)
+                            .padding(.top, 14)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -490,7 +510,7 @@ private struct MiniBranchCell: Identifiable {
         case "weekly_oauth_apps":
             return "OAuth"
         case "models" where tool == .cursor:
-            return "Cursor Models"
+            return "Grok Build Models"
         case "other_models" where tool == .cursor:
             return "Other Models"
         case "grok_bot_weekly" where tool == .cursor:
@@ -543,7 +563,7 @@ func providerTitle(for tool: ToolType) -> String {
     case .zai:         return "Z.AI"
     case .minimax:     return "MINIMAX"
     case .kimi:        return "KIMI"
-    case .cursor:      return "CURSOR"
+    case .cursor:      return "GROK BUILD"
     case .muse:        return "MUSE CODE"
     case .museAgent:   return "MUSE"
     case .devin:       return "DEVIN"

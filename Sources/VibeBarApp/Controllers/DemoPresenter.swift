@@ -216,7 +216,7 @@ final class DemoPresenter {
         guard identifier.hasPrefix("provider:") else { return nil }
         let rawTool = String(identifier.dropFirst("provider:".count))
         guard let tool = ToolType(rawValue: rawTool) else { return nil }
-        return tool.isMisc ? .miscProvider(tool.rawValue) : .coreProvider(tool)
+        return tool.coreProviderRepresentative.map(SettingsDestination.coreProvider) ?? .miscProvider(tool.rawValue)
     }
 
     private func warnUnknown(_ surface: DemoMode.Surface) {

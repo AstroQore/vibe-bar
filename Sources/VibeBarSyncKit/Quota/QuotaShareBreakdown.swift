@@ -18,6 +18,11 @@ public enum QuotaShareVocabulary {
     /// until the next successful refresh.
     public static let legacyLabels = ["Build": "Grok Build"]
 
+    /// Products shown under another product's name: Cursor was renamed Grok
+    /// Build, so a split that still lists both draws one row. The label
+    /// itself stays in caches and synced records.
+    public static let displayLabels = ["Cursor": "Grok Build"]
+
     /// Every label a synced quota record may carry in a bucket's `shares`
     /// (`docs/device-sync-collections.md`, `quota`). A closed list on
     /// purpose: a publisher folds any other label into `other` before it
@@ -97,7 +102,8 @@ public struct QuotaShareBreakdown: Equatable, Sendable {
         var order: [String] = []
         var totals: [String: Double] = [:]
         for share in shares where share.usedPercent > 0 {
-            let label = QuotaShareVocabulary.legacyLabels[share.label] ?? share.label
+            let stored = QuotaShareVocabulary.legacyLabels[share.label] ?? share.label
+            let label = QuotaShareVocabulary.displayLabels[stored] ?? stored
             if totals[label] == nil { order.append(label) }
             totals[label, default: 0] += share.usedPercent
         }

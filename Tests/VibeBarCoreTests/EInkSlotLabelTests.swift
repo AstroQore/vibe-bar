@@ -34,8 +34,8 @@ final class EInkSlotLabelTests: XCTestCase {
     /// own groups restate the product. Neither may be printed twice.
     func testATierThatRestatesAnEarlierOneIsDropped() {
         XCTAssertEqual(EInkSlotLabel.default(for: "cursor.grok_bot_weekly"), "Grok Bot · Weekly")
-        XCTAssertEqual(EInkSlotLabel.default(for: "cursor.models"), "Cursor · Monthly")
-        XCTAssertEqual(EInkSlotLabel.default(for: "cursor.other_models"), "Cursor · Other Models · Monthly")
+        XCTAssertEqual(EInkSlotLabel.default(for: "cursor.models"), "Grok Build · Monthly")
+        XCTAssertEqual(EInkSlotLabel.default(for: "cursor.other_models"), "Grok Build · Other Models · Monthly")
     }
 
     /// The live bucket wins when it has one: a provider that renamed a window

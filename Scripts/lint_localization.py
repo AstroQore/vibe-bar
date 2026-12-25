@@ -170,6 +170,8 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/Workbench/RemoteSessionPane.swift",
     "Sources/VibeBarApp/Views/MiscProviderSettingsSection.swift",
     "Sources/VibeBarApp/Views/SettingsView.swift",
+    "Sources/VibeBarApp/Views/CompanySettingsPage.swift",
+    "Sources/VibeBarApp/Views/ConsoleCreditSettingsRow.swift",
     "Sources/VibeBarApp/Views/EInkDisplaysSettingsSection.swift",
     "Sources/VibeBarApp/Views/EInkDisplayPanel.swift",
     "Sources/VibeBarApp/Views/EInkCreateGroupSheet.swift",

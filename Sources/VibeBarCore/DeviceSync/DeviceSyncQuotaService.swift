@@ -420,10 +420,10 @@ public actor DeviceSyncQuotaService {
         let added = entries.keys.contains { !previousKeys.contains($0) }
         func withRetiredProviders(_ presentation: SyncQuotaPresentation?) -> SyncQuotaPresentation {
             var result = presentation ?? SyncQuotaPresentation()
-            result.hiddenBuckets = nil
-            result.hiddenAmounts = nil
             result.hiddenProviders = (result.hiddenProviders ?? []).union(RetiredQuotaProviders.tools)
-            return result
+            // In the order a record reads back in, so an unchanged choice
+            // compares equal and commits nothing.
+            return SyncQuotaPresentation(wire: result.wire) ?? result
         }
         var arrangement = enabled ? withRetiredProviders(presentation) : nil
         let localGrok = local.first { $0.identity.tool == .grok }?.snapshot

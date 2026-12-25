@@ -110,7 +110,7 @@ public struct OverviewQuotaPartition: Hashable, Sendable {
     private static func partitionID(
         tool: ToolType, granularity: OverviewQuotaGranularity, name: String, groupTitle: String?
     ) -> String {
-        let scope = Data((name + "\u{0}" + (groupTitle ?? "")).utf8).base64EncodedString()
+        let scope = Data((tool.storedSubProviderName(name) + "\u{0}" + (groupTitle ?? "")).utf8).base64EncodedString()
         return "overview-quota:\(tool.rawValue):\(granularity.rawValue.lowercased()):\(scope)"
     }
 

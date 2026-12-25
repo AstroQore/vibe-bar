@@ -565,14 +565,16 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(disabledMenuItem("Usage"))
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in contextTools(for: kind) {
             for line in usageMenuLines(for: tool) {
                 menu.addItem(disabledMenuItem(line))
             }
         }
         menu.addItem(.separator())
         menu.addItem(disabledMenuItem("Service Status"))
-        for tool in ToolType.combinedStatusPageProviders {
+        let companies = environment.settingsStore.displayVisibility.companies
+        for tool in ToolType.combinedStatusPageProviders
+        where tool.coreProviderRepresentative.map(companies.contains) ?? true {
             menu.addItem(disabledMenuItem(statusSummaryLine(for: tool)))
         }
         menu.addItem(.separator())
@@ -593,7 +595,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     private func contextTools(for kind: MenuBarItemKind) -> [ToolType] {
-        ToolType.dedicatedCardProviders
+        ToolType.dedicatedCardProviders.filter(environment.settingsStore.displayVisibility.showsQuota)
     }
 
     private func contextUpdatedLine(for kind: MenuBarItemKind) -> String? {
@@ -619,7 +621,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     private func fullUsageName(for bucket: QuotaBucket) -> String {
         let title = bucket.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let group = bucket.groupTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = bucket.groupTitle.map {
+            QuotaGroupLabelLocalizer.display($0).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard let group, !group.isEmpty else {
             return title.isEmpty ? "Usage" : title
         }
@@ -795,7 +799,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         defer { updateStripClock(interval: stripClockInterval) }
         for kind in MenuBarItemKind.allCases {
             guard let item = statusItem(for: kind) else { continue }
-            let itemSettings = settings.menuBarItem(kind)
+            let savedItem = settings.menuBarItem(kind)
+            // The saved arrangement less what is switched off; nothing left
+            // to draw falls back to the app's icon.
+            let shownItem = environment.settingsStore.displayVisibility.project(savedItem)
+            let itemSettings = shownItem ?? savedItem
             item.isVisible = allHidden ? kind == .compact : itemSettings.isVisible
             guard let button = item.button else { continue }
             button.title = ""
@@ -803,7 +811,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             button.image = nil
             button.imagePosition = .noImage
             removeTwoRowStatusContent(from: button)
-            if !itemSettings.usesComposedStrip && itemSettings.layout == .iconOnly {
+            if shownItem == nil || (!itemSettings.usesComposedStrip && itemSettings.layout == .iconOnly) {
                 installIconOnlyContent(in: button, item: item, kind: kind)
                 continue
             }

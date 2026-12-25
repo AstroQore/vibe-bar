@@ -41,7 +41,7 @@ struct OverviewQuotaPartitionCard: View {
         guard partition.granularity == .model, !partition.bucketIDs.isEmpty else { return candidates }
         let wanted = Set(partition.bucketIDs)
         return candidates.filter { account in
-            guard let buckets = quotaService.cachedQuota(for: account.id)?.buckets, !buckets.isEmpty else { return true }
+            guard let buckets = environment.displayedQuota(accountID: account.id)?.buckets, !buckets.isEmpty else { return true }
             return buckets.contains { wanted.contains($0.id) }
         }
     }
@@ -49,7 +49,7 @@ struct OverviewQuotaPartitionCard: View {
     var body: some View {
         let accounts = accounts
         let plan = settingsStore.settings.planBadgeLabel(for: partition.tool,
-            quotaPlan: accounts.compactMap { quotaService.cachedQuota(for: $0.id)?.plan }.first,
+            quotaPlan: accounts.compactMap { environment.displayedQuota(accountID: $0.id)?.plan }.first,
             accountPlan: accounts.compactMap(\.plan).first)
         CardShell(density: density) {
             HStack {

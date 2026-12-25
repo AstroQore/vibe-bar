@@ -504,7 +504,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
 
         // Cursor's Grok Bot pool is its own row, its group title suppressed.
         let spaceX = layout.primary[3].members
-        XCTAssertEqual(spaceX.map(\.subProvider), ["Cursor", "Grok Bot"])
+        XCTAssertEqual(spaceX.map(\.subProvider), ["Grok Build", "Grok Bot"])
         XCTAssertEqual(spaceX.last?.groups, [])
         XCTAssertEqual(spaceX.last?.headline.first?.composedTitle, "Grok Bot · \(weekly)")
 
@@ -877,9 +877,9 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(SyncQuotaPresentation.defaultStaleAfterSeconds, AppSettings.default.quotaStaleAfterSeconds)
 
         var settings = AppSettings.default
-        XCTAssertEqual(settings.deviceSyncQuotaPresentation.hiddenProviders, [.chatgptChat])
+        XCTAssertEqual(settings.deviceSyncQuotaPresentation(registry: .empty).hiddenProviders, [.chatgptChat])
         settings.chatGPTChat.enabled = true
-        let presentation = settings.deviceSyncQuotaPresentation
+        let presentation = settings.deviceSyncQuotaPresentation(registry: .empty)
         XCTAssertEqual(presentation.hiddenProviders, [.chatgptChat])
         let decoded = try XCTUnwrap(SyncQuotaPresentation(wire: presentation.wire))
         XCTAssertEqual(decoded.hiddenProviders, [.chatgptChat])
@@ -1229,8 +1229,10 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let first = try await published()
         XCTAssertEqual(first["accounts"]?.items?.compactMap { $0["provider"]?.text }, ["claude"])
         XCTAssertEqual(first["presentation"]?["hidden_providers"], .array([.string("chatgptChat")]))
-        XCTAssertNil(first["presentation"]?["hidden_buckets"])
-        XCTAssertNil(first["presentation"]?["hidden_amounts"])
+        XCTAssertEqual(first["presentation"]?["hidden_buckets"],
+                       .array([.object(["provider": .string("claude"), "bucket": .string("weekly")])]))
+        XCTAssertEqual(first["presentation"]?["hidden_amounts"],
+                       .array([.object(["provider": .string("claude"), "class": .string("reset_credits")])]))
         XCTAssertEqual(first["accounts"]?.items?.first?["last_attempt_at"], .int(now - 5))
         try await service.publish(local: [failing(used: 10, attempt: now + 115)], enabled: true, presentation: presentation,
                                   now: at(now + 120))

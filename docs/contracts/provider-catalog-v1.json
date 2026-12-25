@@ -946,7 +946,7 @@
       "companyID" : "spacexai",
       "id" : "cursor",
       "markID" : "cursor",
-      "name" : "Cursor",
+      "name" : "Grok Build",
       "quotaSources" : [
         {
           "buckets" : {
@@ -957,7 +957,7 @@
           },
           "grouping" : "byNamingRules",
           "tool" : "cursor",
-          "toolName" : "Cursor"
+          "toolName" : "Grok Build"
         }
       ]
     },

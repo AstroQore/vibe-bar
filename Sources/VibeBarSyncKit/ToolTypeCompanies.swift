@@ -101,6 +101,13 @@ extension ToolType {
         }
     }
 
+    /// The SubProvider name saved identities are built from: Overview card
+    /// ids and custom SubProvider labels carry a name, so a renamed
+    /// SubProvider keeps the one it was saved under.
+    public func storedSubProviderName(_ name: String) -> String {
+        self == .cursor && name == quotaSubProviderName() ? "Cursor" : name
+    }
+
     /// The Misc page's providers in their default order.
     public static let miscPageProviders: [ToolType] =
         allCases.filter { $0.isMiscPageProvider }

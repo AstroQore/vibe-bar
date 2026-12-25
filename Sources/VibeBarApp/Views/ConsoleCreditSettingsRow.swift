@@ -1,113 +1,130 @@
 import SwiftUI
 import VibeBarCore
 
-struct ConsoleCreditSettingsRow: View {
+/// How the app gets at a developer platform's balance. A provider lists the
+/// ways it can be signed in to, and the row offers a control for each.
+private enum ConsoleSignIn {
+    /// A session token the person pastes, kept in the Keychain.
+    case pastedToken
+    /// The session of a browser already signed in to the console.
+    case browserImport
+}
+
+private extension ConsoleCreditProvider {
+    /// OpenAI Platform keeps its session in the browser's localStorage, which
+    /// nothing here reads yet. Its browser import plugs in by adding
+    /// `.browserImport` here and a stored credential for
+    /// `OpenAIConsoleCreditReader` to read; this view needs no other change.
+    var signIns: [ConsoleSignIn] {
+        switch self {
+        case .openAI: [.pastedToken]
+        case .anthropic: [.browserImport]
+        }
+    }
+}
+
+/// The sign-in controls of one API-credits source, inside its row.
+struct ConsoleCreditControls: View {
     let provider: ConsoleCreditProvider
 
     @EnvironmentObject private var environment: AppEnvironment
-    @EnvironmentObject private var settingsStore: SettingsStore
-    @State private var sessionToken = ""
-    @State private var credentialError: CredentialError?
+
+    var body: some View {
+        let isRefreshing = environment.consoleCreditTasks[provider] != nil
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(provider.signIns, id: \.self) { signIn in
+                switch signIn {
+                case .pastedToken:
+                    OpenAIPlatformTokenField()
+                case .browserImport:
+                    Button {
+                        environment.refreshConsoleCredits(provider, allowKeychainPrompt: true)
+                    } label: {
+                        Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
+                    }
+                    .disabled(isRefreshing)
+                }
+            }
+            if isRefreshing {
+                ProgressView().controlSize(.small)
+            } else if let failure = environment.consoleCreditReadings[provider]?.failure {
+                consoleCreditCaption(consoleCreditFailureMessage(failure))
+            }
+        }
+        .disabled(DemoMode.isEnabled)
+    }
+}
+
+/// The OpenAI Platform session token. Not an API key: an API key cannot read
+/// the organization's balance.
+private struct OpenAIPlatformTokenField: View {
+    @EnvironmentObject private var environment: AppEnvironment
+    @State private var token = ""
+    @State private var error: CredentialError?
 
     private enum CredentialError {
-        case sessionRequired, save, clear
+        case tokenRequired, save, clear
 
         var message: String {
             switch self {
-            case .sessionRequired: consoleCreditFailureMessage(.requiresConsoleSession)
+            case .tokenRequired: consoleCreditFailureMessage(.requiresConsoleSession)
             case .save: L10n.Error.keychainSave
             case .clear: L10n.Error.keychainRemove
             }
         }
     }
 
-    private var enabled: Binding<Bool> {
-        Binding(
-            get: { settingsStore.settings.enabledConsoleCredits.contains(provider) },
-            set: { enabled in
-                if enabled {
-                    settingsStore.settings.enabledConsoleCredits.insert(provider)
-                } else {
-                    sessionToken = ""
-                    credentialError = nil
-                    settingsStore.settings.enabledConsoleCredits.remove(provider)
-                    environment.resetConsoleCredits(provider)
-                }
-            }
-        )
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle(L10n.Quota.Misc.creditBalance, isOn: enabled)
-            if enabled.wrappedValue {
-                credentialControls
-                if let message = credentialError?.message
-                    ?? environment.consoleCreditReadings[provider]?.failure.map(consoleCreditFailureMessage) {
-                    consoleCreditCaption(message)
-                }
-            }
-        }
-        .disabled(DemoMode.isEnabled)
-    }
-
-    @ViewBuilder
-    private var credentialControls: some View {
-        let isRefreshing = environment.consoleCreditTasks[provider] != nil
-        if provider == .openAI {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    SecureField(consoleSessionLabel, text: $sessionToken, prompt: Text(OpenAIConsoleCredentialStore.sessionPrefix))
-                        .onSubmit(saveSession)
-                    Button(L10n.Common.save, action: saveSession)
-                        .disabled(sessionToken.isEmpty)
-                    Button(L10n.Common.clear, action: clearSession)
-                    Button(L10n.Common.refresh) {
-                        credentialError = nil
-                        environment.refreshConsoleCredits(.openAI)
-                    }
-                    .disabled(isRefreshing)
-                }
-                consoleCreditCaption(
-                    consoleSessionLabel + " · " + L10n.Settings.RouteHealth.savedInKeychain
+            Text(L10n.Settings.Sources.platformToken)
+                .font(.system(size: 12, weight: .medium))
+            HStack {
+                SecureField(
+                    L10n.Settings.Sources.platformToken, text: $token,
+                    prompt: Text(verbatim: OpenAIConsoleCredentialStore.sessionPrefix)
                 )
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .onSubmit(save)
+                Button(L10n.Common.save, action: save)
+                    .disabled(token.isEmpty)
+                Button(L10n.Common.clear, action: clear)
+                Button(L10n.Common.refresh) {
+                    error = nil
+                    environment.refreshConsoleCredits(.openAI)
+                }
+                .disabled(environment.consoleCreditTasks[.openAI] != nil)
             }
-        } else {
-            Button {
-                environment.refreshConsoleCredits(provider, allowKeychainPrompt: true)
-            } label: {
-                Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
-            }
-            .disabled(isRefreshing)
+            consoleCreditCaption(L10n.Settings.Sources.platformTokenHelp(prefix: OpenAIConsoleCredentialStore.sessionPrefix))
+            if let error { consoleCreditCaption(error.message) }
         }
-        if isRefreshing {
-            ProgressView().controlSize(.small)
-        }
+        // Switched off, the field forgets a half-typed token.
+        .onDisappear { token = "" }
     }
 
-    private func saveSession() {
-        guard !sessionToken.isEmpty else { return }
-        defer { sessionToken = "" }
+    private func save() {
+        guard !token.isEmpty else { return }
+        defer { token = "" }
         do {
-            try OpenAIConsoleCredentialStore.write(sessionToken)
-            credentialError = nil
+            try OpenAIConsoleCredentialStore.write(token)
+            error = nil
             environment.resetConsoleCredits(.openAI)
             environment.refreshConsoleCredits(.openAI)
         } catch is APICreditReadFailure {
-            credentialError = .sessionRequired
+            error = .tokenRequired
         } catch {
-            credentialError = .save
+            self.error = .save
         }
     }
 
-    private func clearSession() {
-        sessionToken = ""
+    private func clear() {
+        token = ""
         do {
             try OpenAIConsoleCredentialStore.clear()
-            credentialError = nil
+            error = nil
             environment.resetConsoleCredits(.openAI)
         } catch {
-            credentialError = .clear
+            self.error = .clear
         }
     }
 }
@@ -120,15 +137,16 @@ struct ConsoleCreditResultRows: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
-        if settingsStore.settings.enabledConsoleCredits.contains(provider) {
+        if settingsStore.displayVisibility.showsAPICredits(provider) {
             let reading = environment.consoleCreditReadings[provider]
             if let credits = reading?.credits {
                 wallets(credits, stale: reading?.failure != nil)
             } else if reading?.failure == nil, environment.consoleCreditTasks[provider] == nil {
-                consoleCreditCaption(L10n.Common.Updated.never)
+                // On a card of several balances a bare status names none.
+                consoleCreditCaption(L10n.Quota.Wallet.apiBalance + " · " + L10n.Common.Updated.never)
             }
             if let failure = reading?.failure {
-                consoleCreditCaption(consoleCreditFailureMessage(failure))
+                consoleCreditCaption(L10n.Quota.Wallet.apiBalance + " · " + consoleCreditFailureMessage(failure))
             }
         }
     }
@@ -160,16 +178,13 @@ private func consoleCreditCaption(_ message: String) -> some View {
     Text(message)
         .font(.caption)
         .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
 }
 
-private var consoleSessionLabel: String {
-    L10n.Usage.Tokens.title + " (" + OpenAIConsoleCredentialStore.sessionPrefix + ")"
-}
-
-private func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> String {
+func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> String {
     switch failure {
     case .noCredential: L10n.Error.noAccountFound
-    case .requiresConsoleSession: L10n.Error.credentialRejected + " · " + consoleSessionLabel
+    case .requiresConsoleSession: L10n.Error.credentialRejected + " · " + L10n.Settings.Sources.platformToken
     case .vaultUnavailable: L10n.Settings.Models.Reason.credentialUnavailable
     case .browserUnavailable: L10n.Settings.Browsers.cookieStoreUnavailable
     case .sessionExpired: L10n.Error.needsReLogin
