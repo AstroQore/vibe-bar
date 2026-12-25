@@ -517,6 +517,10 @@ public final class CostUsageService: ObservableObject {
                 // these numbers without waiting for a fresh scan.
                 await CostSnapshotCache.shared.save(merged, retentionDays: retentionDays)
                 ledgerDidIngest = true
+            } else if let previous = localSnapshots[tool] {
+                // A failed scan has no publishable snapshot. Keep the last
+                // result, including the hydrated one on the first refresh.
+                results[tool] = previous
             }
         }
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])

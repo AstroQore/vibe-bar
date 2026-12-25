@@ -9,13 +9,31 @@ final class CostUsageScanCacheDatabase {
     typealias Header = CostUsageScanCache.Header
     typealias Entry = CostUsageScanCache.FileEntry
 
+    enum Migration {
+        case absent
+        case committed(Header, preservedDamage: Bool)
+        case quarantined
+        case deferred
+    }
+
+    private struct RestartMigration: Error {}
+
+    // A single valid legacy entry can exceed SQLite's maximum row length.
+    // Keep normal rows inline and segment large payloads under the same transaction.
+    private static let eventChunkBytes = 64 * 1024 * 1024
+    private static let maximumJoinedEventBytes = 1024 * 1024 * 1024
+
     private let db: TimelineSQLite
+    private let url: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private var statements: [String: OpaquePointer] = [:]
     private var writing = false
     private var failed = false
-    var isUsable: Bool { !failed }
+    private(set) var invalidHeader = false
+    private(set) var recoveredDamage = false
+    private(set) var checkpointFailed = false
+    var isUsable: Bool { !failed && !invalidHeader }
 
     init?(url: URL) {
         let directory = url.deletingLastPathComponent()
@@ -39,11 +57,13 @@ final class CostUsageScanCacheDatabase {
         } else if errno != EEXIST {
             return nil
         }
-        guard let db = Self.open(canonical) else { return nil }
+        guard let (db, recovered) = Self.open(canonical) else { return nil }
         self.db = db
+        self.url = canonical
+        recoveredDamage = recovered
     }
 
-    private static func open(_ url: URL, mayRecover: Bool = true) -> TimelineSQLite? {
+    private static func open(_ url: URL, mayRecover: Bool = true) -> (TimelineSQLite, Bool)? {
         guard let db = TimelineSQLite(url: url, noFollow: true) else { return nil }
         if db.exec("PRAGMA cache_size = -2048"),
            db.exec("PRAGMA mmap_size = 0"),
@@ -57,8 +77,17 @@ final class CostUsageScanCacheDatabase {
                    usage_version INTEGER, rollout_version INTEGER, moved_usage BLOB,
                    events BLOB NOT NULL
                ) WITHOUT ROWID;
-               """) {
-            return db
+               CREATE TABLE IF NOT EXISTS scan_event_chunks (
+                   key TEXT NOT NULL REFERENCES scan_entries(key) ON DELETE CASCADE,
+                   ordinal INTEGER NOT NULL, payload BLOB NOT NULL,
+                   PRIMARY KEY (key, ordinal)
+               ) WITHOUT ROWID;
+               CREATE TABLE IF NOT EXISTS scan_legacy_entries (
+                   key TEXT PRIMARY KEY REFERENCES scan_entries(key) ON DELETE CASCADE
+               ) WITHOUT ROWID;
+               """),
+           db.exec("PRAGMA foreign_keys = ON") {
+            return (db, !mayRecover)
         }
         let code = sqlite3_errcode(db.handle)
         db.close()
@@ -91,19 +120,58 @@ final class CostUsageScanCacheDatabase {
     func readHeader() -> Header? {
         query("SELECT payload FROM scan_header WHERE id = 1") { statement in
             let header = decode(Header.self, statement, 0)
-            if header == nil { failed = true }
+            if header == nil { invalidHeader = true }
             return header
         }
     }
 
-    func keys() -> [String] {
-        guard let stmt = prepare("SELECT key FROM scan_entries") else { return [] }
+    /// Repair a readable database with a corrupt header under the write lock.
+    /// The quarantined copy retains every row from before the repair.
+    func recoverHeader() -> Bool {
+        guard begin() else { return false }
+        defer { rollback() }
+        invalidHeader = false
+        _ = readHeader()
+        guard !failed else { return false }
+        // Another connection may have repaired it while we waited.
+        guard invalidHeader else { return true }
+        let fm = FileManager.default
+        guard !["-wal", "-shm"].contains(where: { fm.fileExists(atPath: url.path + $0) }) else { return false }
+        do {
+            try LastGoodStateFile(url: url, maxBytes: .max).copyToQuarantine(now: Date())
+        } catch {
+            return false
+        }
+        // Start a fresh header generation. Force live sources through the
+        // parser, but keep still-readable rows for sources that disappeared.
+        guard db.exec("""
+            INSERT OR IGNORE INTO scan_legacy_entries SELECT key FROM scan_entries;
+            UPDATE scan_entries SET size = -1;
+            DELETE FROM scan_header;
+            COMMIT;
+            """) else { return false }
+        writing = false
+        invalidHeader = false
+        recoveredDamage = true
+        return true
+    }
+
+    func keys() -> [String] { keys("SELECT key FROM scan_entries") }
+
+    func discardableKeys() -> [String] {
+        keys("SELECT key FROM scan_entries WHERE key NOT IN (SELECT key FROM scan_legacy_entries)")
+    }
+
+    func legacyKeys() -> [String] { keys("SELECT key FROM scan_legacy_entries") }
+
+    private func keys(_ sql: String) -> [String] {
+        guard let stmt = prepare(sql) else { failed = true; return [] }
         defer { clear(stmt) }
         var keys: [String] = []
         while true {
             let step = sqlite3_step(stmt)
             if step == SQLITE_DONE { return keys }
-            guard step == SQLITE_ROW, let key = db.columnText(stmt, 0) else { return [] }
+            guard step == SQLITE_ROW, let key = db.columnText(stmt, 0) else { failed = true; return [] }
             keys.append(key)
         }
     }
@@ -126,7 +194,13 @@ final class CostUsageScanCacheDatabase {
                    size != expectedSize || abs(mtime.timeIntervalSince(expectedTime)) > 1 {
                     return nil
                 }
-                guard let events = decode([CostUsageScanCache.ParsedEvent].self, statement, 5) else { return nil }
+                let events = sqlite3_column_bytes(statement, 5) == 0
+                    ? readEventChunks(key)
+                    : decode([CostUsageScanCache.ParsedEvent].self, statement, 5)
+                guard let events else {
+                    recoveredDamage = true
+                    return nil
+                }
                 return Entry(
                     mtime: mtime, size: size, events: events,
                     usageParserVersion: db.columnOptionalInt(statement, 2),
@@ -137,7 +211,7 @@ final class CostUsageScanCacheDatabase {
         }
     }
 
-    func setEntry(_ entry: Entry?, key: String) {
+    func setEntry(_ entry: Entry?, key: String, legacy: Bool = false) {
         autoreleasepool {
             guard let entry else {
                 mutate("DELETE FROM scan_entries WHERE key = ?") { db.bindText($0, 1, key) }
@@ -145,7 +219,9 @@ final class CostUsageScanCacheDatabase {
             }
             do {
                 let events = try encoder.encode(entry.events)
+                guard events.count <= Self.maximumJoinedEventBytes else { failed = true; return }
                 let receipt = try entry.movedUsage.map { try encoder.encode($0) }
+                let chunked = events.count > Self.eventChunkBytes
                 mutate("""
                     INSERT OR REPLACE INTO scan_entries
                         (key, mtime, size, usage_version, rollout_version, moved_usage, events)
@@ -157,12 +233,51 @@ final class CostUsageScanCacheDatabase {
                     db.bindOptionalInt(stmt, 4, entry.usageParserVersion)
                     db.bindOptionalInt(stmt, 5, entry.rolloutVersion)
                     bind(receipt, stmt, 6)
-                    bind(events, stmt, 7)
+                    bind(chunked ? Data() : events, stmt, 7)
+                }
+                if chunked { writeEventChunks(events, key: key) }
+                if legacy {
+                    mutate("INSERT OR IGNORE INTO scan_legacy_entries VALUES (?)") { db.bindText($0, 1, key) }
                 }
             } catch {
                 failed = true
             }
         }
+    }
+
+    private func writeEventChunks(_ events: Data, key: String) {
+        for start in stride(from: 0, to: events.count, by: Self.eventChunkBytes) {
+            guard !failed else { return }
+            let end = min(start + Self.eventChunkBytes, events.count)
+            let payload = events.subdata(in: start..<end)
+            mutate("INSERT INTO scan_event_chunks VALUES (?, ?, ?)") { statement in
+                db.bindText(statement, 1, key)
+                sqlite3_bind_int64(statement, 2, Int64(start / Self.eventChunkBytes))
+                bind(payload, statement, 3)
+            }
+        }
+    }
+
+    private func readEventChunks(_ key: String) -> [CostUsageScanCache.ParsedEvent]? {
+        guard let statement = prepare("""
+            SELECT ordinal, payload FROM scan_event_chunks WHERE key = ? ORDER BY ordinal
+            """) else { return nil }
+        defer { clear(statement) }
+        db.bindText(statement, 1, key)
+        var events = Data()
+        var ordinal: Int64 = 0
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, sqlite3_column_int64(statement, 0) == ordinal,
+                  let bytes = sqlite3_column_blob(statement, 1)?.assumingMemoryBound(to: UInt8.self)
+            else { return nil }
+            let size = Int(sqlite3_column_bytes(statement, 1))
+            guard size <= Self.eventChunkBytes, events.count <= Self.maximumJoinedEventBytes - size else { return nil }
+            events.append(bytes, count: size)
+            ordinal += 1
+        }
+        return try? decoder.decode([CostUsageScanCache.ParsedEvent].self, from: events)
     }
 
     func setMovedUsage(_ receipt: StepDateReceipt, key: String) {
@@ -173,8 +288,29 @@ final class CostUsageScanCacheDatabase {
         }
     }
 
-    func reset(to header: Header) {
-        replace(with: [:], header: header)
+    func reset(to header: Header, cutoff: Date?) {
+        mutate("DELETE FROM scan_entries WHERE key NOT IN (SELECT key FROM scan_legacy_entries)")
+        // A live source must be re-parsed under the new policy. Keep its
+        // retained events available if the source has already gone away.
+        invalidateLegacyFingerprints()
+        if let cutoff { expireLegacyEntries(legacyKeys(), before: cutoff) }
+        commit(header)
+    }
+
+    @discardableResult
+    func expireLegacyEntries(_ keys: [String], before cutoff: Date) -> Bool {
+        var changed = false
+        for key in keys {
+            guard let old = entry(key) else { continue }
+            let events = old.events.filter { $0.date >= cutoff }
+            guard events.count != old.events.count else { continue }
+            changed = true
+            let entry = Entry(mtime: old.mtime, size: old.size, events: events,
+                              usageParserVersion: old.usageParserVersion,
+                              rolloutVersion: old.rolloutVersion, movedUsage: old.movedUsage)
+            setEntry(events.isEmpty ? nil : entry, key: key, legacy: true)
+        }
+        return changed
     }
 
     func replace(with entries: [String: Entry], header: Header) {
@@ -195,6 +331,7 @@ final class CostUsageScanCacheDatabase {
         let success = writing && !failed && db.exec("COMMIT")
         if !success {
             rollback()
+            checkpointFailed = true
             SafeLog.warn("Could not checkpoint the usage scan cache")
         } else {
             writing = false
@@ -202,37 +339,98 @@ final class CostUsageScanCacheDatabase {
         return success
     }
 
-    func migrate(from url: URL, expected: Header) -> Header? {
-        guard let reader = try? LegacyScanCacheJSON(url: url), begin() else { return nil }
+    func migrate(from url: URL, expected: Header, cutoff: Date?) -> Migration {
+        // Opening the legacy file happens under the writer lock. A second
+        // scanner then sees either the old generation or the committed header.
+        guard begin() else { return .deferred }
+        defer { rollback() }
+        if let committed = readHeader() { return .committed(committed, preservedDamage: false) }
+        guard isUsable else { return .deferred }
+        let quarantine = LastGoodStateFile(url: url, maxBytes: .max)
+        var generation: LegacyScanCacheJSON.Generation?
         do {
-            if let committed = readHeader() {
-                rollback()
-                return committed.schemaVersion == expected.schemaVersion && committed.retentionDays == expected.retentionDays
-                    ? committed : nil
-            }
-            if failed { throw LegacyScanCacheJSON.Invalid() }
-            let header = try reader.read { key, data in
+            let reader = try LegacyScanCacheJSON(url: url)
+            generation = reader.generation
+            var skippedEntry = false
+            var header = try reader.read { key, data in
                 try autoreleasepool {
                     try Task.checkCancellation()
-                    let entry = try decoder.decode(Entry.self, from: data)
+                    let decoded: Entry
+                    do {
+                        decoded = try decoder.decode(Entry.self, from: data)
+                    } catch is DecodingError {
+                        skippedEntry = true
+                        return
+                    }
+                    let entry: Entry
+                    if let cutoff {
+                        entry = Entry(mtime: decoded.mtime, size: decoded.size,
+                                      events: decoded.events.filter { $0.date >= cutoff },
+                                      usageParserVersion: decoded.usageParserVersion,
+                                      rolloutVersion: decoded.rolloutVersion, movedUsage: decoded.movedUsage)
+                    } else {
+                        entry = decoded
+                    }
                     let hashed = key.hasPrefix("path-v1-") ? key : CostUsageScanCache.entryKey(for: key)
                     // The hashed entry wins when both spellings are present.
                     if hashed == key || entryMetadata(hashed) == nil {
-                        setEntry(entry, key: hashed)
+                        setEntry(entry, key: hashed, legacy: true)
                     }
-                    if failed { throw LegacyScanCacheJSON.Invalid() }
+                    guard !failed else { throw RestartMigration() }
                 }
             }
-            guard header.schemaVersion == expected.schemaVersion, header.retentionDays == expected.retentionDays,
-                  commit(header)
-            else { rollback(); return nil }
-            // The old generation remains available until SQLite commits.
-            try? FileManager.default.removeItem(at: url)
-            return header
+            try Task.checkCancellation()
+            guard reader.generation.matches(url) else { return .deferred }
+            // A downgrade must leave a newer legacy generation available.
+            guard header.schemaVersion <= expected.schemaVersion else { return .deferred }
+            if header.schemaVersion != expected.schemaVersion {
+                // Older projections can still be kept for rotated sources.
+                header = expected
+                invalidateLegacyFingerprints()
+            }
+            if header.retentionDays != expected.retentionDays {
+                let storedDays = header.retentionDays ?? 0
+                let requestedDays = expected.retentionDays ?? 0
+                if storedDays > 0, requestedDays == 0 || requestedDays > storedDays {
+                    invalidateLegacyFingerprints()
+                }
+                header.retentionDays = expected.retentionDays
+            }
+            // Preserve even partially damaged generations before departing
+            // from the original bytes. A failed copy leaves migration pending.
+            if skippedEntry { try quarantine.copyToQuarantine(now: Date()) }
+            header.importedLegacy = reader.generation
+            guard commit(header) else { return .deferred }
+            return .committed(header, preservedDamage: skippedEntry)
+        } catch is LegacyScanCacheJSON.Missing {
+            return .absent
+        } catch is LegacyScanCacheJSON.Invalid {
+            return quarantineLegacy(url, generation: generation, using: quarantine)
+        } catch is DecodingError {
+            return quarantineLegacy(url, generation: generation, using: quarantine)
         } catch {
-            rollback()
             if !Task.isCancelled { SafeLog.warn("Could not migrate the legacy usage scan cache") }
-            return nil
+            return .deferred
+        }
+    }
+
+    private func invalidateLegacyFingerprints() {
+        mutate("UPDATE scan_entries SET size = -1 WHERE key IN (SELECT key FROM scan_legacy_entries)")
+    }
+
+    private func quarantineLegacy(
+        _ url: URL, generation: LegacyScanCacheJSON.Generation?, using store: LastGoodStateFile
+    ) -> Migration {
+        guard !Task.isCancelled, generation?.matches(url) == true else { return .deferred }
+        let previous = store.quarantinedNames()
+        let target = store.quarantineDestination(now: Date(), previous: previous)
+        do {
+            try FileManager.default.moveItem(at: url, to: target)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            store.trimQuarantine(previous: previous)
+            return .quarantined
+        } catch {
+            return .deferred
         }
     }
 

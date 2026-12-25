@@ -5,12 +5,16 @@ import VibeBarLocalKit
 /// Exact cross-file deduplication can outlive a source's event batch. Keep
 /// that scan-local state in an anonymous SQLite database with a bounded pager.
 final class CostUsageScanScratch {
+    @TaskLocal static var openDatabase: @Sendable () -> TimelineSQLite? = {
+        TimelineSQLite(path: "")
+    }
+
     private let db: TimelineSQLite
     private let insert: OpaquePointer
     private let insertUnkeyed: OpaquePointer?
 
     init?(claude: Bool) {
-        guard let db = TimelineSQLite(path: "") else { return nil }
+        guard let db = Self.openDatabase() else { return nil }
         let success = db.exec("""
             PRAGMA journal_mode=OFF;
             PRAGMA synchronous=OFF;

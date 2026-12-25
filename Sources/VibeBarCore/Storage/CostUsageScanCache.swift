@@ -210,6 +210,7 @@ public struct CostUsageScanCache: Codable {
         var parserVersion: Int?
         // Gemini telemetry stays suppressed even after the chat file vanishes.
         var coveredSessions: [String]?
+        var importedLegacy: LegacyScanCacheJSON.Generation?
 
         init(schemaVersion: Int, retentionDays: Int?) {
             self.schemaVersion = schemaVersion
@@ -220,6 +221,13 @@ public struct CostUsageScanCache: Codable {
     private var header: Header
     private var detachedEntries: [String: FileEntry]?
     private var database: CostUsageScanCacheDatabase?
+    private var recoveredDamage = false
+    private var hasUnseenLegacyEntries = false
+    var canReplaceHistory: Bool {
+        guard let database else { return false }
+        return !recoveredDamage && !hasUnseenLegacyEntries && !database.recoveredDamage
+            && database.isUsable && !database.checkpointFailed
+    }
 
     public var schemaVersion: Int { header.schemaVersion }
     public var retentionDays: Int? { header.retentionDays }
@@ -370,11 +378,26 @@ public struct CostUsageScanCache: Codable {
     }
 
     public mutating func prune(known: Set<String>) {
+        prune(known: known, cutoff: nil)
+    }
+
+    mutating func prune(known: Set<String>, cutoff: Date?) {
         let knownKeys = Set(known.map(Self.entryKey(for:)))
-        let keys = detachedEntries.map { Array($0.keys) } ?? database?.keys() ?? []
+        let keys = detachedEntries.map { Array($0.keys) } ?? database?.discardableKeys() ?? []
         for key in keys where !knownKeys.contains(key) {
             setEntry(nil, forKey: key)
         }
+        // Migrated entries for vanished logs cannot be recreated. Keep them
+        // until the requested retention window expires, or a fresh parse
+        // replaces them. Ordinary scan entries keep their existing pruning.
+        guard let database else { return }
+        let unseen = database.legacyKeys().filter { !knownKeys.contains($0) }
+        if let cutoff, database.expireLegacyEntries(unseen, before: cutoff) {
+            dirty = true
+        }
+        // Without the rotated logs, a lower fresh total is not evidence
+        // that the cost already associated with their days should be replaced.
+        hasUnseenLegacyEntries = !unseen.isEmpty
     }
 
     public static func entryKey(for path: String) -> String {
@@ -432,29 +455,58 @@ public struct CostUsageScanCache: Codable {
     public static func load(
         homeDirectory: String, tool: ToolType, retentionDays: Int? = nil
     ) -> CostUsageScanCache {
+        load(homeDirectory: homeDirectory, tool: tool, retentionDays: retentionDays, now: Date())
+    }
+
+    static func load(
+        homeDirectory: String, tool: ToolType, retentionDays: Int?, now: Date
+    ) -> CostUsageScanCache {
         var cache = CostUsageScanCache(retentionDays: retentionDays)
         cache.detachedEntries = nil
         let url = fileURL(homeDirectory: homeDirectory, tool: tool)
+        let cutoff = CostUsageScanner.retentionCutoff(now: now, retentionDays: retentionDays)
         guard let database = CostUsageScanCacheDatabase(url: url) else { return cache }
         cache.database = database
-        if let header = database.readHeader() {
-            if header.schemaVersion == currentSchemaVersion, header.retentionDays == cache.retentionDays {
-                cache.header = header
-            } else if header.schemaVersion > currentSchemaVersion {
+        var header = database.readHeader()
+        if database.invalidHeader, database.recoverHeader() {
+            header = database.readHeader()
+        }
+        cache.recoveredDamage = database.recoveredDamage
+        guard database.isUsable else {
+            cache.database = nil
+            return cache
+        }
+        let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
+        if header == nil {
+            switch database.migrate(from: legacy, expected: cache.header, cutoff: cutoff) {
+            case .absent: break
+            case .committed(let migrated, let preservedDamage):
+                header = migrated
+                cache.recoveredDamage = cache.recoveredDamage || preservedDamage
+            case .quarantined:
+                cache.recoveredDamage = true
+            case .deferred:
+                // The source scan can proceed, but a checkpoint must not
+                // create the header that would suppress the next import.
+                cache.database = nil
+            }
+        }
+        if let header {
+            if header.schemaVersion > currentSchemaVersion {
                 // A downgrade may scan its inputs, but must not rewrite the newer cache.
                 cache.database = nil
+                return cache
+            }
+            if let imported = header.importedLegacy, imported.matches(legacy) {
+                // A previous commit may have succeeded while removal failed.
+                try? FileManager.default.removeItem(at: legacy)
+            }
+            if header.schemaVersion == currentSchemaVersion, header.retentionDays == cache.retentionDays {
+                cache.header = header
             } else {
-                database.reset(to: cache.header)
+                cache.header.importedLegacy = header.importedLegacy
+                database.reset(to: cache.header, cutoff: cutoff)
             }
-        } else if database.isUsable {
-            let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
-            if let migrated = database.migrate(from: legacy, expected: cache.header) {
-                cache.header = migrated
-            } else if !Task.isCancelled {
-                database.reset(to: cache.header)
-            }
-        } else {
-            cache.database = nil
         }
         return cache
     }

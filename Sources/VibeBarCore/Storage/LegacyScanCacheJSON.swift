@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Reads the legacy top-level object and its "entries" object incrementally.
@@ -5,15 +6,53 @@ import Foundation
 /// Codable schema. Only the current entry and the small tool header are kept.
 final class LegacyScanCacheJSON {
     struct Invalid: Error {}
+    struct Missing: Error {}
+    private static let maximumBytes = 1024 * 1024 * 1024
+
+    struct Generation: Codable, Equatable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
+
+        func matches(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                && self == Generation(info)
+        }
+    }
+
+    let generation: Generation
 
     private let file: FileHandle
     private let decoder = JSONDecoder()
     private var buffer: [UInt8] = []
     private var offset = 0
+    private var bytesRead = 0
     private let whiteSpace: Set<UInt8> = [9, 10, 13, 32]
 
     init(url: URL) throws {
-        file = try FileHandle(forReadingFrom: url)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { throw Missing() }
+            throw CocoaError(.fileReadUnknown)
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadUnknown)
+        }
+        generation = Generation(info)
+        file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     deinit { try? file.close() }
@@ -21,6 +60,7 @@ final class LegacyScanCacheJSON {
     func read(
         consume: (String, Data) throws -> Void
     ) throws -> CostUsageScanCache.Header {
+        guard generation.size <= Self.maximumBytes else { throw Invalid() }
         var metadata = Data([123]) // {
         var sawEntries = false
         try object { key, encodedKey in
@@ -28,15 +68,14 @@ final class LegacyScanCacheJSON {
                 guard !sawEntries else { throw Invalid() }
                 sawEntries = true
                 try object { entryKey, _ in
-                    let payload = try value(limit: 128 * 1024 * 1024)
+                    let payload = try value(limit: Self.maximumBytes)
                     try consume(entryKey, payload)
                 }
             } else {
                 if metadata.count > 1 { metadata.append(44) }
                 metadata.append(encodedKey)
                 metadata.append(58)
-                metadata.append(try value(limit: 16 * 1024 * 1024))
-                guard metadata.count <= 16 * 1024 * 1024 else { throw Invalid() }
+                metadata.append(try value(limit: Self.maximumBytes))
             }
         }
         guard sawEntries, try nextToken() == nil else { throw Invalid() }
@@ -50,7 +89,7 @@ final class LegacyScanCacheJSON {
         if try nextToken() == 125 { offset += 1; return }
         while true {
             guard try nextToken() == 34 else { throw Invalid() } // "
-            let encodedKey = try value(limit: 128 * 1024)
+            let encodedKey = try value(limit: Self.maximumBytes)
             let key = try decoder.decode(String.self, from: encodedKey)
             guard try nextToken() == 58 else { throw Invalid() } // :
             offset += 1
@@ -114,6 +153,9 @@ final class LegacyScanCacheJSON {
             buffer = try autoreleasepool {
                 Array(try file.read(upToCount: 64 * 1024) ?? Data())
             }
+            bytesRead += buffer.count
+            guard bytesRead <= Self.maximumBytes else { throw Invalid() }
+            try Task.checkCancellation()
             offset = 0
         }
         return buffer.isEmpty ? nil : buffer[offset]
