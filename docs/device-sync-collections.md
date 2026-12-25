@@ -126,7 +126,21 @@ throttle. When content is identical, its observation time qualifies only
 when it advances by more than six hours from the last acknowledged payload.
 Changing account tags breaks amount continuity, even through an intermediate
 device-local tag. The quota record removes the old tag and adds the new one
-together. Production currently publishes the existing percentage payload.
+together. An unambiguous Codex account switch also commits the replacement
+atomically when automatic discovery changes the local slot ID.
+
+The Mac uses one tag resolver for quota publication, peer matching, forecast
+lanes, and shared-pool rows. The production percentage path uses the legacy
+tag derivation for wire compatibility. The internal amount mode uses Unicode
+default mailbox case mapping and prefers the organization ID reported by a
+Claude web reading. A restored reading can reuse an organization tag only
+when the stored organization fingerprint matches. Devices with different
+identity evidence or different tag modes can publish separate rows.
+
+Codex publishes amounts only when the bearer reading's account matches the
+provider ID used in the tag. Cookie usage and reset responses lack that
+binding, so their wallet and reset observations remain local. The percentage
+path still publishes the bucket readings from its existing fallback.
 
 `shares` is an array of at most 16 objects `{"label": String, "used_ppm":
 Int}`, from the same observation as the bucket's percentage. Each

@@ -1621,10 +1621,12 @@ final class DeviceSyncIntegrationTests: XCTestCase {
                 let identity = AccountIdentity(id: id, tool: .codex, accountId: id, source: .oauthCLI)
                 let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 50,
                     amount: QuotaAmount(used: 5, limit: 10, unit: .credits, observedAt: at))
-                return .init(identity: identity, snapshot: .init(accountId: id, tool: .codex, buckets: [bucket],
+                var snapshot = AccountQuota(accountId: id, tool: .codex, buckets: [bucket],
                     queriedAt: fetched, providerExtras: .init(tool: .codex, subscriptionCredits: .codex(balance: 6),
                                                              subscriptionCreditsObservedAt: at),
-                    resetCredits: ResetCredits(availableCount: 0).observed(at: at)))
+                    resetCredits: ResetCredits(availableCount: 0).observed(at: at))
+                snapshot.bindAmountProviderID(id)
+                return .init(identity: identity, snapshot: snapshot)
             }
             let first = reading(id: "fixture-first", fetched: start)
             let second = reading(id: "fixture-second", fetched: start)
@@ -1652,30 +1654,62 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             let identity = AccountIdentity(id: "fixture-web", tool: .claude, source: .oauthCLI)
             var reading = AccountQuota(accountId: identity.id, tool: .claude,
-                buckets: [], queriedAt: now, providerExtras: .init(tool: .claude,
+                buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 20)], queriedAt: now, providerExtras: .init(tool: .claude,
                     subscriptionCredits: .claude(prepaid: .available(usd: 9), promotions: []),
                     subscriptionCreditsObservedAt: now))
             reading.bindAmountProviderID("fixture-web-organization")
             func local(_ reading: AccountQuota) -> DeviceSyncLocalQuota {
-                .init(identity: identity, snapshot: reading, portableEmail: "fixture@example.com")
+                .init(identity: identity, snapshot: reading, evidence: ["weekly": .init(observations: [
+                    .init(accountId: identity.id, tool: .claude, bucketId: "weekly", slotStart: now,
+                          usedPercent: 20, sampledAt: now, rawWindowSeconds: 604_800)
+                ])], portableEmail: "fixture@example.com")
             }
             let service = DeviceSyncQuotaService(engine: writer)
-            try await service.publish(local: [local(reading)], enabled: true, now: now, includeAmounts: true)
+            let pool = DeviceSyncQuotaSharedPool(name: nil, row: .init(accountID: identity.id, bucket: "weekly"), percentFrom: nil, members: [])
+            try await service.publish(local: [local(reading)], enabled: true, sharedPool: pool, now: now, includeAmounts: true)
+            try await service.publishForecast(local: [local(reading)], enabled: true, now: now, includeAmounts: true)
             try await reader.pull()
             let published = try await self.reviewQuotaRecord(reader, writerID, now)
             let scalarValue = await writer.collectionKey(SyncQuota.collection)
             let expected = SyncQuota.accountHash(tool: .claude, fields: [.text("provider-id"), .text("fixture-web-organization")],
                                                  scalar: try XCTUnwrap(scalarValue))
             XCTAssertEqual(published.entries.first?.accountHash, expected)
+            XCTAssertEqual(published.sharedPool?.row.account, expected)
+            let lanes = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertEqual(lanes.first?["account"]?.text, expected)
+            let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [local(reading)], enabled: true,
+                                                                                 now: now, includeAmounts: true)
+            XCTAssertTrue(selection.remoteOnly.isEmpty)
+            XCTAssertEqual(selection.sharedSnapshots[identity.id]?.accountHash, expected)
             XCTAssertEqual(published.entries.first?.credits?.first?.totalMicros, 9_000_000)
             let cache = try JSONEncoder().encode(QuotaCacheStore.StoredQuota(reading))
             XCTAssertFalse(String(decoding: cache, as: UTF8.self).contains("fixture-web-organization"))
             let restored = try JSONDecoder().decode(QuotaCacheStore.StoredQuota.self, from: cache).quota(accountId: identity.id)
             let restart = DeviceSyncQuotaService(engine: writer)
-            try await restart.publish(local: [local(restored)], enabled: true, now: now.addingTimeInterval(60), includeAmounts: true)
+            try await restart.publish(local: [local(restored)], enabled: true, sharedPool: pool, now: now.addingTimeInterval(60), includeAmounts: true)
             let rows = try await writer.publishedRecords(collection: SyncQuota.collection)
             XCTAssertEqual(rows.first?["published_at"]?.number, SyncQuota.seconds(now))
             XCTAssertEqual(rows.first?["accounts"]?.items?.first?["account"]?.text, expected)
+        }
+    }
+
+    func testCodexReplacementOfLocalIDCommitsBothTagsWithinThrottle() async throws {
+        try await withQuotaPeers { writer, _, _ in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            func local(_ id: String, date: Date) -> DeviceSyncLocalQuota {
+                let identity = AccountIdentity(id: id, tool: .codex, accountId: id, source: .cliDetected)
+                return .init(identity: identity, snapshot: .init(accountId: id, tool: .codex, buckets: [], queriedAt: date))
+            }
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [local("fixture-a", date: now)], enabled: true, now: now)
+            let before = try await writer.publishedRecords(collection: SyncQuota.collection)
+            let next = now.addingTimeInterval(1)
+            try await service.publish(local: [local("fixture-b", date: next)], enabled: true, now: next)
+            let after = try await writer.publishedRecords(collection: SyncQuota.collection)
+            let entries = try XCTUnwrap(after.first?["accounts"]?.items)
+            XCTAssertEqual(entries.count, 1)
+            XCTAssertNotEqual(entries.first?["account"], before.first?["accounts"]?.items?.first?["account"])
+            XCTAssertEqual(after.first?["published_at"]?.number, SyncQuota.seconds(next))
         }
     }
 

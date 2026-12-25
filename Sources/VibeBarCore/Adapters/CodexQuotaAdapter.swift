@@ -111,7 +111,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
         .asyncMap { await withResetHistory($0, auth: .bearer(accessToken: credential.accessToken,
             accountId: credential.accountId), accountKey: account.id, buckets: buckets) }
 
-        return AccountQuota(
+        var quota = AccountQuota(
             accountId: account.id,
             tool: .codex,
             buckets: buckets,
@@ -123,6 +123,8 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             resetCredits: resetCredits,
             usageBreakdown: usageBreakdown
         )
+        if let id = credential.accountId, !id.isEmpty { quota.bindAmountProviderID(id) }
+        return quota
     }
 
     /// The daily usage split (chatgpt.com Usage › Analytics), read with the

@@ -15,7 +15,11 @@ public struct AccountQuota: Codable, Hashable, Sendable {
 
     mutating func bindAmountProviderID(_ id: String) {
         amountProviderID = id
-        amountProviderScope = PrivacyPreservingHash.fileComponent(prefix: "quota-amount-scope", rawValue: id)
+        amountProviderScope = Self.amountScope(for: id)
+    }
+
+    static func amountScope(for id: String) -> String {
+        PrivacyPreservingHash.fileComponent(prefix: "quota-amount-scope", rawValue: id)
     }
 
     var emailCoversAllBuckets = true

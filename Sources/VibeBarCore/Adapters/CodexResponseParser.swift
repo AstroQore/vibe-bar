@@ -86,12 +86,12 @@ public enum CodexResponseParser {
         guard
             let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
             let block = root["rate_limit_reset_credits"] as? [String: Any],
-            let count = numberValue(block["available_count"]),
+            let count = ProviderCount.exact(block["available_count"]),
             count >= 0
         else {
             return nil
         }
-        return Int(count)
+        return count
     }
 
     public static func planType(data: Data) -> String? {

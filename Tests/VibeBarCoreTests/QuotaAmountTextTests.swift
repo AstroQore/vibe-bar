@@ -329,8 +329,15 @@ final class QuotaAmountTextTests: XCTestCase {
             XCTAssertNil(QuotaAmountText.groupDetail(for: row, hidesMoney: true))
         }
         let plain = try XCTUnwrap(try buckets(#"{"used":25,"total":100}"#).first)
-        XCTAssertEqual(plain.amount, QuotaAmount(used: 25, limit: 100, unit: .credits, observedAt: now))
+        XCTAssertEqual(plain.amount, QuotaAmount(used: 25, limit: 100, unit: .other, observedAt: now))
         XCTAssertEqual(caption(plain, .used, hidesMoney: true), "25 / 100 used")
+        let named = try XCTUnwrap(try buckets(#"{"usedCredits":25,"totalCredits":100}"#).first)
+        XCTAssertEqual(named.amount?.unit, .credits)
+        let mixed = try XCTUnwrap(try buckets(#"{"used":25,"totalCredits":100}"#).first)
+        XCTAssertEqual(mixed.amount?.unit, .other)
+        let badBonus = try XCTUnwrap(try buckets(blocks,
+            pass: #"{"currentPeriodUsageUsd":5,"currentPeriodBaseCreditsUsd":50,"currentPeriodBonusCreditsUsd":"invalid"}"#).last)
+        XCTAssertFalse(try XCTUnwrap(badBonus.amount).isPublishableReading)
         let over = try XCTUnwrap(try buckets(#"{"creditBlocks":[{"balance_mUsd":110000000,"amount_mUsd":100000000}]}"#).first)
         XCTAssertEqual(caption(over, .used), "$0.00 / $100.00 used")
         let stamp = try XCTUnwrap(SyncQuota.seconds(now))
@@ -370,7 +377,7 @@ final class QuotaAmountTextTests: XCTestCase {
         let warp = WarpResponseParser.buckets(from: .init(
             requestLimit: 1500, requestsUsed: 600, nextRefreshTime: nil, isUnlimited: false,
             bonusCreditsRemaining: 50, bonusCreditsTotal: 150,
-            bonusNextExpiration: nil, bonusNextExpirationRemaining: 0, updatedAt: now
+            bonusNextExpiration: nil, bonusNextExpirationRemaining: 0, updatedAt: now, bonusAmountsAreValid: true
         )).buckets
         XCTAssertEqual(warp.map(\.amount), [
             QuotaAmount(used: 600, limit: 1500, unit: .other, observedAt: now),

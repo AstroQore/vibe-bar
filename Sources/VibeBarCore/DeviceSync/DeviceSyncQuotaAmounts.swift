@@ -138,26 +138,58 @@ extension SyncQuota.Entry {
         SyncQuota.decodeEntry(SyncQuotaFitting.freshAmounts(in: wire(now: now), now: now, after: after), now: now) ?? self
     }
 
-    /// Keep the later quota snapshot. An independently observed wallet or
-    /// inventory can still change. Money can only accompany its own bucket
-    /// reading, so differing percentage or window metadata drops it.
-    func mergingAmounts(from incoming: Self, now: Int64) -> Self {
-        let published = wire(now: now)
-        let measured = Dictionary(incoming.buckets.map { (SyncJSONKey($0.id), $0) },
-                                  uniquingKeysWith: { first, _ in first })
-        let retained = (published["buckets"]?.items ?? []).map { bucket in
-            guard let id = bucket["id"]?.text, let measurement = measured[SyncJSONKey(id)],
-                  let previous = buckets.first(where: { SyncJSONKey($0.id) == SyncJSONKey(id) }),
-                  previous.usedPercent == measurement.usedPercent, previous.resetAt == measurement.resetAt,
-                  previous.windowSeconds == measurement.windowSeconds, previous.notStarted == measurement.notStarted,
-                  previous.hasRollingReset == measurement.hasRollingReset else { return bucket.setting("money", nil) }
-            return bucket.setting("money", measurement.money?.wire(usedPPM: bucket["used_ppm"]?.number, now: now))
+    /// Reconcile independent observations. A bucket amount can travel only
+    /// with its own reading, even when two readings have the same percentage.
+    func reconcilingAmounts(with incoming: Self, now: Int64, keepQuota: Bool) -> Self {
+        let old = wire(now: now)
+        let new = incoming.wire(now: now)
+        let base = keepQuota ? old : new
+        func prefer(_ next: SyncJSON?, over prior: SyncJSON?) -> SyncJSON? {
+            guard let next else { return keepQuota ? prior : nil }
+            guard let prior, (next["observed_at"]?.number ?? 0) < (prior["observed_at"]?.number ?? 0) else { return next }
+            return prior
         }
-        let latest = incoming.wire(now: now)
-        let candidate = published.setting("buckets", .array(retained))
-            .setting("credits", latest["credits"])
-            .setting("reset_credits", latest["reset_credits"])
-        return SyncQuota.decodeEntry(candidate, now: now) ?? self
+
+        let previousBuckets = Dictionary((old["buckets"]?.items ?? []).compactMap { bucket in
+            bucket["id"]?.text.map { (SyncJSONKey($0), bucket) }
+        }, uniquingKeysWith: { first, _ in first })
+        let projectedBuckets = (base["buckets"]?.items ?? []).map { bucket in
+            guard !keepQuota, let id = bucket["id"]?.text, let money = bucket["money"],
+                  let previous = previousBuckets[SyncJSONKey(id)],
+                  let prior = previous["money"],
+                  (money["observed_at"]?.number ?? 0) < (prior["observed_at"]?.number ?? 0) else { return bucket }
+            let sameReading = fetchedAt == incoming.fetchedAt && previous.without(["money"]) == bucket.without(["money"])
+            return bucket.setting("money", sameReading ? prior : nil)
+        }
+
+        let oldWallets = old["credits"]?.items ?? []
+        let newWallets = new["credits"]?.items ?? []
+        func walletKey(_ wallet: SyncJSON) -> String {
+            (wallet["class"]?.text ?? "") + "/" + (wallet["unit"]?.text ?? "")
+        }
+        let oldByKey = Dictionary(oldWallets.map { (walletKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        let newByKey = Dictionary(newWallets.map { (walletKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        let balanceFields: [SyncJSONKey] = ["total_micros", "topped_up_micros", "granted_micros", "grants"]
+        func balance(_ wallet: SyncJSON?) -> SyncJSON? {
+            guard let wallet, wallet["total_micros"] != nil || wallet["grants"] != nil else { return nil }
+            return wallet.setting("spend", nil)
+        }
+        let keys = newWallets.map(walletKey) + (keepQuota ? oldWallets.map(walletKey).filter { newByKey[$0] == nil } : [])
+        let wallets = keys.compactMap { key -> SyncJSON? in
+            let new = newByKey[key]
+            let old = oldByKey[key]
+            let spend = prefer(new?["spend"], over: old?["spend"])
+            if let balance = prefer(balance(new), over: balance(old)) {
+                return balance.setting("spend", spend)
+            }
+            guard let spend, let wallet = new ?? old else { return nil }
+            return wallet.without(balanceFields)
+                .setting("observed_at", spend["observed_at"]).setting("spend", spend)
+        }
+        let candidate = base.setting("buckets", .array(projectedBuckets))
+            .setting("credits", wallets.isEmpty ? nil : .array(Array(wallets.prefix(8))))
+            .setting("reset_credits", prefer(new["reset_credits"], over: old["reset_credits"]))
+        return SyncQuota.decodeEntry(candidate, now: now) ?? (keepQuota ? self : incoming)
     }
 
     func differsForPublication(from old: Self, now: Int64) -> Bool {

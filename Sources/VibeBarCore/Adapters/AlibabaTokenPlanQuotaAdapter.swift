@@ -654,8 +654,14 @@ enum AlibabaTokenPlanResponseParser {
             return code == "credit_value" || code.contains("credit")
         }
 
-        let total = parseDouble(credit?["TotalValue"] ?? credit?["totalValue"]) ?? 0
-        let reportedSurplus = parseDouble(credit?["SurplusValue"] ?? credit?["surplusValue"])
+        let equityCode = credit.flatMap { anyString(["EquityCode", "equityCode"], in: $0) }?.lowercased()
+        let explicitlyCredits = equityCode == "credit_value"
+            || credit.flatMap { anyString(["EquityType", "equityType"], in: $0) }?.uppercased() == "CREDITS"
+        let rawTotal = credit?["TotalValue"] ?? credit?["totalValue"]
+        let rawSurplus = credit?["SurplusValue"] ?? credit?["surplusValue"]
+        let total = parseDouble(rawTotal) ?? 0
+        let reportedSurplus = parseDouble(rawSurplus)
+        let providerFigures = SubscriptionCredits.amount(rawTotal) != nil && SubscriptionCredits.amount(rawSurplus) != nil
         let surplus = reportedSurplus ?? 0
         guard total > 0 else { return nil }
         let used = max(0, total - surplus)
@@ -673,7 +679,7 @@ enum AlibabaTokenPlanResponseParser {
             resetAt: nextFlush,
             rawWindowSeconds: 30 * 86_400,
             groupTitle: groupLabel,
-            amount: QuotaAmount(remaining: reportedSurplus, limit: total, unit: .credits, observedAt: now)
+            amount: QuotaAmount(remaining: reportedSurplus, limit: total, unit: explicitlyCredits ? .credits : .other, observedAt: now, isProviderReading: providerFigures)
         )
     }
 

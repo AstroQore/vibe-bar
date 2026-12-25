@@ -111,4 +111,65 @@ final class DeviceSyncQuotaAmountsTests: XCTestCase {
         XCTAssertTrue(try entry(at: before, spendAt: before + 21_601).differsForPublication(from: old, now: now))
         XCTAssertTrue(try entry(balance: 6, at: before, spendAt: before).differsForPublication(from: old, now: now))
     }
+    func testCodexUnboundOrMismatchedReadingPublishesPercentagesOnly() throws {
+        let identity = AccountIdentity(id: "fixture-slot", tool: .codex, accountId: "fixture-account-a", source: .cliDetected)
+        var snapshot = AccountQuota(accountId: identity.id, tool: .codex,
+            buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 25)], queriedAt: date(now),
+            providerExtras: .init(tool: .codex, subscriptionCredits: .codex(balance: 5), subscriptionCreditsObservedAt: date(now)),
+            resetCredits: ResetCredits(availableCount: 1).observed(at: date(now)))
+        for sourceID in [nil, "fixture-account-b", "fixture-account-a"] {
+            if let sourceID { snapshot.bindAmountProviderID(sourceID) }
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: snapshot)
+            let entry = try XCTUnwrap(SyncQuota.publishableEntry(local, scalar: Data(repeating: 1, count: 32),
+                                                                 device: "fixture", now: now, includeAmounts: true))
+            XCTAssertEqual(entry.buckets.first?.usedPercent, 25)
+            XCTAssertEqual(entry.credits != nil, sourceID == identity.accountId)
+            XCTAssertEqual(entry.resetCredits != nil, sourceID == identity.accountId)
+        }
+    }
+
+    func testReconciliationKeepsNewerBalanceAndInventoryAndAcceptsNewerSpend() throws {
+        func entry(fetched: Int64, observed: Int64, spendAt: Int64, total: Int64) throws -> SyncQuota.Entry {
+            let wallet = try XCTUnwrap(SyncQuotaWallet(wire: .object([
+                "class": .string("api"), "unit": .string("USD"), "total_micros": .int(total),
+                "topped_up_micros": .int(total), "granted_micros": .int(0), "observed_at": .int(observed),
+                "spend": .object(["period": .string("month"), "period_start": .int(now - 900),
+                                  "used_micros": .int(total), "observed_at": .int(spendAt)])
+            ]), now: now))
+            let money = SyncQuotaMoney(unit: "USD", limitMicros: total, remainingMicros: total / 2, observedAt: observed)
+            return .init(tool: .deepSeek, accountHash: String(repeating: "A", count: 43), fetchedAt: fetched, plan: nil,
+                buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 50, money: money)],
+                resetCredits: .init(observedAt: observed, available: total / 100), credits: [wallet])
+        }
+        let published = try entry(fetched: now - 10, observed: now - 10, spendAt: now - 20, total: 100)
+        let earlier = try entry(fetched: now - 60, observed: now - 60, spendAt: now, total: 200)
+        let retained = published.reconcilingAmounts(with: earlier, now: now, keepQuota: true)
+        XCTAssertEqual(retained.buckets.first?.money?.limitMicros, 100)
+        XCTAssertEqual(retained.credits?.first?.totalMicros, 100)
+        XCTAssertEqual(retained.credits?.first?.toppedUpMicros, 100)
+        XCTAssertEqual(retained.credits?.first?.spend?.usedMicros, 200)
+        XCTAssertEqual(retained.resetCredits?.available, 1)
+        let newerPercentage = try entry(fetched: now, observed: now - 60, spendAt: now, total: 200)
+        let replaced = published.reconcilingAmounts(with: newerPercentage, now: now, keepQuota: false)
+        XCTAssertNil(replaced.buckets.first?.money)
+        XCTAssertEqual(replaced.credits?.first?.totalMicros, 100)
+    }
+
+    func testMalformedProviderResetCountsAreUnknown() throws {
+        for value in ["-1", "true", "0.25", #""bad""#] {
+            let claude = Data("""
+            {"cedar_ember":{"grants":[{"id":"fixture-grant","resets_left":\(value)}]}}
+            """.utf8)
+            XCTAssertNil(ClaudeResetCreditsParser.parse(data: claude, buckets: [], now: date(now)))
+        }
+        for value in ["true", "0.25"] {
+            XCTAssertNil(CodexResponseParser.parseResetCreditsAvailableCount(data: Data("""
+            {"rate_limit_reset_credits":{"available_count":\(value)}}
+            """.utf8)))
+            XCTAssertNil(CodexResetCreditsFetcher.parse(data: Data("""
+            {"available_count":\(value)}
+            """.utf8), now: date(now)))
+        }
+    }
+
 }

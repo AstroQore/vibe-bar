@@ -59,6 +59,17 @@ final class AlibabaTokenPlanParserTests: XCTestCase {
             productCode: cnProductCode,
             now: now
         )
+        let ambiguous = json.replacingOccurrences(of: "credit_value", with: "credit_metadata")
+            .replacingOccurrences(of: "CREDITS", with: "UNKNOWN")
+        let ambiguousSnapshot = try AlibabaTokenPlanResponseParser.parse(
+            data: Data(ambiguous.utf8), productCode: cnProductCode, now: now
+        )
+        XCTAssertEqual(ambiguousSnapshot.buckets.first?.amount?.unit, .other)
+        let malformed = json.replacingOccurrences(of: #""24999.55340000""#, with: "true")
+        let malformedSnapshot = try AlibabaTokenPlanResponseParser.parse(
+            data: Data(malformed.utf8), productCode: cnProductCode, now: now
+        )
+        XCTAssertFalse(try XCTUnwrap(malformedSnapshot.buckets.first?.amount).isPublishableReading)
         XCTAssertEqual(snap.buckets.count, 1)
         let bucket = snap.buckets[0]
         XCTAssertEqual(bucket.id, "alibabaTokenPlan.\(cnProductCode).standard")

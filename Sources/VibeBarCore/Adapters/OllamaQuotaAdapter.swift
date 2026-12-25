@@ -267,12 +267,14 @@ enum OllamaResponseParser {
     }
 
     private static func dollarUsage(in chunk: String, observedAt: Date) -> QuotaAmount? {
-        let amounts = captures(#"\$(\#(dollarNumber))\s+of\s+\$(\#(dollarNumber))\s+used\b"#, in: chunk)
-        guard amounts.count == 2,
-              let used = usd(amounts[0]), let limit = usd(amounts[1]), limit > 0,
+        let amounts = captures(#"((?:[-−]\s*)?\$\#(dollarNumber))\s+of\s+(\$\#(dollarNumber))\s+used\b"#, in: chunk)
+        guard amounts.count == 2, let dollar = amounts[0].firstIndex(of: "$"),
+              let used = usd(String(amounts[0].suffix(from: amounts[0].index(after: dollar)))),
+              let limit = usd(String(amounts[1].dropFirst())), limit > 0,
               (used / limit).isFinite
         else { return nil }
-        return QuotaAmount(used: used, limit: limit, currencyCode: "USD", unit: .currency("USD"), observedAt: observedAt)
+        return QuotaAmount(used: used, limit: limit, currencyCode: "USD", unit: .currency("USD"),
+                           observedAt: observedAt, isProviderReading: dollar == amounts[0].startIndex)
     }
 
     private static func parseWallet(_ page: String) -> (plan: String?, credits: OllamaCreditUsage?) {

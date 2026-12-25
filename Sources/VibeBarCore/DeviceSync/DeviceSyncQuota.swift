@@ -223,8 +223,13 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
 
     /// Called by the sync actor, after matching the account, never on the UI
     /// path that assembles the input from the in-memory stores.
-    func trustedEvidence(for bucket: String) -> DeviceSyncQuotaEvidence? {
-        guard let evidence = evidence[bucket] else { return nil }
+    func trustedEvidence(for bucket: String, after cutoff: Int64? = nil) -> DeviceSyncQuotaEvidence? {
+        guard var evidence = evidence[bucket] else { return nil }
+        if let cutoff, cutoff > 0 {
+            let boundary = Date(timeIntervalSince1970: Double(cutoff))
+            evidence = .init(observations: evidence.observations.filter { $0.sampledAt > boundary },
+                             cycles: evidence.cycles.filter { $0.firstSeenAt > boundary })
+        }
         guard let intervals = trustedIntervals else { return evidence }
         guard !intervals.isEmpty else { return nil }
         return .init(
@@ -420,13 +425,48 @@ enum SyncQuota {
     /// provider and hash of the entry the record carries for it. Nil when the
     /// pool's row, or the bucket it names, is not in the record; a
     /// `percentFrom` or member whose account is not is left out.
+    struct ResolvedTag {
+        let hash: String
+        let portable: Bool
+        let permitsAmounts: Bool
+        let providerScope: String?
+    }
+
+    static func resolveTag(_ local: DeviceSyncLocalQuota, scalar: Data, device: String,
+                           includeAmounts: Bool, cachedProviderTag: String? = nil) -> ResolvedTag {
+        let quota = local.snapshot
+        let scope = quota?.amountProviderScope
+        if includeAmounts, local.identity.tool == .claude, let scope {
+            let providerTag = quota?.amountProviderID.map {
+                accountHash(tool: .claude, fields: [.text("provider-id"), .text($0)], scalar: scalar)
+            } ?? cachedProviderTag
+            if let providerTag {
+                return .init(hash: providerTag, portable: true, permitsAmounts: true, providerScope: scope)
+            }
+        }
+        let permitted: Bool
+        if local.identity.tool == .codex {
+            permitted = local.identity.accountId.map {
+                scope == AccountQuota.amountScope(for: $0)
+            } ?? false
+        } else {
+            permitted = scope == nil
+        }
+        let fields = portableAccountFields(local, protocolEmail: includeAmounts)
+        let hash = fields.map { accountHash(tool: local.identity.tool, fields: $0, scalar: scalar) }
+            ?? deviceLocalAccountHash(local, scalar: scalar, device: device)
+        return .init(hash: hash, portable: fields != nil, permitsAmounts: includeAmounts && permitted, providerScope: nil)
+    }
+
     static func sharedPool(_ decision: DeviceSyncQuotaSharedPool?, local: [DeviceSyncLocalQuota], entries: [Key: Entry],
-                           scalar: Data, device: String) -> SyncQuotaSharedPool? {
+                           scalar: Data, device: String,
+                           tags: [String: ResolvedTag] = [:]) -> SyncQuotaSharedPool? {
         guard let decision else { return nil }
         let identities = Dictionary(local.map { ($0.identity.id, $0) }, uniquingKeysWith: { first, _ in first })
         func row(_ row: DeviceSyncQuotaSharedPool.Row) -> SyncQuotaSharedPool.Row? {
             guard let account = identities[row.accountID] else { return nil }
-            let key = Key(tool: account.identity.tool, accountHash: accountHash(account, scalar: scalar, device: device))
+            let tag = tags[row.accountID] ?? resolveTag(account, scalar: scalar, device: device, includeAmounts: false)
+            let key = Key(tool: account.identity.tool, accountHash: tag.hash)
             guard let entry = entries[key], row.bucket.map({ id in entry.buckets.contains { $0.id == id } }) ?? true
             else { return nil }
             return .init(tool: key.tool, account: key.accountHash, bucket: row.bucket)
@@ -438,13 +478,13 @@ enum SyncQuota {
 
     static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64,
                                  includeAmounts: Bool = false, amountsAfter: Int64 = 0,
-                                 providerTag: String? = nil) -> Entry? {
+                                 tag: ResolvedTag? = nil) -> Entry? {
         // Phase one has account-level observation time only. replaceBucket
         // advances queriedAt for the whole snapshot, including untouched buckets.
         guard !RetiredQuotaProviders.contains(local.identity.tool), local.isPublishableAccount,
               let quota = local.snapshot,
               let entry = entry(local, scalar: scalar, device: device, now: now,
-                                includeAmounts: includeAmounts, amountsAfter: amountsAfter, providerTag: providerTag),
+                                includeAmounts: includeAmounts, amountsAfter: amountsAfter, tag: tag),
               isRecent(entry.fetchedAt, now: now) else { return nil }
         // Keep the pre-amount publication shape when no wallet can go out.
         if quota.buckets.isEmpty, quota.providerExtras?.tool == quota.tool,
@@ -455,14 +495,12 @@ enum SyncQuota {
     }
 
     static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64,
-                      includeAmounts: Bool = false, amountsAfter: Int64 = 0, providerTag: String? = nil) -> Entry? {
+                      includeAmounts: Bool = false, amountsAfter: Int64 = 0, tag: ResolvedTag? = nil) -> Entry? {
         guard let quota = local.snapshot, quota.tool == local.identity.tool,
               let fetchedAt = seconds(quota.queriedAt), fetchedAt <= now + 300 else { return nil }
         var seen: Set<String> = []
-        let taggedProvider = providerTag ?? (includeAmounts ? quota.amountProviderID.map {
-            accountHash(tool: quota.tool, fields: [.text("provider-id"), .text($0)], scalar: scalar)
-        } : nil)
-        let canIncludeAmounts = includeAmounts && (quota.amountProviderScope == nil || taggedProvider != nil)
+        let tag = tag ?? resolveTag(local, scalar: scalar, device: device, includeAmounts: includeAmounts)
+        let canIncludeAmounts = includeAmounts && tag.permitsAmounts
         let measured = canIncludeAmounts ? local.untrimmedBuckets ?? quota.buckets : quota.buckets
         let buckets = measured.prefix(maximumBuckets).compactMap { bucket -> DeviceSyncQuotaBucket? in
             guard let id = safeLabel(bucket.id, limit: 160), seen.insert(id).inserted,
@@ -478,12 +516,11 @@ enum SyncQuota {
                          shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)),
                          money: canIncludeAmounts ? money(bucket.amount, usedPPM: percent.map(ppm), now: now) : nil)
         }
-        let tag = taggedProvider ?? accountHash(local, scalar: scalar, device: device, protocolEmail: canIncludeAmounts)
-        var entry = Entry(tool: quota.tool, accountHash: tag,
+        var entry = Entry(tool: quota.tool, accountHash: tag.hash,
                      fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets,
                      extras: SyncQuotaAccountExtras(planLabel: local.planLabel, state: local.state,
                                                     lastAttemptAt: local.lastAttemptAt,
-                                                    deviceLocal: taggedProvider == nil && portableAccountFields(local, protocolEmail: canIncludeAmounts) == nil))
+                                                    deviceLocal: !tag.portable))
         if canIncludeAmounts {
             entry.resetCredits = resetInventory(quota.resetCredits, bucketIDs: buckets.map(\.id), now: now)
             if quota.providerExtras?.tool == quota.tool {
