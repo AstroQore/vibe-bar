@@ -154,6 +154,72 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                          "accounts": .array(accounts)]).setting("presentation", presentation)
     }
 
+    func testQuotaCapKeepsNewestAccountsAndDeterministicTies() throws {
+        let reading = DeviceSyncQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: 20)
+        let recent = (0..<255).map { index in
+            SyncQuota.Entry(tool: .claude, accountHash: SyncCrypto.b64(Data(repeating: UInt8(index), count: 32)),
+                            fetchedAt: now, plan: nil, buckets: [reading])
+        }
+        let lowTag = SyncCrypto.b64(Data(repeating: 0, count: 32))
+        let highTag = SyncCrypto.b64(Data(repeating: 1, count: 32))
+        let firstTie = SyncQuota.Entry(tool: .claude, accountHash: lowTag, fetchedAt: now - 1, plan: nil, buckets: [reading])
+        let ties = [
+            firstTie,
+            SyncQuota.Entry(tool: .claude, accountHash: highTag, fetchedAt: now - 1, plan: nil, buckets: [reading]),
+            SyncQuota.Entry(tool: .codex, accountHash: lowTag, fetchedAt: now - 1, plan: nil, buckets: [reading])
+        ]
+        // Give the recent accounts a different namespace from the ties.
+        let unique = recent.map { SyncQuota.Entry(tool: .gemini, accountHash: $0.accountHash,
+                                                   fetchedAt: $0.fetchedAt, plan: nil, buckets: $0.buckets) } + ties
+        let all = Dictionary(uniqueKeysWithValues: unique.reversed().map { ($0.key, $0) })
+        let kept = SyncQuota.cappedPublicationEntries(all)
+        XCTAssertEqual(kept.count, 256)
+        XCTAssertEqual(kept[firstTie.key], firstTie)
+        XCTAssertNil(kept[ties[1].key])
+        XCTAssertNil(kept[ties[2].key])
+        let fitted = try XCTUnwrap(SyncQuota.Record(publishedAt: now, entries: Array(kept.values)).fittedWire())
+        XCTAssertEqual(fitted["accounts"]?.items?.count, 256)
+    }
+
+    func testSharedPoolValidatesAndDrawsExactUTF8BucketIDs() throws {
+        let first = "caf\u{00e9}", second = "cafe\u{0301}"
+        let tag: UInt8 = 1
+        let hash = SyncCrypto.b64(Data(repeating: tag, count: 32))
+        let decision = try XCTUnwrap(SyncQuotaSharedPool(name: nil,
+            row: .init(tool: .claude, account: hash, bucket: second), members: []))
+        let left = bucket(first, "First", short: "A")
+        let right = bucket(second, "Second", short: "B")
+        func wire(_ buckets: [SyncJSON]) -> SyncJSON {
+            snapshot([account("claude", tag: tag, fetched: now, buckets: buckets)])
+                .setting("shared_pool", decision.wire)
+        }
+        let missing = wire([left])
+        XCTAssertNil(SyncQuota.Record(missing, now: now)?.sharedPool)
+        XCTAssertTrue(SyncViewerPayloads.quotaSnapshot([mac: [missing]], now: now).sharedPools.isEmpty)
+        let both = wire([left, right])
+        XCTAssertNotNil(SyncQuota.Record(both, now: now)?.sharedPool)
+        let viewed = SyncViewerPayloads.quotaSnapshot([mac: [both]], now: now)
+        XCTAssertEqual(viewed.accounts.first?.buckets.map { SyncJSONKey($0.id) }, [SyncJSONKey(first), SyncJSONKey(second)])
+        let layout = SyncQuotaLayout.make(viewed, now: Date(timeIntervalSince1970: Double(now)))
+        XCTAssertEqual(layout.primary.first?.members.first?.rows.first?.bucket.title, "Second")
+    }
+
+    func testQuotaOverlayRetainsDistinctUTF8BucketIdentities() throws {
+        let first = "caf\u{00e9}", second = "cafe\u{0301}"
+        let left = bucket(first, "Remote first", short: "A", ppm: nil).setting("reset_at", .null)
+        let right = bucket(second, "Remote second", short: "B", ppm: nil).setting("reset_at", .null)
+        let record = try XCTUnwrap(SyncQuota.Record(snapshot([account("claude", tag: 1, fetched: now,
+                                                                     buckets: [left, right])]), now: now))
+        let entry = try XCTUnwrap(record.entries.first)
+        let local = AccountQuota(accountId: "fixture", tool: .claude, buckets: [
+            .init(id: first, title: "Local first", shortLabel: "A", usedPercent: 12),
+            .init(id: second, title: "Local second", shortLabel: "B", usedPercent: 34)
+        ])
+        let result = entry.snapshot(source: .init(deviceID: mac, isRemote: true)).overlay(on: local, accountID: "fixture")
+        XCTAssertEqual(result.buckets.map { SyncJSONKey($0.id) }, [SyncJSONKey(first), SyncJSONKey(second)])
+        XCTAssertEqual(result.buckets.map(\.usedPercent), [12, 34])
+    }
+
     func testMalformedAdditionsDropAloneAndKeepTheRecord() throws {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h", group: nil)]
         let record = snapshot([

@@ -223,6 +223,7 @@ struct AgentHookReceipt: Codable {
     let name: String
     let event: String
     let fingerprint: String
+    var desktopPath: String? = nil
     static func key(_ target: AgentLibraryTarget, _ name: String) -> String { "hook|" + target.rawValue + "|" + name }
 }
 
@@ -302,7 +303,7 @@ extension AgentLibraryService {
                 var outdated = false, modified = false
                 var trust: AgentCodexHookTrust?
                 if let receipt {
-                    if let index = document.index(event: receipt.event, fingerprint: receipt.fingerprint) {
+                    if let index = document.ownedIndex(receipt) {
                         outdated = receipt.event != event || receipt.fingerprint != Self.definitionFingerprint(desired)
                         // No longer shareable there: the circle withdraws it.
                         share = outdated && event != nil ? .differs : .shared(managed: true)
@@ -330,6 +331,7 @@ extension AgentLibraryService {
     /// confirmed share, so an edit never rewrites a command an agent runs.
     public func saveHook(_ input: AgentHookDefinition, expectedStoreRevision: String,
                          isNew: Bool) throws -> AgentLibraryMutationResult {
+        guard input.name != Self.desktopName else { throw AgentLibraryError.sameNameConflict }
         var definition = input
         definition.matcher = definition.matcher.flatMap { $0.isEmpty ? nil : $0 }
         try Self.validateHook(definition)
@@ -363,7 +365,7 @@ extension AgentLibraryService {
     /// Nothing is written here.
     public func planHookShare(id: String, targets: [AgentLibraryTarget]) throws -> AgentHookPlan {
         let loaded = try hookStore()
-        guard let definition = loaded.store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(id, in: loaded.store)
         try Self.validateHook(definition)
         let receipts = try hookReceipts()
         var items: [AgentHookPlanItem] = []
@@ -375,9 +377,13 @@ extension AgentLibraryService {
                 let document = try hookFile(format)
                 let desired = format.entry(definition)
                 let fingerprint = Self.definitionFingerprint(desired)
+                if id == Self.desktopID, let entries = document.list(event),
+                   entries.filter({ $0.object.map(Self.definitionFingerprint) == fingerprint }).count > 1 {
+                    throw AgentLibraryError.ambiguousDefinition
+                }
                 let action: AgentHookPlanItem.Action
                 if let receipt = receipts[AgentHookReceipt.key(target, definition.name)] {
-                    guard document.index(event: receipt.event, fingerprint: receipt.fingerprint) != nil else {
+                    guard document.ownedIndex(receipt) != nil else {
                         throw AgentLibraryError.projectionModified
                     }
                     if receipt.event == event && receipt.fingerprint == fingerprint {
@@ -403,7 +409,7 @@ extension AgentLibraryService {
     /// still exactly as the Library wrote it.
     public func planHookWithdrawal(id: String, target: AgentLibraryTarget) throws -> AgentHookPlan {
         let loaded = try hookStore()
-        guard let definition = loaded.store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(id, in: loaded.store)
         guard let format = AgentHookFormat.format(target) else { throw AgentLibraryError.unsupportedTarget }
         guard let receipt = try hookReceipts()[AgentHookReceipt.key(target, definition.name)] else {
             throw AgentLibraryError.notOwnedProjection
@@ -414,7 +420,8 @@ extension AgentLibraryService {
                                     path: files.home.appendingPathComponent(format.relativePath).path,
                                     revision: (try? files.snapshot(format.relativePath).revision) ?? "unavailable")
         }
-        guard let index = document.index(event: receipt.event, fingerprint: receipt.fingerprint),
+        guard document.matches(receipt).count <= 1 else { throw AgentLibraryError.projectionModified }
+        guard let index = document.ownedIndex(receipt),
               let written = document.list(receipt.event)?[index].object else {
             // Removed or changed by the user: theirs now. Withdrawal forgets the receipt only.
             return Self.releasePlan(id: id, storeRevision: loaded.revision, target: target, receipt: receipt,
@@ -449,7 +456,7 @@ extension AgentLibraryService {
         }
         guard fresh.digest == confirmed.digest else { throw AgentLibraryError.confirmationMismatch }
         let store = try hookStore(expectedRevision: confirmed.storeRevision).store
-        guard let definition = store.definitions.first(where: { $0.id == confirmed.hookID }) else { throw AgentLibraryError.notFound }
+        let definition = try hookDefinition(confirmed.hookID, in: store)
         var result = AgentLibraryMutationResult(problems: confirmed.problems)
         for item in confirmed.items {
             if item.action == .release {
@@ -461,6 +468,17 @@ extension AgentLibraryService {
                 } catch { result.problems.append(.init(target: item.target, code: Self.code(error))) }
                 continue
             }
+            // Explicit desktop consent also covers registering an existing unique command.
+            if confirmed.hookID == Self.desktopID, item.action == .reuse {
+                let document = try hookFile(.cursor, expectedRevision: item.revision)
+                let receipt = AgentHookReceipt(target: .cursor, name: definition.name, event: item.nativeEvent,
+                    fingerprint: Self.definitionFingerprint(AgentHookFormat.cursor.entry(definition)),
+                    desktopPath: desktopExecutable)
+                guard document.ownedIndex(receipt) != nil else { throw AgentLibraryError.projectionModified }
+                var receipts = try hookReceipts()
+                receipts[AgentHookReceipt.key(.cursor, definition.name)] = receipt
+                try saveHookReceipts(receipts)
+            }
             guard item.writes else { result.unchanged.append(item.target); continue }
             do {
                 guard let format = AgentHookFormat.format(item.target) else { throw AgentLibraryError.unsupportedTarget }
@@ -469,7 +487,7 @@ extension AgentLibraryService {
                 var receipts = try hookReceipts()
                 let old = receipts[key]
                 if let old {
-                    guard let index = document.index(event: old.event, fingerprint: old.fingerprint) else {
+                    guard let index = document.ownedIndex(old) else {
                         throw AgentLibraryError.projectionModified
                     }
                     let desired = item.action == .remove || item.action == .reuseRemovingOwn ? nil : format.entry(definition)
@@ -503,8 +521,11 @@ extension AgentLibraryService {
                 result.changed.append(item.target); result.backups.append(backup)
                 if item.action != .remove && item.action != .reuseRemovingOwn {
                     receipts = try hookReceipts()
+                    let installed = try hookFile(format)
+                    guard installed.snapshot.data == data else { throw AgentLibraryError.projectionModified }
                     receipts[key] = .init(target: item.target, name: definition.name, event: item.nativeEvent,
-                                          fingerprint: Self.definitionFingerprint(format.entry(definition)))
+                                          fingerprint: Self.definitionFingerprint(format.entry(definition)),
+                                          desktopPath: definition.name == Self.desktopName ? desktopExecutable : nil)
                     try saveHookReceipts(receipts)
                 }
             } catch { result.problems.append(.init(target: item.target, code: Self.code(error))) }
@@ -552,6 +573,17 @@ extension AgentLibraryService {
         }
         func index(event: String, fingerprint: String) -> Int? {
             list(event)?.firstIndex { $0.object.map(AgentLibraryService.definitionFingerprint) == fingerprint }
+        }
+        func matches(_ receipt: AgentHookReceipt) -> [Int] {
+            guard let entries = list(receipt.event) else { return [] }
+            return entries.indices.filter {
+                entries[$0].object.map(AgentLibraryService.definitionFingerprint) == receipt.fingerprint
+            }
+        }
+
+        func ownedIndex(_ receipt: AgentHookReceipt) -> Int? {
+            let indices = matches(receipt)
+            return indices.count == 1 ? indices.first : nil
         }
         mutating func update(_ event: String, _ change: (inout [AgentLibraryValue]) -> Void) {
             var hooks = root["hooks"]?.object ?? [:]
@@ -677,5 +709,63 @@ extension AgentLibraryService {
         let receipts = try hookReceipts()
         let remaining = receipts.filter { $0.value.target != target }
         if remaining.count != receipts.count { try saveHookReceipts(remaining) }
+    }
+}
+
+extension AgentLibraryService {
+    // A machine-local definition. Never publish an executable path as a
+    // reusable library hook. The regular projection receipt owns the entry.
+    private static let desktopName = "vibebar-grok-desktop-usage"
+    private static let desktopID = "builtin:grok-desktop-usage"
+
+    private func hookDefinition(_ id: String, in store: AgentHookStore) throws -> AgentHookDefinition {
+        if id == Self.desktopID {
+            guard !store.definitions.contains(where: { $0.name == Self.desktopName }),
+                  let path = desktopExecutable, path.hasPrefix("/"),
+                  !path.contains("\n"), !path.contains("\t") else { throw AgentLibraryError.invalidDefinition }
+            let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            return .init(name: Self.desktopName, event: .native(.cursor, "stop"),
+                         command: #"/bin/sh -c 'if [ -f "$1" ] && [ -x "$1" ]; then exec "$1" --cursor-hook; fi; echo {}; exit 0' sh "# + quoted,
+                         timeout: 1)
+        }
+        guard let definition = store.definitions.first(where: { $0.id == id }) else { throw AgentLibraryError.notFound }
+        return definition
+    }
+
+    public func desktopPlan() throws -> AgentHookPlan {
+        try planHookShare(id: Self.desktopID, targets: [.cursor])
+    }
+
+    public enum DesktopStatus: Sendable { case registered, absent, invalid, ambiguous }
+
+    /// Consent covers executable relocation and withdrawal only. Never
+    /// recreate a missing entry, take ownership by equality, or repair edits.
+    public func reconcileDesktopHook(enabled: Bool) throws -> DesktopStatus {
+        let key = AgentHookReceipt.key(.cursor, Self.desktopName)
+        guard let receipt = try hookReceipts()[key] else { return enabled ? .invalid : .absent }
+        let document = try hookFile(.cursor)
+        if document.matches(receipt).count > 1 { return .ambiguous }
+        if !enabled {
+            let plan = try planHookWithdrawal(id: Self.desktopID, target: .cursor)
+            let released = plan.items.first?.action == .release
+            if released { _ = try hookFile(.cursor) }
+            let result = try applyHookPlan(plan)
+            return !released && result.problems.isEmpty ? .absent : .invalid
+        }
+        let plan = try desktopPlan()
+        if plan.problems.contains(where: { $0.code == AgentLibraryError.ambiguousDefinition.code }) { return .ambiguous }
+        switch plan.items.first?.action {
+        case .unchanged: return .registered
+        case .update:
+            guard let path = desktopExecutable else { return .invalid }
+            let oldWorks = receipt.desktopPath.map(FileManager.default.isExecutableFile(atPath:)) ?? false
+            let stable = path.hasPrefix("/Applications/") || path.hasPrefix(files.home.appendingPathComponent("Applications").path + "/")
+            guard !URL(fileURLWithPath: path).pathComponents.contains(".build"), stable || !oldWorks else {
+                return oldWorks ? .registered : .invalid
+            }
+            guard try applyHookPlan(plan).problems.isEmpty else { return .invalid }
+            return try desktopPlan().items.first?.action == .unchanged ? .registered : .invalid
+        default: return .invalid
+        }
     }
 }

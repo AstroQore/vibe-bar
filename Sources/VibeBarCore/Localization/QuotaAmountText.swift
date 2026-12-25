@@ -21,14 +21,11 @@ public enum QuotaAmountText {
         func figure(_ value: Double) -> String {
             amount.currencyCode.map { AppLocale.currency(value, code: $0) } ?? AppLocale.quantity(value)
         }
-        let value = (amount.isEstimated ? "≈" : "") + figure(amount.value(mode)) + " / " + figure(amount.limit)
-        // The catalogue's string-typed "{label} {value} remaining" is the
-        // closest existing sentence, and both languages stay in their own
-        // word order when it has no label. `quota.amount.*` should replace it.
-        let sentence = mode == .used
-            ? L10n.MenuBar.Spoken.used(label: "", value: value)
-            : L10n.MenuBar.Spoken.remaining(label: "", value: value)
-        return sentence.trimmingCharacters(in: .whitespaces)
+        let value = (amount.isEstimated ? "≈" : "") + figure(amount.value(mode))
+        let total = figure(amount.limit)
+        return mode == .used
+            ? L10n.Quota.Amount.used(amount: value, total: total)
+            : L10n.Quota.Amount.remaining(amount: value, total: total)
     }
 
     /// The bucket's group title once the figures the caption already shows,

@@ -547,6 +547,7 @@ struct SettingsView: View {
                         )
                         Divider()
                             .padding(.vertical, 2)
+                        GrokDesktopHookRow(controller: environment.grokDesktopHook)
                         Text(L10n.Settings.spaceXAIIntro)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1622,4 +1623,30 @@ struct MiniWindowFieldProviderSection: Identifiable {
         .init(tool: .devin,       title: ToolType.devin.productName,       fields: MenuBarFieldCatalog.devinFields),
         .init(tool: .mistralVibe, title: ToolType.mistralVibe.productName, fields: MenuBarFieldCatalog.mistralVibeFields)
     ]
+}
+
+private struct GrokDesktopHookRow: View {
+    @ObservedObject var controller: GrokDesktopHookController
+    @EnvironmentObject var store: SettingsStore
+
+    var body: some View {
+        HStack {
+            Toggle(isOn: Binding(get: { store.settings.grokDesktopHookEnabled && !store.settings.grokDesktopHookDrainPending },
+                                 set: { controller.refresh(request: $0) })) {
+                Text(L10n.Settings.GrokDesktopHook.title)
+            }
+                .disabled(controller.busy || DemoMode.isEnabled || !store.settings.isCoreProviderVisible(.grok))
+            Spacer()
+            if controller.truncated {
+                Label(L10n.Settings.GrokDesktopHook.Status.truncated, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
+            switch controller.status {
+            case .absent: Text(L10n.Settings.GrokDesktopHook.Status.absent)
+            case .registered: Text(L10n.Settings.GrokDesktopHook.Status.registered)
+            case .ambiguous: Text(L10n.Workbench.Library.Error.ambiguousDefinition).foregroundStyle(.orange)
+            case .invalid: Text(L10n.Settings.GrokDesktopHook.Status.invalid).foregroundStyle(.orange)
+            }
+        }
+        .onAppear { controller.refresh() }
+    }
 }

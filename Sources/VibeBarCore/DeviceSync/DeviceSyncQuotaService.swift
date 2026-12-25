@@ -414,6 +414,10 @@ public actor DeviceSyncQuotaService {
                 changed = true
             }
         }
+        let eligibleEntries = entries
+        entries = SyncQuota.cappedPublicationEntries(entries)
+        let previousKeys = Set(previous.map(\.key))
+        let added = entries.keys.contains { !previousKeys.contains($0) }
         func withRetiredProviders(_ presentation: SyncQuotaPresentation?) -> SyncQuotaPresentation {
             var result = presentation ?? SyncQuotaPresentation()
             result.hiddenBuckets = nil
@@ -431,7 +435,7 @@ public actor DeviceSyncQuotaService {
         // Only a record that will exist carries the arrangement.
         if !entries.isEmpty, arrangement != publication?.presentation || pool != publication?.sharedPool { changed = true }
         let labelsChanged = publishedWire.map(SyncQuotaPublicationLabels.clean) != publishedWire
-        pending = changed || removed || !retagged.isEmpty || entries.count > previous.count || labelsChanged
+        pending = changed || removed || !retagged.isEmpty || added || labelsChanged
         guard pending else { return }
         var deferred = false
         // Account removal has no throttle. For a mixed update, publish the
@@ -446,18 +450,17 @@ public actor DeviceSyncQuotaService {
             && publication?.sharedPool?.percentFrom == nil
         let replacesExpired = previous.contains { entries[$0.key] != nil && !SyncQuota.isRecent($0.fetchedAt, now: time) }
         let replacesUnmappedTag = previous.contains { old in
-            entries[old.key] == nil && retagged[old.key] == nil
+            eligibleEntries[old.key] == nil && retagged[old.key] == nil
                 && entries.keys.contains { key in key.tool == old.tool && !previous.contains { $0.key == key } }
         }
         if let publication, let publishedAt = publication.publishedAt, time < publishedAt + SyncQuota.minimumInterval,
            !replacesCursorWithGrok, !exitsUnifiedPool, !replacesExpired, !switchedSubject, !labelsChanged, !replacesUnmappedTag {
             guard removed else { return }
-            let desired = entries
             let retained = previous.filter {
-                (desired[$0.key] != nil || retagged[$0.key] != nil)
+                (eligibleEntries[$0.key] != nil || retagged[$0.key] != nil)
                     && SyncQuota.isRecent($0.fetchedAt, now: time)
             }
-            deferred = changed || !retagged.isEmpty || entries.count > retained.count
+            deferred = changed || !retagged.isEmpty || added
             entries = Dictionary(uniqueKeysWithValues: retained.map { old in
                 guard includeAmounts else { return (old.key, old) }
                 let localHash = knownAccounts[old.accountHash] ?? old.accountHash
@@ -470,10 +473,12 @@ public actor DeviceSyncQuotaService {
             // Keep the previous pool when all its rows survive. When Cursor
             // leaves a unified pool, derive the current Grok-only decision
             // from the retained entries before deferring the other changes.
-            let kept = Set(entries.keys.map { $0.tool.rawValue + "/" + $0.accountHash })
             pool = publication.sharedPool.flatMap { pool in
                 guard localGrok?.xSubscription != false || pool.row.tool != .grok else { return nil as SyncQuotaSharedPool? }
-                return ([pool.row, pool.percentFrom].compactMap { $0 } + pool.members).allSatisfy { kept.contains($0.accountID) }
+                return ([pool.row, pool.percentFrom].compactMap { $0 } + pool.members).allSatisfy { row in
+                    guard let entry = entries[.init(tool: row.tool, accountHash: row.account)] else { return false }
+                    return row.bucket.map { id in entry.buckets.contains { $0.id.utf8.elementsEqual(id.utf8) } } ?? true
+                }
                     ? pool : nil
             } ?? SyncQuota.sharedPool(decision, local: local, entries: entries,
                                      scalar: group.scalar, device: group.local.id, tags: tags)

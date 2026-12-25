@@ -94,7 +94,7 @@ To share context across agents, bind an Obsidian vault in **Workbench → Memory
 | ChatGPT Agentic (Codex) | Codex subscription windows, Spark, credits and reset credits, plus OpenAI status | `~/.codex/sessions/**/*.jsonl` |
 | Claude Code / Cowork | 5 Hours, Weekly, per-model weekly, Anthropic status | `~/.claude/projects/**/*.jsonl`, Claude.app's Cowork transcripts |
 | Gemini + AntiGravity | Gemini Web quotas, local AntiGravity language-server quotas | Local Gemini / AntiGravity usage records |
-| Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXAI + Cursor status | Local Grok records, Cursor account usage events; Cursor sessions from `~/.cursor/chats` and the agent transcripts under `~/.cursor/projects/*/agent-transcripts`; Grok Bot sessions are read-only |
+| Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXSI + Cursor status | Local Grok records, Cursor account usage events; Cursor sessions from `~/.cursor/chats` and the agent transcripts under `~/.cursor/projects/*/agent-transcripts`; Grok Bot sessions are read-only |
 | Devin | Cognition's Daily and Weekly windows from the `devin` CLI's plan cache; Devin status | `~/.local/share/devin/cli/sessions.db` (CLI and Devin app), costed by model |
 | Mistral Vibe | Mistral AI's Monthly window from a console.mistral.ai browser session; Mistral status | `~/.vibe/logs/session/*/meta.json`, costed at Mistral's API rates; Vibe 3.1's unified store (`~/.vibe/logs/session/unified/`) as read-only sessions |
 | Muse Code | Meta AI's 5 Hours and Weekly windows, read with the `muse` CLI's login once macOS allows it; Meta Model API status | `~/.local/share/muse/sessions/**/session.jsonl` — tokens, costed at Meta's API rates (a subscription has no per-token bill) |
@@ -181,6 +181,18 @@ audit metadata only. Derived state stays under:
 - The Skills manager writes to `~/.agents/skills/`, six managed harness skill
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
+- **Grok Build desktop usage** starts when you approve the Cursor `stop`
+  command in Settings → SpaceXSI. Vibe Bar records completed turns locally
+  in a queue drained after ledger commit, including token counts, model, turn and session IDs,
+  timing and status. It discards message text and workspace paths. Unknown
+  models count toward tokens only. Turning off the hook or SpaceXSI drains
+  verified turns and removes the uniquely matching entry from `~/.cursor/hooks.json`.
+  Duplicate matches stay in place for review. CLI collection continues
+  through `usage.json`. Cursor IDE and CLI also run the command. Their
+  events are ignored. User hooks make Grok Build request trust in more
+  folders. Unverified stops are retried for up to seven days. Settings
+  reports truncation when the inbox fills. Privacy mode stops capture
+  and clears the inbox. Earlier desktop turns are not backfilled.
 - The Library writes only the selected MCP entries in its supported native
   config files, selected global instruction files or owned links, and
   subagent or slash-command files in the agents' own folders that it created or

@@ -40,15 +40,13 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
     public var message: String {
         switch self {
         case let .keychainDenied(browser):
-            "\(browser.displayName) · \(L10n.Settings.Muse.keychainAccessDenied)"
-        case let .keychainItemMissing(browser):
-            "\(browser.displayName) · \(L10n.Platform.Macos.Permissions.keychain) · \(L10n.Platform.Macos.Permissions.itemMissing)"
+            L10n.Settings.Cookies.Import.keychainDenied(browser: browser.displayName)
         case let .storeUnreadable(browser):
-            "\(browser.displayName) · \(L10n.Settings.Browsers.cookieStoreUnavailable)"
-        case let .dataUnusable(browser):
-            "\(browser.displayName) · \(L10n.Settings.RouteHealth.invalidCookie)"
+            L10n.Settings.Cookies.Import.storeUnreadable(browser: browser.displayName)
+        case let .keychainItemMissing(browser), let .dataUnusable(browser):
+            L10n.Settings.Cookies.Import.undecryptable(browser: browser.displayName)
         case let .storeMissing(browser):
-            "\(browser.displayName) · \(L10n.Settings.Browsers.missing)"
+            L10n.Settings.Cookies.Import.storeMissing(browser: browser.displayName)
         case .noSession: L10n.Onboarding.Cookies.signInFirst
         case .noBrowser: L10n.Settings.Browsers.none
         case .saveFailed: L10n.Error.keychainSave
@@ -72,7 +70,7 @@ public enum BrowserCookieImportFailure: Equatable, Sendable {
     /// The message with the site it is about, for the one reason that asks
     /// the person to go somewhere.
     func message(site: String) -> String {
-        self == .noSession ? "\(site) · \(message)" : message
+        self == .noSession ? L10n.Settings.Cookies.Import.noSession(site: site) : message
     }
 
     /// - Parameters:
@@ -284,7 +282,7 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
         switch self {
         case .importing: L10n.Onboarding.Cookies.importing
         case let .imported(site, source):
-            "\(site) · \(Self.safe(source)) · \(L10n.Onboarding.Cookies.saved)"
+            L10n.Settings.Cookies.Import.saved(site: site, source: Self.safe(source))
         case let .importedUnverified(site, source, reason):
             "\(site) · \(Self.safe(source)) · \(Self.safe(reason.userFacingMessage))"
         case let .failed(site, failures):

@@ -28,6 +28,11 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         "record-invalid-published_at", "record-missing-published", "published-out-of-domain"
     ]
 
+    private let presentationMerges: Set<String> = [
+        "presentation-empty-visible-core-wins", "presentation-empty-order-and-hidden-ignored",
+        "presentation-ignore-newer-empty"
+    ]
+
     // Every untested kind has a stated scope boundary. Within decode, the
     // allowlist above is the projection covered here, plus the raw JSON
     // rejection cases. The other decoder cases are counted below by name.
@@ -48,7 +53,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         let decodes = amountDecodes.union(recordDecodes).union(walletDecodes)
         for (name, vector) in cases.sorted(by: { $0.key < $1.key }) {
             let kind = try XCTUnwrap(vector["operation"] as? String, name)
-            if unsupportedKinds[kind] != nil {
+            if unsupportedKinds[kind] != nil && !presentationMerges.contains(name) {
                 omitted[kind, default: []].append(name)
                 continue
             }
@@ -72,6 +77,15 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
             let expected = try json(XCTUnwrap(vector["expected"], name))
             let now = try XCTUnwrap(vector["now"] as? Int64, name)
             switch kind {
+            case "merge":
+                let payloads = try records.mapValues { [try json($0)] }
+                let actual = SyncViewerPayloads.quotaSnapshot(payloads, now: now)
+                XCTAssertEqual(actual.presentationDevice, expected["presentation_owner"]?.text, name)
+                let presentation = try XCTUnwrap(actual.presentation, name)
+                let wire = try XCTUnwrap(presentation.wire, name)
+                    .setting("display_mode", .string((presentation.displayMode ?? .remaining).rawValue))
+                    .setting("stale_after_seconds", .int(Int64(presentation.resolvedStaleAfterSeconds)))
+                try compare(wire, XCTUnwrap(expected["presentation"], name), name: name)
             case "decode":
                 let record = try XCTUnwrap(SyncQuota.Record(input, now: now), name)
                 let expectedSnapshot = try XCTUnwrap(expected["snapshot"], name)
@@ -106,10 +120,10 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
             covered[kind, default: 0] += 1
         }
         XCTAssertEqual(visitedDecodes, decodes)
-        XCTAssertEqual(covered, ["decode": 49, "fit_snapshot": 10, "fit_presentation": 1, "publication": 4, "tag": 9])
-        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 56, "merge": 58])
+        XCTAssertEqual(covered, ["decode": 49, "fit_snapshot": 10, "fit_presentation": 2, "publication": 5, "tag": 9, "merge": 3])
+        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 56, "merge": 57])
         XCTAssertEqual(covered.values.reduce(0, +) + omitted.values.flatMap { $0 }.count, cases.count)
-        print("V2-QUOTA vectors covered: 73 (49 decode, 10 fit_snapshot, 1 fit_presentation, 4 publication, 9 tag)")
+        print("V2-QUOTA vectors covered: 78 (49 decode, 10 fit_snapshot, 2 fit_presentation, 5 publication, 9 tag, 3 presentation merge projections)")
         print("V2-QUOTA decode scope exclusions (legacy/base fields, shares, pool and estimate validation):",
               omitted["decode", default: []].joined(separator: ", "))
         for kind in unsupportedKinds.keys.sorted() {
@@ -198,29 +212,6 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
                 let viewed = SyncViewerPayloads.quotaSnapshot(["writer": [try XCTUnwrap(payload)]], now: now)
                 XCTAssertEqual(viewed.annotatingDevices, marker == .object([:]) ? ["writer"] : [])
             }
-        }
-    }
-
-    func testWithdrawalPreservesHiddenListsAgainstReference() throws {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: "quota", withExtension: "json", subdirectory: "device-sync-v2"))
-        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        let cases = try XCTUnwrap(file["cases"] as? [String: [String: Any]])
-        let vector = try XCTUnwrap(cases["withdraw-amounts"])
-        let records = try XCTUnwrap(vector["records"] as? [String: Any])
-        let raw = try json(XCTUnwrap(records.values.first))
-        let presentation = try XCTUnwrap(raw["presentation"])
-            .setting("hidden_buckets", .array([.object(["provider": .string("claude"), "bucket": .string("weekly")])]))
-            .setting("hidden_amounts", .array([.object(["provider": .string("claude"), "class": .string("extra_usage")])]))
-        let now = try XCTUnwrap(vector["now"] as? Int64)
-        let result = try SyncQuotaFitting.publication(raw.setting("presentation", presentation), now: now, enabled: true)
-        // quota.py publication_snapshots at 7ad59f5, hashed with wire.canonical.
-        XCTAssertEqual(digest(try XCTUnwrap(result.before.snapshot).encoded()),
-                       "a5e32710c82a5afe6e734f6f2e3ab273c779c9b3e04ec91590f4d09859cff596")
-        XCTAssertEqual(digest(try XCTUnwrap(result.after.snapshot).encoded()),
-                       "23d0ad7aaa5fe61404b3803ac81d921bbae7bd73db421f68ccbaa9279418e8bb")
-        for side in [result.before, result.after] {
-            XCTAssertEqual(side.stages, [])
-            XCTAssertEqual(side.presentationRemoved, [])
         }
     }
 

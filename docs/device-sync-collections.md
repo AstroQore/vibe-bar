@@ -124,6 +124,12 @@ The publisher checks the final integer percentage after rounding.
 Amount content changes qualify for publication under the usual 60-second
 throttle. When content is identical, its observation time qualifies only
 when it advances by more than six hours from the last acknowledged payload.
+The Mac projects and reconciles eligible readings before selecting the newest
+256 distinct account tags by effective `fetched_at`. The amount-bearing
+record and its amount-free fallback use that same selection. Withdrawal
+strips amount fields and refits the saved selection. Turning quota sync off
+takes the deletion path.
+
 Changing account tags breaks amount continuity, even through an intermediate
 device-local tag. The quota record removes the old tag and adds the new one
 together. An unambiguous Codex account switch also commits the replacement
@@ -302,17 +308,21 @@ oversized, unsorted or repeated list is removed as a unit. An unknown provider
 or amount class is skipped after the list has passed validation.
 
 Fit a `presentation` object to 8 KiB first. Fitting preserves an absent or
-non-object value. Remove entries from the ends of
-`hidden_buckets`, `hidden_amounts`, and `hidden_providers` in that order,
-then alternate `visible_misc` with `misc_order`, then `visible_core` with
-`core_order`. If the full record then exceeds 400 KiB, remove all bucket
+non-object value. Process `hidden_buckets`, `hidden_amounts`, `hidden_providers`,
+`visible_misc`, `misc_order`, `visible_core`, then `core_order`. Remove hiding
+and order entries from the end one at a time, checking the size after each
+removal. Remove a visibility allowlist as a whole, which restores default
+visibility for that section. If the full record then exceeds 400 KiB, remove all bucket
 `shares` and `window_estimate`. If it still exceeds 400 KiB, remove all
 account `credits` and `reset_credits`, bucket `money`, and both hidden lists.
 The presentation object and `device_local` flags survive both reductions.
 If the record still exceeds 400 KiB, delete the previous record.
 
 A writer rebuilds the snapshot from its current automatically polled accounts,
-including core accounts hidden on the Overview. An account missing from the
+including core accounts hidden on the Overview. When there are more than 256
+eligible accounts, the Mac keeps the newest by `fetched_at`, breaking ties by
+ascending provider then account tag. It resolves shared-pool references
+against those selected accounts. An account missing from the
 current probe is withdrawn, including when its credentials are temporarily
 unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
 from their fetched_at.

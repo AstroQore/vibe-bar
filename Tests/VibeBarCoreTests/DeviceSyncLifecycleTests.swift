@@ -2580,6 +2580,67 @@ extension DeviceSyncLifecycleTests {
         await engine.stop()
     }
 
+    func testQuotaWithdrawalKeepsHiddenListsFromDraftSixVector() async throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "quota", withExtension: "json", subdirectory: "device-sync-v2"))
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(file["cases"] as? [String: [String: Any]])
+        let vector = try XCTUnwrap(cases["withdraw-amounts-keep-hidden-lists"])
+        let records = try XCTUnwrap(vector["records"] as? [String: Any])
+        let source = try SyncJSON.decode(JSONSerialization.data(withJSONObject: XCTUnwrap(records.values.first)))
+        let expected = try SyncJSON.decode(JSONSerialization.data(withJSONObject: XCTUnwrap(vector["expected"])))
+        let now = try XCTUnwrap(vector["now"] as? Int64)
+
+        let fixture = QuotaWithdrawalFixture(home: try root())
+        fixture.time.shiftWall(by: now - fixture.time.wall)
+        let engine = fixture.engine()
+        _ = try await bootstrap(engine, collections: ["device", "quota"])
+        try fixture.setConsent(.agreed)
+        // Seed the actual writer record. Without a separate fallback, the
+        // engine must use and sanitize this record when consent changes.
+        try await engine.submit(collection: "quota", changes: [.init(identifier: "quota", payload: source)])
+        let published = try await quotaPublished(engine)
+        XCTAssertNotNil(quotaMoney(published))
+        try fixture.setConsent(.declined)
+        try await engine.withdrawQuotaAmounts()
+        let withdrawn = try await quotaPublished(engine)
+        XCTAssertEqual(try withdrawn.encoded(), try XCTUnwrap(expected["after"]?["snapshot"]).encoded())
+        await engine.stop()
+    }
+
+    func testQuotaWithdrawalKeepsTheCappedAccountSelectionThenDeletesWhenDisabled() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        let now = fixture.time.wall
+        let local = (0...256).map { index -> DeviceSyncLocalQuota in
+            let id = "fixture-credit-\(index)"
+            let at = Date(timeIntervalSince1970: Double(now - Int64(index)))
+            let account = AccountIdentity(id: id, tool: .kiro, source: .cliDetected)
+            let bucket = QuotaBucket(id: "kiro.credits", title: "Credits", shortLabel: "Credits", usedPercent: 50,
+                                     amount: .init(used: 5, limit: 10, unit: .credits, observedAt: at))
+            return .init(identity: account,
+                         snapshot: .init(accountId: id, tool: .kiro, buckets: [bucket], queriedAt: at))
+        }
+        try await DeviceSyncQuotaService(engine: engine).publish(local: Array(local.reversed()), enabled: true,
+            now: Date(timeIntervalSince1970: Double(now)))
+        let before = try await quotaPublished(engine)
+        let selected = try XCTUnwrap(before["accounts"]?.items)
+        XCTAssertEqual(selected.compactMap { $0["fetched_at"]?.number }.sorted(), Array((now - 255)...now))
+        XCTAssertTrue(selected.allSatisfy { $0["buckets"]?.items?.first?["money"] != nil })
+
+        try fixture.setConsent(.declined)
+        try await engine.withdrawQuotaAmounts()
+        let after = try await quotaPublished(engine)
+        let clean = try XCTUnwrap(after["accounts"]?.items)
+        XCTAssertEqual(clean.map { $0["account"] }, selected.map { $0["account"] })
+        XCTAssertTrue(clean.allSatisfy { $0["buckets"]?.items?.first?["money"] == nil })
+
+        try fixture.setConsent(.declined, quotaEnabled: false)
+        try await engine.withdrawQuotaAmounts()
+        let rows = try await engine.publishedRecords(collection: "quota")
+        XCTAssertFalse(rows.contains { $0["kind"] == .string("quota_snapshot") })
+        await engine.stop()
+    }
+
     func testQuotaWithdrawalDeletesWhenTheFullCandidateCannotBePublished() async throws {
         let (fixture, engine) = try await quotaFixture()
         try fixture.setConsent(.agreed)

@@ -16,19 +16,22 @@ public enum SyncQuotaFitting {
         var result = presentation
         var bytes = try result.encoded().count
         var removed: [SyncJSON] = []
-        for fields in [["hidden_buckets"], ["hidden_amounts"], ["hidden_providers"],
-                       ["visible_misc", "misc_order"], ["visible_core", "core_order"]] {
-            while bytes > SyncQuotaPresentation.maximumBytes {
-                var changed = false
-                for field in fields {
-                    guard let values = result[field]?.items, !values.isEmpty,
-                          bytes > SyncQuotaPresentation.maximumBytes else { continue }
-                    result = result.setting(SyncJSONKey(field), .array(Array(values.dropLast())))
-                    bytes = try result.encoded().count
-                    removed.append(.array([.string("presentation"), .string(field), .int(Int64(values.count - 1))]))
-                    changed = true
-                }
-                if !changed { break }
+        for field in ["hidden_buckets", "hidden_amounts", "hidden_providers",
+                      "visible_misc", "misc_order", "visible_core", "core_order"] {
+            guard bytes > SyncQuotaPresentation.maximumBytes else { break }
+            if field == "visible_misc" || field == "visible_core" {
+                // Removing only part of an allowlist would hide more than
+                // the publisher chose, including all providers if emptied.
+                guard result[field] != nil else { continue }
+                result = result.setting(SyncJSONKey(field), nil)
+                bytes = try result.encoded().count
+                removed.append(.array([.string("presentation"), .string(field)]))
+                continue
+            }
+            while bytes > SyncQuotaPresentation.maximumBytes, let values = result[field]?.items, !values.isEmpty {
+                result = result.setting(SyncJSONKey(field), .array(Array(values.dropLast())))
+                bytes = try result.encoded().count
+                removed.append(.array([.string("presentation"), .string(field), .int(Int64(values.count - 1))]))
             }
         }
         try syncRequire(bytes <= SyncQuotaPresentation.maximumBytes, "presentation_size")
