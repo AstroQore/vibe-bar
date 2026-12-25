@@ -158,6 +158,8 @@ public enum GeminiBrowserCookieImporter {
                 candidate.validationError = await isSignedOut(candidate.header) ? .needsLogin : nil
             } else if let validate {
                 candidate.validationError = await validate(candidate.header)
+            } else if let refused = await ExitRegionGuard.shared.evaluate(.tool(.gemini)).quotaError {
+                candidate.validationError = refused
             } else {
                 candidate.validationError = await GeminiWebQuotaFetcher.validationError(cookieHeader: candidate.header)
             }

@@ -380,6 +380,7 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.Settings.checkConnections(company: "OpenAI"), systemImage: "checkmark.circle")
                         }
+                        ExitRegionGuardRow(company: .openAI)
                     }
                     .id(SettingsSectionID.openAI.id)
                     }
@@ -441,6 +442,7 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.Settings.checkConnections(company: "Anthropic"), systemImage: "checkmark.circle")
                         }
+                        ExitRegionGuardRow(company: .anthropic)
                     }
                     .id(SettingsSectionID.anthropic.id)
                     }
@@ -524,6 +526,7 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.Settings.checkConnections(company: "Google AI"), systemImage: "checkmark.circle")
                         }
+                        ExitRegionGuardRow(company: .googleAI)
                     }
                     .id(SettingsSectionID.googleAI.id)
                     }
@@ -627,6 +630,7 @@ struct SettingsView: View {
                         Link(L10n.Settings.openStatusPage(company: ToolType.grok.vendorName),
                              destination: ToolType.grok.statusPageURL)
                             .font(.caption2)
+                        ExitRegionGuardRow(company: .spaceXAI)
                     }
                     .id(SettingsSectionID.xAI.id)
                     }
@@ -687,6 +691,7 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.Settings.checkConnections(company: "Meta AI"), systemImage: "checkmark.circle")
                         }
+                        ExitRegionGuardRow(company: .metaAI)
                     }
                     .id(SettingsSectionID.metaAI.id)
                     }
@@ -739,6 +744,7 @@ struct SettingsView: View {
                         Link(L10n.Settings.openStatusPage(company: "Cognition"),
                              destination: ToolType.devin.statusPageURL)
                             .font(.caption2)
+                        ExitRegionGuardRow(company: .cognition)
                     }
                     .id(SettingsSectionID.cognition.id)
                     }
@@ -777,6 +783,7 @@ struct SettingsView: View {
                         Link(L10n.Settings.openStatusPage(company: "Mistral AI"),
                              destination: ToolType.mistralVibe.statusPageURL)
                             .font(.caption2)
+                        ExitRegionGuardRow(company: .mistralAI)
                     }
                     .id(SettingsSectionID.mistralAI.id)
                     }

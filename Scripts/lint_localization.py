@@ -71,6 +71,7 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/OverviewQuotaGranularityPicker.swift",
     "Sources/VibeBarApp/Views/StudioSelectionOutline.swift",
     "Sources/VibeBarCore/Models/QuotaError.swift",
+    "Sources/VibeBarApp/Views/ExitRegionGuardRow.swift",
     "Sources/VibeBarCore/Models/ServiceStatus.swift",
     "Sources/VibeBarCore/Models/ResetHistoryComparison.swift",
     "Sources/VibeBarCore/Utilities/ResetCountdownFormatter.swift",

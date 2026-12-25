@@ -408,6 +408,8 @@ public final class CostUsageService: ObservableObject {
         }.value
         for tool in ToolType.allCases where tool.supportsTokenCost {
             if tool == .cursor {
+                // Refused: keep the last snapshot, as for a failed fetch.
+                guard await ExitRegionGuard.shared.evaluate(.tool(.cursor)).allowsRequest else { continue }
                 let outcome = await AsyncTimeout.run(seconds: Self.perToolScanTimeoutSeconds) {
                     await CursorCostUsageFetcher.fetch(
                         homeDirectory: home,

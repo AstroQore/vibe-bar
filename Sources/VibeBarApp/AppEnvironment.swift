@@ -205,6 +205,8 @@ final class AppEnvironment: ObservableObject {
     init(deviceSyncDemo: DeviceSyncPresentation? = nil) {
         self.deviceSyncDemo = deviceSyncDemo
         let settings = SettingsStore()
+        // Before anything below can contact a provider. A sink keeps it current.
+        ExitRegionGuard.shared.apply(settings.settings.exitRegionGuard)
         let quotaSubjectPersistence = CurrentValueSubject<Bool, Never>(false)
         self.quotaSubjectPersistence = quotaSubjectPersistence
         let isDemo = DemoMode.isEnabled
@@ -374,6 +376,13 @@ final class AppEnvironment: ObservableObject {
         )
         self.scheduler = scheduler
         grokDesktopHook.start(settings, cost: costService)
+
+        // Ahead of every sink that refreshes, so an edit is in force for it.
+        settings.$settings
+            .map(\.exitRegionGuard)
+            .removeDuplicates()
+            .sink { ExitRegionGuard.shared.apply($0) }
+            .store(in: &cancellables)
 
         // Re-schedule + reload accounts when interval / mock / usage mode
         // changes. Quota refresh is cheap (in-memory + a couple of HTTPS
@@ -1774,6 +1783,11 @@ final class AppEnvironment: ObservableObject {
             defer { self.routineBudgetInFlightAccountIds.remove(accountId) }
             if deferBy > 0 {
                 try? await Task.sleep(for: .seconds(deferBy))
+            }
+            guard await ExitRegionGuard.shared.evaluate(.tool(.claude)).allowsRequest else {
+                // Nothing was asked, so the hour-long cooldown does not apply.
+                self.lastRoutineBudgetAttemptByAccount.removeValue(forKey: accountId)
+                return
             }
             guard self.quotaService.readingID(for: accountId) == readingID,
                   let result = await ClaudeRoutineBudgetWebViewFetcher.fetch(),
