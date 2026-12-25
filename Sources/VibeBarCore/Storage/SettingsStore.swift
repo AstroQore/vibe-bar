@@ -517,6 +517,7 @@ public final class SettingsStore: ObservableObject {
     static func migrated(_ settings: AppSettings) -> AppSettings {
         var migrated = settings
         migrated.mockEnabled = false
+        migrated.migrateTypeSafeConsoleCreditOptIn()
         // Claude bucket IDs were renamed when Daily Routines moved out of the
         // headline weekly group. Rewrite stale field IDs in-place so the user
         // doesn't have to re-pick everything in Settings.

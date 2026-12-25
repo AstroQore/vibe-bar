@@ -21,7 +21,12 @@ struct ConsoleCreditHTTP: Sendable {
         self.send = send
     }
 
-    func get(_ url: URL, headers: [String: String]) async throws(APICreditReadFailure) -> Data {
+    enum Provider: String { case anthropic, typeSafe, openAI }
+
+    func get<Value>(
+        _ url: URL, provider: Provider, headers: [String: String], referer: String? = nil,
+        parse: (Data) throws(APICreditReadFailure) -> Value
+    ) async throws(APICreditReadFailure) -> Value {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
@@ -29,24 +34,61 @@ struct ConsoleCreditHTTP: Sendable {
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
+        if let referer {
+            BrowserRequestHeaders.applySameOriginFetch(to: &request, referer: referer)
+        }
         let (data, response): (Data, URLResponse)
         do {
             try Task.checkCancellation()
             (data, response) = try await send(request)
         } catch {
-            // Errors can contain request URLs with billing identifiers.
+            let code = (error as? URLError).map { String($0.errorCode) } ?? "none"
+            SafeLog.net("Console credit failure provider=\(provider.rawValue) http=none urlError=\(code) contentType=none cfRay=false loginRedirect=false")
             throw .temporarilyUnavailable
         }
-        guard let http = response as? HTTPURLResponse, http.url == url else {
-            throw .temporarilyUnavailable
+        guard let http = response as? HTTPURLResponse else {
+            SafeLog.net("Console credit failure provider=\(provider.rawValue) http=none urlError=none contentType=none cfRay=false loginRedirect=false")
+            throw .decodingFailed
         }
-        switch http.statusCode {
-        case 200: return data
-        case 401: throw .sessionExpired
-        case 403: throw .denied
-        case 429: throw .rateLimited
-        default: throw .temporarilyUnavailable
+
+        let status = http.statusCode
+        let mime = http.mimeType?.lowercased() ?? ""
+        let prefix = String(decoding: data.prefix(512), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let html = mime == "text/html" || mime == "application/xhtml+xml"
+            || prefix.hasPrefix("<!doctype html") || prefix.hasPrefix("<html")
+        let contentType = if html { "html" }
+            else if mime == "application/json" || mime.hasSuffix("+json") { "json" }
+            else if mime.isEmpty { "none" }
+            else { "other" }
+        let cfRay = http.value(forHTTPHeaderField: "cf-ray") != nil
+        let challenge = http.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() == "challenge"
+        let loginRedirect = (300..<400).contains(status)
+            && Self.isLoginLocation(http.value(forHTTPHeaderField: "Location"), relativeTo: url)
+
+        let accessProtection = html && (challenge || ([403, 503].contains(status) && cfRay))
+        do throws(APICreditReadFailure) {
+            if http.url != url { throw .decodingFailed }
+            if accessProtection { throw .accessProtection(status) }
+            if loginRedirect || status == 401 || (status == 200 && html)
+                || (provider == .typeSafe && status == 403) { throw .sessionExpired }
+            switch status {
+            case 200: return try parse(data)
+            case 403: throw .denied
+            case 429: throw .rateLimited
+            default: throw .httpStatus(status)
+            }
+        } catch {
+            SafeLog.net("Console credit failure provider=\(provider.rawValue) http=\(status) urlError=none contentType=\(contentType) cfRay=\(cfRay) loginRedirect=\(loginRedirect) accessProtection=\(accessProtection)")
+            throw error
         }
+    }
+
+    private static func isLoginLocation(_ location: String?, relativeTo url: URL) -> Bool {
+        guard let location, let target = URL(string: location, relativeTo: url)?.absoluteURL else { return false }
+        let signInLabels: Set<String> = ["login", "sign-in", "signin", "sign_in", "auth", "authenticate", "oauth", "oauth2", "sso", "authorize"]
+        return target.path.lowercased().split(separator: "/").contains { signInLabels.contains(String($0)) }
+            || target.host?.lowercased().split(separator: ".").first.map { signInLabels.contains(String($0)) } == true
     }
 
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {

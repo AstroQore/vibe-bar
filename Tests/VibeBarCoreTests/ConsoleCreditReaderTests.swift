@@ -90,26 +90,40 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertEqual(result, .failure(.denied))
     }
 
-    func testTypeSafeOriginAndBillingOverview() async throws {
+    func testTypeSafeRequestHeadersAndAPIWallet() async throws {
         let reader = TypeSafeConsoleCreditReader(http: ConsoleCreditHTTP { request in
             XCTAssertEqual(request.url?.absoluteString, "https://console.typesafe.ai/api/billing/overview")
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertFalse(request.httpShouldHandleCookies)
             XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://console.typesafe.ai")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "session=fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://console.typesafe.ai/billing")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "en-US,en;q=0.9")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-Fetch-Site"), "same-origin")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-Fetch-Mode"), "cors")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-Fetch-Dest"), "empty")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), BrowserRequestHeaders.chromeUserAgent)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "opaque=fixture; another=synthetic")
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             let data = Data("""
-            {"billing":{"balance":"8.50","credits":[{"remaining":2.5,"amount":5,"expiresAt":"2099-12-31T00:00:00Z"}]}}
+            {"billing":{"balance":"8.50","purchased":7,"freeCreditsRemaining":3,"spent":2,"credits":[{"id":"fixture","remaining":2.5,"amount":5,"createdAt":"2023-01-01T00:00:00Z","expiresAt":"2099-12-31T00:00:00Z"}]}}
             """.utf8)
             return (data, Self.response(request, 200))
-        }, resolve: { access in
-            XCTAssertTrue(access.allowKeychainPrompt)
-            return [{ ["session=fixture"] }]
         })
-        let result = try await reader.readCredits(using: .init(allowKeychainPrompt: true)).get()
-        let wallet = try XCTUnwrap(result.wallets.first)
+        let adapter = TypeSafeQuotaAdapter(reader: reader)
+        let account = AccountIdentity(id: "misc-typeSafe", tool: .typeSafe, source: .notConfigured)
+        let quota = try await adapter.fetch(cookie: "Cookie: opaque=fixture; another=synthetic", for: account)
+        let wallet = try XCTUnwrap(quota.apiCredits?.wallets.first)
+        XCTAssertEqual(quota.apiCredits?.source, .consoleSession)
+        XCTAssertEqual(wallet.unit, "USD")
         XCTAssertEqual(wallet.total, 8.5)
+        XCTAssertNil(wallet.toppedUp)
+        XCTAssertNil(wallet.granted)
+        XCTAssertNil(wallet.spend)
         XCTAssertEqual(wallet.grants.map(\.remaining), [2.5])
+        XCTAssertEqual(wallet.grants.compactMap(\.limit), [5])
+        XCTAssertNotNil(wallet.grants.first?.issuedAt)
+        XCTAssertNotNil(wallet.grants.first?.expiresAt)
     }
 
     func testOpenAISessionBearerAndTotals() async throws {
@@ -140,18 +154,32 @@ final class ConsoleCreditReaderTests: XCTestCase {
     }
 
     func testHTTPStatusesAndUnexpectedResponseOrigin() async {
-        let cases: [(Int, APICreditReadFailure)] = [
-            (401, .sessionExpired), (403, .denied), (429, .rateLimited), (302, .temporarilyUnavailable)
+        let cases: [(Int, [String: String], APICreditReadFailure)] = [
+            (401, [:], .sessionExpired),
+            (403, [:], .denied),
+            (429, [:], .rateLimited),
+            (302, [:], .httpStatus(302)),
+            (302, ["Location": "/billing?return=/login"], .httpStatus(302)),
+            (302, ["Location": "/auth/sign-in?return=/billing"], .sessionExpired),
+            (307, ["Location": "https://login.example.invalid/continue"], .sessionExpired),
+            (404, [:], .httpStatus(404)),
+            (500, [:], .httpStatus(500)),
+            (503, ["Content-Type": "text/html"], .httpStatus(503)),
+            (403, ["Content-Type": "text/html", "CF-Ray": "fixture"], .accessProtection(403)),
+            (503, ["Content-Type": "text/html", "CF-Ray": "fixture"], .accessProtection(503)),
+            (200, ["Content-Type": "text/html", "CF-Mitigated": "challenge"], .accessProtection(200)),
+            (200, ["Content-Type": "text/html"], .sessionExpired)
         ]
-        for (status, expected) in cases {
-            let http = ConsoleCreditHTTP { request in (Data(), Self.response(request, status)) }
+        for (status, headers, expected) in cases {
+            let http = ConsoleCreditHTTP { request in
+                (Data(), Self.response(request, status, headers: headers))
+            }
             let anthropic = await AnthropicConsoleCreditReader(http: http, resolve: { _ in [{ ["sessionKey=fixture"] }] })
                 .readCredits(using: .init())
-            let typeSafe = await TypeSafeConsoleCreditReader(http: http, resolve: { _ in [{ ["session=fixture"] }] })
-                .readCredits(using: .init())
+            let typeSafe = await TypeSafeConsoleCreditReader(http: http).readCredits(using: "opaque=fixture")
             let openAI = await OpenAIConsoleCreditReader(http: http).readCredits(using: "sess-fixture")
             XCTAssertEqual(anthropic, .failure(expected))
-            XCTAssertEqual(typeSafe, .failure(expected))
+            XCTAssertEqual(typeSafe, .failure(expected == .denied ? .sessionExpired : expected))
             XCTAssertEqual(openAI, .failure(expected))
         }
 
@@ -162,7 +190,20 @@ final class ConsoleCreditReaderTests: XCTestCase {
             )!)
         }
         let result = await OpenAIConsoleCreditReader(http: http).readCredits(using: "sess-fixture")
-        XCTAssertEqual(result, .failure(.temporarilyUnavailable))
+        XCTAssertEqual(result, .failure(.decodingFailed))
+    }
+
+    func testTransportFailureIsNetworkError() async throws {
+        let adapter = TypeSafeQuotaAdapter(reader: .init(http: ConsoleCreditHTTP { _ in
+            throw URLError(.timedOut)
+        }))
+        let account = AccountIdentity(id: "misc-typeSafe", tool: .typeSafe, source: .notConfigured)
+        do {
+            _ = try await adapter.fetch(cookie: "opaque=fixture", for: account)
+            XCTFail("Expected transport failure")
+        } catch {
+            XCTAssertEqual(error as? QuotaError, .network(""))
+        }
     }
 
     func testMissingOrWrongCredentialNeverSendsRequest() async {
@@ -221,9 +262,6 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertEqual(
             ConsoleCreditBrowserSession.anthropic.headers(from: records, now: Self.now), ["sessionKey=anthropic-fixture"]
         )
-        XCTAssertEqual(
-            ConsoleCreditBrowserSession.typeSafe.headers(from: records, now: Self.now), ["session=typesafe-fixture"]
-        )
     }
 
     func testConsoleCookieDomainsNormalizeAndRespectLabelBoundaries() {
@@ -238,11 +276,52 @@ final class ConsoleCreditReaderTests: XCTestCase {
             Set(ConsoleCreditBrowserSession.anthropic.headers(from: anthropic, now: Self.now)),
             ["sessionKey=console-domain", "sessionKey=parent-domain"]
         )
-        let typeSafe = [Self.cookie(".console.typesafe.ai", "session", "console-domain")]
-        XCTAssertEqual(
-            ConsoleCreditBrowserSession.typeSafe.headers(from: typeSafe, now: Self.now),
-            ["session=console-domain"]
-        )
+    }
+
+    func testTypeSafeImportsAllMatchingCookieNamesAndPaths() throws {
+        let now = Self.now
+        let spec = try XCTUnwrap(MiscCookieSpecCatalog.spec(for: .typeSafe))
+        let records = [
+            Self.cookie("console.typesafe.ai", "opaque", "specific", path: "/api/billing"),
+            Self.cookie(".typesafe.ai", "opaque", "parent"),
+            Self.cookie("console.typesafe.ai", "another", "host"),
+            Self.cookie("typesafe.ai", "wrong", "host-only"),
+            Self.cookie("www.typesafe.ai", "wrong", "sibling"),
+            Self.cookie("console.typesafe.ai.evil.invalid", "wrong", "lookalike"),
+            Self.cookie("console.typesafe.ai", "wrong", "path", path: "/api/bill"),
+            Self.cookie("console.typesafe.ai", "wrong", "stale", expires: now),
+            Self.cookie("console.typesafe.ai", "wrong", "bad;injected=value")
+        ]
+        let header = "opaque=specific; another=host; opaque=parent"
+        XCTAssertEqual(spec.scopedBrowserHeader(from: records, now: now), header)
+        XCTAssertEqual(spec.manualPasteHeader(from: "Cookie: " + header), header)
+        XCTAssertNil(spec.manualPasteHeader(from: "no usable header"))
+    }
+
+    @MainActor
+    func testTypeSafeOptInMigratesAndPreservesUnknownConsoleProviders() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(AppSettings.default)) as? [String: Any])
+        legacy.removeValue(forKey: "miscProviderInstances")
+        legacy["enabledConsoleCredits"] = ["typeSafe", "anthropic", "futureConsole"]
+        let settings = SettingsStore.migrated(try decoder.decode(
+            AppSettings.self, from: JSONSerialization.data(withJSONObject: legacy)
+        ))
+        let instances = settings.miscProviderInstances.filter { $0.tool == .typeSafe }
+        XCTAssertEqual(instances.count, 1)
+        XCTAssertTrue(try XCTUnwrap(instances.first).isVisible)
+        XCTAssertEqual(settings.enabledConsoleCredits, [.anthropic])
+        let encoded = try encoder.encode(settings)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["enabledConsoleCredits"] as? [String], ["anthropic", "futureConsole"])
+        XCTAssertEqual(SettingsStore.migrated(try decoder.decode(AppSettings.self, from: encoded)), settings)
+
+        var hidden = settings
+        hidden.setMiscProviderInstanceVisible(false, forID: ToolType.typeSafe.rawValue)
+        let reloaded = SettingsStore.migrated(try decoder.decode(AppSettings.self, from: encoder.encode(hidden)))
+        XCTAssertFalse(try XCTUnwrap(reloaded.miscProviderInstance(id: ToolType.typeSafe.rawValue)).isVisible)
+        XCTAssertFalse(reloaded.deviceSyncQuotaPresentation.miscOrder?.contains(.typeSafe) == true)
     }
 
     func testConsoleReadersDefaultOffAndOptInsRoundTripIndependently() throws {
@@ -343,27 +422,6 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertEqual(credits.wallets.map(\.total), [2])
     }
 
-    func testTypeSafeTriesLaterBrowserOn401AndStopsAfterSuccess() async throws {
-        let reader = TypeSafeConsoleCreditReader(http: ConsoleCreditHTTP { request in
-            switch request.value(forHTTPHeaderField: "Cookie") {
-            case "session=expired":
-                return (Data(), Self.response(request, 401))
-            case "session=valid":
-                return (Data(#"{"billing":{"balance":2}}"#.utf8), Self.response(request, 200))
-            default:
-                XCTFail("Unexpected cookie")
-                throw URLError(.unsupportedURL)
-            }
-        }, resolve: { _ in [
-            { throw BrowserCookieError.loadFailed(browser: .firefox, details: "synthetic") },
-            { ["session=expired"] },
-            { ["session=valid"] },
-            { XCTFail("Successful reading must stop further imports"); return [] }
-        ] })
-        let credits = try await reader.readCredits(using: .init()).get()
-        XCTAssertEqual(credits.wallets.map(\.total), [2])
-    }
-
     func testFailedRefreshRetainsOnlyTheSameSessionReading() {
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 2)], source: .consoleSession)
         var reading = ConsoleCreditReading()
@@ -401,32 +459,26 @@ final class ConsoleCreditReaderTests: XCTestCase {
     }
 
     func testUnreadableBrowserStoreKeepsLastConsoleBalance() async {
-        for provider in [ConsoleCreditProvider.anthropic, .typeSafe] {
-            let session = provider == .anthropic ? ConsoleCreditBrowserSession.anthropic : .typeSafe
-            let http = ConsoleCreditHTTP { _ in
-                XCTFail("An unreadable store must not send a request")
-                throw URLError(.unsupportedURL)
-            }
-            let candidates: [ConsoleCreditBrowserSession.CandidateBatch] = [
-                { try session.loadHeaders(in: .firefox, mayPrompt: false) { _ in throw CocoaError(.fileReadNoPermission) } }
-            ]
-            let observation = if provider == .anthropic {
-                await AnthropicConsoleCreditReader(http: http, resolve: { _ in candidates }).readObservation(using: .init())
-            } else {
-                await TypeSafeConsoleCreditReader(http: http, resolve: { _ in candidates }).readObservation(using: .init())
-            }
-            let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 3)], source: .consoleSession)
-            var reading = ConsoleCreditReading()
-            reading.record(.init(result: .success(credits), session: .identified(1)))
-            reading.record(observation)
-            XCTAssertEqual(reading.credits?.wallets.first?.total, 3)
-            XCTAssertEqual(reading.failure, .browserUnavailable)
+        let session = ConsoleCreditBrowserSession.anthropic
+        let http = ConsoleCreditHTTP { _ in
+            XCTFail("An unreadable store must not send a request")
+            throw URLError(.unsupportedURL)
         }
+        let candidates: [ConsoleCreditBrowserSession.CandidateBatch] = [
+            { try session.loadHeaders(in: .firefox, mayPrompt: false) { _ in throw CocoaError(.fileReadNoPermission) } }
+        ]
+        let observation = await AnthropicConsoleCreditReader(http: http, resolve: { _ in candidates }).readObservation(using: .init())
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 3)], source: .consoleSession)
+        var reading = ConsoleCreditReading()
+        reading.record(.init(result: .success(credits), session: .identified(1)))
+        reading.record(observation)
+        XCTAssertEqual(reading.credits?.wallets.first?.total, 3)
+        XCTAssertEqual(reading.failure, .browserUnavailable)
     }
 
     func testMissingBrowserStoreReportsNoCredential() async {
-        let session = ConsoleCreditBrowserSession.typeSafe
-        let reader = TypeSafeConsoleCreditReader(http: ConsoleCreditHTTP { _ in
+        let session = ConsoleCreditBrowserSession.anthropic
+        let reader = AnthropicConsoleCreditReader(http: ConsoleCreditHTTP { _ in
             XCTFail("A missing store must not send a request")
             throw URLError(.unsupportedURL)
         }, resolve: { _ in [
@@ -465,8 +517,8 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(600)))
     }
 
-    private static func response(_ request: URLRequest, _ status: Int) -> HTTPURLResponse {
-        HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+    private static func response(_ request: URLRequest, _ status: Int, headers: [String: String] = [:]) -> HTTPURLResponse {
+        HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
     }
 
     private static func cookie(

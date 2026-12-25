@@ -168,6 +168,7 @@ extension ToolType {
         case .openRouter:  return .openRouter
         case .warp:        return .warp
         case .deepSeek:    return .deepSeek
+        case .typeSafe:    return .typeSafe
         case .noQuotaHarness: return nil
         }
     }
@@ -224,6 +225,7 @@ extension ToolType {
         case .ollama:      return "cloud"
         case .openRouter:  return "point.3.connected.trianglepath.dotted"
         case .deepSeek:    return "fish"
+        case .typeSafe:    return "t.square"
         case .warp:        return "terminal.fill"
         case .noQuotaHarness: return "terminal"
         }
