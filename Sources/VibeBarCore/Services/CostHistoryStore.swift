@@ -743,7 +743,8 @@ public actor CostHistoryStore {
     public func applyPricingRevision(_ changes: [PricingRevisionCostChange]) -> Bool {
         guard !changes.isEmpty else { return false }
         var byDay: [String: [PricingRevisionCostChange]] = [:]
-        for change in changes where change.deltaUSD.isFinite && change.deltaUSD != 0 {
+        for change in changes where change.deltaUSD.isFinite && change.grokDesktopDeltaUSD.isFinite
+            && (change.deltaUSD != 0 || change.grokDesktopDeltaUSD != 0) {
             byDay["\(change.tool.rawValue)\u{0}\(change.day)", default: []].append(change)
         }
         guard !byDay.isEmpty else { return false }
@@ -753,11 +754,28 @@ public actor CostHistoryStore {
             let entry = storage.entries[idx]
             guard let dayChanges = byDay["\(entry.tool)\u{0}\(entry.date)"] else { continue }
             let total = dayChanges.reduce(0.0) { $0 + $1.deltaUSD }
-            storage.entries[idx].costUSD = max(0, entry.costUSD + total)
+            // Move the reversible baseline with the total. A receipt not yet
+            // merged into history will bring its full price on the next scan.
+            let desktopDelta = dayChanges.reduce(0.0) { $0 + $1.grokDesktopDeltaUSD }
+            if desktopDelta != 0 {
+                let old = entry.grokDesktop
+                let previous = old?.costUSD ?? 0
+                let revised = old == nil ? 0 : max(0, previous + desktopDelta)
+                let cli = max(0, entry.costUSD - previous + (total - desktopDelta))
+                storage.entries[idx].costUSD = cli + revised
+                if let old {
+                    storage.entries[idx].grokDesktop = DailyCostPoint(
+                        date: old.date, costUSD: revised, totalTokens: old.totalTokens
+                    )
+                }
+            } else {
+                storage.entries[idx].costUSD = max(0, entry.costUSD + total)
+            }
             if var models = entry.models {
                 for change in dayChanges {
                     guard let m = models.firstIndex(where: { $0.name == change.model }) else { continue }
-                    models[m].costUSD = max(0, models[m].costUSD + change.deltaUSD)
+                    let delta = change.deltaUSD - (entry.grokDesktop == nil ? change.grokDesktopDeltaUSD : 0)
+                    models[m].costUSD = max(0, models[m].costUSD + delta)
                 }
                 storage.entries[idx].models = models.sorted { $0.costUSD > $1.costUSD }
             }

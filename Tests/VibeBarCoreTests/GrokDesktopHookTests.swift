@@ -312,6 +312,35 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(GrokDesktopHook.pending(home: home.path).next, 0)
     }
 
+    func testDesktopRepricingMovesSavedShareExactlyOnce() async throws {
+        try enable()
+        let ledger = try UsageEventLedger(url: base.appendingPathComponent("ledger.sqlite3"))
+        let file = base.appendingPathComponent("cost_history.json")
+        let history = CostHistoryStore(fileURL: file)
+        let now = Date()
+        await history.mergeSeries([DailyCostPoint(date: now, costUSD: 8, totalTokens: 999)], tool: .grok)
+        var stop = try turn()
+        stop.model_id = "grok-build"
+        let row = PricedUsageEvent(event: stop.event(at: now), costUSD: 0.001)
+        _ = try await ledger.reconcileGrokDesktop([row], home: home.path, epoch: GrokDesktopHook.epoch(home.path),
+                                                  now: now, cutoff: nil, version: 1)
+        let initial = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+        let before = await history.mergeAndAugment(try XCTUnwrap(initial))
+        XCTAssertEqual(before.allTimeCostUSD, 8.001, accuracy: 1e-9)
+        let changes = try await ledger.repriceForPricingRevision("synthetic-rate")
+        let change = try XCTUnwrap(changes?.first)
+        XCTAssertGreaterThan(change.deltaUSD, 0)
+        XCTAssertEqual(change.grokDesktopDeltaUSD, change.deltaUSD)
+        _ = await history.applyPricingRevision([change])
+        await history.flushPendingWrites()
+        let reopened = CostHistoryStore(fileURL: file)
+        for _ in 0..<2 {
+            let scan = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+            let saved = await reopened.mergeAndAugment(try XCTUnwrap(scan))
+            XCTAssertEqual(saved.allTimeCostUSD, 8.001 + change.deltaUSD, accuracy: 1e-9)
+        }
+    }
+
     func testCompleteScanPreservesHistoryOnlyCLI() async throws {
         try await exerciseHistory(partial: false, crossingMidnight: false)
     }

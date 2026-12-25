@@ -3071,11 +3071,15 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard stored != revision else { return nil }
 
         var deltas: [CostChangeKey: Int64] = [:]
+        var desktopDeltas: [CostChangeKey: Int64] = [:]
         func record(_ row: RepricingRow, from old: Int64?, to new: Int64?) {
             let change = (new ?? 0) - (old ?? 0)
             guard change != 0 else { return }
             let key = CostChangeKey(tool: row.tool, day: row.day, model: row.model)
             deltas[key, default: 0] += change
+            if row.tool == .grok, row.sourceKey?.hasPrefix("grok-desktop-v1-") == true {
+                desktopDeltas[key, default: 0] += change
+            }
         }
 
         var lastID: Int64 = 0
@@ -3188,7 +3192,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                 .map { key, micros in
                     PricingRevisionCostChange(
                         tool: key.tool, day: key.day, model: key.model,
-                        deltaUSD: Double(micros) / 1_000_000
+                        deltaUSD: Double(micros) / 1_000_000,
+                        grokDesktopDeltaUSD: Double(desktopDeltas[key, default: 0]) / 1_000_000
                     )
                 }
                 .sorted { ($0.tool.rawValue, $0.day, $0.model) < ($1.tool.rawValue, $1.day, $1.model) }
@@ -3303,7 +3308,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     output: sqlite3_column_int64(statement, 5),
                     cacheRead: sqlite3_column_int64(statement, 6),
                     cacheCreation: sqlite3_column_int64(statement, 7),
-                    serviceTier: nil, sourceKey: nil, costMicros: nil
+                    serviceTier: nil, sourceKey: source, costMicros: nil
                 ),
                 source: source,
                 unpriced: sqlite3_column_int64(statement, 9)
