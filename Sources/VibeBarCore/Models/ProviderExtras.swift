@@ -6,7 +6,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
     public internal(set) var subscriptionCredits: SubscriptionCredits?
     var subscriptionCreditsObservedAt: Date?
-    public let apiCredits: APICredits?
+    public internal(set) var apiCredits: APICredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
     public let extraUsageLimitUSD: Double?      // overage cap
