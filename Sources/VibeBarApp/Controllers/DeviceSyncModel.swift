@@ -135,6 +135,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)?
     private let localCost: () -> DeviceSyncLocalCost?
     private let selectedProbes: () -> Set<String>
+    private let quotaConsentChanged: (Bool) -> Void
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
     private let forecastActivityChanged: ([ToolType: QuotaActivityContext]) -> Void
@@ -165,6 +166,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var operationTask: Task<Void, Never>?
     private var startup: Task<Void, Never>?
     private var privacyPause: Task<Void, Never>?
+    private var quotaWithdrawal: Task<Void, Never>?
     private var observations: Task<Void, Never>?
     private var refreshLoop: Task<Void, Never>?
     private var transcriptLoop: Task<Void, Never>?
@@ -194,6 +196,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          quotaPresentation: @escaping () -> SyncQuotaPresentation? = { nil },
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
+         quotaConsentChanged: @escaping (Bool) -> Void = { _ in },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
@@ -222,6 +225,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         devicesWithUsage = DeviceSyncDevice.withUsage(devices, presentation.usage)
         self.localCost = localCost
         self.selectedProbes = selectedProbes
+        self.quotaConsentChanged = quotaConsentChanged
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
         self.forecastActivityChanged = forecastActivityChanged
@@ -297,7 +301,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let previousPreferences = presentation.preferences
             let costScopeChanged = preferences.excludedCostDevices != presentation.preferences.excludedCostDevices
                 || preferences.excludedLegacyDevices != presentation.preferences.excludedLegacyDevices
+            quotaConsentChanged(preferences.includeQuotaAmounts)
             presentation.preferences = preferences
+            if previousPreferences.includeQuotaAmounts && !preferences.includeQuotaAmounts {
+                scheduleQuotaWithdrawal(force: true)
+            }
             if !preferences.syncQuota { presentation.quota = .init() }
             if !preferences.syncUsage || !preferences.syncQuota { forecastActivityChanged([:]) }
             for range in presentation.ranges.keys {
@@ -310,6 +318,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
             if costScopeChanged || previousPreferences.syncUsage != preferences.syncUsage { usageChanged() }
             if previousPreferences.syncUsage != preferences.syncUsage || previousPreferences.syncQuota != preferences.syncQuota
+                || previousPreferences.quotaAmountsConsent != preferences.quotaAmountsConsent
                 || previousPreferences.syncSessions != preferences.syncSessions
                 || previousPreferences.library != preferences.library
                 || previousPreferences.shareTranscripts != preferences.shareTranscripts
@@ -328,6 +337,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             privacyPause = Task { [weak self] in
                 await prior?.value
                 await self?.pause()
+                // Finish a withdrawal interrupted before this paused launch.
+                self?.scheduleQuotaWithdrawal(force: false)
             }
         } else {
             Task { [weak self] in
@@ -436,6 +447,44 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         var next = presentation.preferences
         next.prepushTranscripts = enabled
         setPreferences(next)
+    }
+
+    var quotaAmountsConsent: QuotaAmountsConsent { presentation.preferences.quotaAmountsConsent }
+
+    var shouldPromptForQuotaAmounts: Bool {
+        let localPublisher = presentation.status.details.contains { $0.isLocal && $0.role == .full && $0.state != .revoked }
+        return presentation.preferences.shouldPromptForQuotaAmounts(isSyncingQuota: localPublisher, privacyMode: privacyMode)
+    }
+
+    func agreeToQuotaAmounts() async {
+        await quotaWithdrawal?.value
+        var next = presentation.preferences
+        next.quotaAmountsConsent = .agreed
+        setPreferences(next)
+    }
+
+    func declineQuotaAmounts() {
+        var next = presentation.preferences
+        next.quotaAmountsConsent = .declined
+        setPreferences(next)
+    }
+
+    private func scheduleQuotaWithdrawal(force: Bool) {
+        guard let engine, !stopped else { return }
+        let prior = quotaWithdrawal
+        let pause = privacyPause
+        quotaWithdrawal = Task { [weak self] in
+            await prior?.value
+            if force { await pause?.value }
+            guard let self, !stopped else { return }
+            do {
+                try await engine.withdrawQuotaAmounts(force: force)
+                requestRefresh()
+            } catch {
+                rangeErrors[.quota] = DeviceSyncFailure(error)
+            }
+            if !privacyMode { await engine.poke() }
+        }
     }
 
     private func setPreferences(_ preferences: DeviceSyncPreferences) {
@@ -1110,7 +1159,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
                 if writable {
                     try await quota.publish(local: input.accounts, enabled: enabled, presentation: quotaPresentation(),
-                                            sharedPool: input.sharedPool, identityReady: ready, includeAmounts: false)
+                                            sharedPool: input.sharedPool, identityReady: ready)
                     try Task.checkCancellation()
                     try await quota.publishForecast(local: input.accounts, enabled: enabled, identityReady: ready)
                 }

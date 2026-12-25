@@ -86,6 +86,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let attempts: Int
     private let transport: SyncRelayClient.Transport?
     package let timing: SyncPollTiming
+    package let quotaPublicationPolicy: @Sendable () -> SyncQuotaPublicationPolicy
+    var settlingQuotaWithdrawal = false
+    var checkedLegacyQuota = false
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
@@ -170,8 +173,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     public init(store: SyncStore, vault: SyncIdentityStore, allowLoopback: Bool = false, attempts: Int = 4,
                 transport: SyncRelayClient.Transport? = nil, timing: SyncPollTiming = .live(),
                 systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)? = nil,
-                disabled: @escaping @Sendable () -> Bool = { false }) {
+                disabled: @escaping @Sendable () -> Bool = { false },
+                quotaPublicationPolicy: @escaping @Sendable () -> SyncQuotaPublicationPolicy = { .init() }) {
         self.disabled = disabled
+        self.quotaPublicationPolicy = quotaPublicationPolicy
         self.store = store
         self.vault = vault
         self.allowLoopback = allowLoopback
@@ -482,6 +487,31 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
+    /// Process an owed quota withdrawal without starting polling or
+    /// publishing presence. A paused engine releases its store on return.
+    public func withdrawQuotaAmounts(force: Bool = true) async throws {
+        guard await hasStoredState() else { return }
+        try await exclusive(reportFailures: false) {
+            let alreadyOpen = context != nil
+            do {
+                try await settleQuotaWithdrawal(force: force)
+            } catch {
+                if alreadyOpen { await report(error) }
+                else { await closeQuotaWithdrawalSession() }
+                throw error
+            }
+            if !alreadyOpen { await closeQuotaWithdrawalSession() }
+        }
+    }
+
+    private func closeQuotaWithdrawalSession() async {
+        keyCleanup?.task.cancel()
+        keyCleanup = nil
+        context = nil
+        checkedLegacyQuota = false
+        await store.close()
+    }
+
     public func stop() async {
         usageAuthorityReadsPaused = true
         legacyUsageDebugScope = nil
@@ -495,6 +525,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             keyCleanup?.task.cancel()
             keyCleanup = nil
             context = nil
+            checkedLegacyQuota = false
             disconnect()
             await store.close()
         }
@@ -1146,6 +1177,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     public func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
                        complete: Bool = true) async throws {
+        try await submit(collection: collection, changes: changes, reset: reset, complete: complete, quotaFallback: nil)
+    }
+
+    package func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
+                        complete: Bool = true, quotaFallback: SyncJSON?) async throws {
         try await exclusive {
             let current = try await member(writing: true)
             try syncRequire(collection != SyncCollection.usageSummary || complete, "usage_summary_incomplete_commit")
@@ -1154,7 +1190,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 in: SyncScope(workspace: current.workspace, collection: collection, owner: current.device)) {
                 throw SyncProtocolError("legacy_publication_pending")
             }
-            let work = Self.plaintext(changes, reset: reset, complete: complete)
+            let mutations = collection == SyncQuotaPublication.collection ? changes.map { change in
+                SyncMutation(identifier: change.identifier, payload: change.payload.map(SyncQuotaPublicationLabels.clean))
+            } : changes
+            var work = Self.plaintext(mutations, reset: reset, complete: complete)
+            if collection == SyncQuotaPublication.collection {
+                work = work.setting("transport_attempted", .bool(false)).setting("quota_fallback", quotaFallback)
+                if SyncQuotaPublication.containsAmounts(work) && !quotaPublicationPolicy().includesAmounts {
+                    throw SyncProtocolError("quota_consent_changed")
+                }
+            }
             let pending = try await makeCommit(collection, work: work)
             try await store.save(pending)
             try await send(pending)
@@ -1411,6 +1456,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     package func flush(_ collection: String? = nil) async throws {
+        try await settleQuotaWithdrawal()
         for pending in try await store.pending(collection) {
             if pending.collection == SyncCollection.usageSummary {
                 do { try await settleUsageAuthorityEnvelope(pending) }
@@ -1544,7 +1590,21 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     package func send(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws {
+        let policy = quotaPublicationPolicy()
+        try await settleQuotaWithdrawal()
+        guard try await store.pending(initial.collection).first?.body == initial.body else {
+            if initial.collection == SyncQuotaPublication.collection {
+                throw SyncProtocolError("quota_consent_changed")
+            }
+            return
+        }
+        try await sendTransport(initial, publicationMark: publicationMark, checkedPolicy: policy)
+    }
+
+    func sendTransport(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil,
+                       checkedPolicy: SyncQuotaPublicationPolicy? = nil) async throws {
         var pending = initial
+        var priorPolicy = checkedPolicy ?? quotaPublicationPolicy()
         for _ in 0..<3 {
             let current = try await member(writing: true)
             let body = try SyncJSON.parse(pending.body)
@@ -1552,11 +1612,29 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let records = try body["records"]!.items!.map(SyncRecord.init)
             let summary = pending.collection == SyncCollection.usageSummary
             let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending, publicationMark: publicationMark) : false
+            let quota = pending.collection == SyncQuotaPublication.collection
+            let work = quota ? try SyncJSON.parse(pending.plaintext) : nil
+            let hasAmounts = work.map(SyncQuotaPublication.containsAmounts) ?? false
+            let unattempted = work?["transport_attempted"] == .bool(false)
+            if hasAmounts && !settlingQuotaWithdrawal {
+                guard quotaPublicationPolicy().includesAmounts else { throw SyncProtocolError("quota_consent_changed") }
+                try await store.armQuotaWithdrawal()
+            }
+            if quota && unattempted {
+                pending = try await store.markQuotaTransportAttempt(pending)
+            }
+            if !settlingQuotaWithdrawal && (priorPolicy != quotaPublicationPolicy()
+                || hasAmounts && !quotaPublicationPolicy().includesAmounts) {
+                if unattempted, let work {
+                    try await store.updateQuotaPending(pending, plaintext: work)
+                }
+                throw SyncProtocolError("quota_consent_changed")
+            }
             do {
                 // Summary retries must re-enter settlement so a later refusal
                 // cannot hide an earlier request whose result is still unknown.
                 let receipt = try await current.relay.commits(current.workspace, token: current.identity.token,
-                                                              bytes: pending.body, retry: !summary)
+                                                              bytes: pending.body, retry: !summary && !quota)
                 try receipt.shape(["head", "hash", "duplicate"])
                 try syncRequire(receipt["head"] == .int(head.number) &&
                     receipt["hash"] == .string(head.checkpoint.hash) &&
@@ -1571,6 +1649,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     if outcome == .definitelyRefused {
                         try await store.discardRefused(pending, reason: error == .storagePressure ? .storage(head) : .definite)
                     }
+                    throw error
+                case .storagePressure where quota, .staleGeneration where quota, .rosterConflict where quota:
+                    try await store.discardRefused(pending)
+                    if error != .storagePressure { try await catchUp() }
                     throw error
                 case .storagePressure where Self.isLegacyUsagePublication(pending):
                     try await store.discardRefused(pending)
@@ -1588,6 +1670,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                         try await store.discardRefused(pending)
                         throw error
                     }
+                    priorPolicy = quotaPublicationPolicy()
+                    try await settleQuotaWithdrawal()
                     pending = try await makeCommit(pending.collection, work: work)
                     try await store.save(pending)
                 case let .headConflict(wire):

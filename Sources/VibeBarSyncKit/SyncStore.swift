@@ -1243,12 +1243,55 @@ public actor SyncStore {
                         replacing: records, reset: reset, save: false)
     }
 
+    package func writerRecords(collection: String, owner: String) throws -> [SyncRecord] {
+        try db().all("""
+            SELECT body FROM records WHERE phase=? AND collection=? AND owner=?
+            """, [.int(Phase.writer.rawValue), .text(collection), .text(owner)]).compactMap {
+            guard let bytes = $0[0].bytes else { return nil }
+            return try SyncRecord(SyncJSON.parse(bytes))
+        }
+    }
+
     package func pending(_ collection: String? = nil) throws -> [Pending] {
         let db = try db()
         let rows = try collection.map {
             try db.all("SELECT collection,body,plaintext FROM outbox WHERE collection=?", [.text($0)])
         } ?? db.all("SELECT collection,body,plaintext FROM outbox ORDER BY collection")
         return rows.map { Pending(collection: $0[0].text!, body: $0[1].bytes!, plaintext: $0[2].bytes!) }
+    }
+
+    func armQuotaWithdrawal() throws {
+        let db = try db()
+        if try Self.metadata(db, SyncQuotaPublication.intentKey) == nil {
+            try Self.setMetadata(db, SyncQuotaPublication.intentKey, .string("armed"))
+        }
+    }
+
+    func updateQuotaPending(_ pending: Pending, plaintext: SyncJSON) throws {
+        let db = try db()
+        try syncRequire(Self.contains(db, pending: pending), "quota_pending_changed")
+        try updatePending(pending, plaintext: plaintext.encoded())
+    }
+
+    func markQuotaTransportAttempt(_ pending: Pending) throws -> Pending {
+        let work = try SyncJSON.parse(pending.plaintext).setting("transport_attempted", .bool(true))
+        try updateQuotaPending(pending, plaintext: work)
+        return try Pending(collection: pending.collection, body: pending.body, plaintext: work.encoded())
+    }
+
+    func replaceUnattemptedQuota(_ pending: Pending, with replacement: Pending) throws {
+        let db = try db()
+        try db.transaction {
+            guard let stored = try self.pending(pending.collection).first,
+                  stored.body == pending.body,
+                  try SyncJSON.parse(stored.plaintext)["transport_attempted"] == .bool(false)
+            else { throw SyncProtocolError("quota_pending_changed") }
+            let previous = try SyncJSON.parse(stored.body)["head"]
+            let next = try SyncJSON.parse(replacement.body)["head"]
+            try syncRequire(previous?["head"] == next?["head"] && previous?["previous"] == next?["previous"],
+                            "quota_pending_head")
+            try save(replacement)
+        }
     }
 
     package func save(_ pending: Pending) throws {
@@ -1525,6 +1568,19 @@ public actor SyncStore {
                 try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
             }
             for record in records { try Self.put(db, phase: .writer, record: record) }
+            if pending.collection == SyncQuotaPublication.collection {
+                let work = try SyncJSON.parse(pending.plaintext)
+                if SyncQuotaPublication.containsAmounts(work) {
+                    try Self.setMetadata(db, SyncQuotaPublication.fallbackKey, work["quota_fallback"])
+                } else {
+                    try Self.setMetadata(db, SyncQuotaPublication.fallbackKey, nil)
+                    let withdrawing = try Self.metadata(db, SyncQuotaPublication.intentKey) == .string("withdrawing")
+                    if work["quota_withdrawal"] == .bool(true) || !withdrawing {
+                        try Self.setMetadata(db, SyncQuotaPublication.intentKey, nil)
+                        try Self.setMetadata(db, SyncQuotaPublication.candidateKey, nil)
+                    }
+                }
+            }
             if pending.collection == "usage" {
                 if head.base == head.number {
                     try db.run("DELETE FROM usage_published")

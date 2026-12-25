@@ -1,14 +1,6 @@
 import Foundation
 
 extension SyncStore {
-    func writerRecords(collection: String, owner: String) throws -> [SyncRecord] {
-        try db().all("""
-            SELECT body FROM records WHERE phase=? AND collection=? AND owner=?
-            """, [.int(Phase.writer.rawValue), .text(collection), .text(owner)]).compactMap {
-            guard let bytes = $0[0].bytes else { return nil }
-            return try SyncRecord(SyncJSON.parse(bytes))
-        }
-    }
     func transcriptPublications(owner: String, identity: SyncIdentity) throws -> [SyncTranscript.Key: DeviceSyncTranscriptService.Publication] {
         var publications: [SyncTranscript.Key: DeviceSyncTranscriptService.Publication] = [:]
         try db().rows("""

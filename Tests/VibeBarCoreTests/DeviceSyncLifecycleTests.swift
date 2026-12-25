@@ -58,6 +58,13 @@ private actor InMemoryDeviceSyncRelay {
     private var feed: [SyncJSON] = []
     private var nextResponse: SyncRelayClient.Response?
     private var blockCommit = false
+    private var quotaResponses: [SyncRelayClient.Response] = []
+    private var loseQuotaReceipt = false
+    private var commitReceipts: [Data: SyncRelayClient.Response] = [:]
+    private(set) var commits: [(collection: String, bytes: Data)] = []
+
+    func respondToQuota(_ responses: [SyncRelayClient.Response]) { quotaResponses = responses }
+    func loseNextQuotaReceipt() { loseQuotaReceipt = true }
     private(set) var commitBlocked = false
     private(set) var immediateTimeout: TimeInterval?
     private(set) var longTimeout: TimeInterval?
@@ -286,15 +293,25 @@ private actor InMemoryDeviceSyncRelay {
                 defer { commitBlocked = false }
                 try await Task.sleep(for: .seconds(120))
             }
-            let body = try SyncJSON.parse(XCTUnwrap(request.httpBody))
+            let bytes = try XCTUnwrap(request.httpBody)
+            let body = try SyncJSON.parse(bytes)
             let head = try SyncHead(XCTUnwrap(body["head"]))
+            commits.append((head.scope.collection, bytes))
+            if let receipt = commitReceipts[bytes] { return receipt }
+            if head.scope.collection == "quota", !quotaResponses.isEmpty { return quotaResponses.removeFirst() }
             let number = Int64(feed.count + 1)
             let objects = [head.wire] + (body["records"]?.items ?? [])
             feed.append(contentsOf: objects.enumerated().map { ordinal, object in
                 .object(["type": .string(ordinal == 0 ? "head" : "record"),
                          "sequence": .int(number), "ordinal": .int(Int64(ordinal)), "object": object])
             })
-            return try reply(.object(["head": .int(head.number), "hash": .string(head.checkpoint.hash), "duplicate": .bool(false)]))
+            let receipt = try reply(.object(["head": .int(head.number), "hash": .string(head.checkpoint.hash), "duplicate": .bool(false)]))
+            commitReceipts[bytes] = receipt
+            if head.scope.collection == "quota", loseQuotaReceipt {
+                loseQuotaReceipt = false
+                throw URLError(.networkConnectionLost)
+            }
+            return receipt
         case "pairings":
             return try reply(.object(["expires": .int(now() + 600)]))
         case "changes":
@@ -2276,4 +2293,309 @@ extension DeviceSyncLifecycleTests {
         XCTAssertEqual(states[fixture.ownerID]?["quota"], "incomplete")
         XCTAssertNil(replayMarker)
     }
+}
+
+extension DeviceSyncLifecycleTests {
+    private struct QuotaWithdrawalFixture {
+        let home: URL
+        let time = ManualDeviceSyncTime()
+        let vault = DeviceSyncTestVault()
+        let relay: InMemoryDeviceSyncRelay
+        var settings: URL { home.appendingPathComponent("settings.json") }
+
+        init(home: URL) {
+            self.home = home
+            let time = self.time
+            relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        }
+
+        func engine() -> DeviceSyncEngine {
+            let settings = settings
+            return DeviceSyncEngine(store: SyncStore(homeDirectory: home.path),
+                vault: SyncIdentityStore(backend: vault.backend), attempts: 1, transport: { try await relay.send($0) },
+                timing: time.timing, quotaPublicationPolicy: { DeviceSyncPreferences.publicationPolicy(from: settings) })
+        }
+
+        func setConsent(_ value: QuotaAmountsConsent?) throws {
+            let object = value.map { ["quotaAmountsConsent": $0.rawValue] } ?? [:]
+            try JSONEncoder().encode(["deviceSync": object]).write(to: settings, options: .atomic)
+        }
+
+        func localQuota() -> DeviceSyncLocalQuota {
+            let now = Date(timeIntervalSince1970: Double(time.wall))
+            let account = AccountIdentity(id: "fixture", tool: .kiro, source: .cliDetected)
+            let bucket = QuotaBucket(id: "kiro.credits", title: "Credits", shortLabel: "Credits", usedPercent: 50,
+                groupTitle: "7345678.91 / 14691357.82 covered",
+                amount: .init(used: 3_672_839.4561725, limit: 7_345_678.912345, unit: .credits, observedAt: now))
+            return .init(identity: account, snapshot: .init(accountId: account.id, tool: .kiro, buckets: [bucket], queriedAt: now))
+        }
+
+        func publish(_ engine: DeviceSyncEngine) async throws {
+            try await DeviceSyncQuotaService(engine: engine).publish(local: [localQuota()], enabled: true,
+                now: Date(timeIntervalSince1970: Double(time.wall)))
+        }
+    }
+
+    private func quotaFixture() async throws -> (QuotaWithdrawalFixture, DeviceSyncEngine) {
+        let fixture = QuotaWithdrawalFixture(home: try root())
+        let engine = fixture.engine()
+        _ = try await bootstrap(engine, collections: ["device", "quota"])
+        return (fixture, engine)
+    }
+
+    private func quotaPending(_ engine: DeviceSyncEngine) async throws -> SyncStore.Pending? {
+        try await engine.store.pending("quota").first
+    }
+
+    private func quotaPublished(_ engine: DeviceSyncEngine) async throws -> SyncJSON {
+        let rows = try await engine.publishedRecords(collection: "quota")
+        return try XCTUnwrap(rows.first { $0["kind"] == .string("quota_snapshot") })
+    }
+
+    private func quotaMoney(_ row: SyncJSON) -> SyncJSON? {
+        row["accounts"]?.items?.first?["buckets"]?.items?.first?["money"]
+    }
+
+    func testQuotaConsentDefaultsAndLegacyRewriteWithdrawsWithoutIdentityReadiness() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try await fixture.publish(engine)
+        let fresh = try await quotaPublished(engine)
+        XCTAssertNil(quotaMoney(fresh))
+        try fixture.setConsent(nil)
+        fixture.time.advance(.seconds(61))
+        try await fixture.publish(engine)
+        let legacy = try await quotaPublished(engine)
+        XCTAssertNil(quotaMoney(legacy))
+
+        try fixture.setConsent(.agreed)
+        fixture.time.advance(.seconds(61))
+        try await fixture.publish(engine)
+        let agreed = try await quotaPublished(engine)
+        XCTAssertNotNil(quotaMoney(agreed))
+        let snapshot = try XCTUnwrap(SyncQuota.Record(agreed, now: fixture.time.wall)?.entries.first)
+            .snapshot(source: .init(deviceID: "fixture", isRemote: true))
+        let mcp = String(decoding: try JSONEncoder().encode(MCPQuotaAccountDTO(synced: snapshot)), as: UTF8.self)
+        XCTAssertFalse(mcp.contains("7345678912345"))
+        XCTAssertFalse(mcp.contains("7345678.91"))
+        XCTAssertEqual(agreed["accounts"]?.items?.first?["account"], legacy["accounts"]?.items?.first?["account"])
+
+        // An older build overwrites deviceSync without the consent key. No
+        // quota service or identity loading is needed for the withdrawal.
+        try fixture.setConsent(nil)
+        try await engine.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+        let withdrawn = try await quotaPublished(engine)
+        XCTAssertNil(quotaMoney(withdrawn))
+        XCTAssertEqual(withdrawn["accounts"]?.items?.first?["account"], agreed["accounts"]?.items?.first?["account"])
+        let commits = await fixture.relay.commits
+        XCTAssertEqual(commits.suffix(2).map(\.collection), ["quota", "device"])
+        await engine.stop()
+    }
+
+    func testQuotaConsentDeclineAtomicallyReplacesUnsentEnvelopeAtSameHead() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        let local = fixture.localQuota()
+        let now = fixture.time.wall
+        let entry = try XCTUnwrap(SyncQuota.entry(local, scalar: Data(repeating: 1, count: 32),
+            device: "fixture", now: now, includeAmounts: true))
+        let record = SyncQuota.Record(publishedAt: now, entries: [entry])
+        let work = DeviceSyncEngine.plaintext([.init(identifier: "quota", payload: try record.fittedWire())],
+            reset: false, complete: true).setting("transport_attempted", .bool(false))
+        let pending = try await engine.makeCommit("quota", work: work)
+        try await engine.store.save(pending)
+
+        try fixture.setConsent(.declined)
+        let row = try await quotaPublished(engine) // Its writer read flushes first.
+        XCTAssertNil(quotaMoney(row))
+        let commits = await fixture.relay.commits.filter { $0.collection == "quota" }
+        XCTAssertEqual(commits.count, 1)
+        let replacement = try XCTUnwrap(commits.first?.bytes)
+        XCTAssertNotEqual(replacement, pending.body)
+        let old = try SyncJSON.parse(pending.body)["head"]
+        let new = try SyncJSON.parse(replacement)["head"]
+        XCTAssertEqual(new?["head"], old?["head"])
+        XCTAssertEqual(new?["previous"], old?["previous"])
+        await engine.stop()
+    }
+
+    func testQuotaUnknownReceiptReplaysExactlyThenWithdrawsAfterOfflineRestart() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        await fixture.relay.loseNextQuotaReceipt()
+        do {
+            try await fixture.publish(engine)
+            XCTFail("Expected the original acknowledgement to be lost")
+        } catch { XCTAssertFalse(String(describing: error).contains("7345678912345")) }
+        let saved = try await quotaPending(engine)
+        let original = try XCTUnwrap(saved)
+        // Old rows without the marker must be handled as already attempted.
+        let oldWork = try SyncJSON.parse(original.plaintext).setting("transport_attempted", nil)
+        try await engine.store.updatePending(original, plaintext: oldWork.encoded())
+        try fixture.setConsent(.declined)
+        await engine.stop()
+
+        let restarted = fixture.engine()
+        await fixture.relay.respond(status: 503)
+        _ = try await restarted.start(automaticPull: false)
+        let whileOffline = try await quotaPending(restarted)
+        XCTAssertEqual(whileOffline?.body, original.body)
+        await restarted.stop()
+
+        await fixture.relay.respond(status: 200)
+        let resumed = fixture.engine()
+        _ = try await resumed.start(automaticPull: false)
+        let row = try await quotaPublished(resumed)
+        XCTAssertNil(quotaMoney(row))
+        let attempts = await fixture.relay.commits.filter { $0.collection == "quota" }.map(\.bytes)
+        XCTAssertEqual(attempts.count, 3)
+        XCTAssertEqual(attempts.first, original.body)
+        XCTAssertEqual(attempts.dropFirst().first, original.body)
+        XCTAssertNotEqual(attempts.last, original.body)
+        await resumed.stop()
+    }
+
+    func testQuotaDefiniteRefusalsDiscardTheOriginalAndRebuildWithoutAmounts() async throws {
+        for (status, code) in [(409, "stale_generation"), (409, "roster_conflict"), (507, "storage_pressure")] {
+            let (fixture, engine) = try await quotaFixture()
+            try fixture.setConsent(.agreed)
+            await fixture.relay.respondToQuota([.init(status: 507, body: Data())])
+            do {
+                try await fixture.publish(engine)
+                XCTFail("A bare 507 cannot acknowledge an envelope")
+            } catch { XCTAssertEqual(error as? SyncRelayError, .httpStatus(507)) }
+            let saved = try await quotaPending(engine)
+            let original = try XCTUnwrap(saved)
+            try fixture.setConsent(.declined)
+            await fixture.relay.respondToQuota([.init(status: status, body: Data("{\"error\":\"\(code)\"}".utf8))])
+            try await engine.withdrawQuotaAmounts()
+            let row = try await quotaPublished(engine)
+            XCTAssertNil(quotaMoney(row), code)
+            let attempts = await fixture.relay.commits.filter { $0.collection == "quota" }.map(\.bytes)
+            XCTAssertEqual(attempts.count, 3, code)
+            XCTAssertEqual(attempts.dropFirst().first, original.body, code)
+            XCTAssertNotEqual(attempts.last, original.body, code)
+            await engine.stop()
+        }
+    }
+
+    func testQuotaWithdrawalSurvivesLostCleanReceiptAndBlocksOtherCollections() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        try await fixture.publish(engine)
+        try fixture.setConsent(.declined)
+        await fixture.relay.loseNextQuotaReceipt()
+        do {
+            try await engine.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+            XCTFail("Presence must wait behind the withdrawal")
+        } catch {}
+        let queued = try await quotaPending(engine)
+        let clean = try XCTUnwrap(queued)
+        XCTAssertNil(quotaMoney(try XCTUnwrap(SyncJSON.parse(clean.plaintext)["changes"]?.items?.first?["payload"])))
+        let before = await fixture.relay.commits
+        XCTAssertEqual(before.map(\.collection), ["quota", "quota"])
+        await engine.stop()
+
+        let resumed = fixture.engine()
+        try await resumed.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+        let after = await fixture.relay.commits
+        XCTAssertEqual(after.map(\.collection), ["quota", "quota", "quota", "device"])
+        XCTAssertEqual(after.dropFirst(2).first?.bytes, clean.body)
+        let amount = try await quotaMoney(quotaPublished(resumed))
+        XCTAssertNil(amount)
+        await resumed.stop()
+    }
+
+    func testQuotaOneShotWithdrawalWhilePausedClosesStoreAndPublishesOnlyQuota() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        try await fixture.publish(engine)
+        await engine.stop()
+        try await engine.withdrawQuotaAmounts(force: false)
+        let paused = await fixture.relay.commits
+        XCTAssertEqual(paused.map(\.collection), ["quota"])
+
+        try fixture.setConsent(.declined)
+        try await engine.withdrawQuotaAmounts()
+        let after = await fixture.relay.commits
+        XCTAssertEqual(after.map(\.collection), ["quota", "quota"])
+        let context = await engine.context
+        XCTAssertNil(context)
+        let row = try await quotaPublished(engine)
+        XCTAssertNil(quotaMoney(row))
+        await engine.stop()
+    }
+
+    func testQuotaConcurrentCloseAndPublishSettlesBeforePresence() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        await fixture.relay.stallNextCommit()
+        let publishing = Task { try await fixture.publish(engine) }
+        try await eventually { await fixture.relay.commitBlocked }
+        let stored = try await quotaPending(engine)
+        let original = try XCTUnwrap(stored)
+        try fixture.setConsent(.declined)
+        let presence = Task { try await engine.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false)) }
+        publishing.cancel()
+        do { try await publishing.value; XCTFail("Expected cancellation") }
+        catch { XCTAssertFalse(String(describing: error).contains("7345678912345")) }
+        try await presence.value
+        let commits = await fixture.relay.commits
+        XCTAssertEqual(commits.map(\.collection), ["quota", "quota", "device"])
+        XCTAssertEqual(commits.first?.bytes, original.body)
+        XCTAssertFalse(commits.contains { String(decoding: $0.bytes, as: UTF8.self).contains("7345678912345") })
+        let row = try await quotaPublished(engine)
+        XCTAssertNil(quotaMoney(row))
+        await engine.stop()
+    }
+    func testQuotaOrganizationTagReplacesLegacyTagInOneSnapshotWithoutRetaggingHistory() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        let identity = AccountIdentity(id: "fixture-claude", tool: .claude, source: .oauthCLI)
+        let now = Date(timeIntervalSince1970: Double(fixture.time.wall))
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Wk", usedPercent: 20)
+        var quota = AccountQuota(accountId: identity.id, tool: .claude, buckets: [bucket], queriedAt: now)
+        let email = "fixture@example.invalid"
+        let service = DeviceSyncQuotaService(engine: engine)
+        try await service.publish(local: [.init(identity: identity, snapshot: quota, portableEmail: email)],
+                                  enabled: true, now: now)
+        let old = try await quotaPublished(engine)
+        quota.bindAmountProviderID("fixture-organization")
+        let local = DeviceSyncLocalQuota(identity: identity, snapshot: quota, portableEmail: email)
+        fixture.time.advance(.seconds(1))
+        try await service.publish(local: [local], enabled: true, now: now.addingTimeInterval(1))
+        let replaced = try await quotaPublished(engine)
+        let accounts = try XCTUnwrap(replaced["accounts"]?.items)
+        XCTAssertEqual(accounts.count, 1)
+        XCTAssertNotEqual(accounts.first?["account"], old["accounts"]?.items?.first?["account"])
+        let scalar = await engine.collectionKey("quota")
+        let orgTag = SyncQuota.accountHash(tool: .claude, fields: [.text("provider-id"), .text("fixture-organization")],
+                                           scalar: try XCTUnwrap(scalar))
+        XCTAssertEqual(accounts.first?["account"]?.text, orgTag)
+        let commits = await fixture.relay.commits.filter { $0.collection == "quota" }
+        XCTAssertEqual(commits.count, 2)
+        XCTAssertEqual(local.snapshot?.accountId, identity.id)
+        XCTAssertEqual(local.snapshot?.buckets.first?.id, bucket.id)
+        await engine.stop()
+    }
+
+    func testQuotaWithdrawalDeletesWhenTheFullCandidateCannotBePublished() async throws {
+        let (fixture, engine) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        let now = fixture.time.wall
+        let local = fixture.localQuota()
+        let entry = try XCTUnwrap(SyncQuota.entry(local, scalar: Data(count: 32), device: "fixture",
+                                                now: now, includeAmounts: true))
+        let record = SyncQuota.Record(publishedAt: now, entries: [entry])
+        // A null amount-free fit is the publisher's deletion signal.
+        try await engine.submit(collection: "quota",
+                                changes: [.init(identifier: "quota", payload: try record.fittedWire())],
+                                quotaFallback: .null)
+        let published = try await quotaPublished(engine)
+        XCTAssertNotNil(quotaMoney(published))
+        try fixture.setConsent(.declined)
+        try await engine.withdrawQuotaAmounts()
+        let rows = try await engine.publishedRecords(collection: "quota")
+        XCTAssertFalse(rows.contains { $0["kind"] == .string("quota_snapshot") })
+        await engine.stop()
+    }
+
 }
