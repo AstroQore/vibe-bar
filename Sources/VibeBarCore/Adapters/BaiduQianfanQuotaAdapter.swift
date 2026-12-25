@@ -244,7 +244,8 @@ enum BaiduQianfanResponseParser {
             shortLabel: shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: windowSeconds
+            rawWindowSeconds: windowSeconds,
+            amount: QuotaAmount(used: window.used, limit: limit)
         )
     }
 

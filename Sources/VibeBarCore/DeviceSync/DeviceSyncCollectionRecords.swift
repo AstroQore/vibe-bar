@@ -29,6 +29,14 @@ extension SyncStore {
 }
 
 extension DeviceSyncEngine {
+    /// Membership comes from the restored workspace and its verified roster,
+    /// independently of the relay's connection state or quota preference.
+    public var hasQuotaWorkspaceMembership: Bool {
+        guard let context, context.configuration.phase == .member else { return false }
+        return context.pin?.latest?.devices[context.device]?.active == true
+    }
+
+
     func collectionKey(_ collection: String) -> Data? {
         guard let current = context, current.configuration.phase == .member,
               current.pin?.latest?.devices[current.device]?.reads(collection) == true else { return nil }

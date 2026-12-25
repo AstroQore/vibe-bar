@@ -634,7 +634,8 @@ enum AlibabaResponseParser {
     ) -> QuotaBucket? {
         guard let total = anyInt(usedKeys.isEmpty ? totalKeys : totalKeys, in: dict),
               total > 0 else { return nil }
-        let used = anyInt(usedKeys, in: dict) ?? 0
+        let reportedUsed = anyInt(usedKeys, in: dict)
+        let used = reportedUsed ?? 0
         let percent = max(0, min(100, Double(used) / Double(total) * 100))
         let resetAt = anyDate(resetKeys, in: dict)
         return QuotaBucket(
@@ -643,7 +644,8 @@ enum AlibabaResponseParser {
             shortLabel: shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: nil
+            rawWindowSeconds: nil,
+            amount: QuotaAmount(used: reportedUsed, limit: total)
         )
     }
 

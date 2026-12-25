@@ -120,8 +120,7 @@ struct ConsoleCreditResultRows: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
-        if settingsStore.settings.enabledConsoleCredits.contains(provider),
-           !settingsStore.settings.costData.privacyModeEnabled {
+        if settingsStore.settings.enabledConsoleCredits.contains(provider) {
             let reading = environment.consoleCreditReadings[provider]
             if let credits = reading?.credits {
                 wallets(credits, stale: reading?.failure != nil)

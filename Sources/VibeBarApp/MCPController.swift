@@ -9,8 +9,8 @@ import VibeBarCore
 /// exactly while the app is running with MCP enabled. The data half is the
 /// `MCPDataSource` implementation: every method hops to the main actor, reads
 /// already-cached state, and hands Core a value to project — no method here
-/// starts a network fetch except `refreshQuota`, which is the one tool that
-/// says it does.
+/// starts a network fetch except explicit quota refresh and the optional
+/// Cursor account-events diagnostic.
 @MainActor
 final class MCPController: ObservableObject, MCPDataSource {
     /// Live listener state, for the Settings pane.
@@ -202,13 +202,14 @@ final class MCPController: ObservableObject, MCPDataSource {
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
                 capacityByBucketID: capacity,
+                includeCreditAmounts: !environment.settingsStore.settings.costData.privacyModeEnabled,
                 source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
                     ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
                         ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
             )
         }
         return accounts + selection.remoteOnly.compactMap { remote in
-            guard tools?.contains(remote.tool) ?? true else { return nil }
+            guard !RetiredQuotaProviders.contains(remote.tool), tools?.contains(remote.tool) ?? true else { return nil }
             return MCPQuotaAccountDTO(synced: remote)
         }
     }
@@ -734,6 +735,16 @@ final class MCPController: ObservableObject, MCPDataSource {
     }
 
     // MARK: - MCPDataSource: status and pricing
+
+    private let cursorEventsProbe = CursorAccountEventsProbe()
+
+    func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        guard let store = environment?.settingsStore else { return nil }
+        let settings = store.settings
+        return await cursorEventsProbe.run(
+            settings: settings, mock: store.mockEnabled, demo: DemoMode.isEnabled, retry: retry
+        )
+    }
 
     func serviceStatus(tools: [ToolType]?) async throws -> MCPServiceStatusDTO {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }

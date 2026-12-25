@@ -17,10 +17,9 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     case rateLimited
     case openCodeGoSubscriptionRequired
     /// Cursor.app is signed in, but stores its token encrypted at rest
-    /// (Cursor 3.32+), which Vibe Bar does not decrypt. Distinct from
-    /// `.noCredential` so the card can say why and what to do instead:
-    /// import cursor.com browser cookies, or read the pool through Grok's
-    /// account on The X Subscription.
+    /// (Cursor 3.32+). Quota refresh leaves the encrypted token to the
+    /// explicit account-events probe. Quota can still use Cursor browser
+    /// cookies or the shared pool through Grok on The X Subscription.
     case cursorSessionEncrypted
     case parseFailure(String)
     case notImplemented

@@ -4,7 +4,7 @@ import Foundation
 public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let tool: ToolType
     public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
-    public let subscriptionCredits: SubscriptionCredits?
+    public internal(set) var subscriptionCredits: SubscriptionCredits?
     public let apiCredits: APICredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
@@ -72,6 +72,15 @@ public struct OllamaCreditUsage: Codable, Hashable, Sendable {
     public let balanceUSD: Double?
     public let monthlyUsedUSD: Double?
     public let refillText: String?
+
+    /// What a card may draw. Cost privacy withholds the balance and the
+    /// month's spend, and a refill note that names a sum.
+    public func displayed(hidesMoney: Bool) -> OllamaCreditUsage? {
+        guard hidesMoney else { return self }
+        guard let note = refillText.flatMap({ QuotaFigureTitle.detail($0, repeating: nil, hidesMoney: true) })
+        else { return nil }
+        return OllamaCreditUsage(balanceUSD: nil, monthlyUsedUSD: nil, refillText: note)
+    }
 
     var hasReportedAmounts: Bool {
         [balanceUSD, monthlyUsedUSD].contains { amount in

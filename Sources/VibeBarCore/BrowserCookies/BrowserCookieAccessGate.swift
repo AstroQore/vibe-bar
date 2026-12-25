@@ -117,6 +117,14 @@ public enum BrowserCookieAccessGate {
         return interaction ? .interactionRequired : .absent
     }
 
+    /// Whether `browser` has no Safe Storage item. False while Vibe Bar's own
+    /// Keychain access is off, because nothing was looked up then.
+    static func isSafeStorageKeyMissing(for browser: Browser) -> Bool {
+        browser.usesKeychainForCookieDecryption
+            && !KeychainAccessGate.isDisabled
+            && keychainPreflight(for: browser) == .absent
+    }
+
     /// Record an explicit denial coming back from SweetCookieKit's
     /// own error path. Re-uses the same cooldown window.
     ///
@@ -127,6 +135,8 @@ public enum BrowserCookieAccessGate {
     public static func recordIfNeeded(_ error: Error, now: Date = Date()) -> Cooldown? {
         guard let err = error as? BrowserCookieError else { return nil }
         guard case .accessDenied = err else { return nil }
+        // The library reports a missing key the same way; nobody refused.
+        guard !isSafeStorageKeyMissing(for: err.browser) else { return nil }
         return recordDenied(for: err.browser, now: now)
     }
 

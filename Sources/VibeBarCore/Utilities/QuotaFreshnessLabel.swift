@@ -34,6 +34,12 @@ public enum QuotaFreshnessLabel {
 
     public static var defaultHelp: String { L10n.Quota.Freshness.defaultHelp }
 
+    /// The one stale rule: data at least `staleAfter` old. A clock that reads
+    /// earlier than the fetch counts as age zero.
+    public static func isStale(lastSuccessAt: Date, staleAfter: TimeInterval, now: Date) -> Bool {
+        max(0, now.timeIntervalSince(lastSuccessAt)) >= max(0, staleAfter)
+    }
+
     /// - Parameters:
     ///   - lastSuccessAt: when the displayed data was actually fetched.
     ///   - lastAttemptAt: when a refresh last ran, successful or not.
@@ -55,7 +61,7 @@ public enum QuotaFreshnessLabel {
         guard lastSuccessAt != nil || lastAttemptAt != nil else { return nil }
 
         let successAge = lastSuccessAt.map { max(0, now.timeIntervalSince($0)) }
-        let isStale = successAge.map { $0 >= max(0, staleAfter) } ?? true
+        let isStale = lastSuccessAt.map { Self.isStale(lastSuccessAt: $0, staleAfter: staleAfter, now: now) } ?? true
         let trimmed = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
         let failure = (trimmed?.isEmpty == false) ? trimmed : nil
         guard isStale || failure != nil else { return nil }

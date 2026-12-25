@@ -132,7 +132,10 @@ struct DeviceSyncSettingsSection: View {
             }
             PreviousRemoteSection(density: density, service: environment.remoteProbeService)
         }
-        .onAppear { model.refreshOfficialAccount() }
+        .onAppear {
+            model.syncPageOpened()
+            model.refreshOfficialAccount()
+        }
         .sheet(item: $sheet) { flow in
             DeviceSyncSheet(flow: flow, density: density, model: model)
                 .vibeBarNoInitialFocus()

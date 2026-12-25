@@ -374,7 +374,10 @@ extension DeviceSyncEngine {
             let formatter = ISO8601DateFormatter()
             marker = .object(["hour": .string(formatter.string(from: time))])
             if chosen.markerHead > 0 {
-                marker = marker.setting("head", .int(chosen.markerHead)).setting("hash", .string(chosen.markerHash))
+                marker = marker.setting("head", .int(chosen.markerHead))
+            }
+            if !chosen.markerHash.isEmpty {
+                marker = marker.setting("hash", .string(chosen.markerHash))
             }
         default: throw SyncProtocolError("usage_decision_payload")
         }

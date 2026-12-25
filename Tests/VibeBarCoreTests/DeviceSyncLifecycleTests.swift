@@ -10,16 +10,19 @@ private final class ManualDeviceSyncTime: @unchecked Sendable {
 
     private let lock = NSLock()
     private var elapsed: Duration = .zero
+    private var wallOffset: Int64 = 0
     private var sleepers: [UUID: Sleeper] = [:]
     private var history: [Duration] = []
     var now: Duration { lock.withLock { elapsed } }
-    var wall: Int64 { 1_900_000_000 + now.components.seconds }
+    var wall: Int64 { lock.withLock { 1_900_000_000 + elapsed.components.seconds + wallOffset } }
     var waits: [Duration] { lock.withLock { history } }
 
     var timing: SyncPollTiming {
         SyncPollTiming(now: { self.now }, wallSeconds: { self.wall },
                        sleep: { try await self.sleep($0) }, jitter: { 1 }, slow: { false })
     }
+
+    func shiftWall(by seconds: Int64) { lock.withLock { wallOffset += seconds } }
 
     func advance(_ duration: Duration) {
         let ready = lock.withLock {
@@ -53,11 +56,23 @@ private final class ManualDeviceSyncTime: @unchecked Sendable {
 private actor InMemoryDeviceSyncRelay {
     let now: @Sendable () -> Int64
     private var feed: [SyncJSON] = []
+    private var nextResponse: SyncRelayClient.Response?
+    private var blockCommit = false
+    private(set) var commitBlocked = false
+    private(set) var immediateTimeout: TimeInterval?
+    private(set) var longTimeout: TimeInterval?
+    private var cancellationResponse: SyncRelayClient.Response?
+
+    func failNextFeed(_ response: SyncRelayClient.Response) { nextResponse = response }
+    func stallNextCommit() { blockCommit = true }
+    func replyOnCancellation(_ response: SyncRelayClient.Response) { cancellationResponse = response }
+
     var status = 200
     var retryAfter: String?
     private(set) var requests = 0
     private(set) var longPolls = 0
     private(set) var immediateRequests = 0
+    private var heldLongPoll: AsyncStream<Void>?
     private var heldImmediate: AsyncStream<Void>?
 
     private let pageSize: Int?
@@ -238,6 +253,7 @@ private actor InMemoryDeviceSyncRelay {
         self.retryAfter = retryAfter
     }
 
+    func holdNextLongPoll(_ gate: AsyncStream<Void>) { heldLongPoll = gate }
     func holdNextImmediatePage(_ gate: AsyncStream<Void>) { heldImmediate = gate }
 
     func send(_ request: URLRequest) async throws -> SyncRelayClient.Response {
@@ -260,9 +276,16 @@ private actor InMemoryDeviceSyncRelay {
             return try reply(XCTUnwrap(sealedJoin))
         case "accept" where pageSize != nil:
             acceptRequests += 1
+            if acceptStatus == 410 { return .init(status: 410, body: Data(#"{"error":"pairing_expired"}"#.utf8)) }
             if acceptStatus != 200 { return .init(status: acceptStatus, body: Data()) }
             return try reply(XCTUnwrap(sealedAccept))
         case "commits":
+            if blockCommit {
+                blockCommit = false
+                commitBlocked = true
+                defer { commitBlocked = false }
+                try await Task.sleep(for: .seconds(120))
+            }
             let body = try SyncJSON.parse(XCTUnwrap(request.httpBody))
             let head = try SyncHead(XCTUnwrap(body["head"]))
             let number = Int64(feed.count + 1)
@@ -276,14 +299,29 @@ private actor InMemoryDeviceSyncRelay {
             return try reply(.object(["expires": .int(now() + 600)]))
         case "changes":
             requests += 1
+            if let nextResponse {
+                self.nextResponse = nil
+                return nextResponse
+            }
             if status != 200 { return SyncRelayClient.Response(status: status, body: Data(), retryAfter: retryAfter) }
             let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let start = Int(query.first { $0.name == "after" }?.value ?? "") ?? 0
             let wait = query.first { $0.name == "wait" }?.value ?? "0"
             if wait != "0" {
                 longPolls += 1
+                longTimeout = request.timeoutInterval
+                if let gate = heldLongPoll {
+                    heldLongPoll = nil
+                    for await _ in gate { break }
+                }
+                if let cancellationResponse {
+                    self.cancellationResponse = nil
+                    do { try await Task.sleep(for: .seconds(120)) }
+                    catch { return cancellationResponse }
+                }
                 if start >= feed.count { try await Task.sleep(for: .seconds(120)) }
             } else {
+                immediateTimeout = request.timeoutInterval
                 immediateRequests += 1
             }
             let snapshot = try await page(from: start, request: request)
@@ -417,7 +455,7 @@ final class DeviceSyncLifecycleTests: XCTestCase {
         try await original.sendHeartbeat(heartbeat(at: 4_000_000_000, sleep: true))
         try await original.pull()
         let recent = await original.snapshot
-        XCTAssertEqual(recent.local, .current)
+        XCTAssertEqual(recent.local, .asleep)
         await original.stop()
         let engine = engine(root, vault: vault, relay: relay, time: time, events: events)
         let baseline = try await engine.start(automaticPull: false)
@@ -444,13 +482,29 @@ final class DeviceSyncLifecycleTests: XCTestCase {
 
         _ = try await engine.start()
         try await eventually { await relay.longPolls > 0 }
-        let beforeSleep = await relay.requests
         signals.yield(.willSleep)
         try await eventually { await engine.snapshot.local == .unknown }
+
+        // Freeze the wake drain, then the long poll that echoes our new heartbeat.
+        // A request count alone cannot tell which response has already been applied.
+        let (drain, releaseDrain) = AsyncStream.makeStream(of: Void.self)
+        let (echo, releaseEcho) = AsyncStream.makeStream(of: Void.self)
+        defer { releaseDrain.finish(); releaseEcho.finish() }
+        await relay.holdNextImmediatePage(drain)
+        await relay.holdNextLongPoll(echo)
+        let immediate = await relay.immediateRequests
+        let polls = await relay.longPolls
         signals.yield(.didWake)
-        try await eventually { await relay.requests > beforeSleep }
+        try await eventually { await relay.immediateRequests > immediate }
         let afterWake = await engine.snapshot.local
         XCTAssertEqual(afterWake, .unknown)
+
+        releaseDrain.finish()
+        try await eventually { await relay.longPolls > polls }
+        let newBaseline = await engine.snapshot.local
+        XCTAssertEqual(newBaseline, .unknown)
+        releaseEcho.finish()
+        try await eventually { await engine.snapshot.local == .current }
         await engine.stop()
     }
 
@@ -529,6 +583,268 @@ final class DeviceSyncLifecycleTests: XCTestCase {
         schedule = SyncRetrySchedule()
         schedule.deferFailure(at: .zero, jitter: 0.8)
         XCTAssertEqual(schedule.wait(at: .zero), .seconds(0.8))
+    }
+
+    func testExtendedOutageKeepsJitterAndResumesWithinOneMinute() async throws {
+        for jitter in [0.8, 1.0, 1.2] {
+            var schedule = SyncRetrySchedule()
+            var now = Duration.zero
+            for _ in 0..<300 {
+                schedule.deferFailure(at: now, jitter: jitter, error: .unavailable)
+                let delay = schedule.wait(at: now)
+                XCTAssertGreaterThan(delay, .zero)
+                XCTAssertLessThanOrEqual(delay, .seconds(60))
+                now += delay
+            }
+            XCTAssertEqual(schedule.softUntil, now)
+            schedule.deferFailure(at: now, jitter: jitter, error: .unavailable)
+            XCTAssertEqual(schedule.wait(at: now), .seconds(50 * jitter))
+            schedule.recovered(at: now)
+            XCTAssertEqual(schedule.failures, 0)
+        }
+    }
+
+    func testSatisfiedPathChangeInterruptsOfflineStartupBackoff() async throws {
+        let root = try root()
+        let time = ManualDeviceSyncTime()
+        let vault = DeviceSyncTestVault()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let original = engine(root, vault: vault, relay: relay, time: time)
+        _ = try await bootstrap(original)
+        await original.stop()
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let resumed = engine(root, vault: vault, relay: relay, time: time, events: events)
+        await relay.respond(status: 503)
+        _ = try await resumed.start()
+        try await eventually { time.waits.contains(.seconds(1)) }
+        signals.yield(.network(true))
+        try await eventually { time.waits.contains(.seconds(2)) }
+        let attempts = await relay.requests
+        for _ in 0..<20 { signals.yield(.network(true)) }
+        for _ in 0..<20 { await resumed.poke() }
+        try await Task.sleep(for: .milliseconds(50))
+        let afterBurst = await relay.requests
+        XCTAssertEqual(afterBurst, attempts)
+        await relay.respond(status: 200)
+        time.advance(.seconds(2))
+        try await eventually { await relay.longPolls > 0 }
+        await resumed.stop()
+    }
+
+    func testOneShot408ReturnsOffline() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time)
+        _ = try await bootstrap(client)
+        await relay.respond(status: 408)
+        let state = try await client.start(automaticPull: false)
+        XCTAssertEqual(state, .relayUnreachable)
+        XCTAssertTrue(time.waits.isEmpty)
+        await client.stop()
+    }
+
+    func testStartupFeedErrorsRecoverWithoutRestart() async throws {
+        for status in [403, 404, 500, 502, 503, 200, 408, 507, 302] {
+            let time = ManualDeviceSyncTime()
+            let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+            let vault = DeviceSyncTestVault()
+            let home = try root()
+            let original = engine(home, vault: vault, relay: relay, time: time)
+            _ = try await bootstrap(original)
+            await original.stop()
+            let resumed = engine(home, vault: vault, relay: relay, time: time)
+            let body = status == 507 ? #"{"error":"storage_pressure"}"# : "<html>Proxy</html>"
+            await relay.failNextFeed(.init(status: status, body: Data(body.utf8)))
+            let state = try await resumed.start()
+            XCTAssertEqual(state, .relayUnreachable, "HTTP \(status)")
+            try await eventually { !time.waits.isEmpty }
+            let wait = try XCTUnwrap(time.waits.first)
+            XCTAssertGreaterThan(wait, .zero)
+            XCTAssertLessThanOrEqual(wait, .seconds(60))
+            time.advance(wait)
+            try await eventually { await relay.longPolls > 0 }
+            let recovered = await resumed.snapshot.local
+            XCTAssertEqual(recovered, .unknown)
+            await resumed.stop()
+        }
+    }
+
+    func testLocalLockRetriesWithoutRelayAndRecoversAfterOwnerStops() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let vault = DeviceSyncTestVault()
+        let home = try root()
+        let owner = engine(home, vault: vault, relay: relay, time: time)
+        _ = try await bootstrap(owner)
+        let before = await relay.requests
+        let other = engine(home, vault: vault, relay: relay, time: time)
+        let state = try await other.start()
+        XCTAssertEqual(state, .incomplete)
+        XCTAssertEqual(DeviceSyncIssue(state)?.remedy, DeviceSyncIssue.Remedy.none)
+        XCTAssertEqual(DeviceSyncFailure(SyncStoreError.identityInUse), .storage)
+        for (index, delay) in [1, 2, 4, 8, 60, 60].enumerated() {
+            try await eventually { time.waits.count > index }
+            XCTAssertEqual(time.waits[index], .seconds(delay))
+            let attempts = await relay.requests
+            XCTAssertEqual(attempts, before)
+            let terminated = await other.pollingTerminated
+            XCTAssertFalse(terminated)
+            if index == 5 { await owner.stop() }
+            time.advance(.seconds(delay))
+        }
+        try await eventually { await relay.longPolls > 0 }
+        await other.stop()
+    }
+
+    func testSQLiteRestoreWaitsWithoutEnteringRecovery() async throws {
+        let time = ManualDeviceSyncTime()
+        let store = SyncStore(directory: try root(), extras: .init(prepare: { _ in throw SyncStoreError.sqlite(5) }))
+        let client = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                      transport: { _ in throw URLError(.badURL) }, timing: time.timing)
+        let state = try await client.start()
+        XCTAssertEqual(state, .incomplete)
+        try await eventually { time.waits.contains(.seconds(1)) }
+        await client.stop()
+    }
+
+    func testTerminalFailureClassification() {
+        XCTAssertFalse(DeviceSyncEngine.terminalFailure(SyncStoreError.identityInUse))
+        for code in ["identity_in_use", "roster_fork", "revoked", "not_configured", "wrong_device"] {
+            XCTAssertTrue(DeviceSyncEngine.terminalFailure(SyncProtocolError(code)))
+        }
+        XCTAssertTrue(DeviceSyncEngine.terminalFailure(SyncStoreError.schema(99)))
+        XCTAssertTrue(DeviceSyncEngine.terminalFailure(SyncStoreError.disabled))
+        XCTAssertFalse(DeviceSyncEngine.terminalFailure(SyncStoreError.sqlite(5)))
+        XCTAssertFalse(DeviceSyncEngine.terminalFailure(SyncProtocolError("keys_unavailable")))
+    }
+
+    func testHealthyPathBurstPreservesPresenceAndLongPollAndIdleTimeouts() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time, events: events)
+        _ = try await bootstrap(client)
+        try await client.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+        try await client.start()
+        try await eventually { await relay.longPolls > 0 }
+        let before = await relay.requests
+        let snapshot = await client.snapshot
+        let immediate = await relay.immediateTimeout
+        let long = await relay.longTimeout
+        XCTAssertEqual(immediate, 15)
+        XCTAssertEqual(long, 35)
+        for _ in 0..<30 { signals.yield(.network(true)) }
+        try await Task.sleep(for: .milliseconds(100))
+        let after = await relay.requests
+        let current = await client.snapshot
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(snapshot, current)
+        await client.stop()
+    }
+
+    func testWakeCancelsStalledSleepHeartbeat() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time, events: events)
+        _ = try await bootstrap(client)
+        try await client.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+        try await client.start()
+        try await eventually { await relay.longPolls > 0 }
+        let beforeSleep = await relay.endCursor
+        await relay.stallNextCommit()
+        signals.yield(.willSleep)
+        try await eventually { await relay.commitBlocked }
+        let before = await relay.requests
+        signals.yield(.didWake)
+        try await eventually { await relay.requests > before }
+        // An uncertain envelope must be settled before its awake successor.
+        try await eventually { await relay.endCursor == beforeSleep + 4 }
+        try await eventually { await client.snapshot.local == .current }
+        await client.stop()
+    }
+
+    func testWakeDuringSleepReceiptImmediatelyPublishesAwake() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time, events: events)
+        _ = try await bootstrap(client)
+        try await client.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+        let before = await relay.endCursor
+        try await DeviceSyncEngine.$afterHeartbeatReceipt.withValue({
+            guard await relay.endCursor == before + 2 else { return }
+            signals.yield(.didWake)
+            try? await Task.sleep(for: .seconds(120))
+        }) {
+            try await client.start()
+            try await eventually { await relay.longPolls > 0 }
+            signals.yield(.willSleep)
+            try await eventually { await relay.endCursor == before + 4 }
+            await client.stop()
+        }
+    }
+
+    func testNetworkRecoveryAtTrailingEdgeAndDuplicateSatisfiedDoesNotBypassBackoff() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time, events: events)
+        _ = try await bootstrap(client)
+        await relay.respond(status: 503)
+        try await client.start()
+        for delay in [1, 2, 4] {
+            try await eventually { time.waits.last == .seconds(delay) }
+            time.advance(.seconds(delay))
+        }
+        try await eventually { time.waits.last == .seconds(8) }
+        signals.yield(.didWake)
+        try await eventually { time.waits.last == .seconds(16) }
+        time.advance(.seconds(1))
+        signals.yield(.network(true))
+        try await eventually { time.waits.last == .seconds(1) }
+        time.advance(.seconds(1))
+        try await eventually { time.waits.last == .seconds(32) }
+        let attempts = await relay.requests
+        time.advance(.seconds(3))
+        signals.yield(.network(true))
+        try await Task.sleep(for: .milliseconds(50))
+        let after = await relay.requests
+        XCTAssertEqual(after, attempts)
+        await client.stop()
+    }
+
+    func testInterruptedLongPollKeepsPolicyResponse() async throws {
+        for (status, seconds) in [(401, 600), (429, 900), (503, 900), (403, 15)] {
+            let time = ManualDeviceSyncTime()
+            let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+            let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time)
+            _ = try await bootstrap(client)
+            let body = Data(#"{"error":"workspace_suspended"}"#.utf8)
+            await relay.replyOnCancellation(.init(status: status, body: body, retryAfter: "900"))
+            try await client.start()
+            try await eventually { await relay.longPolls > 0 }
+            let before = await relay.requests
+            await client.poke()
+            try await eventually { time.waits.contains(.seconds(seconds)) }
+            time.advance(.seconds(seconds - 1))
+            await client.poke()
+            try await eventually { time.waits.last == .seconds(1) }
+            let after = await relay.requests
+            XCTAssertEqual(after, before)
+            time.advance(.seconds(1))
+            try await eventually { await relay.requests > before }
+            await client.stop()
+        }
+    }
+
+    func testLinkFailuresShareOneMinuteCeiling() {
+        for error in [SyncRelayError.forbidden, .notFound, .invalidResponse, .httpStatus(408),
+                      .httpStatus(502), .storagePressure, .unavailable] {
+            var schedule = SyncRetrySchedule()
+            for _ in 0..<20 { schedule.deferFailure(at: .zero, jitter: 1.2, error: error) }
+            XCTAssertEqual(schedule.wait(at: .zero), .seconds(60))
+        }
     }
 
     func testNetworkRecoveryInterruptsBackoffAndLongPollDoesNotHoldPermit() async throws {
@@ -667,6 +983,235 @@ final class DeviceSyncLifecycleTests: XCTestCase {
 }
 
 extension DeviceSyncLifecycleTests {
+    func testPeerPresenceAtStartupUsesHeartbeatAgeAndSleep() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        await fixture.joiner.stop()
+        let cases: [(offset: Int64, sleep: Bool, expected: SyncDeviceState)] = [
+            (-180, false, .current),
+            (-1_500, false, .stale),
+            (600, false, .unknown),
+            (61, true, .unknown),
+            (60, false, .current),
+            (-180, true, .asleep)
+        ]
+        for sample in cases {
+            try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall + sample.offset, sleep: sample.sleep))
+            let reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+            _ = try await reader.start(automaticPull: false)
+            let state = await reader.snapshot.devices[fixture.ownerID]
+            XCTAssertEqual(state, sample.expected, "heartbeat offset \(sample.offset), sleep \(sample.sleep)")
+            if sample.sleep {
+                try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+                try await reader.pull()
+                let awake = await reader.snapshot.devices[fixture.ownerID]
+                XCTAssertEqual(awake, .current)
+            }
+            await reader.stop()
+        }
+        await fixture.owner.stop()
+    }
+
+    func testDiskRestoreKeepsPeerPresenceUnknownUntilFeedDrain() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        let cases: [(age: Int64, sleep: Bool, expected: SyncDeviceState)] = [
+            (180, false, .current),
+            (1_500, false, .stale),
+            (180, true, .asleep)
+        ]
+        var reader = fixture.joiner
+        for sample in cases {
+            try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall - sample.age, sleep: sample.sleep))
+            try await reader.pull()
+            await reader.stop()
+
+            reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+            let requests = await fixture.relay.requests
+            try await reader.restoreFromDisk()
+            let restored = await reader.devices().first { $0.id == fixture.ownerID }
+            let requestsAfterRestore = await fixture.relay.requests
+            XCTAssertEqual(restored?.at, fixture.time.wall - sample.age)
+            XCTAssertEqual(restored?.state, .unknown)
+            XCTAssertEqual(requestsAfterRestore, requests)
+
+            try await reader.start(automaticPull: false)
+            let synced = await reader.snapshot.devices[fixture.ownerID]
+            XCTAssertEqual(synced, sample.expected)
+        }
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
+    func testExpiredPeerHeadStaysStaleAfterWakeAndReconnectDespiteWallRollback() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        await fixture.joiner.stop()
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time, events: events)
+        try await reader.start()
+        try await eventually { await fixture.relay.longPolls > 0 }
+
+        fixture.time.advance(.seconds(1_500))
+        try await reader.pull()
+        let expired = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(expired, .stale)
+        fixture.time.shiftWall(by: -1_200)
+
+        signals.yield(.willSleep)
+        try await eventually { await reader.snapshot.devices[fixture.ownerID] == .unknown }
+        signals.yield(.didWake)
+        try await eventually { await reader.snapshot.devices[fixture.ownerID] == .stale }
+
+        signals.yield(.network(true))
+        let (gate, unhold) = AsyncStream.makeStream(of: Void.self)
+        await fixture.relay.holdNextImmediatePage(gate)
+        let immediate = await fixture.relay.immediateRequests
+        let interrupted = Task { try await reader.pull() }
+        defer { unhold.finish() }
+        try await eventually { await fixture.relay.immediateRequests > immediate }
+        signals.yield(.network(false))
+        try await eventually { await reader.snapshot.local == .relayUnreachable }
+        signals.yield(.network(true))
+        unhold.yield(())
+        try await interrupted.value
+        try await eventually { await reader.snapshot.devices[fixture.ownerID] == .stale }
+
+        try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+        try await reader.pull()
+        let advanced = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(advanced, .current)
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
+    func testPeerPresenceCapsAdvertisedIntervalAtOneHour() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        let payload = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "device")
+        let advertised = try XCTUnwrap(payload.first).setting("interval", .int(86_400))
+            .setting("at", .int(fixture.time.wall - 7_200))
+        try await fixture.owner.submit(collection: "device", changes: [.init(identifier: "device", payload: advertised)])
+        await fixture.joiner.stop()
+        let reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        try await reader.start(automaticPull: false)
+        let atBoundary = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(atBoundary, .current)
+        fixture.time.advance(.seconds(1))
+        try await reader.pull()
+        let expired = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(expired, .stale)
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
+    func testAdvancingPeerHeadUsesMonotonicTimeAndNewSleepFlag() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        let reader = fixture.joiner
+        try await fixture.owner.sendHeartbeat(heartbeat(at: 1, sleep: true))
+        try await reader.pull()
+        let asleep = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(asleep, .asleep)
+
+        try await fixture.owner.sendHeartbeat(heartbeat(at: 1, sleep: false))
+        try await reader.pull()
+        let awake = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(awake, .current)
+        fixture.time.shiftWall(by: 20_000)
+        try await reader.pull()
+        let afterWallJump = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(afterWallJump, .current)
+        fixture.time.advance(.seconds(1_201))
+        try await reader.pull()
+        let expired = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(expired, .stale)
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
+    func testPeerPresenceWithoutTimestampStartsUnknown() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        let payload = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "device")
+        let undated = try XCTUnwrap(payload.first).setting("at", nil).setting("sleep", .bool(true))
+        try await fixture.owner.submit(collection: "device", changes: [.init(identifier: "device", payload: undated)])
+        await fixture.joiner.stop()
+        let reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        try await reader.start(automaticPull: false)
+        let peer = await reader.devices().first { $0.id == fixture.ownerID }
+        XCTAssertNotNil(peer)
+        XCTAssertNil(peer?.at)
+        XCTAssertEqual(peer?.state, .unknown)
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
+    private static func setQuotaStreamState(_ state: String, owner: String, store: isolated SyncStore) throws {
+        try store.db().run("UPDATE streams SET state=? WHERE collection='quota' AND owner=?", [.text(state), .text(owner)])
+    }
+
+    func testFreshPeerHeartbeatYieldsToRevokedConflictAndIncomplete() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+
+        // Keep the verified heartbeat and vary the state of an independent stream.
+        for (stream, expected) in [("conflict", SyncDeviceState.conflict), ("incomplete", .incomplete)] {
+            try await Self.setQuotaStreamState(stream, owner: fixture.ownerID, store: fixture.joiner.store)
+            await fixture.joiner.stop()
+            try await fixture.joiner.start(automaticPull: false)
+            let peer = await fixture.joiner.devices().first { $0.id == fixture.ownerID }
+            XCTAssertEqual(peer?.at, fixture.time.wall)
+            XCTAssertEqual(peer?.state, expected)
+        }
+
+        try await fixture.joiner.sendHeartbeat(heartbeat(at: fixture.time.wall, sleep: false))
+        try await fixture.owner.revoke(device: fixture.joinerID)
+        await fixture.owner.stop()
+        try await fixture.owner.start(automaticPull: false)
+        let revoked = await fixture.owner.devices().first { $0.id == fixture.joinerID }
+        XCTAssertEqual(revoked?.at, fixture.time.wall)
+        XCTAssertEqual(revoked?.state, .revoked)
+        await fixture.joiner.stop()
+        await fixture.owner.stop()
+    }
+
+    func testPeerPresenceReseedsOnWakeAndExpiresAtHeartbeatDeadline() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        await fixture.joiner.stop()
+        let (events, signals) = AsyncStream.makeStream(of: SyncSystemEvent.self)
+        let reader = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time, events: events)
+        _ = try await reader.start()
+        try await eventually { await fixture.relay.longPolls > 0 }
+
+        signals.yield(.willSleep)
+        try await eventually { await reader.snapshot.devices[fixture.ownerID] == .unknown }
+        fixture.time.advance(.seconds(1_500))
+        try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall - 180, sleep: false))
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        defer { release.finish() }
+        await fixture.relay.holdNextImmediatePage(gate)
+        let immediate = await fixture.relay.immediateRequests
+        signals.yield(.didWake)
+        try await eventually { await fixture.relay.immediateRequests > immediate }
+        let beforeDrain = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(beforeDrain, .unknown)
+        release.finish()
+        try await eventually { await reader.snapshot.devices[fixture.ownerID] == .current }
+
+        fixture.time.advance(.seconds(1_020))
+        try await reader.pull()
+        let atBoundary = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(atBoundary, .current)
+        fixture.time.advance(.seconds(1))
+        try await reader.pull()
+        let expired = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(expired, .stale)
+        await reader.stop()
+        await fixture.owner.stop()
+    }
+
     private struct JoinFixture {
         let owner: DeviceSyncEngine
         let ownerID: String
@@ -737,6 +1282,77 @@ extension DeviceSyncLifecycleTests {
         XCTAssertEqual(cursors, expected, file: file, line: line)
         XCTAssertEqual(delivered, expectedPositions, file: file, line: line)
         XCTAssertEqual(accepts, 1, file: file, line: line)
+    }
+
+    func testExpiredPairingStopsAutomaticJoin() async throws {
+        let fixture = try await approvedJoin()
+        await fixture.relay.respondToAccept(status: 410)
+        do {
+            try await fixture.joiner.start()
+            XCTFail("Expired invitation resumed")
+        } catch SyncRelayError.pairingExpired {}
+        let stopped = await fixture.joiner.pollingTerminated
+        XCTAssertTrue(stopped)
+        let attempts = await fixture.relay.acceptRequests
+        XCTAssertEqual(attempts, 1)
+        await fixture.joiner.stop()
+        await fixture.owner.stop()
+    }
+
+    func testCopiedIdentityRestartsReadOnlyAndObservesRevocation() async throws {
+        let f = try await approvedJoin()
+        try await f.joiner.completeJoin()
+        try await f.joiner.store.setMetadata("identity_in_use", .bool(true))
+        await f.joiner.stop()
+        let client = engine(f.joinerHome, vault: f.vault, relay: f.relay, time: f.time)
+        let state = try await client.start()
+        XCTAssertEqual(state, .identityInUse)
+        try await assertVisible(f, on: client)
+        do {
+            try await client.sendHeartbeat(heartbeat(at: f.time.wall, sleep: false))
+            XCTFail("Copied identity wrote a heartbeat")
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "identity_in_use") }
+        try await f.owner.revoke(device: f.joinerID)
+        try await client.pull()
+        let revoked = await client.snapshot.local
+        XCTAssertEqual(revoked, .revoked)
+        await client.stop()
+        await f.owner.stop()
+    }
+
+    func testVerifiedRosterForkStopsPollingAndPublication() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time)
+        _ = try await bootstrap(client)
+        try await client.start()
+        try await eventually { await relay.longPolls > 0 }
+        do {
+            try await client.exclusive { throw SyncProtocolError("roster_fork") }
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "roster_fork") }
+        let stopped = await client.pollingTerminated
+        XCTAssertTrue(stopped)
+        let before = await relay.endCursor
+        do {
+            try await client.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+            XCTFail("Published after roster fork")
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "roster_fork") }
+        let after = await relay.endCursor
+        XCTAssertEqual(after, before)
+        await client.stop()
+    }
+
+    func testLocalStreamConflictDoesNotStopFeed() async throws {
+        let f = try await approvedJoin()
+        try await f.owner.pull()
+        try await Self.setQuotaStreamState("conflict", owner: f.ownerID, store: f.owner.store)
+        try await f.owner.pull()
+        let state = await f.owner.snapshot.local
+        XCTAssertEqual(state, .conflict)
+        try await f.owner.start()
+        try await eventually { await f.relay.longPolls > 0 }
+        await f.owner.stop()
+        await f.joiner.stop()
     }
 
     func testJoinDownloadsHistoryOnce() async throws {

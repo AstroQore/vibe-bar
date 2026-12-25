@@ -12,17 +12,21 @@ struct MiscProvidersPage: View {
     @EnvironmentObject var settingsStore: SettingsStore
 
     var body: some View {
-        ColumnMasonryLayout(columns: density.miscColumnCount, spacing: density.interSectionSpacing) {
-            ForEach(providerGroups) { group in
-                if group.instances.count == 1, let instance = group.instances.first {
-                    MiscProviderCard(instance: instance, density: density)
-                } else {
-                    MiscProviderGroupCard(group: group, density: density)
+        let groups = providerGroups
+        // One clock for the page, so a reading turns neutral when it passes
+        // the stale threshold rather than at the next quota update.
+        PageClock(interval: 30) { now in
+            ColumnMasonryLayout(columns: density.miscColumnCount, spacing: density.interSectionSpacing) {
+                ForEach(groups) { group in
+                    if group.instances.count == 1, let instance = group.instances.first {
+                        MiscProviderCard(instance: instance, density: density, now: now)
+                    } else {
+                        MiscProviderGroupCard(group: group, density: density, now: now)
+                    }
                 }
-            }
-            if settingsStore.settings.enabledConsoleCredits.contains(.typeSafe),
-               !settingsStore.settings.costData.privacyModeEnabled {
-                TypeSafeConsoleCreditCard(density: density)
+                if settingsStore.settings.enabledConsoleCredits.contains(.typeSafe) {
+                    TypeSafeConsoleCreditCard(density: density)
+                }
             }
         }
     }
@@ -70,6 +74,7 @@ private struct MiscProviderInstanceGroup: Identifiable {
 private struct MiscProviderCard: View {
     let instance: MiscProviderInstance
     let density: Theme.Density
+    let now: Date
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
@@ -89,6 +94,7 @@ private struct MiscProviderCard: View {
                 liveError: quotaService.lastErrorByAccount[accountID],
                 lastUpdated: quotaService.lastUpdatedByAccount[accountID],
                 isCompact: false,
+                now: now,
                 instanceID: instance.id
             )
         }
@@ -126,7 +132,11 @@ private struct MiscProviderCard: View {
 
     private var headerSubtitle: (text: String, isPrimary: Bool)? {
         let plan = settingsStore.settings.planBadgeLabel(
-            for: tool, quotaPlan: environment.quota(for: instance)?.plan
+            for: tool,
+            quotaPlan: QuotaAmountText.planLabel(
+                environment.quota(for: instance)?.plan,
+                hidesMoney: settingsStore.settings.costData.privacyModeEnabled
+            )
         )
         if let displayName = instance.displayName {
             if let plan {
@@ -144,6 +154,7 @@ private struct MiscProviderCard: View {
 private struct MiscProviderGroupCard: View {
     let group: MiscProviderInstanceGroup
     let density: Theme.Density
+    let now: Date
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
@@ -162,7 +173,8 @@ private struct MiscProviderGroupCard: View {
                     quota: quota,
                     liveError: quota.error,
                     lastUpdated: latestUpdated,
-                    isCompact: false
+                    isCompact: false,
+                    now: now
                 )
             }
             if shouldShowPerInstanceRows {
@@ -172,7 +184,8 @@ private struct MiscProviderGroupCard: View {
                         MiscProviderInstanceStatusRow(
                             instance: instance,
                             ordinal: index + 1,
-                            density: density
+                            density: density,
+                            now: now
                         )
                         if index < group.instances.count - 1 {
                             Divider().opacity(0.16)
@@ -292,6 +305,7 @@ private struct MiscProviderInstanceStatusRow: View {
     let instance: MiscProviderInstance
     let ordinal: Int
     let density: Theme.Density
+    let now: Date
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
@@ -323,6 +337,7 @@ private struct MiscProviderInstanceStatusRow: View {
                 liveError: quotaService.lastErrorByAccount[accountID],
                 lastUpdated: quotaService.lastUpdatedByAccount[accountID],
                 isCompact: true,
+                now: now,
                 instanceID: instance.id
             )
         }
@@ -351,6 +366,8 @@ private struct MiscQuotaBody: View {
     let liveError: QuotaError?
     let lastUpdated: Date?
     let isCompact: Bool
+    /// The page's clock tick.
+    let now: Date
     /// The instance whose Settings row the buttons should open. Nil on the
     /// grouped card, whose body is an average over several copies and so
     /// belongs to no single row.
@@ -373,16 +390,22 @@ private struct MiscQuotaBody: View {
                 if readingIsSuperseded, let visibleError {
                     compactErrorText(visibleError.userFacingMessage)
                 }
+                let reading = QuotaReadingAppearance.resolve(
+                    lastSuccessAt: lastUpdated,
+                    staleAfter: TimeInterval(settingsStore.settings.quotaStaleAfterSeconds),
+                    needsAction: readingIsSuperseded,
+                    now: now
+                )
                 ForEach(quota.buckets) { bucket in
                     miscBucketRow(bucket)
                 }
-                .opacity(readingIsSuperseded ? 0.5 : 1)
-                if let credits {
+                .quotaReading(reading)
+                if let credits = credits?.displayed(hidesMoney: hidesMoney) {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     ollamaCreditDetails(credits)
                 }
                 if let pass {
-                    if let remaining = pass.remainingUSD, !settingsStore.settings.costData.privacyModeEnabled {
+                    if let remaining = pass.remainingUSD, !hidesMoney {
                         creditAmountRow(L10n.Quota.Misc.creditBalance, usd: remaining)
                     }
                     if !quota.buckets.contains(where: { $0.id == "vercel.monthly" }),
@@ -392,9 +415,10 @@ private struct MiscQuotaBody: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                if let apiCredits {
+                if let apiCredits, !hidesMoney {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     APICreditRows(credits: apiCredits, density: density, isCompact: isCompact)
+                        .quotaReading(reading)
                 }
                 if let lastUpdated {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastUpdated, now: Date()))
@@ -413,6 +437,8 @@ private struct MiscQuotaBody: View {
             setupState
         }
     }
+
+    private var hidesMoney: Bool { settingsStore.settings.costData.privacyModeEnabled }
 
     private func displayableError(_ error: QuotaError?, with quota: AccountQuota?) -> QuotaError? {
         guard let error else { return nil }
@@ -500,14 +526,12 @@ private struct MiscQuotaBody: View {
                     fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
                 )
             }
-            if tool == .mimo, let quantity = bucket.quantity, let limit = quantity.limit,
-               let used = quantity.used {
-                Text(verbatim: "\(used.formatted(.number.locale(AppLocale.current))) / \(limit.formatted(.number.locale(AppLocale.current)))")
-                    .font(.system(size: density.resetCountdownFontSize))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            if let group = bucket.groupTitle, !group.isEmpty, group != bucket.title {
+            QuotaAmountCaption(
+                bucket: bucket, mode: mode,
+                fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
+            )
+            if let group = QuotaAmountText.groupDetail(for: bucket, hidesMoney: hidesMoney),
+               !group.isEmpty, group != bucket.title {
                 Text(QuotaGroupLabelLocalizer.displayComposed(group))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

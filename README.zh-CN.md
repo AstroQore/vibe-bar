@@ -91,7 +91,7 @@ claude mcp add --scope user vibebar -- "/Applications/Vibe Bar.app/Contents/MacO
 
 | 页面 | 配额与状态 | 成本与活动 |
 | --- | --- | --- |
-| ChatGPT | 同一卡片展示 Codex 订阅窗口、Spark、绘图、Deep Research 剩余额度与 Chat 模型历史估算；OpenAI 状态；[配置说明](docs/chatgpt-chat.md) | `~/.codex/sessions/**/*.jsonl`；已保存的云端 Chat 历史用于消息计数（排除 Work） |
+| ChatGPT Agentic（Codex） | Codex 订阅窗口、Spark、点数余额、限额重置券及 OpenAI 状态 | `~/.codex/sessions/**/*.jsonl` |
 | Claude Code / Cowork | 5 Hours、Weekly、按模型的周窗口、Anthropic 状态 | `~/.claude/projects/**/*.jsonl`，以及 Claude.app 的 Cowork transcript |
 | Gemini + AntiGravity | Gemini Web 配额、本地 AntiGravity Language Server 配额 | 本地 Gemini / AntiGravity 用量记录 |
 | Grok + Cursor | Grok 配额、Cursor Models 与 Other Models、Grok Bot 周配额、SpaceXAI + Cursor 状态 | 本地 Grok 记录、Cursor 账户用量事件；Cursor 会话来自 `~/.cursor/chats` 与 `~/.cursor/projects/*/agent-transcripts` 下的 agent transcript；Grok Bot 会话只读 |
@@ -104,7 +104,8 @@ claude mcp add --scope user vibebar -- "/Applications/Vibe Bar.app/Contents/MacO
 
 概览和服务商详情页分开显示 Codex 点数余额与限额重置次数。Claude 按接口返回情况显示
 Cloud 赠送额度、Duet 每周赠送额度及其 24 小时上限，以及每月额外用量。
-使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额。
+使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额：
+余额为空时显示 0；读取失败时保留上次的余额，并注明更新时间和失败原因。
 隐私模式会隐藏这些金额和点数。
 
 服务商的接口随时可能变化。Vibe Bar 会明确显示刷新错误，保留上一次成功的快照，
@@ -292,9 +293,7 @@ Vibe Bar 是一个独立项目，也得益于 Coding Agent 开源社区分享的
   [Portkey Models](https://github.com/Portkey-AI/models) 持续维护 Vibe Bar
   用于成本归集的公开模型价格目录；
   [AstroQore VibeBar Model Pricing](https://github.com/AstroQore/vibebar-model-pricing)
-  维护少量 Vibe Bar 专用补充条目，以及优先于公开目录、用于纠正错误价格的少数条目；
-  [AstroQore VibeBar Quota Limits](https://github.com/AstroQore/vibebar-quota-limits)
-  维护服务端不返回的各套餐公开额度（ChatGPT 的 Pro 模型限额），按同一周期刷新。
+  维护少量 Vibe Bar 专用补充条目，以及优先于公开目录、用于纠正错误价格的少数条目。
 
 Vibe Bar 还直接使用
 [SweetCookieKit](https://github.com/steipete/SweetCookieKit) 读取本地浏览器 Cookie，

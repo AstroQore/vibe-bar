@@ -88,7 +88,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             MenuBarFieldCatalog.migratedFieldIds(["cursor.grok_bot_weekly"]),
             ["cursor.grok_bot_weekly"]
         )
-        let sliced = MenuBarFieldCatalog.chatGPTChatFields + MenuBarFieldCatalog.codexFields + MenuBarFieldCatalog.claudeFields
+        let sliced = MenuBarFieldCatalog.codexFields + MenuBarFieldCatalog.claudeFields
             + MenuBarFieldCatalog.geminiFields + MenuBarFieldCatalog.antigravityFields
             + MenuBarFieldCatalog.grokFields + MenuBarFieldCatalog.cursorFields
             + MenuBarFieldCatalog.grokBotFields + MenuBarFieldCatalog.museFields
@@ -114,7 +114,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
         XCTAssertEqual(
             groups.map { $0.subProviders.map(\.name) },
             [
-                ["ChatGPT Chat", "ChatGPT Agentic"],
+                ["ChatGPT Agentic"],
                 ["Claude"],
                 ["Gemini Web", "AntiGravity"],
                 ["Grok", "Cursor", "Grok Bot"],

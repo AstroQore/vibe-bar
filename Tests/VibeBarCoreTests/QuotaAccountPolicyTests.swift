@@ -96,7 +96,7 @@ final class QuotaAccountPolicyTests: XCTestCase {
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
                                            homeDirectory: home)
         XCTAssertNil(entry(service.localQuotaForSync(identity), at: try XCTUnwrap(SyncQuota.seconds(Date()))))
-        service.replaceBucket(bucket, for: identity.id)
+        service.replaceBucket(bucket, for: identity.id, readingID: service.readingID(for: identity.id))
         let updated = service.localQuotaForSync(identity)
         let time = try XCTUnwrap(SyncQuota.seconds(Date()))
         XCTAssertEqual(entry(updated, at: time)?.buckets.map(\.id).sorted(), ["untouched", "weekly"])

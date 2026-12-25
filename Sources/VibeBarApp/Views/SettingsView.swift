@@ -328,7 +328,7 @@ struct SettingsView: View {
                             representative: .codex,
                             healthProviders: [.codex]
                         )
-                        coreProviderPlanBadgeRows(for: settingsStore.settings.chatGPTChat.enabled ? ToolType.codex.coreProviderMembers : [.codex])
+                        coreProviderPlanBadgeRows(for: [.codex])
                         Divider()
                             .padding(.vertical, 2)
                         Picker(L10n.Settings.usageSource, selection: $settingsStore.settings.codexUsageMode) {
@@ -364,9 +364,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.openAIBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if openAICookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteCookies)
@@ -374,8 +372,6 @@ struct SettingsView: View {
                         }
                         Divider()
                             .padding(.vertical, 2)
-                        ChatGPTChatSettingsSection()
-                        Divider()
                         ConsoleCreditSettingsRow(provider: .openAI)
                         Divider()
                         connectionHealthRows(provider: .codex)
@@ -429,9 +425,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.claudeBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if claudeCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteCookies)
@@ -487,9 +481,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.geminiBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if geminiCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteGeminiCookies)
@@ -591,9 +583,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.grokBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if grokCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteGrokCookies)

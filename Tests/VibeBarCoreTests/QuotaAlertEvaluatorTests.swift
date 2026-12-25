@@ -60,6 +60,13 @@ final class QuotaAlertEvaluatorTests: XCTestCase {
         )
     }
 
+    func testRetiredChatDoesNotArmOrEmitAlerts() {
+        let chat = snapshot([bucket("image_gen", used: 100)], tool: .chatgptChat)
+        let result = run([chat], state: .empty)
+        XCTAssertTrue(result.alerts.isEmpty)
+        XCTAssertFalse(result.stateChanged)
+    }
+
     // MARK: - Thresholds
 
     func testCrossingAThresholdAlertsOnceWithTheHighest() {

@@ -115,16 +115,16 @@ final class APICreditsTests: XCTestCase {
     }
 
     @MainActor
-    func testConsoleGrantKindsUseDistinctLabelsFromWalletTotal() {
+    func testConsoleGrantKindsRemainAvailableToTheView() {
         let cache = APICreditDisplayCache()
         let grants: [APICreditGrant] = [.promotional, .purchased, .other].map { kind in
             APICreditGrant(provider: .codex, providerID: kind.rawValue, kind: kind, state: .available, remaining: 1)
         }
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 3, grants: grants)],
                                  source: .consoleSession)
-        let labels = cache.reading(for: credits, locale: .current, now: now).rows.map(\.label)
-        XCTAssertEqual(labels.first, L10n.Quota.Misc.creditBalance)
-        XCTAssertEqual(Set(labels).count, 4)
+        let rows = cache.reading(for: credits, locale: .current, now: now).rows
+        XCTAssertNil(rows.first?.grant)
+        XCTAssertEqual(Set(rows.compactMap { $0.grant?.kind }), [.promotional, .purchased, .other])
     }
 
     private func grant(_ id: String, state: APICreditGrant.State = .available, expiresInDays: Int? = nil) -> APICreditGrant {

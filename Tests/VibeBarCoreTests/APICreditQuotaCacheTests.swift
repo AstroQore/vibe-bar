@@ -7,9 +7,10 @@ final class APICreditQuotaCacheTests: XCTestCase {
     func testDiskCacheRoundTripsAPIWalletAndSubscriptionCredits() throws {
         let base = try makeTemporaryVibeBarHome()
         let credits = APICredits(wallets: [.init(unit: "CNY", observedAt: now, total: 12)], source: .officialAPI)
-        let extras = ProviderExtras(tool: .codex, updatedAt: now, subscriptionCredits: .codex(balance: 3),
+        let extras = ProviderExtras(tool: .codex, updatedAt: now.addingTimeInterval(-60), subscriptionCredits: .codex(balance: 3),
                                     apiCredits: credits)
-        let quota = AccountQuota(accountId: "fixture", tool: .codex, buckets: [], queriedAt: now, providerExtras: extras)
+        var quota = AccountQuota(accountId: "fixture", tool: .codex, buckets: [], queriedAt: now, providerExtras: extras)
+        quota.readingID = UUID()
         try QuotaCacheStore.save(quota, base: base)
         let loaded = try XCTUnwrap(QuotaCacheStore.load(accountId: quota.accountId, base: base))
         XCTAssertEqual(loaded, quota)

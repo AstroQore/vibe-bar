@@ -74,6 +74,16 @@ one of them winning that object. Settings are edited by hand and rarely;
 a deep merge has no defensible answer for arrays, and buys precision
 nobody has needed against surprises everyone would meet.
 
+### Retired quota settings
+
+Under the same lock, the macOS writer creates a retirement object when
+`chatGPTChat` is absent, or patches the existing object while preserving its
+other keys. It sets `enabled` and `trackProModels` to `false` and keeps
+`defaultsVersion` at least `1`. Older macOS builds read both flags as enabled
+when they are missing or the version is below `1`. An existing non-object
+value passes through unchanged and receives no retirement marker. Desktop
+can continue to pass through `chatGPTChat` as an unowned top-level key.
+
 ### Format
 
 Pretty-printed, keys sorted, written to a temporary file and renamed.

@@ -83,7 +83,7 @@ public final class AccountStore: ObservableObject {
     /// Tests inject a detector; nothing is probed until `reload(_:)`.
     init(accounts: [AccountIdentity], detector: @escaping Detector) {
         self.detector = detector
-        self.accounts = accounts
+        self.accounts = accounts.filter { !RetiredQuotaProviders.contains($0.tool) }
     }
 
     /// Re-scan CLI keychain/files for auto-detected provider identities.
@@ -128,7 +128,8 @@ public final class AccountStore: ObservableObject {
     }
 
     private func publishIfChanged(_ detected: [AccountIdentity]) {
-        let next = Self.reconciled(detected, with: accounts)
+        let active = detected.filter { !RetiredQuotaProviders.contains($0.tool) }
+        let next = Self.reconciled(active, with: accounts)
         guard next != accounts else { return }
         accounts = next
     }
@@ -232,12 +233,6 @@ enum AccountDetector {
         if Task.isCancelled { return detected }
         VibeBarCredentialVault.invalidateCache()
 
-        // Chat reads the Codex OAuth login or a chatgpt.com web session;
-        // with neither on this Mac the account could only ever say "needs
-        // login", so it waits for one rather than nagging the OpenAI card.
-        if request.chatGPTChatEnabled, hasChatGPTChatCredential() {
-            detected.append(AccountIdentity(id: "web-chatgpt-chat", tool: .chatgptChat, alias: "ChatGPT Chat", source: .webCookie))
-        }
         if let codex = autoDetectCodex(mode: request.codexUsageMode) {
             detected.append(codex)
         }
