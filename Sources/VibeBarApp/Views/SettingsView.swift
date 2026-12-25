@@ -1625,7 +1625,8 @@ struct MiniWindowFieldProviderSection: Identifiable {
         .init(tool: .muse,        title: ToolType.muse.productName,        fields: MenuBarFieldCatalog.museFields),
         .init(tool: .museAgent,   title: ToolType.museAgent.productName,   fields: MenuBarFieldCatalog.museAgentFields),
         .init(tool: .devin,       title: ToolType.devin.productName,       fields: MenuBarFieldCatalog.devinFields),
-        .init(tool: .mistralVibe, title: ToolType.mistralVibe.productName, fields: MenuBarFieldCatalog.mistralVibeFields)
+        .init(tool: .mistralVibe, title: ToolType.mistralVibe.productName, fields: MenuBarFieldCatalog.mistralVibeFields),
+        .init(tool: .kimi,        title: ToolType.kimi.productName,        fields: MenuBarFieldCatalog.kimiFields)
     ]
 }
 

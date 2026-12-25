@@ -147,7 +147,7 @@ struct MiniQuotaWindowView: View {
         let registry = quotaService.fieldRegistry
         let labels = MiniLabelContext(settings: settingsStore.settings.miniWindow, config: config)
         var contentByTool: [ToolType: MiniToolContent] = [:]
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in MenuBarFieldCatalog.fieldProviderTools {
             var cells: [MiniCell] = []
             for fieldId in selected {
                 guard

@@ -169,6 +169,106 @@ final class KimiParserTests: XCTestCase {
         ])
     }
 
+    func testMembershipWithoutWeeklyDoesNotRequestLegacyWhenFiveHourExists() async throws {
+        let membership = Data("""
+        {"ratelimitCode5h":{"ratio":0.12},"subscriptionBalance":{
+          "feature":"FEATURE_OMNI","type":"SUBSCRIPTION","amountUsedRatio":0.56}}
+        """.utf8)
+        let membershipPath = "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats"
+        let recorder = KimiRequestRecorder(responses: [membershipPath: .success(membership)])
+
+        let snapshot = try await KimiQuotaAdapter.fetchSnapshot(
+            authToken: "synthetic.header.signature",
+            queriedAt: now,
+            request: { try await recorder.data(for: $0) }
+        )
+
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate", "kimi.monthly"])
+        let paths = await recorder.requestedPaths()
+        XCTAssertEqual(paths, [membershipPath])
+    }
+
+    func testMembershipWithoutWeeklyOnlySupplementsFiveHourFromLegacy() async throws {
+        let membership = Data("""
+        {"subscriptionBalance":{"feature":"FEATURE_OMNI","type":"SUBSCRIPTION","amountUsedRatio":0.56}}
+        """.utf8)
+        let recorder = KimiRequestRecorder(responses: [
+            "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats": .success(membership),
+            "/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages": .success(legacyUsageJSON)
+        ])
+
+        let snapshot = try await KimiQuotaAdapter.fetchSnapshot(
+            authToken: "synthetic.header.signature",
+            queriedAt: now,
+            request: { try await recorder.data(for: $0) }
+        )
+
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate", "kimi.monthly"])
+        XCTAssertEqual(snapshot.buckets.first?.usedPercent, 12)
+    }
+
+    func testMembershipRejectsWeeklyPlaceholdersButKeepsZeroUsageWithPositiveLimit() throws {
+        for weekly in [
+            #"{}"#,
+            #"{"enabled":true,"ratio":0,"resetTime":"2026-08-25T01:47:00Z"}"#,
+            #"{"limit":"0","ratio":0.15,"resetTime":"2026-08-25T01:47:00Z"}"#,
+            #"{"ratio":0.15,"resetTime":"invalid"}"#,
+            #"{"enabled":false,"ratio":0.15,"resetTime":"2026-08-25T01:47:00Z"}"#
+        ] {
+            let data = Data("""
+            {"ratelimitCode7d":\(weekly),"ratelimitCode5h":{"ratio":0.12}}
+            """.utf8)
+            XCTAssertEqual(try KimiResponseParser.parseMembership(data: data).buckets.map(\.id), ["kimi.rate"], weekly)
+        }
+
+        let data = Data("""
+        {"ratelimitCode7d":{"limit":100,"ratio":0,"resetTime":"2026-08-25T01:47:00Z"}}
+        """.utf8)
+        let snapshot = try KimiResponseParser.parseMembership(data: data)
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.weekly"])
+        XCTAssertEqual(snapshot.buckets.first?.usedPercent, 0)
+    }
+
+    func testMembershipWithOnlyWeeklyPlaceholderStillBlocksLegacyWeekly() async throws {
+        let membership = Data(#"{"ratelimitCode7d":{"ratio":0}}"#.utf8)
+        let recorder = KimiRequestRecorder(responses: [
+            "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats": .success(membership),
+            "/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages": .success(legacyUsageJSON)
+        ])
+
+        let snapshot = try await KimiQuotaAdapter.fetchSnapshot(
+            authToken: "synthetic.header.signature",
+            queriedAt: now,
+            request: { try await recorder.data(for: $0) }
+        )
+
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate"])
+    }
+
+    func testLegacyFallbackIgnoresWeeklyPlaceholdersAndMissingDetail() async throws {
+        for detail in [
+            "", #""detail":{},"#, #""detail":{"limit":0,"used":0},"#,
+            #""detail":{"limit":"0","used":"0"},"#, #""detail":{"limit":"100"},"#
+        ] {
+            let data = Data("""
+            {"usages":[{"scope":"FEATURE_CODING",\(detail)
+              "limits":[{"detail":{"limit":"100","used":"12"}}]}]}
+            """.utf8)
+            let recorder = KimiRequestRecorder(responses: [
+                "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats": .failure(.rateLimited),
+                "/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages": .success(data)
+            ])
+
+            let snapshot = try await KimiQuotaAdapter.fetchSnapshot(
+                authToken: "synthetic.header.signature",
+                queriedAt: now,
+                request: { try await recorder.data(for: $0) }
+            )
+
+            XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate"], detail)
+        }
+    }
+
     func testRefreshRequestMatchesTheWebClientProtocol() throws {
         let request = KimiQuotaAdapter.refreshRequest(
             accessToken: "synthetic.header.signature",

@@ -9,8 +9,9 @@ import Foundation
 /// the short-lived access token expires.
 ///
 /// `POST https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats`
-/// with body `{}` is the primary source for the weekly, five-hour and
-/// shared monthly balances shown on Kimi's Membership → My Quota page.
+/// with body `{}` is the primary source for the five-hour window and
+/// shared monthly balance shown on Kimi's Membership → My Quota page.
+/// Some plans may also report a weekly window.
 /// Older deployments fall back to
 /// `POST https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages`
 /// with body `{"scope":["FEATURE_CODING"]}` for weekly / five-hour data.
@@ -18,8 +19,8 @@ import Foundation
 /// User-Agent, connect-protocol-version, plus session / device / traffic IDs
 /// extracted from the JWT payload.
 ///
-/// Output: weekly bucket (primary) + 5-hour rate-limit bucket + monthly
-/// subscription bucket (when present).
+/// Output: five-hour and monthly buckets when available, plus an optional
+/// weekly bucket when the response contains a usable weekly window.
 public struct KimiQuotaAdapter: QuotaAdapter {
     public let tool: ToolType = .kimi
 
@@ -271,25 +272,23 @@ public struct KimiQuotaAdapter: QuotaAdapter {
         }
     }
 
-    /// Membership is authoritative for every bucket it returns, but rollouts
-    /// can temporarily omit one coding window. Fill only missing weekly/5h
-    /// lanes from Billing; a failed supplement must not erase valid monthly or
-    /// weekly Membership data.
+    /// Membership decides whether the account has a weekly window. Billing
+    /// can supplement only the five-hour window when Membership omits it.
     private static func supplementMembershipIfNeeded(
         _ membership: KimiResponseParser.Snapshot,
         authToken: String,
         queriedAt: Date,
         request: @escaping @Sendable (URLRequest) async throws -> Data
     ) async throws -> KimiResponseParser.Snapshot {
-        let ids = Set(membership.buckets.map(\.id))
-        guard !ids.contains("kimi.weekly") || !ids.contains("kimi.rate") else {
+        guard !membership.buckets.contains(where: { $0.id == "kimi.rate" }) else {
             return membership
         }
         try Task.checkCancellation()
         do {
             let data = try await request(Self.usageRequest(authToken: authToken))
             let legacy = try KimiResponseParser.parse(data: data, now: queriedAt)
-            return KimiResponseParser.merging(preferred: membership, fallback: legacy)
+            let buckets = membership.buckets + legacy.buckets.filter { $0.id == "kimi.rate" }
+            return KimiResponseParser.Snapshot(buckets: KimiResponseParser.canonicalBucketOrder(buckets))
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -543,14 +542,14 @@ enum KimiResponseParser {
         }
 
         var buckets: [QuotaBucket] = []
-        if let weekly = makeBucket(
+        if let detail = coding.detail, let weekly = makeBucket(
             observedAt: now,
             id: "kimi.weekly",
             title: "Weekly",
             shortLabel: "Wk",
-            from: coding.detail,
+            from: detail,
             windowSeconds: 7 * 86_400
-        ) {
+        ), weekly.amount != nil {
             buckets.append(weekly)
         }
         if let rate = coding.limits?.first {
@@ -582,13 +581,17 @@ enum KimiResponseParser {
         let response = try decodeMembership(data: data)
         var buckets: [QuotaBucket] = []
 
-        if let weekly = makeRateBucket(
-            id: "kimi.weekly",
-            title: "Weekly",
-            shortLabel: "Wk",
-            from: response.ratelimitCode7d,
-            windowSeconds: 7 * 86_400
-        ) {
+        // A zero ratio and timestamp alone can be a retired-window placeholder.
+        if let limit = response.ratelimitCode7d,
+           let ratio = limit.ratio, ratio >= 0,
+           limit.limit.map({ $0 > 0 }) ?? (ratio > 0),
+           let weekly = makeRateBucket(
+               id: "kimi.weekly",
+               title: "Weekly",
+               shortLabel: "Wk",
+               from: limit,
+               windowSeconds: 7 * 86_400
+           ), let resetAt = weekly.resetAt, resetAt.timeIntervalSince1970 > 0 {
             buckets.append(weekly)
         }
         if let fiveHour = makeRateBucket(
@@ -604,8 +607,11 @@ enum KimiResponseParser {
             buckets.append(monthly)
         }
 
-        guard !buckets.isEmpty else {
-            throw QuotaError.parseFailure("Kimi membership response had no usable usage windows.")
+        // A recognized Membership response still decides Weekly eligibility
+        // when all its windows were omitted or filtered from the snapshot.
+        guard response.ratelimitCode7d != nil || response.ratelimitCode5h != nil
+                || response.subscriptionBalance != nil else {
+            throw QuotaError.parseFailure("Kimi membership response did not contain quota data.")
         }
         return Snapshot(buckets: buckets)
     }
@@ -617,18 +623,6 @@ enum KimiResponseParser {
             let right = rank.firstIndex(of: rhs.id) ?? rank.count
             return left == right ? lhs.id < rhs.id : left < right
         }
-    }
-
-    static func merging(preferred: Snapshot, fallback: Snapshot) -> Snapshot {
-        var buckets = fallback.buckets
-        for bucket in preferred.buckets {
-            if let index = buckets.firstIndex(where: { $0.id == bucket.id }) {
-                buckets[index] = bucket
-            } else {
-                buckets.append(bucket)
-            }
-        }
-        return Snapshot(buckets: canonicalBucketOrder(buckets))
     }
 
     private static func decodeMembership(data: Data) throws -> KimiMembershipStatsResponse {
@@ -690,11 +684,10 @@ enum KimiResponseParser {
         from detail: KimiAPIDetail,
         windowSeconds: Int
     ) -> QuotaBucket? {
-        let limit = Int(detail.limit) ?? 0
-        guard limit > 0 else { return nil }
+        guard let limit = detail.limit, limit > 0 else { return nil }
         let reportedUsed: Int? = {
-            if let usedStr = detail.used, let n = Int(usedStr) { return n }
-            if let remStr = detail.remaining, let r = Int(remStr) { return max(0, limit - r) }
+            if let used = detail.used { return used }
+            if let remaining = detail.remaining { return max(0, limit - max(0, remaining)) }
             return nil
         }()
         let used = reportedUsed ?? 0
@@ -730,7 +723,7 @@ private struct KimiAPIResponse: Decodable {
 
 private struct KimiAPIUsage: Decodable {
     let scope: String
-    let detail: KimiAPIDetail
+    let detail: KimiAPIDetail?
     let limits: [KimiAPILimit]?
 }
 
@@ -780,10 +773,26 @@ struct KimiAPIWindow: Decodable {
 }
 
 struct KimiAPIDetail: Decodable {
-    let limit: String
-    let used: String?
-    let remaining: String?
+    let limit: Int?
+    let used: Int?
+    let remaining: Int?
     let resetTime: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case limit, used, remaining, resetTime
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func count(_ key: CodingKeys) -> Int? {
+            (try? values.decode(Int.self, forKey: key))
+                ?? (try? values.decode(String.self, forKey: key)).flatMap(Int.init)
+        }
+        limit = count(.limit)
+        used = count(.used)
+        remaining = count(.remaining)
+        resetTime = try values.decodeIfPresent(String.self, forKey: .resetTime)
+    }
 }
 
 private struct KimiMembershipStatsResponse: Decodable {
@@ -796,6 +805,20 @@ private struct KimiMembershipRateLimit: Decodable {
     let ratio: Double?
     let enabled: Bool?
     let resetTime: String?
+    let limit: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case ratio, enabled, resetTime, limit
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        ratio = try values.decodeIfPresent(Double.self, forKey: .ratio)
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled)
+        resetTime = try values.decodeIfPresent(String.self, forKey: .resetTime)
+        limit = (try? values.decode(Double.self, forKey: .limit))
+            ?? (try? values.decode(String.self, forKey: .limit)).flatMap(Double.init)
+    }
 }
 
 private struct KimiSubscriptionBalance: Decodable {
