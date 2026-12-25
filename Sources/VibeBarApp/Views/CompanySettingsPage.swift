@@ -21,14 +21,12 @@ struct CompanySettingsPage: View {
                 if isInSavedLayoutsOnly { savedLayoutsNote }
             }
         }
-        SettingsSectionCard(title: SourceSwitchCopy.sourcesTitle, density: density) {
+        SettingsSectionCard(title: L10n.Settings.Sources.title, density: density) {
             SourceList(sources: sources)
-            if let help = SourceSwitchCopy.sourcesHelp {
-                Text(help)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text(L10n.Settings.Sources.help)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         if company == .grok {
             GrokDesktopHookCard(controller: environment.grokDesktopHook, density: density)
@@ -47,10 +45,10 @@ struct CompanySettingsPage: View {
         HStack(spacing: 10) {
             CompanyBrandIconView(tool: company, size: 20)
                 .frame(width: 24, height: 24)
-            Text(SourceSwitchCopy.showProvider)
+            Text(L10n.Settings.Provider.show)
                 .font(.system(size: 13, weight: .medium))
             Spacer(minLength: 12)
-            Toggle(SourceSwitchCopy.showProvider, isOn: Binding(
+            Toggle(L10n.Settings.Provider.show, isOn: Binding(
                 get: { settingsStore.settings.isCoreProviderVisible(company) },
                 set: { settingsStore.settings.setCoreProviderVisible($0, for: company) }
             ))
@@ -65,9 +63,9 @@ struct CompanySettingsPage: View {
     /// Hidden before hiding reached the menu bar, mini windows and E-ink.
     private var savedLayoutsNote: some View {
         HStack(spacing: 10) {
-            if let note = SourceSwitchCopy.savedLayoutsOnly { sourceCaption(note) }
+            sourceCaption(L10n.Settings.Sources.savedLayoutsOnly)
             Spacer(minLength: 12)
-            Button(SourceSwitchCopy.hideInLayouts) {
+            Button(L10n.Settings.Sources.hideInLayouts) {
                 settingsStore.settings.setCoreProviderVisible(false, for: company)
             }
         }
@@ -230,7 +228,7 @@ private enum SourceStatus: Equatable {
         switch self {
         case .ready: L10n.Settings.ready
         case .needsSetup: L10n.Settings.needsSetup
-        case .notReported: SourceSwitchCopy.notReported
+        case .notReported: L10n.Settings.Sources.notReported
         case .waiting: L10n.Common.Updated.never
         case .off: L10n.Common.off
         case let .failed(reason): reason
@@ -332,7 +330,7 @@ private struct SourceControls: View {
                 if case let .apiCredits(provider?) = source.kind {
                     ConsoleCreditControls(provider: provider)
                         .disabled(!isOn)
-                    if let help = SourceSwitchCopy.readWhileOn { sourceCaption(help) }
+                    sourceCaption(L10n.Settings.Sources.readWhileOn)
                 }
             case .geminiWebQuota: GeminiWebSourceControls()
             case .antigravityQuota: AntigravitySourceControls()
@@ -349,7 +347,7 @@ private struct SourceControls: View {
     /// Read with the subscription's quota, by the same sign-in.
     private var sharedSignIn: some View {
         let owner = DisplayItemCatalog.sources(of: source.company).first { $0.bucketIDs == nil && $0.coversBuckets }
-        return sourceCaption(SourceSwitchCopy.sharedSignIn(source: owner?.name ?? source.company.vendorName))
+        return sourceCaption(L10n.Settings.Sources.sharedSignIn(source: owner?.name ?? source.company.vendorName))
     }
 }
 
@@ -514,9 +512,9 @@ private struct GrokBuildSourceControls: View {
         RouteHealthRows(tools: [.grok])
         Divider()
         VStack(alignment: .leading, spacing: 6) {
-            Text(SourceSwitchCopy.cursorSession)
+            Text(L10n.Settings.Sources.cursorSession)
                 .font(.system(size: 12, weight: .medium))
-            if let help = SourceSwitchCopy.cursorSessionHelp { sourceCaption(help) }
+            sourceCaption(L10n.Settings.Sources.cursorSessionHelp)
             let isDetected = environment.account(for: .cursor)?.source == .cliDetected
             signInLabel(
                 isDetected ? L10n.Settings.cursorSessionDetected : L10n.Settings.cursorNoSession, isPresent: isDetected

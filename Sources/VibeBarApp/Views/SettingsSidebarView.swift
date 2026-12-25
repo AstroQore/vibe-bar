@@ -250,7 +250,7 @@ struct SettingsSidebarView: View {
             providerAccessory(enabled: enabled)
         }
         .contextMenu {
-            Button(enabled ? SourceSwitchCopy.hideProvider : SourceSwitchCopy.showProvider) {
+            Button(enabled ? L10n.Settings.Provider.hide : L10n.Settings.Provider.show) {
                 settingsStore.settings.setCoreProviderVisible(!enabled, for: tool)
             }
         }
@@ -276,7 +276,7 @@ struct SettingsSidebarView: View {
             providerAccessory(enabled: enabled)
         }
         .contextMenu {
-            Button(enabled ? SourceSwitchCopy.hideProvider : SourceSwitchCopy.showProvider) {
+            Button(enabled ? L10n.Settings.Provider.hide : L10n.Settings.Provider.show) {
                 settingsStore.settings.setMiscProviderInstanceVisible(!enabled, forID: instance.id)
             }
         }

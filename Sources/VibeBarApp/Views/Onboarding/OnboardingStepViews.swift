@@ -110,7 +110,7 @@ private struct OnboardingCoreProviderCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
-                Toggle(SourceSwitchCopy.showProvider, isOn: visibilityBinding)
+                Toggle(L10n.Settings.Provider.show, isOn: visibilityBinding)
                     .settingsSwitch()
             }
             credentialHint

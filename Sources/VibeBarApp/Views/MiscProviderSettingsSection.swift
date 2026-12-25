@@ -56,10 +56,10 @@ struct MiscProviderSettingsSection: View {
             }
             Divider()
             HStack(spacing: 10) {
-                Text(SourceSwitchCopy.showProvider)
+                Text(L10n.Settings.Provider.show)
                     .font(.system(size: 13, weight: .medium))
                 Spacer(minLength: 12)
-                Toggle(SourceSwitchCopy.showProvider, isOn: visibilityBinding)
+                Toggle(L10n.Settings.Provider.show, isOn: visibilityBinding)
                     .settingsSwitch()
                     .help(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: tool.menuTitle))
             }

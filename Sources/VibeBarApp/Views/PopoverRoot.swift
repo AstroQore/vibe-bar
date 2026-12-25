@@ -810,10 +810,10 @@ private struct OverviewWaterfall: View {
                 GeminiCombinedCard(density: density)
             } else if tool == .grok {
                 GrokCombinedCard(density: density)
+            } else if tool == .muse {
+                MetaAICombinedCard(density: density)
             } else {
-                // Meta AI's card is Muse Code's, or Muse's when Muse Code is off.
-                let shown = tool.coreProviderMembers.first(where: settingsStore.displayVisibility.showsQuota) ?? tool
-                ProviderQuotaCard(tool: shown, density: density, compact: false)
+                ProviderQuotaCard(tool: tool, density: density, compact: false)
             }
         case .overviewQuotaHistoryAll:
             // Sits with the quota cards, not with the analytics: it is the
@@ -853,7 +853,7 @@ private struct OverviewWaterfall: View {
                     density: density,
                     snapshotOverride: context.grokSnapshot,
                     titleOverride: L10n.Cost.SpaceXAI.title,
-                    emptyMessageOverride: SourceSwitchCopy.spaceXAICostEmpty,
+                    emptyMessageOverride: L10n.Cost.SpaceXAI.empty,
                     toolNameOverride: ToolType.grok.vendorName,
                     heatmapTitleOverride: L10n.Usage.WhenYouUse.spaceXAI
                 )
@@ -1067,6 +1067,92 @@ private struct GeminiCombinedCard: View {
         )
         let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+}
+
+/// Overview card for Meta AI: Muse Code and Muse, each by its own switch. With
+/// one of them to draw it is that product's plain card.
+private struct MetaAICombinedCard: View {
+    let density: Theme.Density
+
+    @EnvironmentObject var environment: AppEnvironment
+    @EnvironmentObject var settingsStore: SettingsStore
+    @EnvironmentObject var quotaService: QuotaService
+
+    var body: some View {
+        let members = settingsStore.displayVisibility.quotaCardMembers(of: .muse) { member in
+            environment.account(for: member).map { $0.source != .notConfigured } ?? false
+                || environment.quota(for: member)?.buckets.isEmpty == false
+        }
+        if members.count > 1 {
+            combined(members)
+        } else {
+            ProviderQuotaCard(tool: members.first ?? .muse, density: density, compact: false)
+        }
+    }
+
+    private func combined(_ members: [ToolType]) -> some View {
+        let anyInFlight = members.contains { member in
+            environment.account(for: member).map { quotaService.inFlightAccountIds.contains($0.id) } ?? false
+        }
+        return VStack(alignment: .leading, spacing: density.cardSpacing) {
+            HStack(alignment: .center, spacing: 8) {
+                ProviderSectionTitle(
+                    tool: .muse,
+                    title: ToolType.muse.vendorName,
+                    subtitle: nil,
+                    titleFontSize: density.titleFontSize,
+                    subtitleFontSize: density.subtitleFontSize,
+                    iconSize: 16,
+                    badgeSize: 24
+                )
+                Spacer(minLength: 4)
+                BorderlessIconButton(systemImage: "arrow.clockwise", help: L10n.Common.refresh) {
+                    environment.refresh(tools: members)
+                }
+                .disabled(anyInFlight)
+                if anyInFlight {
+                    ProgressView().controlSize(.small)
+                        .frame(width: 16, height: 16)
+                }
+            }
+
+            ForEach(members, id: \.self) { member in
+                HStack(alignment: .center, spacing: 6) {
+                    ToolBrandIconView(tool: member, size: 13)
+                        .opacity(0.85)
+                    Text(member.quotaSubProviderName())
+                        .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let badge = planBadge(for: member) {
+                        PlanBadgeView(text: badge, fontSize: max(9, density.subtitleFontSize - 1))
+                    }
+                }
+                .padding(.top, member == members.first ? 0 : 4)
+
+                ProviderQuotaCard(tool: member, density: density, compact: false, embedded: true)
+            }
+        }
+        .padding(density.cardPadding)
+        .background(
+            RoundedRectangle(cornerRadius: density.cardCornerRadius, style: .continuous)
+                .fill(.background.tertiary.opacity(0.6))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: density.cardCornerRadius, style: .continuous)
+                .stroke(.separator.opacity(0.4), lineWidth: 0.5)
+        )
+    }
+
+    private func planBadge(for tool: ToolType) -> String? {
+        let account = environment.account(for: tool)
+        let label = settingsStore.settings.planBadgeLabel(
+            for: tool,
+            quotaPlan: account.flatMap { quotaService.cachedQuota(for: $0.id)?.plan },
+            accountPlan: account?.plan
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label?.isEmpty == false ? label : nil
     }
 }
 
@@ -2272,7 +2358,7 @@ private struct ProviderPageModule: View {
                     .padding(.vertical, 24)
                     .frame(maxWidth: .infinity)
             } else if context.pageTool == .grok {
-                Text(SourceSwitchCopy.spaceXAICostEmpty)
+                Text(L10n.Cost.SpaceXAI.empty)
                     .font(.system(size: density.subtitleFontSize))
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 24)

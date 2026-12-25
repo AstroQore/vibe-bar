@@ -131,3 +131,18 @@ public enum DisplayItemCatalog {
             ?? candidates.first { $0.bucketIDs == nil }
     }
 }
+
+extension DisplayItem {
+    /// What the source is called, in Settings and beside its figures.
+    public var name: String {
+        switch id {
+        case .chatGPTQuota, .claudeQuota: L10n.Settings.Sources.subscriptionQuota
+        case .chatGPTCredits, .claudeCredits: L10n.Quota.Credits.subscription
+        case .openAIAPICredits, .anthropicAPICredits, .googleAPICredits: L10n.Quota.Wallet.apiBalance
+        case .claudeDuet: "Duet"
+        // One switch for the family, named after the product it became.
+        case .grokAll: ToolType.cursor.quotaSubProviderName()
+        default: tools.first?.quotaSubProviderName() ?? id.rawValue
+        }
+    }
+}

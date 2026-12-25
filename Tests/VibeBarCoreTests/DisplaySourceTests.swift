@@ -50,7 +50,8 @@ final class DisplaySourceTests: XCTestCase {
     /// Every quota a company page can draw has one source, and every source
     /// with a switch draws something.
     func testCatalogueCoversEveryDrawnBucketAndNamesNothingElse() {
-        for field in MenuBarFieldCatalog.allFields {
+        // A misc provider's field (Kimi) follows that provider's own switch.
+        for field in MenuBarFieldCatalog.allFields where ToolType.dedicatedCardProviders.contains(field.tool) {
             XCTAssertNotNil(DisplayItemCatalog.item(tool: field.tool, bucketID: field.bucketId), field.id)
         }
         for tool in ToolType.dedicatedCardProviders {
@@ -67,6 +68,13 @@ final class DisplaySourceTests: XCTestCase {
             XCTAssertTrue(ToolType.coreProviderRepresentatives.contains(item.company), item.id.rawValue)
         }
         XCTAssertEqual(Set(DisplayItemCatalog.all.map(\.id)).count, DisplayItemCatalog.all.count)
+    }
+
+    func testAMiscProvidersBucketsAreNeverHiddenByTheSourceSwitches() {
+        var none = AppSettings.default
+        ToolType.coreProviderRepresentatives.forEach { none.setCoreProviderVisible(false, for: $0) }
+        XCTAssertTrue(DisplayVisibility(settings: none).showsBucket(tool: .kimi, id: "kimi.weekly"))
+        XCTAssertTrue(DisplayVisibility(settings: none).showsQuota(.kimi))
     }
 
     func testCompanyPagesListTheirSourcesAndTheReservedOneHasNoSwitch() {
@@ -86,7 +94,27 @@ final class DisplaySourceTests: XCTestCase {
             let names = DisplayItemCatalog.sources(of: company).map(\.name)
             XCTAssertEqual(Set(names).count, names.count, "\(names)")
         }
-        XCTAssertNotEqual(SourceSwitchCopy.subscriptionCredits, L10n.Quota.Wallet.apiBalance)
+        XCTAssertNotEqual(L10n.Quota.Credits.subscription, L10n.Quota.Wallet.apiBalance)
+    }
+
+    /// Meta AI's card draws Muse Code and Muse, each by its own switch.
+    func testTheMetaAICardDrawsBothProductsAndHonoursEachSwitch() throws {
+        var value = settings([.muse])
+        let museCode = try XCTUnwrap(DisplayItemCatalog.item(.museCodeQuota))
+        let muse = try XCTUnwrap(DisplayItemCatalog.item(.museAgentQuota))
+        func members(museSetUp: Bool = true) -> [ToolType] {
+            DisplayVisibility(settings: value).quotaCardMembers(of: .muse) { $0 != .museAgent || museSetUp }
+        }
+        value.setDisplayItem(museCode, on: true)
+        value.setDisplayItem(muse, on: true)
+        XCTAssertEqual(members(), [.muse, .museAgent])
+        XCTAssertEqual(members(museSetUp: false), [.muse])
+        value.setDisplayItem(museCode, on: false)
+        XCTAssertEqual(members(), [.museAgent])
+        XCTAssertEqual(members(museSetUp: false), [.museAgent])
+        value.setDisplayItem(museCode, on: true)
+        value.setDisplayItem(muse, on: false)
+        XCTAssertEqual(members(), [.muse])
     }
 
     // MARK: Settings

@@ -109,6 +109,15 @@ public struct DisplayVisibility: Equatable, Sendable {
         DisplayItemCatalog.sources(of: company).contains { shows($0.id) }
     }
 
+    /// The products drawn in a company's quota card, in catalogue order. A
+    /// secondary product that was never set up (`isSetUp`) adds no section
+    /// beside another; alone it keeps the card, which says how to sign in.
+    public func quotaCardMembers(of company: ToolType, isSetUp: (ToolType) -> Bool) -> [ToolType] {
+        let shown = company.coreProviderMembers.filter(showsQuota)
+        guard shown.count > 1 else { return shown }
+        return shown.filter { $0 == company || isSetUp($0) }
+    }
+
     /// Whether a company has a page: a quota card, or usage of its own.
     public func showsPage(_ tool: ToolType) -> Bool {
         guard let company = tool.coreProviderRepresentative else { return false }

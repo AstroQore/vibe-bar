@@ -64,7 +64,7 @@ struct MiniQuotaWindowView: View {
         ZStack(alignment: .topTrailing) {
             Group {
                 if isAllHidden {
-                    Text(SourceSwitchCopy.turnedOff)
+                    Text(L10n.Quota.Empty.hidden)
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

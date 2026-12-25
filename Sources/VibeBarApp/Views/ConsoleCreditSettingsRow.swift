@@ -76,11 +76,11 @@ private struct OpenAIPlatformTokenField: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(SourceSwitchCopy.platformToken)
+            Text(L10n.Settings.Sources.platformToken)
                 .font(.system(size: 12, weight: .medium))
             HStack {
                 SecureField(
-                    SourceSwitchCopy.platformToken, text: $token,
+                    L10n.Settings.Sources.platformToken, text: $token,
                     prompt: Text(verbatim: OpenAIConsoleCredentialStore.sessionPrefix)
                 )
                 .textFieldStyle(.roundedBorder)
@@ -95,7 +95,7 @@ private struct OpenAIPlatformTokenField: View {
                 }
                 .disabled(environment.consoleCreditTasks[.openAI] != nil)
             }
-            consoleCreditCaption(SourceSwitchCopy.platformTokenHelp)
+            consoleCreditCaption(L10n.Settings.Sources.platformTokenHelp(prefix: OpenAIConsoleCredentialStore.sessionPrefix))
             if let error { consoleCreditCaption(error.message) }
         }
         // Switched off, the field forgets a half-typed token.
@@ -184,7 +184,7 @@ private func consoleCreditCaption(_ message: String) -> some View {
 func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> String {
     switch failure {
     case .noCredential: L10n.Error.noAccountFound
-    case .requiresConsoleSession: L10n.Error.credentialRejected + " · " + SourceSwitchCopy.platformToken
+    case .requiresConsoleSession: L10n.Error.credentialRejected + " · " + L10n.Settings.Sources.platformToken
     case .vaultUnavailable: L10n.Settings.Models.Reason.credentialUnavailable
     case .browserUnavailable: L10n.Settings.Browsers.cookieStoreUnavailable
     case .sessionExpired: L10n.Error.needsReLogin
