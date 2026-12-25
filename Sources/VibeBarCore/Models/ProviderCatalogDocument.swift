@@ -472,6 +472,9 @@ public enum ProviderCatalogDocument {
         }
 
         line()
+        line("Kimi accounts can report a rolling five-hour window and a shared monthly credit pool.")
+        line("The `kimi.weekly` bucket is optional and appears only when the account reports a usable weekly window.")
+        line()
         line("## Harnesses with no tracked quota")
         line()
         line("Ledger tool `noQuotaHarness`, no SubProvider: each request is priced from its model label")

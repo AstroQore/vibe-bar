@@ -534,10 +534,17 @@ public enum MenuBarFieldCatalog {
         option(.mistralVibe, "monthly", "Monthly", "Monthly")
     ]
 
+    // Kept in the catalog for plans that still report this optional window.
+    public static let kimiFields: [MenuBarFieldOption] = [
+        option(.kimi, "kimi.weekly", "Weekly", "Weekly")
+    ]
+
+    public static let fieldProviderTools = ToolType.dedicatedCardProviders + [.kimi]
+
     public static let allFields: [MenuBarFieldOption] =
         codexFields + claudeFields + geminiFields + antigravityFields
             + grokFields + cursorFields + grokBotFields + museFields
-            + museAgentFields + devinFields + mistralVibeFields
+            + museAgentFields + devinFields + mistralVibeFields + kimiFields
 
     public static func fields(for kind: MenuBarItemKind) -> [MenuBarFieldOption] {
         allFields

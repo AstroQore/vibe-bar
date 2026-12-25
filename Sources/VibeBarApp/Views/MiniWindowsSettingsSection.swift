@@ -109,7 +109,7 @@ struct MiniWindowsSettingsSection: View {
 
     private func rebuildLiveness() {
         var quotas: [ToolType: AccountQuota] = [:]
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in MenuBarFieldCatalog.fieldProviderTools {
             if let quota = environment.quota(for: tool) { quotas[tool] = quota }
         }
         var live: Set<String> = []

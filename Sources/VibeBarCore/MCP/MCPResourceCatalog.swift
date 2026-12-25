@@ -97,6 +97,9 @@ public enum MCPResourceCatalog {
             lines.append("| \(tool.vendorName) | \(tool.productName) | `\(tool.rawValue)` |")
         }
         lines.append("")
+        lines.append("Kimi can report a rolling five-hour limit and a shared monthly credit pool.")
+        lines.append("The `kimi.weekly` bucket is optional and depends on the account's plan.")
+        lines.append("")
         lines.append("## Usage / cost axis")
         lines.append("")
         lines.append("| Harness | L1 company | Ledger classification (L2 SubProvider) | harness key | Local evidence |")

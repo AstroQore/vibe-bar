@@ -1235,7 +1235,7 @@ struct MenuBarComposerEditor: View {
         let visibility = settingsStore.displayVisibility
         let shownTools = ToolType.dedicatedCardProviders.filter(visibility.showsQuota)
         var sections: [PaletteQuotaSection] = []
-        for tool in shownTools {
+        for tool in MenuBarFieldCatalog.fieldProviderTools where visibility.showsQuota(tool) {
             let options = merged.filter { $0.tool == tool && visibility.showsBucket(tool: tool, id: $0.bucketId) }
             guard !options.isEmpty else { continue }
             // One entry per L2 SubProvider, so Grok Bot is not filed under
