@@ -123,7 +123,9 @@ final class UsageIdentityTests: XCTestCase {
             """, at: ledgerURL)
         for tool: ToolType in [.codex, .claude, .grok, .muse, .devin, .noQuotaHarness] {
             let url = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: tool)
-            var cache = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let legacyURL = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: tool)
+            let data = try JSONEncoder().encode(CostUsageScanCache.load(homeDirectory: home.path, tool: tool))
+            var cache = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             var entries = try XCTUnwrap(cache["entries"] as? [String: [String: Any]])
             for key in Array(entries.keys) {
                 entries[key]?.removeValue(forKey: "usageParserVersion")
@@ -136,7 +138,8 @@ final class UsageIdentityTests: XCTestCase {
                 entries[key]?["events"] = oldEvents
             }
             cache["entries"] = entries
-            try JSONSerialization.data(withJSONObject: cache).write(to: url, options: .atomic)
+            try FileManager.default.removeItem(at: url)
+            try JSONSerialization.data(withJSONObject: cache).write(to: legacyURL, options: .atomic)
         }
 
         // Claude's cache already holds its ids, so its logs must not be read

@@ -105,7 +105,7 @@ public enum CostUsageScanner {
             collectJSONL(under: $0, includingCompressed: true, discovery: &discovery)
         })
         var aggregator = CostAggregator(tool: .codex, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -124,13 +124,19 @@ public enum CostUsageScanner {
             }
         var allRolloutsRead = discovery.isComplete
         var checkpoint = ContinuousClock.now
-        var seen = Set<[String]>()
+        var seen: CostUsageScanScratch?
+        var deduplicationFailed = false
         // A copied response can occur in multiple restored rollouts.
         // The ledger retains source evidence; totals count each native ID once.
         func firstObservation(_ event: CostUsageScanCache.ParsedEvent) -> Bool {
             guard let identity = event.nativeIdentity else { return true }
-            let namespace = event.harness?.rawValue ?? Harness.codex.rawValue
-            return seen.insert([namespace, identity.kind] + identity.ids).inserted
+            guard !deduplicationFailed else { return false }
+            if seen == nil { seen = CostUsageScanScratch(claude: false) }
+            guard let inserted = seen?.record(harness: event.harness ?? .codex, identity: identity) else {
+                deduplicationFailed = true
+                return false
+            }
+            return inserted
         }
         // An auto-review response logged by its parent and by its own
         // rollout is one request, whichever harness each file names — and
@@ -170,10 +176,7 @@ public enum CostUsageScanner {
                 checkpoint = .now
             }
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .codex,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .codex)
                 var partial = countingGuardianCopies(aggregator).snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -184,6 +187,7 @@ public enum CostUsageScanner {
             // that keyed on the raw path would lose the tiers it had assigned
             // to that rollout's requests and reprice them at today's config.
             let cacheKey = CodexRolloutFile.canonicalPath(file.path)
+            let sourceKey = CostUsageScanCache.entryKey(for: cacheKey)
             if let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection),
                !shouldReparseRollouts || entry.rolloutVersion == codexParserVersion {
                 let priced: [PricedUsageEvent] = autoreleasepool {
@@ -201,7 +205,7 @@ public enum CostUsageScanner {
                         if eventSink != nil {
                             priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                         }
-                        count(event, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
+                        count(event, costUSD: cost, source: sourceKey)
                     }
                     return priced
                 }
@@ -259,7 +263,7 @@ public enum CostUsageScanner {
                     if eventSink != nil {
                         priced.append(PricedUsageEvent(event: parsedEvent, costUSD: optionalCost))
                     }
-                    count(parsedEvent, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
+                    count(parsedEvent, costUSD: cost, source: sourceKey)
                 }
                 // Only a file we actually read describes its own contents.
                 // Caching `[]` against a live fingerprint after a failed read
@@ -285,7 +289,7 @@ public enum CostUsageScanner {
                     // The same rules as a replay: one copy per request.
                     autoreleasepool {
                         for event in entry.events where isRetained(event.date, cutoff: cutoff) {
-                            count(event, costUSD: costUSD(tool: .codex, event: event, pricing: pricing), source: CostUsageScanCache.entryKey(for: cacheKey))
+                            count(event, costUSD: costUSD(tool: .codex, event: event, pricing: pricing), source: sourceKey)
                         }
                     }
                 }
@@ -299,11 +303,9 @@ public enum CostUsageScanner {
         if !shouldReparseRollouts || allRolloutsRead {
             cache.codexParserVersion = codexParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .codex)
         var snapshot = countingGuardianCopies(aggregator).snapshot(jsonlFilesFound: files.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead && !deduplicationFailed)
         return snapshot
     }
 
@@ -960,12 +962,23 @@ public enum CostUsageScanner {
                            alsoIncluding: isClaudeModelCallsRecord)
             + collectClaudeCoworkJSONL(under: coworkRoot)
         var aggregator = CostAggregator(tool: .claude, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .claude, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
         let projection = UsageIdentityProjection(.claude, now: now)
-        var allEvents: [CostUsageScanCache.ParsedEvent] = []
+        let deduplication = CostUsageScanScratch(claude: true)
+        var deduplicationFailed = deduplication == nil
+        func record(_ events: [CostUsageScanCache.ParsedEvent]) {
+            guard let deduplication, !deduplicationFailed else { return }
+            for event in events {
+                let cost = costUSD(tool: .claude, event: event, pricing: pricing)
+                if !deduplication.record(event, cost: cost) {
+                    deduplicationFailed = true
+                    return
+                }
+            }
+        }
         let shouldReparse = cache.parserVersion != claudeParserVersion
         // Same completeness record as the other corrected scanners: the
         // history correction for Claude waits on it.
@@ -974,10 +987,7 @@ public enum CostUsageScanner {
 
         for file in files {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .claude,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .claude)
                 var partial = aggregator.snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -1009,7 +1019,7 @@ public enum CostUsageScanner {
                     if retained.count != entry.events.count {
                         cache.store(retained, for: file.path, mtime: mtime, size: size)
                     }
-                    allEvents.append(contentsOf: retained)
+                    record(retained)
                     return retained
                 }
                 await emitClaude(eventSink, file: file, mtime: mtime, size: size, events: retained, pricing: pricing,
@@ -1023,7 +1033,7 @@ public enum CostUsageScanner {
                     guard calls.didRead else { return ([], false) }
                     coverage.record(eventDates: calls.events.map(\.date), lastWrite: mtime)
                     cache.store(calls.events, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version)
-                    allEvents.append(contentsOf: calls.events)
+                    record(calls.events)
                     return (calls.events, true)
                 }
                 let sourceKey = CostUsageScanCache.entryKey(for: file.path)
@@ -1144,7 +1154,7 @@ public enum CostUsageScanner {
                     )
                 } + unkeyedRows
                 cache.store(parsed, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version)
-                allEvents.append(contentsOf: parsed)
+                record(parsed)
                 return (parsed, true)
             }
             if outcome.didRead {
@@ -1155,7 +1165,7 @@ public enum CostUsageScanner {
             } else {
                 allFilesRead = false
                 if !shouldReparse, let entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size) {
-                    allEvents.append(contentsOf: retainedEvents(entry.events, cutoff: cutoff))
+                    record(retainedEvents(entry.events, cutoff: cutoff))
                 }
             }
         }
@@ -1163,23 +1173,10 @@ public enum CostUsageScanner {
         if !shouldReparse || allFilesRead {
             cache.parserVersion = claudeParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .claude, retentionDays: retentionDays
-        )
-        let deduped = deduplicateClaudeEvents(allEvents)
-        for event in deduped where event.requestStatus != .failed {
-            let cost = costUSD(tool: .claude, event: event, pricing: pricing)
-            aggregator.add(
-                at: event.date,
-                model: event.model,
-                input: event.input,
-                output: event.output,
-                cache: event.cache,
-                costUSD: cost
-            )
-        }
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .claude)
+        let aggregated = !deduplicationFailed && deduplication?.aggregate(into: &aggregator) == true
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && aggregated)
         return snapshot
     }
 
@@ -1325,7 +1322,7 @@ public enum CostUsageScanner {
         // holds.
         let allFiles = chatFiles + telemetryFiles
         var aggregator = CostAggregator(tool: .gemini, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -1344,10 +1341,7 @@ public enum CostUsageScanner {
 
         for file in allFiles {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .gemini,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
                 var partial = aggregator.snapshot(jsonlFilesFound: allFiles.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -1416,9 +1410,7 @@ public enum CostUsageScanner {
         if chatSessions != previouslyCovered {
             cache.coveredSessions = chatSessions.sorted()
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
         var snapshot = aggregator.snapshot(jsonlFilesFound: allFiles.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead)
         return snapshot
@@ -1763,7 +1755,7 @@ public enum CostUsageScanner {
             !migrated.contains($0.deletingLastPathComponent().lastPathComponent)
         })
         var aggregator = CostAggregator(tool: .grok, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -1782,10 +1774,7 @@ public enum CostUsageScanner {
 
         for file in files {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .grok,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .grok)
                 var partial = aggregator.snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -1869,9 +1858,7 @@ public enum CostUsageScanner {
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = grokParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .grok)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         snapshot.scanCoverage?.grokDesktopShares = desktopDays
@@ -1988,7 +1975,7 @@ public enum CostUsageScanner {
             .appendingPathComponent(".local/share/muse/sessions")
         let files = collectMuseSessionLogs(under: root)
         var aggregator = CostAggregator(tool: .muse, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .muse, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -1996,10 +1983,7 @@ public enum CostUsageScanner {
 
         for file in files {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .muse,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .muse)
                 return aggregator.snapshot(jsonlFilesFound: files.count)
             }
             let (mtime, size) = fileFingerprint(file)
@@ -2051,9 +2035,7 @@ public enum CostUsageScanner {
             }
         }
         cache.prune(known: Set(files.map(\.path)))
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .muse, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .muse)
         return aggregator.snapshot(jsonlFilesFound: files.count)
     }
 
@@ -2082,7 +2064,7 @@ public enum CostUsageScanner {
         guard FileManager.default.fileExists(atPath: database.path) else {
             return aggregator.snapshot(jsonlFilesFound: 0)
         }
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .devin, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -2136,9 +2118,7 @@ public enum CostUsageScanner {
                        retainedSince: cutoff, usageParserVersion: usageParserVersion)
         }
         cache.prune(known: [database.path])
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .devin, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .devin)
         return aggregator.snapshot(jsonlFilesFound: didRead || !events.isEmpty ? 1 : 0)
     }
 
@@ -2293,7 +2273,7 @@ public enum CostUsageScanner {
             files += adapter.discoverSessionFiles(homeDirectory: homeDirectory).map { (adapter, $0) }
         }
         var aggregator = CostAggregator(tool: .noQuotaHarness, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .noQuotaHarness, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -2304,10 +2284,7 @@ public enum CostUsageScanner {
 
         for (adapter, file) in files {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .noQuotaHarness,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .noQuotaHarness)
                 var partial = aggregator.snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -2370,9 +2347,7 @@ public enum CostUsageScanner {
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = noQuotaHarnessParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .noQuotaHarness, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .noQuotaHarness)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         return snapshot
@@ -2681,7 +2656,7 @@ public enum CostUsageScanner {
         let unifiedFiles = unifiedAdapter.discoverSessionFiles(homeDirectory: homeDirectory)
             .filter { $0.lastPathComponent == mistralVibeUnifiedCurrentFileName }
         var aggregator = CostAggregator(tool: .mistralVibe, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -2696,10 +2671,7 @@ public enum CostUsageScanner {
         for file in unifiedFiles {
             let sessionID = file.deletingLastPathComponent().lastPathComponent.lowercased()
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .mistralVibe,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .mistralVibe)
                 var partial = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -2763,10 +2735,7 @@ public enum CostUsageScanner {
         var legacyCountedIDs: Set<String> = []
         for file in files {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .mistralVibe,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .mistralVibe)
                 var partial = aggregator.snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -2849,9 +2818,7 @@ public enum CostUsageScanner {
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = mistralVibeParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .mistralVibe)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         return snapshot
@@ -3586,7 +3553,7 @@ public enum CostUsageScanner {
         var discovery = DiscoveryOutcome()
         let cascades = collectAntigravityCascades(under: roots, discovery: &discovery)
         var aggregator = CostAggregator(tool: .antigravity, now: now)
-        var cache = CostUsageScanCacheStore.shared.checkout(
+        var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
@@ -3652,10 +3619,7 @@ public enum CostUsageScanner {
         var returningMoves = Set<String>()
         for cascade in cascades {
             if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .antigravity,
-                    retentionDays: retentionDays, persist: false
-                )
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .antigravity)
                 var partial = aggregator.snapshot(jsonlFilesFound: fileCount)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
@@ -3694,7 +3658,7 @@ public enum CostUsageScanner {
                     continue
                 }
                 let replay = replayFiles.contains(sourceKey)
-                var receipt = savedMoves[sourceKey] ?? (historyStore == nil ? cache.entries[sourceKey]?.movedUsage : nil)
+                var receipt = savedMoves[sourceKey] ?? (historyStore == nil ? cache.movedUsage(forKey: sourceKey) : nil)
                 if let cached, !shouldReparseDatabases, !replay {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -3767,7 +3731,7 @@ public enum CostUsageScanner {
                         continue
                     }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
-                    if let receipt { cache.entries[sourceKey]?.movedUsage = receipt }
+                    if let receipt { cache.setMovedUsage(receipt, forKey: sourceKey) }
                     if let receipt { movedUsage[sourceKey] = receipt }
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
@@ -3898,9 +3862,7 @@ public enum CostUsageScanner {
         if !shouldReparseDatabases || completedRequiredDatabaseReparses {
             cache.antigravityDBParserVersion = antigravityDBParserVersion
         }
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
-        )
+        cache.saveIfDirty(homeDirectory: homeDirectory, tool: .antigravity)
         var snapshot = aggregator.snapshot(jsonlFilesFound: fileCount)
         for point in movedUsage.values.flatMap(\.moves) where point.date >= historyStart {
             coverage.record(start: point.date, lastWrite: point.date)
@@ -4427,55 +4389,6 @@ public enum CostUsageScanner {
     // own container (AGENTS.md § 5). The root, the harness test and the
     // transcript walk are `ClaudeCoworkPaths` in agent-session-kit, reached
     // through the forwarders in `Compat/AgentSessionKitReexport.swift`.
-
-    private static func deduplicateClaudeEvents(
-        _ events: [CostUsageScanCache.ParsedEvent]
-    ) -> [CostUsageScanCache.ParsedEvent] {
-        var keyed: [String: CostUsageScanCache.ParsedEvent] = [:]
-        var unkeyed: [CostUsageScanCache.ParsedEvent] = []
-
-        for event in events {
-            // One API response is one (message id, request id) wherever it
-            // was copied — a resumed, forked or compacted session repeats
-            // the messages it carries over. Both ids are minted by the API,
-            // so two different responses never share them.
-            guard let messageId = event.messageId,
-                  let requestId = event.requestId
-            else {
-                unkeyed.append(event)
-                continue
-            }
-            let key = "\(messageId)\u{0}\(requestId)"
-            if let existing = keyed[key] {
-                if claudeEventWins(candidate: event, existing: existing) {
-                    keyed[key] = event
-                }
-            } else {
-                keyed[key] = event
-            }
-        }
-
-        return keyed.keys.sorted().compactMap { keyed[$0] } + unkeyed
-    }
-
-    private static func claudeEventWins(
-        candidate: CostUsageScanCache.ParsedEvent,
-        existing: CostUsageScanCache.ParsedEvent
-    ) -> Bool {
-        let candidateSidechain = candidate.isSidechain ?? false
-        let existingSidechain = existing.isSidechain ?? false
-        if candidateSidechain != existingSidechain {
-            return !candidateSidechain
-        }
-
-        let candidateRole = candidate.pathRole ?? .parent
-        let existingRole = existing.pathRole ?? .parent
-        if candidateRole != existingRole {
-            return candidateRole == .parent
-        }
-
-        return (candidate.sourceKey ?? "") < (existing.sourceKey ?? "")
-    }
 
     // MARK: - Aggregator
 

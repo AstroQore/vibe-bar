@@ -106,10 +106,7 @@ final class CostUsageServiceLedgerTests: XCTestCase {
         XCTAssertEqual(rescanned.jsonlFilesFound, 1)
         XCTAssertEqual(rescanned.allTimeCostUSD, first.allTimeCostUSD, accuracy: 0.000_01)
 
-        let cache = CostUsageScanCacheStore.shared.checkout(homeDirectory: home.path, tool: .codex, retentionDays: nil)
-        defer {
-            CostUsageScanCacheStore.shared.checkin(cache, homeDirectory: home.path, tool: .codex, retentionDays: nil, persist: false)
-        }
+        let cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex, retentionDays: nil)
         XCTAssertEqual(cache.entries.count, 1)
         let events = try XCTUnwrap(cache.entries.values.first?.events)
         XCTAssertEqual(events.count, 3)

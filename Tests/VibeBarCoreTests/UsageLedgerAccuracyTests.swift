@@ -522,8 +522,9 @@ final class UsageLedgerAccuracyTests: XCTestCase {
         // the ledger take the file again.
         var cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .claude)
         XCTAssertEqual(cache.entries.count, 1)
-        for key in cache.entries.keys { cache.entries[key]?.usageParserVersion = 1 }
-        cache.save(homeDirectory: home.path, tool: .claude)
+        let entry = try XCTUnwrap(cache.entries.values.first)
+        cache.store(entry.events, for: calls.path, mtime: entry.mtime, size: entry.size, usageParserVersion: 1)
+        cache.saveIfDirty(homeDirectory: home.path, tool: .claude)
         try execute(directory, "DELETE FROM ingested_files WHERE tool = 'claude'")
 
         let sink = CapturingSink()

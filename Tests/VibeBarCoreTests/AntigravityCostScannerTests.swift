@@ -1166,11 +1166,9 @@ final class AntigravityCostScannerTests: XCTestCase {
                 includingPropertiesForKeys: nil
             ).first
         ).path
-        let cacheData = try Data(contentsOf: CostUsageScanCache.fileURL(
-            homeDirectory: home.path,
-            tool: .antigravity
-        ))
-        let decodedCache = try JSONDecoder().decode(CostUsageScanCache.self, from: cacheData)
+        let decodedCache = CostUsageScanCache.load(
+            homeDirectory: home.path, tool: .antigravity
+        )
         XCTAssertEqual(
             decodedCache.entries.keys.sorted(),
             [CostUsageScanCache.entryKey(for: scannedDBPath)]

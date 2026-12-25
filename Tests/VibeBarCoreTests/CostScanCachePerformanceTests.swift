@@ -1,16 +1,6 @@
 import XCTest
 @testable import VibeBarCore
 
-/// Covers the scan-cache changes made to stop the cost scan re-parsing every
-/// session file on every pass:
-///
-/// - an oversized cache file is still *used* (the 64 MB rejection turned a
-///   large history into a permanent re-parse loop),
-/// - the cache only writes itself back when something actually changed,
-/// - the warm in-memory copy is reused across passes but yields to the file
-///   whenever the file no longer matches what the copy came from,
-/// - a codex file that could not be read is not cached as "empty" against its
-///   live fingerprint.
 final class CostScanCachePerformanceTests: XCTestCase {
     private func makeTempHome() throws -> URL {
         let url = FileManager.default.temporaryDirectory
@@ -29,14 +19,7 @@ final class CostScanCachePerformanceTests: XCTestCase {
         )
     }
 
-    override func tearDown() {
-        CostUsageScanCacheStore.shared.forget()
-        super.tearDown()
-    }
-
-    // MARK: - A1: size
-
-    func testLoadKeepsACacheLargerThanTheOldSixtyFourMegabyteCap() throws {
+    func testMigratesALegacyCacheLargerThanTheOldSixtyFourMegabyteCap() throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
 
@@ -56,16 +39,17 @@ final class CostScanCachePerformanceTests: XCTestCase {
             mtime: Date(timeIntervalSince1970: 1_700_000_000),
             size: 10
         )
-        cache.save(homeDirectory: home.path, tool: .codex)
-
-        let url = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .codex)
+        let url = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .codex)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(cache).write(to: url)
         let size = try XCTUnwrap(
             (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         )
-        XCTAssertGreaterThan(size, CostUsageScanCache.largeFileWarningBytes)
+        XCTAssertGreaterThan(size, 64 * 1024 * 1024)
 
         let loaded = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
         XCTAssertEqual(loaded.entries.count, 1, "an oversized cache must still be reused")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
     // MARK: - A3: dirty tracking
@@ -117,9 +101,9 @@ final class CostScanCachePerformanceTests: XCTestCase {
         XCTAssertEqual(firstWrite, secondWrite, "a clean cache must not be rewritten")
     }
 
-    // MARK: - A3: warm store
+    // MARK: - Store lifecycle
 
-    func testWarmStoreReusesTheDecodedCacheAndYieldsToAChangedFile() throws {
+    func testReloadSeesAReplacementCache() throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let path = "/Users/example/.claude/projects/p/a.jsonl"
@@ -127,31 +111,29 @@ final class CostScanCachePerformanceTests: XCTestCase {
 
         var cache = CostUsageScanCache()
         cache.store([event(mtime)], for: path, mtime: mtime, size: 7)
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: home.path, tool: .claude, retentionDays: nil
-        )
+        cache.save(homeDirectory: home.path, tool: .claude)
 
-        // Warm hit: the entry survives even though nothing re-read the file.
-        var warm = CostUsageScanCacheStore.shared.checkout(
+        // The entry survives a reopen without re-reading the source log.
+        var warm = CostUsageScanCache.load(
             homeDirectory: home.path, tool: .claude, retentionDays: nil
         )
         XCTAssertEqual(warm.reusable(for: path, mtime: mtime, size: 7)?.count, 1)
 
-        // Someone else rewrites the file: the warm copy must be abandoned.
+        // Someone else rewrites the file: the previous generation must be abandoned.
         var replacement = CostUsageScanCache()
         replacement.store([], for: "/Users/example/.claude/projects/p/b.jsonl", mtime: mtime, size: 9)
         replacement.save(homeDirectory: home.path, tool: .claude)
 
-        warm = CostUsageScanCacheStore.shared.checkout(
+        warm = CostUsageScanCache.load(
             homeDirectory: home.path, tool: .claude, retentionDays: nil
         )
         XCTAssertNil(
             warm.reusable(for: path, mtime: mtime, size: 7),
-            "an externally rewritten cache file must win over the warm copy"
+            "an externally rewritten cache file must win over the previous generation"
         )
     }
 
-    func testWarmStoreReloadsWhenRetentionChanges() throws {
+    func testReloadInvalidatesWhenRetentionChanges() throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let path = "/Users/example/.codex/sessions/a.jsonl"
@@ -159,11 +141,9 @@ final class CostScanCachePerformanceTests: XCTestCase {
 
         var cache = CostUsageScanCache(retentionDays: 30)
         cache.store([event(mtime)], for: path, mtime: mtime, size: 7)
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: home.path, tool: .codex, retentionDays: 30
-        )
+        cache.save(homeDirectory: home.path, tool: .codex)
 
-        var other = CostUsageScanCacheStore.shared.checkout(
+        var other = CostUsageScanCache.load(
             homeDirectory: home.path, tool: .codex, retentionDays: 7
         )
         XCTAssertNil(
@@ -172,7 +152,7 @@ final class CostScanCachePerformanceTests: XCTestCase {
         )
     }
 
-    func testErasingTheCacheAlsoDropsTheWarmCopy() throws {
+    func testErasingTheCacheDropsTheEntries() throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let path = "/Users/example/.codex/sessions/a.jsonl"
@@ -180,16 +160,119 @@ final class CostScanCachePerformanceTests: XCTestCase {
 
         var cache = CostUsageScanCache()
         cache.store([event(mtime)], for: path, mtime: mtime, size: 7)
-        CostUsageScanCacheStore.shared.checkin(
-            cache, homeDirectory: home.path, tool: .codex, retentionDays: nil
-        )
+        cache.save(homeDirectory: home.path, tool: .codex)
 
         CostUsageScanCache.eraseAll(homeDirectory: home.path)
 
-        var afterErase = CostUsageScanCacheStore.shared.checkout(
+        var afterErase = CostUsageScanCache.load(
             homeDirectory: home.path, tool: .codex, retentionDays: nil
         )
         XCTAssertNil(afterErase.reusable(for: path, mtime: mtime, size: 7))
+    }
+
+    func testLegacyMixedKeysAndToolStateMigrateTogether() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let path = "/Users/example/source\"{with brackets}.jsonl"
+        let key = CostUsageScanCache.entryKey(for: path)
+        var old = CostUsageScanCache(entries: [
+            path: .init(mtime: date, size: 42, events: []),
+            key: .init(mtime: date, size: 42, events: [event(date)], usageParserVersion: 8)
+        ], parserVersion: 3)
+        old.coveredSessions = ["gone-session"]
+        let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .gemini)
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(old).write(to: legacy)
+
+        var migrated = CostUsageScanCache.load(homeDirectory: home.path, tool: .gemini)
+        let entry = migrated.reusableEntry(for: path, mtime: date, size: 42)
+        XCTAssertEqual(entry?.events.first?.input, 100)
+        XCTAssertEqual(entry?.usageParserVersion, 8)
+        XCTAssertEqual(migrated.parserVersion, 3)
+        XCTAssertEqual(migrated.coveredSessions, ["gone-session"])
+        XCTAssertEqual(migrated.entries.keys.sorted(), [key])
+    }
+
+    func testFullSnapshotMatchesReparseAfterAppendTruncateRotationAndDeletion() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let sessions = home.appendingPathComponent(".codex/sessions")
+        let archive = home.appendingPathComponent(".codex/archived_sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let file = sessions.appendingPathComponent("session.jsonl")
+        let line = #"{"timestamp":"2025-11-05T06:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":100,"output_tokens":100}}}}"# + "\n"
+        let now = Date(timeIntervalSince1970: 1_762_339_200)
+        func compare(_ count: Int) async {
+            let incremental = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+            CostUsageScanCache.eraseAll(homeDirectory: home.path)
+            let rebuilt = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+            XCTAssertEqual(incremental?.allTimeRequests, count)
+            XCTAssertEqual(incremental, rebuilt)
+        }
+
+        try line.write(to: file, atomically: true, encoding: .utf8)
+        await compare(1)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line.utf8))
+        try handle.close()
+        await compare(2)
+        // Same path and a smaller file: the size invalidates its fingerprint.
+        try line.write(to: file, atomically: true, encoding: .utf8)
+        await compare(1)
+        try FileManager.default.moveItem(at: file, to: archive.appendingPathComponent(file.lastPathComponent))
+        await compare(1)
+        try FileManager.default.removeItem(at: archive.appendingPathComponent(file.lastPathComponent))
+        await compare(0)
+    }
+
+    func testDamagedSQLiteIsPreservedBeforeRebuilding() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let url = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .codex)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let damaged = Data(repeating: 65, count: 4096)
+        try damaged.write(to: url)
+
+        var cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let path = "/Users/example/rollout.jsonl"
+        cache.store([event(date)], for: path, mtime: date, size: 42)
+        cache.saveIfDirty(homeDirectory: home.path, tool: .codex)
+
+        var reloaded = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
+        XCTAssertEqual(reloaded.reusable(for: path, mtime: date, size: 42)?.count, 1)
+        let quarantine = LastGoodStateFile(url: url, maxBytes: .max)
+        let backup = try XCTUnwrap(quarantine.quarantinedNames().last)
+        XCTAssertEqual(try Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent(backup)), damaged)
+    }
+
+    func testMalformedLegacyCacheRebuildDoesNotChangeIngestedUsage() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let sessions = home.appendingPathComponent(".codex/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let log = #"{"timestamp":"2025-11-05T06:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"output_tokens":100}}}}"#
+        try log.write(to: sessions.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
+        let ledger = try UsageEventLedger(url: home.appendingPathComponent("ledger.sqlite3"))
+        let now = Date(timeIntervalSince1970: 1_762_339_200)
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        let before = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
+        let usageBefore = try await ledger.summary(filter)
+        let database = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .codex)
+        try FileManager.default.removeItem(at: database)
+        let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .codex)
+        let broken = #"{"schemaVersion":9,"entries":{"path":{}"# // invalid entry and incomplete object
+        try broken.write(to: legacy, atomically: true, encoding: .utf8)
+        let after = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
+        let usageAfter = try await ledger.summary(filter)
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(usageBefore.requests, usageAfter.requests)
+        XCTAssertEqual(usageBefore.realTotalTokens, usageAfter.realTotalTokens)
+        XCTAssertEqual(usageBefore.costMicros, usageAfter.costMicros)
+        XCTAssertEqual(try String(contentsOf: legacy, encoding: .utf8), broken)
     }
 
     // MARK: - Codex partial-read guard
@@ -248,7 +331,6 @@ final class CostScanCachePerformanceTests: XCTestCase {
             [.posixPermissions: NSNumber(value: Int16(0o600))],
             ofItemAtPath: logURL.path
         )
-        CostUsageScanCacheStore.shared.forget()
         let recovered = await CostUsageScanner.scan(
             tool: .codex, homeDirectory: home.path, now: now
         )
