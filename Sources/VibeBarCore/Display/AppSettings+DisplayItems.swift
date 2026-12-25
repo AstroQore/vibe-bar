@@ -83,7 +83,7 @@ extension AppSettings {
                 ids.formUnion(window.fieldIds)
             }
         }
-        if einkSync.syncEnabled { ids.formUnion(einkSync.selectedQuotaFieldIDs) }
+        if einkSync.syncEnabled { ids.formUnion(einkSync.selectedQuotaFieldIDs(layouts: einkCanvasLayouts)) }
         return ids
     }
 }

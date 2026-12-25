@@ -439,17 +439,21 @@ enum PageModuleCatalog {
         guard let snapshot = detailCostSnapshot(tool: tool, environment: environment),
               snapshot.jsonlFilesFound > 0
         else {
-            result.append(
-                PageModuleDescriptor(
-                    id: .custom("cost-empty:\(tool.rawValue)"),
-                    kind: .costEmpty,
-                    displayName: "\(costTitle) Cost — no data",
-                    defaultColumn: 1,
-                    accent: .cost,
-                    masonryPhase: .cost,
-                    fallbackHeight: FallbackHeight.placeholder
+            // Usage that is switched off is not usage that was not found.
+            let usageTools = tool == .gemini ? ToolType.googleAIPair : [tool]
+            if usageTools.contains(where: environment.settingsStore.displayVisibility.showsUsage) {
+                result.append(
+                    PageModuleDescriptor(
+                        id: .custom("cost-empty:\(tool.rawValue)"),
+                        kind: .costEmpty,
+                        displayName: "\(costTitle) Cost — no data",
+                        defaultColumn: 1,
+                        accent: .cost,
+                        masonryPhase: .cost,
+                        fallbackHeight: FallbackHeight.placeholder
+                    )
                 )
-            )
+            }
             // Neither card depends on cost data, so both still close the page.
             if showsQuotaWindows { result.append(resetHistory) }
             result.append(serviceStatus)
@@ -648,6 +652,7 @@ enum PageModuleCatalog {
         case .grok:
             return grokCostSnapshot(environment: environment)
         default:
+            guard environment.settingsStore.displayVisibility.showsUsage(tool) else { return nil }
             return environment.costService.snapshot(for: tool)
         }
     }

@@ -136,6 +136,23 @@ final class DisplaySourceTests: XCTestCase {
         XCTAssertFalse(visibility.showsAPICredits(.openAI))
     }
 
+    /// A company named only inside a custom E-ink canvas is kept there too.
+    func testACustomEInkLayoutCountsAsASavedLayout() {
+        var before = settings([.claude])
+        before.displayItems = nil
+        before.menuBarItems = []
+        before.miniWindow.windows = []
+        var canvas = EInkCanvasLayout(profile: .quote0, orientation: .degrees0)
+        canvas.elements = [EInkCanvasElement(kind: .text, fieldID: "codex.weekly")]
+        before.einkCanvasLayouts = ["layout-1": canvas]
+        before.einkSync = EInkSyncSettings(apiKeyPresent: true, syncEnabled: true, devices: [EInkDeviceConfig(
+            deviceID: "panel-1", enabled: true, playback: .single(slideID: "a"), taskKeys: ["k1"],
+            slides: [EInkSlide(id: "a", kind: .custom(layoutID: "layout-1"))]
+        )])
+        XCTAssertFalse(before.einkSync.selectedQuotaFieldIDs.contains("codex.weekly"))
+        XCTAssertTrue(SettingsStore.migrated(before).companiesInSavedLayouts.contains(.codex))
+    }
+
     /// Hiding a company used to leave it in the menu bar. It stays there for
     /// that person until they use its switch again.
     func testACompanyHiddenBeforeTheUpdateStaysInSavedLayouts() throws {

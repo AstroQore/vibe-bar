@@ -796,6 +796,42 @@ final class EInkSyncServiceTests: XCTestCase {
         )
     }
 
+    /// Neither a cached assembly nor one still running may answer for the new
+    /// set of sources.
+    func testASourceSwitchReassemblesInsteadOfReusingTheOldSnapshot() async {
+        let client = FakeDotClient()
+        let calls = CallCounter()
+        let sync = EInkSyncService(
+            client: client,
+            store: EInkSyncStateStore(homeDirectory: temporaryHome.path),
+            apiKeyProvider: { .key("synthetic-key") },
+            snapshotProvider: { _ in
+                calls.bump()
+                try? await Task.sleep(for: .milliseconds(80))
+                return EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot())
+            },
+            remoteDashboardURL: { nil },
+            retryDelays: [],
+            snapshotReuseWindow: .seconds(600)
+        )
+        let config = device(slides: [slide("a")], taskKeys: ["k1"], playback: .single(slideID: "a"))
+        sync.apply(settings: EInkSyncSettings(apiKeyPresent: true, syncEnabled: true, devices: [config]), layouts: [:])
+
+        _ = await sync.refresh(deviceID: "panel-1")
+        _ = await sync.refresh(deviceID: "panel-1")
+        XCTAssertEqual(calls.count, 1, "nothing changed, so the assembly is reused")
+
+        sync.displayedQuotasDidChange()
+        let running = Task { await sync.refresh(deviceID: "panel-1") }
+        let started = await waitUntil { calls.count == 2 }
+        XCTAssertTrue(started, "a cached assembly must not survive the switch")
+
+        sync.displayedQuotasDidChange()
+        _ = await sync.refresh(deviceID: "panel-1")
+        XCTAssertEqual(calls.count, 3, "a running pass must not answer for the new sources")
+        _ = await running.value
+    }
+
     func testReplacingARejectedKeyStartsSyncingAgain() async {
         let client = FakeDotClient()
         client.sendErrors = [.unauthorized]

@@ -373,8 +373,13 @@ public final class EInkSyncService: ObservableObject {
     public func wakeFromSleep() { refreshEverything() }
 
     /// Called when a source is switched on or off, so a panel does not keep
-    /// a hidden quota until its next interval.
-    public func displayedQuotasDidChange() { refreshEverything() }
+    /// a hidden quota until its next interval. A new generation, because what
+    /// was assembled or is being pushed still has the old set of sources.
+    public func displayedQuotasDidChange() {
+        configurationGeneration += 1
+        cachedSnapshot = nil
+        restartLoops()
+    }
 
     private func refreshEverything() {
         guard canSync else { return }
