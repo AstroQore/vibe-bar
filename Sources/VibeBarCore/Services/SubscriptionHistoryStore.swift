@@ -185,7 +185,15 @@ public actor SubscriptionHistoryStore {
             let inferredReason = completionReason(
                 for: current, newUsedPercent: used, newResetAt: resetAt, now: now
             )
-            if let reason = receipt == nil ? inferredReason : .refillDetected {
+            // A duplicate Antigravity CLI row can move a live deadline without
+            // refilling the allowance. Before the old boundary, a deadline-only
+            // reset needs an advance of at least 90% of the fixed window.
+            let acceptsDeadlineOnlyReset = quota.tool != .antigravity
+                || bucket.hasRollingReset
+                || now >= current.windowEnd
+                || resetAt.timeIntervalSince(current.windowEnd) >= TimeInterval(current.rawWindowSeconds ?? 0) * 0.90
+            if let reason = receipt == nil ? inferredReason : .refillDetected,
+               reason != .scheduledReset || acceptsDeadlineOnlyReset {
                 current.resetDetails = QuotaResetDetails(
                     previousResetAt: current.windowEnd, nextResetAt: resetAt,
                     previousUsedPercent: current.lastUsedPercent, nextUsedPercent: used,

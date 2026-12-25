@@ -32,7 +32,8 @@ enum AntigravityRefillEvidence {
         sample.tool == .antigravity
             && sample.completionReason == .refillDetected
             && sample.creditRedemptionDate == nil
-            && sample.resetKind == .earlyClockUnchanged
+            && sample.resetKind != .onSchedule
+            && sample.resetKind != .earlyClockRestarted
             && sample.resetDetails == nil
             && sample.lastUsedPercent < 5
     }

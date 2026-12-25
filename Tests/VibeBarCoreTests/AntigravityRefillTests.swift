@@ -131,6 +131,53 @@ final class AntigravityRefillTests: XCTestCase {
         XCTAssertTrue(replaySamples.isEmpty)
     }
 
+    func testAntigravityDuplicateCLIDeadlineKeepsOpenCycle() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let url = directory.appendingPathComponent("live.json")
+        let oldStore = SubscriptionHistoryStore(fileURL: url)
+        await observe(oldStore, point(0, 7))
+        await oldStore.flushPendingWrites()
+
+        let date = ISO8601DateFormatter()
+        let laterReset = at(window + 3_600)
+        let output = """
+        {"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+          {"id":"gemini-5h","window":"5h","remaining_fraction":0.93,"reset_time":"\(date.string(from: reset))"},
+          {"id":"gemini-5h","window":"5h","remaining_fraction":0.97,"reset_time":"\(date.string(from: laterReset))"}
+        ]}]}}}
+        """
+        let snapshot = try AntigravityResponseParser.parseCLIUsage(data: Data(output.utf8))
+        let store = SubscriptionHistoryStore(fileURL: url)
+        let quota = AccountQuota(accountId: account, tool: .antigravity, buckets: snapshot.buckets, queriedAt: at(300))
+        await store.observe(quota, now: at(300))
+
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        let current = try XCTUnwrap(samples.first)
+        XCTAssertFalse(current.isCompleted)
+        XCTAssertEqual(current.firstSeenAt, at(0))
+        XCTAssertEqual(current.windowStart, at(3_600))
+        XCTAssertEqual(current.windowEnd, laterReset)
+        XCTAssertEqual(current.observationCount, 2)
+    }
+
+    func testAntigravityDeadlineAdvanceStillClosesOnCrossingOrNearFullWindow() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let cases = [(observed: window + 60, advance: 3_600), (observed: window - 300, advance: 16_200)]
+        for (index, testCase) in cases.enumerated() {
+            let store = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("scheduled-\(index).json"))
+            await observe(store, point(0, 7))
+            let newReset = at(window + testCase.advance)
+            await observe(store, point(testCase.observed, 7, resetAt: newReset))
+            let samples = await store.allSamples()
+            XCTAssertEqual(samples.count, 2)
+            XCTAssertEqual(samples.first?.completionReason, .scheduledReset)
+            XCTAssertEqual(samples.first?.resetKind, .onSchedule)
+            XCTAssertEqual(samples.last?.windowEnd, newReset)
+            XCTAssertEqual(samples.last?.isCompleted, false)
+        }
+    }
+
     func testAntigravityRecordsNearEmptyDropAndExplicitReceiptOnSameClock() async throws {
         let directory = try makeTemporaryVibeBarHome()
         let store = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("history.json"))
@@ -196,6 +243,38 @@ final class AntigravityRefillTests: XCTestCase {
         let reloaded = await reopened.allSamples()
         XCTAssertEqual(reloaded, all)
         XCTAssertEqual(try Data(contentsOf: url), persisted)
+    }
+
+    func testAntigravityLegacyRepairMergesSameWindowWithoutClassifiedEvidence() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let kinds: [SubscriptionWindowSample.ResetKind?] = [
+            nil, .unobserved, .earlyUnclear, .earlyClockUnchanged, .onSchedule, .earlyClockRestarted
+        ]
+        for (index, kind) in kinds.enumerated() {
+            let url = directory.appendingPathComponent("legacy-\(index).json")
+            var jitter = fragment(from: 0, to: 600, previous: 4.99, next: 0, peak: 4.99, count: 2)
+            jitter.resetKind = kind
+            jitter.resetDetails = nil
+            let successor = SubscriptionWindowSample(
+                accountId: account, tool: .antigravity, bucketId: bucketID, windowEnd: at(window + 60),
+                windowStart: at(60), rawWindowSeconds: window, peakUsedPercent: 1.65, lastUsedPercent: 1.65,
+                observationCount: 2, firstSeenAt: at(600), lastSeenAt: at(900)
+            )
+            try writeLegacy([jitter, successor], to: url, repairVersion: 1)
+            let store = SubscriptionHistoryStore(fileURL: url)
+            await store.importLegacyTimeline([], retentionDays: 3_650)
+
+            let samples = await SubscriptionHistoryStore(fileURL: url).allSamples()
+            if kind == .onSchedule || kind == .earlyClockRestarted {
+                XCTAssertEqual(samples, [jitter, successor], "reset kind: \(String(describing: kind))")
+            } else {
+                XCTAssertEqual(samples.count, 1, "reset kind: \(String(describing: kind))")
+                XCTAssertEqual(samples.last?.observationCount, 4)
+                XCTAssertEqual(samples.last?.firstSeenAt, jitter.firstSeenAt)
+                XCTAssertEqual(samples.last?.windowEnd, successor.windowEnd)
+                XCTAssertEqual(samples.last?.isCompleted, false)
+            }
+        }
     }
 
     func testAntigravityLegacyRepairRetainsAmbiguousAndLargeDrops() async throws {
