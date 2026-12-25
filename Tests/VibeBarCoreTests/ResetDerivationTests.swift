@@ -790,3 +790,23 @@ extension ResetDerivationTests {
         XCTAssertEqual(resumed.last?.lastUsedPercent, 46)
     }
 }
+
+extension ResetDerivationTests {
+    func testRetentionWithinRecoveredTail() async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        let day = 86400
+        for i in 0...10 {
+            let r = row((i*day, i < 8 ? 60 : 10, (i < 8 ? 8 : 16)*day), window: 8*day, tool: .codex)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 30)
+            await store.flushPendingWrites()
+        }
+        await store.prune(retentionDays: 30, now: at(39*day))
+        await store.flushPendingWrites()
+        let retained = await store.allSamples()
+        XCTAssertEqual(retained.count, 1)
+        XCTAssertEqual(retained.last?.firstSeenAt, at(8*day))
+        let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(recovered, retained)
+    }
+}

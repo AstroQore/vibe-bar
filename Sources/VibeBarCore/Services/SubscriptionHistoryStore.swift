@@ -237,7 +237,14 @@ public actor SubscriptionHistoryStore {
                 .map(\.credit), samples: storage.samples, positions: frozen)
             let full = Self.projection(seed: checkpoint.open, readings: tail, receipts: events, previous: previous)
             let cycles = full.cycles
-            additions += cycles
+            // A retained open cycle may still depend on rows older than the
+            // cutoff. Filter only the recovered output, keeping the full
+            // evidence for checkpoint comparisons and later corrections.
+            if now == nil, rewind == nil, let cutoff = storage.retentionCutoff {
+                additions += cycles.filter { ($0.completedAt ?? $0.lastSeenAt) >= cutoff }
+            } else {
+                additions += cycles
+            }
             // Compare the split replay with the unsplit one. A rejected
             // flip can disappear completely from the final boundaries.
             // A single forward clock jump cannot checkpoint itself.
