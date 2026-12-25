@@ -263,7 +263,6 @@ public enum QuotaCapacityEstimator {
     /// A drop of at least this many points between two reads is a refill:
     /// within one cycle used percent only grows, and one point absorbs
     /// rounding.
-    public static let refillDropPoints = 2.0
     /// A refill whose time is bracketed this tightly counts as known.
     public static let refillTimeTolerance: TimeInterval = 30 * 60
     /// Reads further apart than this could hide a refill and the climb after
@@ -276,15 +275,9 @@ public enum QuotaCapacityEstimator {
     /// Decide where to start counting, from what was already recorded — no
     /// new collection:
     ///
-    /// - `observations`: the bucket's used-percent reads
-    ///   (`QuotaService.observationsByAccountBucket`); a fall of
-    ///   `refillDropPoints` between two reads is a refill in between. Antigravity
-    ///   uses a stronger usage-only signal shared with subscription history.
-    /// - `cycles`: the bucket's inferred cycles (`SubscriptionHistoryStore`);
-    ///   one that completed inside the window is a refill, bracketed by its
-    ///   `resetDetails`, or exact when a credit receipt is attached.
-    /// - `redemptions`: the account's reset-credit events; a receipt is an
-    ///   exact time, an inferred one is bracketed by `observedAfter`.
+    /// - `observations`: point samples used to measure gaps and baselines.
+    /// - `cycles`: completed boundaries from subscription history, including
+    ///   the observation bracket or an attached redemption receipt.
     ///
     /// The latest refill inside the window wins. When its time is bracketed
     /// within `refillTimeTolerance`, counting starts at the bracket's end (the
@@ -298,8 +291,7 @@ public enum QuotaCapacityEstimator {
         windowStart: Date,
         now: Date,
         observations: [FillTimelinePoint],
-        cycles: [SubscriptionWindowSample],
-        redemptions: [ResetCreditEvent]
+        cycles: [SubscriptionWindowSample]
     ) -> CountingStart {
         struct Refill {
             let lower: Date?
@@ -320,17 +312,10 @@ public enum QuotaCapacityEstimator {
         let points = observations
             .filter { $0.accountId == accountId && $0.bucketId == bucketId && $0.sampledAt <= now }
             .sorted { $0.sampledAt < $1.sampledAt }
-        for (previous, next) in zip(points, points.dropFirst()) {
-            let isRefill = next.tool == .antigravity
-                ? AntigravityRefillEvidence.isDecisiveDrop(previous: previous.usedPercent, current: next.usedPercent)
-                : previous.usedPercent - next.usedPercent >= refillDropPoints
-            guard isRefill, !opensWindow(previousReset: previous.resetAt, nextReset: next.resetAt,
-                               after: previous.sampledAt, before: next.sampledAt) else { continue }
-            refills.append(Refill(lower: previous.sampledAt, upper: next.sampledAt, baseline: next.usedPercent))
-        }
         for cycle in cycles where cycle.accountId == accountId && cycle.bucketId == bucketId {
             guard let completedAt = cycle.completedAt,
-                  !AntigravityRefillEvidence.isUncorroboratedStoredRefill(cycle)
+                  cycle.hasObservationGap != true,
+                  cycle.resetKind == .onSchedule || cycle.hasEarlyResetMarker || cycle.creditRedemptionDate != nil
             else { continue }
             if let credit = cycle.creditRedemptionDate, !cycle.creditRedemptionInferred {
                 refills.append(Refill(lower: credit, upper: credit, baseline: 0))
@@ -343,12 +328,6 @@ public enum QuotaCapacityEstimator {
                 refills.append(Refill(lower: cycle.lastSeenAt < completedAt ? cycle.lastSeenAt : nil, upper: completedAt, baseline: nil))
             }
         }
-        for credit in redemptions where credit.clears?.contains(bucketId) ?? true {
-            refills.append(credit.isInferred
-                ? Refill(lower: credit.observedAfter, upper: credit.occurredAt, baseline: nil)
-                : Refill(lower: credit.occurredAt, upper: credit.occurredAt, baseline: 0))
-        }
-
         let inside = refills.filter { refill in
             guard refill.upper <= now, refill.upper > windowStart else { return false }
             return (refill.lower ?? refill.upper) >= windowStart

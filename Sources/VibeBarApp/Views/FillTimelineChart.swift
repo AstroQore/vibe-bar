@@ -34,6 +34,7 @@ struct FillTimelineChart: View {
         var samples: [SubscriptionWindowSample] = []
         var limit = 0
         var visible: [SubscriptionWindowSample] = []
+        var earlyCount = 0
     }
 
     @State private var cycleCache = CycleCache()
@@ -104,7 +105,7 @@ struct FillTimelineChart: View {
                 .font(.system(size: max(8, density.subtitleFontSize - 3), design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            earlyRefillNote(cycles)
+            earlyRefillNote(cycleCache.earlyCount)
             axis(cycles)
         }
         .padding(.top, 4)
@@ -127,6 +128,7 @@ struct FillTimelineChart: View {
         cycleCache.samples = samples
         cycleCache.limit = limit
         cycleCache.visible = visible
+        cycleCache.earlyCount = visible.count { $0.hasEarlyResetMarker || ($0.refilledEarly && $0.creditRedemptionDate != nil) }
         return visible
     }
 
@@ -197,7 +199,7 @@ struct FillTimelineChart: View {
                     // its quota fills its track to the top, where a marker
                     // would be the same colour as the fill under it. Shrinks
                     // with the bar so it never overlaps its neighbour.
-                    if cycle.isCompleted && (cycle.refilledEarly || cycle.creditRedemptionDate != nil) {
+                    if cycle.isCompleted && (cycle.hasEarlyResetMarker || cycle.creditRedemptionDate != nil) {
                         let kind = ResetJournalKind(cycle)
                         let diameter = min(12, barWidth)
                         let bounds = CGRect(x: rect.midX - diameter / 2, y: 0, width: diameter, height: diameter)
@@ -254,8 +256,7 @@ struct FillTimelineChart: View {
     }
 
     @ViewBuilder
-    private func earlyRefillNote(_ cycles: [SubscriptionWindowSample]) -> some View {
-        let early = cycles.filter(\.refilledEarly).count
+    private func earlyRefillNote(_ early: Int) -> some View {
         if early > 0 {
             Text(L10n.ResetHistory.earlyRefillCount(count: early))
             .font(.system(size: max(7.5, density.subtitleFontSize - 4), design: .rounded))

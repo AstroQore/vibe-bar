@@ -1,13 +1,6 @@
 import Foundation
 
-/// Persists inferred subscription cycles, not point-in-time samples.
-///
-/// Small `resetAt` changes remain forecast drift, but a move of at least ten
-/// percent of the quota window is independent reset evidence. The active cycle
-/// is finalized when usage materially drops, reset time clearly advances, or
-/// concordant weak usage/reset signals jointly cross the evidence threshold.
-/// This catches low-use and between-poll refills without turning a few seconds
-/// of reset-time drift into thousands of fake weekly cycles.
+/// Persists subscription cycles and the evidence needed to settle an early boundary.
 public actor SubscriptionHistoryStore {
     public static let shared = SubscriptionHistoryStore()
 
@@ -17,7 +10,16 @@ public actor SubscriptionHistoryStore {
         var identity: String?
     }
 
+    private struct PendingReset: Codable {
+        var details: QuotaResetDetails
+        var next: SubscriptionWindowSample
+        var credit: ResetCreditEvent?
+    }
+
     private struct Storage: Codable {
+        var pendingResets: [SubscriptionHistoryKey: PendingReset]?
+        var boundaryRepairVersion: Int?
+
         var schemaVersion: Int
         var legacyTimelineImported: Bool
         /// One-time repair pass for reset transitions that older builds missed
@@ -85,6 +87,14 @@ public actor SubscriptionHistoryStore {
     private var pendingFlushTask: Task<Void, Never>?
     private var pendingStorage: Storage?
 
+    private static let deadlineTolerance: TimeInterval = 120
+    private static let earlyLead: TimeInterval = 30 * 60
+    static let rollbackGrace: TimeInterval = 45 * 60
+    private static let confirmationDelay: TimeInterval = 60
+    private static let nearEmpty = 5.0
+    private static let idle = 0.5
+    private static let currentBoundaryRepairVersion = 1
+
     private static let storageSchemaVersion = 2
     private static let saveThrottleInterval: TimeInterval = 30
     private static let maxFileBytes = 16 * 1024 * 1024
@@ -144,124 +154,157 @@ public actor SubscriptionHistoryStore {
 
         var (storage, index) = loadIndexed()
         var dirty = false
-        var completedNow: [Int] = []
+        var boundaryChanged = false
         if observeFeatures(quota, now: now, storage: &storage) { dirty = true }
-        // A rolling reset is the next expiry of a trailing count, not the
-        // end of a cycle: reading each expiry as a completed cycle would
-        // fill the history with cycles nothing ever reset. So a rolling read
-        // never begins or extends a cycle — but it can end one a real
-        // deadline began, as when a spent allowance refills and is read
-        // untouched, its reset sliding from then on.
-        for bucket in quota.buckets where bucket.supportsForecast {
-            guard let resetAt = bucket.resetAt, bucket.usedPercent.isFinite else { continue }
-            let used = clamp(bucket.usedPercent)
+        let priorReceipts = storage.redemptions
+        if recordResetCredits(quota, now: now, storage: &storage, index: index) { dirty = true }
+        let receipts = (storage.redemptions ?? []).filter { $0.accountId == quota.accountId }.map(\.credit)
+        for bucket in quota.buckets where bucket.supportsForecast && bucket.usedPercent.isFinite {
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-            // This bucket's own samples, not the whole file.
             let positions = index[key] ?? []
-            let currentIndex = positions
-                .filter { !storage.samples[$0].isCompleted }
-                .max { storage.samples[$0].lastSeenAt < storage.samples[$1].lastSeenAt }
-
-            guard let currentIndex else {
-                if bucket.hasRollingReset { continue }
+            let used = clamp(bucket.usedPercent)
+            guard let currentIndex = positions.last(where: { !storage.samples[$0].isCompleted }) else {
+                guard let resetAt = bucket.resetAt, !bucket.hasRollingReset,
+                      positions.last.map({ storage.samples[$0].lastSeenAt < now }) ?? true else { continue }
                 index[key, default: []].append(storage.samples.count)
-                storage.samples.append(makeCurrentSample(
-                    quota: quota,
-                    bucket: bucket,
-                    used: used,
-                    resetAt: resetAt,
-                    now: now
-                ))
+                storage.samples.append(makeCurrentSample(quota: quota, bucket: bucket, used: used, resetAt: resetAt, now: now))
                 dirty = true
                 continue
             }
-
             var current = storage.samples[currentIndex]
-            let receipts = quota.tool == .antigravity ? quota.resetCredits?.redemptions : nil
-            let receipt = receipts?.lazy.filter { event in
-                !event.isInferred && event.occurredAt > current.lastSeenAt && event.occurredAt <= now
-                    && (event.clears?.contains(bucket.id) ?? true)
-            }.max { $0.occurredAt < $1.occurredAt }
-            let inferredReason = completionReason(
-                for: current, newUsedPercent: used, newResetAt: resetAt, now: now
-            )
-            // A duplicate Antigravity CLI row can move a live deadline without
-            // refilling the allowance. Before the old boundary, a deadline-only
-            // reset needs an advance of at least 90% of the fixed window.
-            let acceptsDeadlineOnlyReset = quota.tool != .antigravity
-                || bucket.hasRollingReset
-                || now >= current.windowEnd
-                || resetAt.timeIntervalSince(current.windowEnd) >= TimeInterval(current.rawWindowSeconds ?? 0) * 0.90
-            if let reason = receipt == nil ? inferredReason : .refillDetected,
-               reason != .scheduledReset || acceptsDeadlineOnlyReset {
-                current.resetDetails = QuotaResetDetails(
-                    previousResetAt: current.windowEnd, nextResetAt: resetAt,
-                    previousUsedPercent: current.lastUsedPercent, nextUsedPercent: used,
-                    observedAfter: current.lastSeenAt, observedBefore: now,
-                    plan: quota.plan
-                )
-                current.completedAt = now
-                current.completionReason = reason
-                if let receipt { Self.markCreditReset(receipt, on: &current) }
-                // Classified before `windowEnd` is overwritten below: the reset
-                // this cycle was still carrying is one of the two inputs, and
-                // that is the last moment it exists.
-                current.resetKind = Self.classifyReset(
-                    reportedResetAt: current.windowEnd,
-                    newResetAt: resetAt,
-                    observedAt: now,
-                    rawWindowSeconds: current.rawWindowSeconds
-                )
-                // Read before `current` is written back, so the cycle that is
-                // closing right now is still open in the array and excludes
-                // itself — as it did when this scanned every sample.
-                current.intervalSeconds = Self.previousRefill(
-                    in: storage.samples,
-                    positions: positions,
-                    before: now
-                ).map { now.timeIntervalSince($0) }
-                // The observed refill time is more useful than a stale reset
-                // forecast when providers reset early or late.
-                current.windowEnd = now
+            let deadline = bucket.resetAt
+            guard now > current.lastSeenAt else { continue }
+
+            // During grace a provider can publish a stale copy of the old
+            // window even after two reads agreed on its replacement.
+            if let priorIndex = positions.last(where: { storage.samples[$0].isCompleted }),
+               let details = storage.samples[priorIndex].resetDetails,
+               let confirmed = storage.samples[priorIndex].resetConfirmedAt,
+               let oldDeadline = details.previousResetAt,
+               now.timeIntervalSince(confirmed) <= Self.rollbackGrace,
+               Self.matchesOldState(details, used: used, deadline: deadline) {
+                var prior = storage.samples[priorIndex]
+                if let tentative = storage.pendingResets?.removeValue(forKey: key) {
+                    Self.mergeObservations(tentative.next, into: &current)
+                }
+                Self.mergeObservations(current, into: &prior)
+                prior.windowEnd = oldDeadline
+                prior.completedAt = nil
+                prior.completionReason = nil
+                prior.resetKind = nil
+                prior.resetDetails = nil
+                prior.resetConfirmedAt = nil
+                prior.intervalSeconds = nil
+                prior.creditResetAt = nil
+                prior.creditResetID = nil
+                prior.creditResetInferred = nil
+                Self.accumulate(used, now: now, in: &prior)
+                storage.samples[currentIndex] = prior
+                storage.samples.remove(at: priorIndex)
+                index = Self.buildIndex(storage.samples)
+                dirty = true
+                boundaryChanged = true
+                continue
+            }
+
+            if var pending = storage.pendingResets?[key] {
+                guard now > pending.next.lastSeenAt else { continue }
+                let matchesOld = Self.matchesOldState(pending.details, used: used, deadline: deadline)
+                let matchesNew = !matchesOld && Self.matchesNewState(pending, used: used, deadline: deadline, now: now)
+                if matchesNew {
+                    if pending.credit == nil {
+                        pending.credit = Self.availableCredit(receipts, samples: storage.samples, positions: positions,
+                                                              current: current, now: pending.next.firstSeenAt)
+                    }
+                    Self.accumulate(used, now: now, in: &pending.next)
+                    if now.timeIntervalSince(pending.next.firstSeenAt) >= Self.confirmationDelay {
+                        Self.close(&current, details: pending.details, at: pending.next.firstSeenAt,
+                                   reason: .refillDetected, credit: pending.credit, confirmedAt: now,
+                                   samples: storage.samples, positions: positions)
+                        storage.samples[currentIndex] = current
+                        index[key, default: []].append(storage.samples.count)
+                        storage.samples.append(pending.next)
+                        storage.pendingResets?.removeValue(forKey: key)
+                    } else {
+                        storage.pendingResets?[key] = pending
+                    }
+                    dirty = true
+                    boundaryChanged = true
+                    continue
+                }
+                Self.mergeObservations(pending.next, into: &current)
+                // Keep the pre-candidate reading as the baseline when the
+                // next read is neither a confirmation nor the old state.
+                current.lastUsedPercent = pending.details.previousUsedPercent
+                storage.pendingResets?.removeValue(forKey: key)
+                boundaryChanged = true
+            }
+
+            let advance = deadline?.timeIntervalSince(current.windowEnd) ?? 0
+            let seconds = bucket.rawWindowSeconds ?? current.rawWindowSeconds
+            let idleSlide = current.lastUsedPercent <= Self.idle && used <= Self.idle
+                && (deadline == nil || Self.isFullWindow(deadline, at: now, seconds: seconds) || bucket.hasRollingReset)
+            if idleSlide {
+                if let deadline, advance >= Self.deadlineTolerance {
+                    current.windowEnd = deadline
+                    current.windowStart = seconds.map { deadline.addingTimeInterval(-Double($0)) }
+                }
+            } else if let deadline, now >= current.windowEnd, advance >= Self.deadlineTolerance {
+                let details = Self.resetDetails(current, quota: quota, used: used, deadline: deadline, now: now)
+                let gap = current.rawWindowSeconds.flatMap { oldSeconds in
+                    seconds.map { newSeconds in
+                        oldSeconds > 0 && newSeconds > 0
+                            && deadline.timeIntervalSince(current.windowEnd) >= Double(oldSeconds) + Double(newSeconds) - Self.deadlineTolerance
+                            && now.timeIntervalSince(current.windowEnd) >= Double(oldSeconds) - Self.deadlineTolerance
+                    }
+                } ?? false
+                // Keep the known old boundary and leave a gap on the time axis
+                // when one or more complete windows passed while offline.
+                let boundary = gap ? current.windowEnd : now
+                Self.close(&current, details: details, at: boundary, reason: .scheduledReset,
+                           samples: storage.samples, positions: positions)
+                current.hasObservationGap = gap ? true : nil
+                if gap { current.intervalSeconds = nil }
                 storage.samples[currentIndex] = current
-                completedNow.append(currentIndex)
                 if !bucket.hasRollingReset {
                     index[key, default: []].append(storage.samples.count)
-                    storage.samples.append(makeCurrentSample(
-                        quota: quota,
-                        bucket: bucket,
-                        used: used,
-                        resetAt: resetAt,
-                        now: now
-                    ))
+                    storage.samples.append(makeCurrentSample(quota: quota, bucket: bucket, used: used, resetAt: deadline, now: now))
                 }
-            } else if bucket.hasRollingReset {
+                dirty = true
+                boundaryChanged = true
                 continue
-            } else {
-                current.windowEnd = resetAt
-                current.windowStart = bucket.rawWindowSeconds.map {
-                    resetAt.addingTimeInterval(-TimeInterval($0))
-                } ?? current.windowStart
-                current.rawWindowSeconds = bucket.rawWindowSeconds ?? current.rawWindowSeconds
-                current.peakUsedPercent = max(current.peakUsedPercent, used)
-                current.lastUsedPercent = used
-                current.observationCount += 1
-                current.lastSeenAt = max(current.lastSeenAt, now)
-                storage.samples[currentIndex] = current
+            } else if now < current.windowEnd, used < current.lastUsedPercent {
+                let matchedCredit = Self.availableCredit(receipts, samples: storage.samples, positions: positions,
+                                                          current: current, now: now)
+                let isProviderReset = !bucket.hasRollingReset && used <= Self.nearEmpty
+                    && current.windowEnd.timeIntervalSince(now) > Self.earlyLead && advance > Self.earlyLead
+                    && Self.isMaterialRefill(tool: current.tool, previous: current.lastUsedPercent,
+                                             peak: current.peakUsedPercent, current: used)
+                if !bucket.hasRollingReset && (matchedCredit != nil || isProviderReset) {
+                    let nextDeadline = advance >= Self.deadlineTolerance ? deadline ?? current.windowEnd : current.windowEnd
+                    let details = Self.resetDetails(current, quota: quota, used: used, deadline: nextDeadline, now: now)
+                    let next = makeCurrentSample(quota: quota, bucket: bucket, used: used, resetAt: nextDeadline, now: now)
+                    if storage.pendingResets == nil { storage.pendingResets = [:] }
+                    storage.pendingResets?[key] = PendingReset(details: details, next: next, credit: matchedCredit)
+                    dirty = true
+                    boundaryChanged = true
+                    continue
+                }
             }
+            current.rawWindowSeconds = seconds
+            Self.accumulate(used, now: now, in: &current)
+            storage.samples[currentIndex] = current
             dirty = true
         }
-        // After the cycles, so a credit spent in this interval can be matched
-        // to the refill this same read just closed.
-        if observeResetCredits(quota, now: now, storage: &storage, index: index, completedNow: completedNow) {
+        if storage.redemptions != priorReceipts, attachResetCredits(receipts, accountId: quota.accountId, storage: &storage, index: index) {
             dirty = true
+            boundaryChanged = true
         }
-
         guard dirty else { return }
         // Pruning renumbers everything left; anything else kept the index in
         // step above and can hand it straight back.
         let pruned = pruneInPlace(&storage, retentionDays: retentionDays, now: now)
-        save(storage, index: pruned ? nil : index)
+        save(storage, index: pruned ? nil : index, immediately: boundaryChanged)
     }
 
     /// One-time best-effort migration from the old hourly fill timeline.
@@ -352,9 +395,76 @@ public actor SubscriptionHistoryStore {
         if needsAntigravityRefillRepair && !isFileUnreadable {
             storage.antigravityRefillRepairVersion = Self.currentAntigravityRefillRepairVersion
         }
-        guard needsTimelineWork || needsAntigravityRefillRepair || repaired else { return }
+        let needsBoundaryRepair = !isFileUnreadable
+            && (storage.boundaryRepairVersion ?? 0) < Self.currentBoundaryRepairVersion
+        if needsBoundaryRepair {
+            let index = Self.buildIndex(storage.samples)
+            let byAccount = Dictionary(grouping: storage.redemptions ?? [], by: \.accountId)
+            for (accountId, redemptions) in byAccount {
+                _ = attachResetCredits(redemptions.map(\.credit), accountId: accountId, storage: &storage, index: index)
+            }
+            Self.repairRepeatedBoundaries(in: &storage.samples)
+            storage.boundaryRepairVersion = Self.currentBoundaryRepairVersion
+        }
+        guard needsTimelineWork || needsAntigravityRefillRepair || repaired || needsBoundaryRepair else { return }
         pruneInPlace(&storage, retentionDays: retentionDays, now: Date())
-        save(storage)
+        save(storage, immediately: needsBoundaryRepair)
+    }
+
+    private static func repairRepeatedBoundaries(in samples: inout [SubscriptionWindowSample]) {
+        let lanes = buildIndex(samples)
+        var removed: Set<Int> = []
+        for lane in lanes.values {
+            let ordered = lane.sorted { samples[$0].firstSeenAt < samples[$1].firstSeenAt }
+            var firstBoundary: SubscriptionWindowSample?
+            var fragments: [Int] = []
+            var previousEnd: Date?
+            var repaired = false
+            for (offset, index) in ordered.enumerated() {
+                let sample = samples[index]
+                let earlyRefill = sample.completionReason == .refillDetected && sample.refilledEarly
+                    && sample.creditRedemptionDate == nil && sample.resetConfirmedAt == nil
+                if earlyRefill, offset + 1 < ordered.count, let details = sample.resetDetails {
+                    let smallJitter = sample.resetKind == .earlyClockUnchanged
+                        && deadlinesMatch(details.previousResetAt, details.nextResetAt)
+                        && details.previousUsedPercent <= 1 && details.nextUsedPercent <= idle
+                    let repeatsFirst: Bool
+                    if let firstBoundary, let first = firstBoundary.resetDetails,
+                       let firstTime = firstBoundary.completedAt, let time = sample.completedAt {
+                        let gap = time.timeIntervalSince(firstTime)
+                        let sameState = matchesOldState(first, used: details.previousUsedPercent,
+                                                       deadline: details.previousResetAt)
+                        let sparseRepeat = sample.observationCount <= 3
+                            && abs(first.previousUsedPercent - details.previousUsedPercent) <= 0.5
+                        repeatsFirst = gap >= 0 && gap <= rollbackGrace && (sameState || sparseRepeat)
+                    } else {
+                        repeatsFirst = false
+                    }
+                    if smallJitter || repeatsFirst {
+                        fragments.append(index)
+                        removed.insert(index)
+                        repaired = true
+                        continue
+                    }
+                }
+                for fragment in fragments {
+                    mergeObservations(samples[fragment], into: &samples[index])
+                }
+                fragments.removeAll()
+                firstBoundary = earlyRefill ? sample : nil
+                if let completedAt = sample.completedAt,
+                   !AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
+                    if repaired && sample.hasObservationGap != true {
+                        samples[index].intervalSeconds = previousEnd.map { completedAt.timeIntervalSince($0) }
+                    }
+                    repaired = false
+                    previousEnd = completedAt
+                }
+            }
+        }
+        if !removed.isEmpty {
+            samples = samples.enumerated().compactMap { removed.contains($0.offset) ? nil : $0.element }
+        }
     }
 
     private static func repairAntigravityRefills(in samples: inout [SubscriptionWindowSample]) -> Bool {
@@ -783,7 +893,7 @@ public actor SubscriptionHistoryStore {
 
     private func observeFeatures(_ quota: AccountQuota, now: Date, storage: inout Storage) -> Bool {
         var changed = false
-        for bucket in quota.buckets {
+        for bucket in quota.buckets where !bucket.supportsForecast {
             guard let remaining = bucket.quantity?.remaining else { continue }
             let key = PrivacyPreservingHash.fileComponent(prefix: "feature", rawValue: quota.accountId + ":" + bucket.id)
             let sample = ChatGPTChatAllowanceSample(id: bucket.id, remaining: remaining, resetAt: bucket.resetAt, observedAt: now)
@@ -802,25 +912,17 @@ public actor SubscriptionHistoryStore {
             guard let previous, previous.plan == quota.plan, previous.identity == quota.chatGPTChat?.accountIdentity else { continue }
             let old = previous.sample
             let crossed = old.resetAt.map { $0 <= now } ?? false
-            let advanced = old.resetAt.flatMap { oldDate in bucket.resetAt.map { $0.timeIntervalSince(oldDate) > 60 } } ?? false
-            // Untouched then and untouched now is not a refill, however far
-            // the sliding date moved in between.
-            guard remaining > old.remaining || (crossed && advanced && !bucket.hasRollingReset) else { continue }
-            let kind: SubscriptionWindowSample.ResetKind
-            if let before = old.resetAt, let after = bucket.resetAt, let window = bucket.rawWindowSeconds,
-               let classified = Self.classifyReset(reportedResetAt: before, newResetAt: after, observedAt: now, rawWindowSeconds: window) {
-                kind = classified
-            } else if crossed && advanced { kind = .onSchedule }
-            else if let before = old.resetAt, let after = bucket.resetAt {
-                kind = abs(after.timeIntervalSince(before)) <= 60 ? .earlyClockUnchanged : .earlyClockRestarted
-            } else { kind = .earlyUnclear }
+            let advanced = old.resetAt.flatMap { oldDate in bucket.resetAt.map { $0.timeIntervalSince(oldDate) >= Self.deadlineTolerance } } ?? false
+            // A remaining count alone has no comparable utilization
+            // threshold for inferring an early reset.
+            guard crossed, advanced, !bucket.hasRollingReset else { continue }
             let details = QuotaResetDetails(previousResetAt: old.resetAt, nextResetAt: bucket.resetAt,
                 previousUsedPercent: 0, nextUsedPercent: 0, observedAfter: old.observedAt, observedBefore: now,
                 plan: quota.plan, previousRemaining: old.remaining, nextRemaining: remaining)
             let record = SubscriptionWindowSample(accountId: quota.accountId, tool: quota.tool, bucketId: bucket.id,
                 windowEnd: now, peakUsedPercent: 0, lastUsedPercent: 0, observationCount: 2,
                 firstSeenAt: old.observedAt, lastSeenAt: old.observedAt, completedAt: now,
-                completionReason: .refillDetected, resetKind: kind, resetDetails: details)
+                completionReason: .scheduledReset, resetKind: .onSchedule, resetDetails: details)
             if storage.featureResets == nil { storage.featureResets = [] }
             storage.featureResets?.append(record)
         }
@@ -829,15 +931,12 @@ public actor SubscriptionHistoryStore {
 
     // MARK: - Reset credits
 
-    /// Persists spent / received credits, infers spent credits from a
-    /// falling inventory, and marks the cycles they reset. True when the
-    /// storage changed.
-    private func observeResetCredits(
+    /// Record inventory evidence before inspecting the bucket transition.
+    private func recordResetCredits(
         _ quota: AccountQuota,
         now: Date,
         storage: inout Storage,
-        index: [SubscriptionHistoryKey: [Int]],
-        completedNow: [Int]
+        index: [SubscriptionHistoryKey: [Int]]
     ) -> Bool {
         let credits = quota.resetCredits
         var changed = false
@@ -852,9 +951,12 @@ public actor SubscriptionHistoryStore {
                         current: tokens, now: now)
                     if credits?.inferenceRequiresObservedReset == true {
                         inferred = inferred.filter { event in
-                            completedNow.contains { position in
-                                let sample = storage.samples[position]
-                                return sample.refilledEarly && (event.clears?.contains(sample.bucketId) ?? true)
+                            quota.buckets.contains { bucket in
+                                guard event.clears?.contains(bucket.id) ?? true else { return false }
+                                let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+                                guard let position = index[key]?.last(where: { !storage.samples[$0].isCompleted }) else { return false }
+                                let old = storage.samples[position]
+                                return now > old.lastSeenAt && now < old.windowEnd && bucket.usedPercent < old.lastUsedPercent
                             }
                         }
                     }
@@ -866,31 +968,54 @@ public actor SubscriptionHistoryStore {
             }
         }
 
-        var newReceipts = false
         if !incoming.isEmpty {
-            let (merged, added) = Self.merge(incoming, into: storage.redemptions ?? [], quota: quota)
+            let (merged, _) = Self.merge(incoming, into: storage.redemptions ?? [], quota: quota)
             if merged != (storage.redemptions ?? []) { storage.redemptions = merged; changed = true }
-            newReceipts = added
         }
         if let grants = credits?.grants, !grants.isEmpty {
             let (merged, _) = Self.merge(grants, into: storage.resetCreditGrants ?? [], quota: quota)
             if merged != (storage.resetCreditGrants ?? []) { storage.resetCreditGrants = merged; changed = true }
         }
 
-        // A receipt can be published after the refill it paid for, even
-        // after the cycle was written by an older build with no details, so
-        // a new receipt is offered to every closed cycle of the account; with
-        // none, only the cycles this read just closed need a look.
-        let positions: [Int] = newReceipts
-            ? index.filter { $0.key.accountId == quota.accountId }.flatMap(\.value)
-            : completedNow
-        guard !positions.isEmpty else { return changed }
-        let receipts = (storage.redemptions ?? []).filter { $0.accountId == quota.accountId }.map(\.credit)
-        guard !receipts.isEmpty else { return changed }
-        for position in positions {
-            guard let event = Self.creditMatch(for: storage.samples[position], events: receipts) else { continue }
-            Self.markCreditReset(event, on: &storage.samples[position])
-            changed = true
+        return changed
+    }
+
+    private static func unusedCredits(_ receipts: [ResetCreditEvent], samples: [SubscriptionWindowSample],
+                                      positions: [Int]) -> [ResetCreditEvent] {
+        let spentIDs = Set(positions.compactMap { samples[$0].creditResetID })
+        let legacyDates = Set(positions.compactMap { position in
+            samples[position].creditResetID == nil ? samples[position].creditRedemptionDate : nil
+        })
+        return receipts.filter { !spentIDs.contains($0.id) && !legacyDates.contains($0.occurredAt) }
+    }
+
+    private static func availableCredit(_ receipts: [ResetCreditEvent], samples: [SubscriptionWindowSample],
+                                        positions: [Int], current: SubscriptionWindowSample, now: Date) -> ResetCreditEvent? {
+        let gap = now.timeIntervalSince(current.lastSeenAt)
+        guard gap <= wideCreditMatchWindow else { return nil }
+        let candidates = unusedCredits(receipts, samples: samples, positions: positions).filter {
+            $0.occurredAt > current.lastSeenAt && $0.occurredAt <= now && $0.occurredAt < current.windowEnd
+                && ($0.clears?.contains(current.bucketId) ?? true)
+        }
+        return gap <= closeCreditMatchWindow || candidates.count == 1 ? candidates.last : nil
+    }
+
+    private func attachResetCredits(_ receipts: [ResetCreditEvent], accountId: String,
+                                    storage: inout Storage, index: [SubscriptionHistoryKey: [Int]]) -> Bool {
+        guard !receipts.isEmpty else { return false }
+        var changed = false
+        for (key, positions) in index where key.accountId == accountId {
+            var available = Self.unusedCredits(receipts, samples: storage.samples, positions: positions)
+            for position in positions.reversed() {
+                let sample = storage.samples[position]
+                guard sample.completionReason != .scheduledReset,
+                      sample.resetKind != .onSchedule,
+                      sample.resetDetails.map({ $0.nextUsedPercent < $0.previousUsedPercent }) ?? true,
+                      let event = Self.creditMatch(for: sample, events: available) else { continue }
+                Self.markCreditReset(event, on: &storage.samples[position])
+                available.removeAll { $0.id == event.id }
+                changed = true
+            }
         }
         return changed
     }
@@ -903,7 +1028,9 @@ public actor SubscriptionHistoryStore {
         for event in events {
             let record = QuotaResetRedemption(accountId: quota.accountId, tool: quota.tool, credit: event)
             if byID[record.id] == nil { added = true }
-            byID[record.id] = record
+            if byID[record.id]?.credit.isInferred != true || !event.isInferred {
+                byID[record.id] = record
+            }
         }
         return (byID.values.sorted { $0.credit.occurredAt < $1.credit.occurredAt }, added)
     }
@@ -939,6 +1066,7 @@ public actor SubscriptionHistoryStore {
     }
 
     static func markCreditReset(_ event: ResetCreditEvent, on sample: inout SubscriptionWindowSample) {
+        sample.creditResetID = event.id
         sample.creditResetAt = event.occurredAt
         sample.creditResetInferred = event.isInferred ? true : nil
         if !event.isInferred, var details = sample.resetDetails {
@@ -972,6 +1100,91 @@ public actor SubscriptionHistoryStore {
         }
         pendingFlushTask?.cancel()
         pendingFlushTask = nil
+    }
+
+    private static func deadlinesMatch(_ lhs: Date?, _ rhs: Date?) -> Bool {
+        guard let lhs, let rhs else { return lhs == rhs }
+        return abs(lhs.timeIntervalSince(rhs)) < deadlineTolerance
+    }
+
+    private static func isFullWindow(_ deadline: Date?, at timestamp: Date, seconds: Int?) -> Bool {
+        guard let seconds, seconds > 0 else { return false }
+        return deadlinesMatch(deadline, timestamp.addingTimeInterval(Double(seconds)))
+    }
+
+    private static func matchesOldState(_ details: QuotaResetDetails, used: Double, deadline: Date?) -> Bool {
+        guard deadlinesMatch(details.previousResetAt, deadline) else { return false }
+        let distance = abs(details.previousUsedPercent - used)
+        if deadlinesMatch(details.previousResetAt, details.nextResetAt),
+           distance >= abs(details.nextUsedPercent - used) { return false }
+        return distance <= max(0.5, min(5, details.previousUsedPercent * 0.1))
+    }
+
+    private static func matchesNewState(_ pending: PendingReset, used: Double, deadline: Date?, now: Date) -> Bool {
+        // Re-evaluate on the next poll even after a restart. The candidate
+        // cannot be confirmed by a read from beyond its own deadline.
+        guard now < pending.next.windowEnd,
+              used <= max(nearEmpty, pending.details.nextUsedPercent + 0.5),
+              used < pending.details.previousUsedPercent else { return false }
+        if deadlinesMatch(deadline, pending.next.windowEnd) { return true }
+        if pending.credit != nil && deadline == nil { return true }
+        // Some providers slide an untouched new deadline on every poll.
+        return used <= idle && pending.details.nextUsedPercent <= idle
+            && now.timeIntervalSince(pending.next.firstSeenAt) <= rollbackGrace
+            && isFullWindow(pending.next.windowEnd, at: pending.next.firstSeenAt, seconds: pending.next.rawWindowSeconds)
+            && (deadline == nil || isFullWindow(deadline, at: now, seconds: pending.next.rawWindowSeconds))
+    }
+
+    private static func accumulate(_ used: Double, now: Date, in sample: inout SubscriptionWindowSample) {
+        sample.peakUsedPercent = max(sample.peakUsedPercent, used)
+        sample.lastUsedPercent = used
+        sample.observationCount += 1
+        sample.lastSeenAt = max(sample.lastSeenAt, now)
+    }
+
+    private static func mergeObservations(_ fragment: SubscriptionWindowSample, into sample: inout SubscriptionWindowSample) {
+        sample.firstSeenAt = min(sample.firstSeenAt, fragment.firstSeenAt)
+        if fragment.lastSeenAt > sample.lastSeenAt {
+            sample.lastSeenAt = fragment.lastSeenAt
+            sample.lastUsedPercent = fragment.lastUsedPercent
+        }
+        sample.peakUsedPercent = max(sample.peakUsedPercent, fragment.peakUsedPercent)
+        sample.observationCount += fragment.observationCount
+    }
+
+    private static func resetDetails(_ current: SubscriptionWindowSample, quota: AccountQuota,
+                                     used: Double, deadline: Date, now: Date) -> QuotaResetDetails {
+        var details = QuotaResetDetails(previousResetAt: current.windowEnd, nextResetAt: deadline,
+                                        previousUsedPercent: current.lastUsedPercent, nextUsedPercent: used,
+                                        observedAfter: current.lastSeenAt, observedBefore: now, plan: quota.plan)
+        if quota.queriedAt >= current.lastSeenAt, quota.queriedAt < now {
+            details.observedReadingAt = quota.queriedAt
+        }
+        return details
+    }
+
+    private static func close(_ sample: inout SubscriptionWindowSample, details: QuotaResetDetails, at boundary: Date,
+                              reason: SubscriptionWindowSample.CompletionReason, credit: ResetCreditEvent? = nil,
+                              confirmedAt: Date? = nil, samples: [SubscriptionWindowSample], positions: [Int]) {
+        if reason == .scheduledReset {
+            sample.resetKind = .onSchedule
+        } else if deadlinesMatch(sample.windowEnd, details.nextResetAt) {
+            sample.resetKind = .earlyClockUnchanged
+        } else if let seconds = sample.rawWindowSeconds, seconds > 0,
+                  let next = details.nextResetAt,
+                  abs(next.timeIntervalSince(boundary) - Double(seconds)) <= Double(seconds) * resetToleranceFraction {
+            sample.resetKind = .earlyClockRestarted
+        } else {
+            sample.resetKind = .earlyUnclear
+        }
+        sample.resetDetails = details
+        sample.completedAt = boundary
+        sample.completionReason = reason
+        sample.resetConfirmedAt = confirmedAt
+        sample.intervalSeconds = previousRefill(in: samples, positions: positions, before: boundary)
+            .map { boundary.timeIntervalSince($0) }
+        sample.windowEnd = boundary
+        if let credit { markCreditReset(credit, on: &sample) }
     }
 
     // MARK: - Reset inference
@@ -1170,7 +1383,12 @@ public actor SubscriptionHistoryStore {
             // Unknown, not empty: starting empty here would save one fresh
             // cycle over every completed one on the next flush.
             isFileUnreadable = true
-        case .loaded(let storage), .recovered(let storage):
+        case .recovered(let storage):
+            isFileUnreadable = true
+            cachedStorage = storage
+            cachedIndex = nil
+            return storage
+        case .loaded(let storage):
             cachedStorage = storage
             cachedIndex = nil
             return storage
@@ -1216,11 +1434,12 @@ public actor SubscriptionHistoryStore {
 
     /// `index` is the caller's, kept in step with `storage`; passing `nil`
     /// (the default) drops the cached one and the next reader rebuilds it.
-    private func save(_ storage: Storage, index: [SubscriptionHistoryKey: [Int]]? = nil) {
+    private func save(_ storage: Storage, index: [SubscriptionHistoryKey: [Int]]? = nil,
+                      immediately: Bool = false) {
         cachedStorage = storage
         cachedIndex = index
         let now = Date()
-        if let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
+        if !immediately, let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
             pendingStorage = storage
             scheduleFlush(after: Self.saveThrottleInterval - now.timeIntervalSince(last))
             return
@@ -1261,6 +1480,7 @@ public actor SubscriptionHistoryStore {
         guard pendingFlushTask == nil else { return }
         pendingFlushTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(0.05, delay) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             await self?.flushPendingWrites()
         }
     }
@@ -1285,6 +1505,12 @@ public actor SubscriptionHistoryStore {
         storage.samples.removeAll {
             let relevantDate = $0.completedAt ?? $0.lastSeenAt
             return relevantDate < cutoff
+        }
+        if let pending = storage.pendingResets, !pending.isEmpty {
+            let active = Set(storage.samples.lazy.filter { !$0.isCompleted }.map {
+                SubscriptionHistoryKey(accountId: $0.accountId, bucketId: $0.bucketId)
+            })
+            storage.pendingResets = pending.filter { active.contains($0.key) }
         }
         return storage.samples.count != before || (storage.redemptions?.count ?? 0) != receiptCount
             || (storage.featureResets?.count ?? 0) != featureCount

@@ -307,6 +307,7 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         public let isCompleted: Bool
         public let resetKind: SubscriptionWindowSample.ResetKind?
         public let creditRedeemedAt: Date?
+        public let hasEarlyResetMarker: Bool
 
         /// What was left when the window refilled — and the bar's height.
         ///
@@ -345,7 +346,8 @@ public struct ResetHistoryComparison: Equatable, Sendable {
             usedPercent: Double,
             isCompleted: Bool,
             resetKind: SubscriptionWindowSample.ResetKind? = nil,
-            creditRedeemedAt: Date? = nil
+            creditRedeemedAt: Date? = nil,
+            hasEarlyResetMarker: Bool = false
         ) {
             self.id = id
             self.start = start
@@ -354,6 +356,7 @@ public struct ResetHistoryComparison: Equatable, Sendable {
             self.isCompleted = isCompleted
             self.resetKind = resetKind
             self.creditRedeemedAt = creditRedeemedAt
+            self.hasEarlyResetMarker = hasEarlyResetMarker
         }
     }
 
@@ -663,7 +666,8 @@ public struct ResetHistoryComparison: Equatable, Sendable {
                     usedPercent: sample.peakUsedPercent,
                     isCompleted: sample.isCompleted,
                     resetKind: sample.resetKind,
-                    creditRedeemedAt: sample.creditRedemptionDate
+                    creditRedeemedAt: sample.creditRedemptionDate,
+                    hasEarlyResetMarker: sample.hasEarlyResetMarker
                 )
                 if sample.isCompleted {
                     completed.append(cycle)

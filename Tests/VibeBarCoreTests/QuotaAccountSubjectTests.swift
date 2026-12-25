@@ -56,26 +56,31 @@ final class QuotaAccountSubjectTests: XCTestCase {
         SyncQuota.accountHash(local, scalar: scalar, device: "synthetic-device")
     }
 
-    func testFirstAcceptedRefillMovesProductCountingStartAtQueryTime() async throws {
+    func testConfirmedRefillMovesProductCountingStartToFirstQueryTime() async throws {
         let home = try makeTemporaryVibeBarHome()
         let service = service(home, QuotaSubjectTestVault().store(), enabled: { false })
         let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3_600)
-        let reset = start.addingTimeInterval(18_000)
+        let reset = start.addingTimeInterval(9_000)
         let before = start.addingTimeInterval(1_200)
         let refill = start.addingTimeInterval(1_500)
         service.storeReading(snapshot(nil, 70, before, reset: reset), now: before)
-        let current = service.storeReading(snapshot(nil, 10, refill, reset: reset),
-                                           now: refill.addingTimeInterval(2))
+        let restarted = start.addingTimeInterval(19_000)
+        let candidate = service.storeReading(snapshot(nil, 0.3, refill, reset: restarted),
+                                             now: refill.addingTimeInterval(2))
         await service.finishPersistence()
-
-        let bucket = try XCTUnwrap(current.buckets.first)
-        let key = SubscriptionHistoryKey(accountId: current.accountId, bucketId: bucket.id)
+        let key = SubscriptionHistoryKey(accountId: candidate.accountId, bucketId: bucketID)
         XCTAssertEqual(service.observationsByAccountBucket[key]?.last?.sampledAt, refill.addingTimeInterval(2))
+        XCTAssertFalse(service.historyByAccountBucket[key]?.contains(where: \.isCompleted) ?? true)
+
+        let confirmation = refill.addingTimeInterval(300)
+        let current = service.storeReading(snapshot(nil, 1, confirmation, reset: restarted), now: confirmation)
+        await service.finishPersistence()
+        let bucket = try XCTUnwrap(current.buckets.first)
         XCTAssertTrue(service.historyByAccountBucket[key]?.contains {
             $0.completedAt == refill.addingTimeInterval(2) && $0.creditRedemptionDate == nil
         } == true)
         let counting = service.capacityCountingStart(for: current, bucket: bucket, windowStart: start)
-        XCTAssertEqual(counting, .from(refill, baselineUsedPercent: 10))
+        XCTAssertEqual(counting, .from(refill, baselineUsedPercent: 0.3))
         XCTAssertEqual(QuotaProductLocalUsage.countingFrom(bucket: bucket, privacyMode: false,
             sharedWithOtherAccount: false, countingStart: counting), refill)
     }
@@ -154,9 +159,10 @@ final class QuotaAccountSubjectTests: XCTestCase {
         }
 
         await record(a, 70, slot: 0, resetAt: oldReset)
-        await record(a, 10, slot: 1, resetAt: reset)
+        await record(a, 0, slot: 1, resetAt: reset)
+        await record(a, 1, slot: 2, resetAt: reset)
         let aHash = hash(quota.localQuotaForSync(identity))
-        await record(nil, 40, slot: 2, resetAt: reset)
+        await record(nil, 40, slot: 3, resetAt: reset)
         XCTAssertNil(SyncQuota.portableAccountFields(quota.localQuotaForSync(identity)))
         XCTAssertNil(quota.localQuotaForSync(identity).trustedEvidence(for: bucketID))
 
@@ -164,21 +170,22 @@ final class QuotaAccountSubjectTests: XCTestCase {
         quota = service(home, vault.store())
         await quota.finishPersistence()
         XCTAssertNil(SyncQuota.portableAccountFields(quota.localQuotaForSync(identity)))
-        await record(a, 65, slot: 3, resetAt: reset)
-        await record(a, 12, slot: 4, resetAt: reset.addingTimeInterval(18_000))
+        await record(a, 65, slot: 4, resetAt: reset)
+        await record(a, 0, slot: 5, resetAt: reset.addingTimeInterval(18_000))
+        await record(a, 1, slot: 6, resetAt: reset.addingTimeInterval(18_000))
         let afterGap = quota.localQuotaForSync(identity)
         XCTAssertEqual(hash(afterGap), aHash)
         XCTAssertEqual(afterGap.evidence[bucketID]?.cycles.filter(\.isCompleted).count, 2)
-        XCTAssertEqual(afterGap.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [70, 10, 65, 12])
+        XCTAssertEqual(afterGap.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [70, 0, 1, 65, 0, 1])
         XCTAssertEqual(afterGap.trustedEvidence(for: bucketID)?.cycles.filter(\.isCompleted).map(\.peakUsedPercent), [70])
 
-        await record(b, 25, slot: 5, resetAt: reset.addingTimeInterval(18_000))
+        await record(b, 25, slot: 7, resetAt: reset.addingTimeInterval(18_000))
         let switched = quota.localQuotaForSync(identity)
         XCTAssertNotEqual(hash(switched), aHash)
         XCTAssertEqual(switched.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [25])
         XCTAssertTrue(switched.trustedEvidence(for: bucketID)?.cycles.isEmpty == true)
 
-        await record(a, 26, slot: 6, resetAt: reset.addingTimeInterval(18_000))
+        await record(a, 26, slot: 8, resetAt: reset.addingTimeInterval(18_000))
         let back = quota.localQuotaForSync(identity)
         XCTAssertEqual(hash(back), aHash)
         XCTAssertEqual(back.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [26])
@@ -197,25 +204,30 @@ final class QuotaAccountSubjectTests: XCTestCase {
                        back.trustedEvidence(for: bucketID)?.observations.map(\.sampledAt))
     }
 
-    func testRefillObservedInAnUntrustedReadingCannotCloseATrustedCycle() async throws {
-        let quota = service(try makeTemporaryVibeBarHome(), QuotaSubjectTestVault().store())
-        await quota.finishPersistence()
-        let start = Date().addingTimeInterval(-900)
-        let refill = start.addingTimeInterval(300)
-        let returnToDesktop = start.addingTimeInterval(600)
-        let reset = start.addingTimeInterval(18_000)
-        let nextReset = reset.addingTimeInterval(18_000)
-        let email = "user@example.com"
-        quota.storeReading(snapshot(email, 70, start, reset: reset), now: start)
-        await quota.finishPersistence()
-        quota.storeReading(snapshot(nil, 10, refill, reset: nextReset), now: refill)
-        await quota.finishPersistence()
-        quota.storeReading(snapshot(email, 20, returnToDesktop, reset: nextReset), now: returnToDesktop)
-        await quota.finishPersistence()
+    func testRefillAndConfirmationBothHaveToBelongToTheTrustedInterval() async throws {
+        for untrustedFirst in [true, false] {
+            let quota = service(try makeTemporaryVibeBarHome(), QuotaSubjectTestVault().store())
+            await quota.finishPersistence()
+            let start = Date().addingTimeInterval(-1_200)
+            let refill = start.addingTimeInterval(300)
+            let confirmation = start.addingTimeInterval(600)
+            let restored = start.addingTimeInterval(900)
+            let reset = start.addingTimeInterval(18_000)
+            let nextReset = reset.addingTimeInterval(18_000)
+            let email = "user@example.com"
+            quota.storeReading(snapshot(email, 70, start, reset: reset), now: start)
+            await quota.finishPersistence()
+            quota.storeReading(snapshot(untrustedFirst ? nil : email, 0, refill, reset: nextReset), now: refill)
+            await quota.finishPersistence()
+            quota.storeReading(snapshot(untrustedFirst ? email : nil, 1, confirmation, reset: nextReset), now: confirmation)
+            await quota.finishPersistence()
+            quota.storeReading(snapshot(email, 2, restored, reset: nextReset), now: restored)
+            await quota.finishPersistence()
 
-        let local = quota.localQuotaForSync(identity)
-        XCTAssertEqual(local.evidence[bucketID]?.cycles.filter(\.isCompleted).count, 1)
-        XCTAssertEqual(local.trustedEvidence(for: bucketID)?.cycles.filter(\.isCompleted).count, 0)
+            let local = quota.localQuotaForSync(identity)
+            XCTAssertEqual(local.evidence[bucketID]?.cycles.filter(\.isCompleted).count, 1)
+            XCTAssertEqual(local.trustedEvidence(for: bucketID)?.cycles.filter(\.isCompleted).count, 0)
+        }
     }
 
     func testPendingVaultLoadKeepsNewBindingAndOnlyMergesSameMailboxHistory() async throws {
@@ -556,17 +568,21 @@ final class QuotaAccountSubjectTests: XCTestCase {
         gate.recover()
         uptime += 599
         let withinBackoff = start.addingTimeInterval(300)
-        quota.storeReading(snapshot(email, 10, withinBackoff, reset: reset.addingTimeInterval(18_000)),
+        quota.storeReading(snapshot(email, 0, withinBackoff, reset: reset.addingTimeInterval(18_000)),
                            identity: login, now: withinBackoff)
+        await quota.finishPersistence()
+        let confirmation = withinBackoff.addingTimeInterval(300)
+        quota.storeReading(snapshot(email, 1, confirmation, reset: reset.addingTimeInterval(18_000)),
+                           identity: login, now: confirmation)
         await quota.finishPersistence()
         let fallback = quota.localQuotaForSync(login)
         XCTAssertEqual(gate.count, 1)
         XCTAssertNil(SyncQuota.portableAccountFields(fallback))
-        XCTAssertEqual(fallback.evidence[bucketID]?.observations.map(\.usedPercent), [70, 10])
+        XCTAssertEqual(fallback.evidence[bucketID]?.observations.map(\.usedPercent), [70, 0, 1])
         XCTAssertEqual(fallback.evidence[bucketID]?.cycles.filter(\.isCompleted).count, 1)
 
         uptime += 1
-        let retry = start.addingTimeInterval(600)
+        let retry = start.addingTimeInterval(900)
         quota.storeReading(snapshot(email, 20, retry, reset: reset.addingTimeInterval(18_000)), identity: login, now: retry)
         await quota.finishPersistence()
         let restored = quota.localQuotaForSync(login)

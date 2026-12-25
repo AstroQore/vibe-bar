@@ -100,15 +100,19 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             now: early
         )
 
+        await store.observe(
+            quota(tool: .codex, buckets: [
+                bucket(id: "weekly", usedPercent: 2, resetAt: early.addingTimeInterval(18_000), rawWindowSeconds: 18_000)
+            ]),
+            now: early.addingTimeInterval(60)
+        )
         let completed = await store.samples(accountId: "acct-test", bucketId: "weekly")
             .filter(\.isCompleted)
         XCTAssertEqual(completed.first?.resetKind, .earlyClockRestarted)
         XCTAssertEqual(completed.first?.refilledEarly, true)
     }
 
-    /// The opposite consequence: refilled early and the boundary did not move,
-    /// so less than a window remains to spend the refill in.
-    func testAnEarlyRefillThatLeavesTheClockAloneIsRecorded() async throws {
+    func testUnchangedClockDropWithoutReceiptDoesNotClose() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let start = Date(timeIntervalSince1970: 1_800_000_000)
@@ -128,16 +132,17 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             now: early
         )
 
-        let completed = await store.samples(accountId: "acct-test", bucketId: "five_hour")
-            .filter(\.isCompleted)
-        XCTAssertEqual(completed.first?.resetKind, .earlyClockUnchanged)
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
     /// Near the start of a window the two early bands overlap: a boundary
     /// that has not moved is almost exactly a window away from here. Testing
     /// the bands in order always answered "restarted", which is the opposite
     /// of the truth and the more reassuring of the two.
-    func testAnEarlyRefillJustAfterAWindowOpensIsNotMisreadAsRestarted() async throws {
+    func testUnchangedWeeklyClockDoesNotImplyRestart() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let week = 604_800
@@ -159,12 +164,10 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             now: early
         )
 
-        let completed = await store.samples(accountId: "acct-test", bucketId: "weekly")
-            .filter(\.isCompleted)
-        XCTAssertEqual(
-            completed.first?.resetKind, .earlyClockUnchanged,
-            "an unmoved boundary an hour into a week was read as a restarted clock"
-        )
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
     /// The migration passes can place a completed cycle on a timeline point
@@ -448,7 +451,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
         let old = try XCTUnwrap(samples.first { $0.isCompleted })
         XCTAssertEqual(old.peakUsedPercent, 95, accuracy: 0.001)
         XCTAssertEqual(old.observationCount, 1)
-        XCTAssertEqual(old.completionReason, .refillDetected)
+        XCTAssertEqual(old.completionReason, .scheduledReset)
         XCTAssertEqual(old.remainingPercentAtReset, 5, accuracy: 0.001)
         XCTAssertEqual(samples.filter { !$0.isCompleted }.count, 1)
     }
@@ -543,6 +546,13 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             now: now.addingTimeInterval(60),
             retentionDays: 30
         )
+        await store.observe(
+            quota(tool: .claude, buckets: [
+                bucket(id: "five_hour", usedPercent: 5, resetAt: reset.addingTimeInterval(18_000), rawWindowSeconds: 18_000)
+            ]),
+            now: now.addingTimeInterval(120),
+            retentionDays: 30
+        )
         let all = await store.allSamples()
         XCTAssertEqual(all.count, 2)
         XCTAssertEqual(all.filter(\.isCompleted).count, 1)
@@ -594,7 +604,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
         XCTAssertFalse(samples[0].isCompleted)
     }
 
-    func testOnePercentToZeroCompletesLowUsageCycle() async throws {
+    func testTinyUsageDropOnUnchangedClockDoesNotClose() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let now = Date()
@@ -627,17 +637,13 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             retentionDays: 30
         )
 
-        let samples = await store.samples(
-            accountId: "acct-test",
-            bucketId: "gpt_5_3_codex_spark_weekly"
-        )
-        XCTAssertEqual(samples.count, 2)
-        XCTAssertEqual(samples.filter(\.isCompleted).count, 1)
-        XCTAssertEqual(samples.first(where: \.isCompleted)?.peakUsedPercent, 1)
-        XCTAssertEqual(samples.first(where: \.isCompleted)?.completionReason, .refillDetected)
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
-    func testFiveHourTwoHourResetAdvanceCompletesEvenWhenUsageIncreases() async throws {
+    func testFiveHourAdvanceAloneBeforeDeadlineDoesNotClose() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let now = Date()
@@ -663,14 +669,13 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             retentionDays: 30
         )
 
-        let samples = await store.samples(accountId: "acct-test", bucketId: "five_hour")
-        XCTAssertEqual(samples.count, 2)
-        XCTAssertEqual(samples.filter(\.isCompleted).count, 1)
-        XCTAssertEqual(samples.first(where: \.isCompleted)?.completionReason, .scheduledReset)
-        XCTAssertEqual(samples.first(where: { !$0.isCompleted })?.lastUsedPercent, 35)
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
-    func testWeeklyThreeDayResetAdvanceCompletesEvenWhenUsageIncreases() async throws {
+    func testWeeklyAdvanceAloneBeforeDeadlineDoesNotClose() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let now = Date()
@@ -696,10 +701,10 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             retentionDays: 30
         )
 
-        let samples = await store.samples(accountId: "acct-test", bucketId: "weekly")
-        XCTAssertEqual(samples.count, 2)
-        XCTAssertEqual(samples.filter(\.isCompleted).count, 1)
-        XCTAssertEqual(samples.first(where: \.isCompleted)?.completionReason, .scheduledReset)
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
     func testResetAdvanceBelowTenPercentDoesNotCompleteByItself() async throws {
@@ -733,7 +738,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
         XCTAssertFalse(samples[0].isCompleted)
     }
 
-    func testWeakUsageDropAndWeakResetAdvanceCombineIntoReset() async throws {
+    func testWeakUsageDropDoesNotMakeEarlyEvidence() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
         let now = Date()
@@ -759,10 +764,10 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
             retentionDays: 30
         )
 
-        let samples = await store.samples(accountId: "acct-test", bucketId: "weekly")
-        XCTAssertEqual(samples.count, 2)
-        XCTAssertEqual(samples.filter(\.isCompleted).count, 1)
-        XCTAssertEqual(samples.first(where: \.isCompleted)?.completionReason, .scheduledReset)
+        let samples = await store.allSamples()
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
     func testOneTimeRepairSplitsMissedLowUsageResetFromRetainedTimeline() async throws {
@@ -901,7 +906,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
         XCTAssertEqual(samples.count, 2, "the cycle that refilled plus the one that replaced it")
         let completed = try XCTUnwrap(samples.first(where: \.isCompleted))
         XCTAssertEqual(completed.tool, .cursor)
-        XCTAssertEqual(completed.completionReason, .refillDetected)
+        XCTAssertEqual(completed.completionReason, .scheduledReset)
         XCTAssertEqual(completed.peakUsedPercent, 62, accuracy: 0.001)
         XCTAssertEqual(completed.resetKind, .onSchedule)
     }
@@ -1246,10 +1251,10 @@ extension SubscriptionHistoryStoreTests {
         XCTAssertTrue(samples.isEmpty, "no cycle ended; time merely passed")
 
         // The same shape without the flag is a real deadline, and is recorded.
-        for day in 0..<2 {
+        for day in 0..<3 {
             let now = start.addingTimeInterval(TimeInterval(day) * 86_400)
             await store.observe(
-                quota(used: Double(90 - day * 80), remaining: 20 + day * 160,
+                quota(used: day == 0 ? 90 : 0, remaining: day == 0 ? 20 : 200,
                       resetAt: now.addingTimeInterval(86_400), rolling: false),
                 now: now
             )

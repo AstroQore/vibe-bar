@@ -251,10 +251,12 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
             observations: evidence.observations.filter { point in intervals.contains { $0.contains(point.sampledAt) } },
             cycles: evidence.cycles.filter { cycle in
                 intervals.contains { interval in
-                    // The refill is read separately from lastSeenAt and
-                    // contributes the cycle's end to the forecast lane.
+                    // The cycle, transition and confirmation must all
+                    // belong to one continuous trusted reading interval.
                     interval.contains(cycle.firstSeenAt) && interval.contains(cycle.lastSeenAt)
                         && (cycle.completedAt.map { interval.contains($0) } ?? true)
+                        && (cycle.resetDetails.map { interval.contains($0.observedBefore) } ?? true)
+                        && (cycle.resetConfirmedAt.map { interval.contains($0) } ?? true)
                 }
             }
         )

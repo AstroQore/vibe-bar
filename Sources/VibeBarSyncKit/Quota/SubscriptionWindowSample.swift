@@ -64,6 +64,18 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
     /// rather than read from a receipt.
     public var creditResetInferred: Bool?
 
+    /// Time of the corroborating read, retained for bounded rollback.
+    public var resetConfirmedAt: Date?
+    /// The new window began after at least one whole unobserved window.
+    public var hasObservationGap: Bool?
+    /// A receipt may clear several buckets, but only one cycle per bucket.
+    public var creditResetID: String?
+
+    public var hasEarlyResetMarker: Bool {
+        isCompleted && refilledEarly && creditRedemptionDate == nil
+            && resetConfirmedAt != nil
+    }
+
     public var isCompleted: Bool { completedAt != nil }
 
     /// The credit spent on this refill, whichever record holds it.
@@ -134,6 +146,9 @@ public struct QuotaResetDetails: Codable, Hashable, Sendable {
     public var nextUsedPercent: Double
     public var observedAfter: Date
     public var observedBefore: Date
+    /// Adapter timestamp of the first post-reset reading, when it precedes
+    /// acceptance. History keeps acceptance time for trusted sync intervals.
+    public var observedReadingAt: Date?
     /// Confirmed redemption near this transition, not a falling grant count.
     public var creditRedeemedAt: Date?
     public var plan: String?

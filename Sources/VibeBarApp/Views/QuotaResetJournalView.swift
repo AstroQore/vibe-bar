@@ -1,8 +1,9 @@
+import Combine
 import SwiftUI
 import VibeBarCore
 
 enum ResetJournalKind: String, CaseIterable, Identifiable {
-    case normal, earlyRestarted, earlyUnchanged, credit, creditGranted, unknown
+    case normal, earlyRestarted, earlyUnchanged, earlyUnclear, credit, creditGranted, unknown
     var id: String { rawValue }
     init(_ sample: SubscriptionWindowSample) {
         self.init(resetKind: sample.resetKind, creditRedeemedAt: sample.creditRedemptionDate)
@@ -21,6 +22,7 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
         case .onSchedule: self = .normal
         case .earlyClockRestarted: self = .earlyRestarted
         case .earlyClockUnchanged: self = .earlyUnchanged
+        case .earlyUnclear: self = .earlyUnclear
         default: self = .unknown
         }
     }
@@ -29,6 +31,7 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
         case .normal: L10n.ResetJournal.normal
         case .earlyRestarted: L10n.ResetJournal.earlyRestarted
         case .earlyUnchanged: L10n.ResetJournal.earlyUnchanged
+        case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
         case .credit: L10n.ResetJournal.credit
         case .creditGranted: L10n.ResetJournal.creditGranted
         case .unknown: L10n.ResetJournal.unknown
@@ -37,7 +40,7 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .normal: "clock"
-        case .earlyRestarted: "arrow.clockwise"
+        case .earlyRestarted, .earlyUnclear: "arrow.clockwise"
         case .earlyUnchanged: "plus.circle"
         case .credit: "ticket"
         case .creditGranted: "plus.circle"
@@ -47,14 +50,13 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
     var color: Color {
         switch self {
         case .normal, .unknown: .secondary
-        case .earlyRestarted: .teal
+        case .earlyRestarted, .earlyUnclear: .teal
         case .earlyUnchanged: .orange
         case .credit: .blue
         case .creditGranted: .green
         }
     }
     func drawMarker(_ context: inout GraphicsContext, in bounds: CGRect) {
-        guard self != .normal else { return }
         let glyph = Text(Image(systemName: symbol))
             .font(.system(size: max(8, bounds.height * 0.8), weight: .medium)).foregroundColor(color)
         context.draw(context.resolve(glyph), at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center)
@@ -91,28 +93,15 @@ struct QuotaResetJournalView: View {
     @State private var selection: ResetJournalKind?
     @State private var visibleLimit = 100
 
-    /// Refills and credit lines in one newest-first timeline: a credit
-    /// received, or spent with no refill matched to it, sits between the
-    /// refills it happened between. A spent credit that was matched is the
-    /// refill's own "Reset credit used" row.
-    private var items: [ResetJournalItem] {
-        ResetJournalTimeline.items(
-            cycles: quotaService.historyByAccountBucket.values.flatMap { $0 },
-            featureResets: quotaService.featureResetHistory,
-            redemptions: quotaService.resetRedemptions,
-            grants: quotaService.resetCreditGrants,
-            tools: tools,
-            accountId: accountId,
-            bucketId: bucketId
-        )
-    }
+    @State private var items: [ResetJournalItem] = []
+    @State private var itemsByKind: [ResetJournalKind: [ResetJournalItem]] = [:]
 
     @EnvironmentObject private var settingsStore: SettingsStore
     @State private var expandedID: String?
 
     var body: some View {
         let all = items
-        let filtered = selection.map { kind in all.filter { ResetJournalKind($0) == kind } } ?? all
+        let filtered = selection.map { itemsByKind[$0] ?? [] } ?? all
         let density = Theme.overviewDensity(for: settingsStore.settings.popoverDensity)
         DetailPopoverShell(title: L10n.ResetJournal.title, density: density,
                            detail: AppLocale.number(filtered.count),
@@ -146,6 +135,24 @@ struct QuotaResetJournalView: View {
                     }
                 }
             }
+        }
+        .onReceive(Publishers.CombineLatest4(
+            quotaService.$historyByAccountBucket.removeDuplicates(),
+            quotaService.$featureResetHistory.removeDuplicates(),
+            quotaService.$resetRedemptions.removeDuplicates(),
+            quotaService.$resetCreditGrants.removeDuplicates()
+        )) { history, features, redemptions, grants in
+            let timeline = ResetJournalTimeline.items(
+                cycles: history.values.flatMap { $0 },
+                featureResets: features,
+                redemptions: redemptions,
+                grants: grants,
+                tools: tools,
+                accountId: accountId,
+                bucketId: bucketId
+            )
+            items = timeline
+            itemsByKind = Dictionary(grouping: timeline, by: ResetJournalKind.init)
         }
     }
 
@@ -185,8 +192,9 @@ struct QuotaResetJournalView: View {
             Button { expandedID = expanded ? nil : sample.journalID } label: {
                 HStack(alignment: .top, spacing: 8) {
                     Group {
-                        if kind == .normal { Color.clear }
-                        else { Image(systemName: kind.symbol).foregroundStyle(kind.color) }
+                        if sample.hasEarlyResetMarker || sample.creditRedemptionDate != nil {
+                            Image(systemName: kind.symbol).foregroundStyle(kind.color)
+                        } else { Color.clear }
                     }.frame(width: 16, height: 16)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(kind.title).font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)

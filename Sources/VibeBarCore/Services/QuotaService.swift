@@ -48,9 +48,41 @@ public final class QuotaService: ObservableObject {
         settledCapacityReadings[quota.accountId] == QuotaCapacityReading(quota)
     }
 
+    /// Use the open cycle's accepted evidence for the alert epoch and
+    /// threshold checks while a raw provider reading is being corroborated.
+    public func bucketsForQuotaAlerts(_ quota: AccountQuota) -> [QuotaBucket] {
+        quota.buckets.map { bucket in
+            let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+            guard bucket.supportsForecast, !bucket.hasRollingReset,
+                  let cycles = historyByAccountBucket[key],
+                  let open = cycles.first(where: { !$0.isCompleted }) else { return bucket }
+            var settled = bucket
+            if let boundary = cycles.first(where: \.isCompleted),
+               let confirmedAt = boundary.resetConfirmedAt, let details = boundary.resetDetails,
+               quota.queriedAt.timeIntervalSince(confirmedAt) < SubscriptionHistoryStore.rollbackGrace {
+                // Once sent, an alert cannot follow a later rollback. Use
+                // the old epoch until this confirmed boundary is final.
+                settled.resetAt = details.previousResetAt
+                settled.usedPercent = details.previousUsedPercent
+            } else {
+                settled.resetAt = open.windowEnd
+                settled.usedPercent = open.lastUsedPercent
+            }
+            return settled
+        }
+    }
+
     public func capacityCountingStart(for quota: AccountQuota, bucket: QuotaBucket,
                                       windowStart: Date) -> QuotaCapacityEstimator.CountingStart {
         let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+        if let open = historyByAccountBucket[key]?.first(where: { !$0.isCompleted }),
+           let deadline = bucket.resetAt,
+           abs(deadline.timeIntervalSince(open.windowEnd)) >= 120 || open.lastUsedPercent != bucket.usedPercent {
+            // A raw deadline can already imply a new window to preflight
+            // while the store still has its predecessor open. Withhold the
+            // query until the numerator and denominator belong to one window.
+            return .refillTimeUnknown
+        }
         let sampled = sampledReadings[quota.accountId]
         let acceptedAt = sampled.flatMap { $0.id == quota.readingID ? $0.at : nil }
         let queriedAt = quota.queriedAt
@@ -65,17 +97,18 @@ public final class QuotaService: ObservableObject {
             slotStart: queriedAt, usedPercent: bucket.usedPercent, sampledAt: queriedAt,
             resetAt: bucket.resetAt, rawWindowSeconds: bucket.rawWindowSeconds))
         var cycles = historyByAccountBucket[key] ?? []
-        if let acceptedAt, acceptedAt != queriedAt {
-            for index in cycles.indices where cycles[index].completedAt == acceptedAt {
-                cycles[index].completedAt = queriedAt
-                if cycles[index].resetDetails?.observedBefore == acceptedAt {
-                    cycles[index].resetDetails?.observedBefore = queriedAt
-                }
+        for index in cycles.indices {
+            guard let completedAt = cycles[index].completedAt, cycles[index].hasObservationGap != true,
+                  let readingAt = cycles[index].resetDetails?.observedReadingAt
+                    ?? (completedAt == acceptedAt ? queriedAt : nil),
+                  readingAt != completedAt else { continue }
+            cycles[index].completedAt = readingAt
+            if cycles[index].resetDetails?.observedBefore == completedAt {
+                cycles[index].resetDetails?.observedBefore = readingAt
             }
         }
         return QuotaCapacityEstimator.countingStart(accountId: quota.accountId, bucketId: bucket.id,
-            windowStart: windowStart, now: queriedAt, observations: observations, cycles: cycles,
-            redemptions: resetRedemptions.filter { $0.accountId == quota.accountId }.map(\.credit))
+            windowStart: windowStart, now: queriedAt, observations: observations, cycles: cycles)
     }
     /// Invalidates presentation consumers when the synchronized read model
     /// changes, independently of this Mac's refresh and alert publishers.
@@ -1463,7 +1496,7 @@ public final class QuotaService: ObservableObject {
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucketId)
             merged[key] = grouped[bucketId] ?? []
         }
-        historyByAccountBucket = merged
+        if historyByAccountBucket != merged { historyByAccountBucket = merged }
     }
 
     /// The store's own sort key for a cycle, mirrored so the batched read
