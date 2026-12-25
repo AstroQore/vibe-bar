@@ -237,12 +237,12 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
 
     /// Called by the sync actor, after matching the account, never on the UI
     /// path that assembles the input from the in-memory stores.
-    func trustedEvidence(for bucket: String, after cutoff: Int64? = nil) -> DeviceSyncQuotaEvidence? {
+    func trustedEvidence(for bucket: String, since cutoff: Int64? = nil) -> DeviceSyncQuotaEvidence? {
         guard var evidence = evidence[bucket] else { return nil }
         if let cutoff, cutoff > 0 {
             let boundary = Date(timeIntervalSince1970: Double(cutoff))
-            evidence = .init(observations: evidence.observations.filter { $0.sampledAt > boundary },
-                             cycles: evidence.cycles.filter { $0.firstSeenAt > boundary })
+            evidence = .init(observations: evidence.observations.filter { $0.sampledAt >= boundary },
+                             cycles: evidence.cycles.filter { $0.firstSeenAt >= boundary })
         }
         guard let intervals = trustedIntervals else { return evidence }
         guard !intervals.isEmpty else { return nil }

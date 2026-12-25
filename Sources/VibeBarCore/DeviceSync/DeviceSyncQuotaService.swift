@@ -58,26 +58,31 @@ public actor DeviceSyncQuotaService {
         /// On a transition, require a new provider observation after the
         /// transition was detected. This also covers an intervening local tag.
         let amountsAfter: Int64
+        /// The first quota reading that proved the replacement tag.
+        let forecastSince: Int64
 
         var wire: SyncJSON {
-            SyncJSON.object(["tag": .string(tag), "after": .int(amountsAfter)])
+            SyncJSON.object(["tag": .string(tag), "after": .int(amountsAfter), "forecast_since": .int(forecastSince)])
                 .setting("scope", providerScope.map(SyncJSON.string))
         }
 
-        init(tag: String, amountsAfter: Int64, providerScope: String? = nil) {
+        init(tag: String, amountsAfter: Int64, providerScope: String? = nil, forecastSince: Int64 = 0) {
             self.tag = tag
             self.providerScope = providerScope
             self.amountsAfter = amountsAfter
+            self.forecastSince = forecastSince
         }
 
         init?(_ wire: SyncJSON) {
             guard let tag = wire["tag"]?.text, let after = wire["after"]?.number else { return nil }
-            self.init(tag: tag, amountsAfter: after, providerScope: wire["scope"]?.text)
+            self.init(tag: tag, amountsAfter: after, providerScope: wire["scope"]?.text,
+                      forecastSince: wire["forecast_since"]?.number ?? (after == 0 ? 0 : after + 1))
         }
 
-        func replacingTag(_ next: String, scope: String?, now: Int64) -> Self {
+        func replacingTag(_ next: String, scope: String?, now: Int64, observedAt: Int64) -> Self {
             let after = next == tag ? amountsAfter : max(amountsAfter, now)
-            return .init(tag: next, amountsAfter: after, providerScope: scope)
+            let since = next == tag ? forecastSince : max(forecastSince, observedAt)
+            return .init(tag: next, amountsAfter: after, providerScope: scope, forecastSince: since)
         }
     }
 
@@ -341,7 +346,12 @@ public actor DeviceSyncQuotaService {
                     prior = .init(tag: (associated ?? fallback)?.accountHash ?? tag, amountsAfter: 0)
                 }
                 let barrier = prior.tag == tag ? time : max(time, SyncQuota.latestAmountObservation(in: account, now: time) ?? 0)
-                let identity = prior.replacingTag(tag, scope: resolved.providerScope, now: barrier)
+                let oldReading = publication?.entries.first {
+                    $0.tool == account.identity.tool && $0.accountHash == prior.tag
+                }?.fetchedAt ?? 0
+                let newReading = account.snapshot.flatMap { SyncQuota.seconds($0.queriedAt) } ?? time
+                let identity = prior.replacingTag(tag, scope: resolved.providerScope, now: barrier,
+                                                  observedAt: max(oldReading + 1, newReading))
                 identities[localHash] = identity
                 guard let entry = SyncQuota.publishableEntry(account, scalar: group.scalar, device: group.local.id, now: time,
                                                              includeAmounts: includeAmounts,
@@ -451,7 +461,7 @@ public actor DeviceSyncQuotaService {
             guard removed else { return }
             let desired = entries
             let retained = previous.filter {
-                desired[$0.key] != nil
+                (desired[$0.key] != nil || retagged[$0.key] != nil)
                     && SyncQuota.isRecent($0.fetchedAt, now: time)
             }
             deferred = changed || !retagged.isEmpty || entries.count > retained.count
@@ -461,8 +471,8 @@ public actor DeviceSyncQuotaService {
                 let floor = amountEligible.contains(old.key) ? amountIdentities[localHash]?.amountsAfter ?? 0 : Int64.max
                 return (old.key, old.droppingStaleAmounts(now: time, after: floor))
             })
-            // A mixed removal cannot split a tag replacement across commits.
-            for replacement in retagged.values { entries[replacement] = desired[replacement] }
+            // Delayed replacements keep the old entry until the new tag
+            // can take its place in the same full snapshot.
             arrangement = enabled ? withRetiredProviders(publication.presentation) : nil
             // Keep the previous pool when all its rows survive. When Cursor
             // leaves a unified pool, derive the current Grok-only decision
@@ -603,9 +613,10 @@ public actor DeviceSyncQuotaService {
             else { continue }
             nextExpiration = min(nextExpiration, SyncQuota.expiresAt(entry.fetchedAt))
             let slot = SyncQuota.deviceLocalAccountHash(account, scalar: scalar, device: device)
-            let floor = identities[slot].map { $0.tag == tag.hash ? $0.amountsAfter : now }
+            let saved = identities[slot]
+            guard saved.map({ $0.tag == tag.hash }) != false else { continue }
             for bucket in entry.buckets {
-                guard let evidence = account.trustedEvidence(for: bucket.id, after: floor) else { continue }
+                guard let evidence = account.trustedEvidence(for: bucket.id, since: saved?.forecastSince) else { continue }
                 let lane = SyncQuotaForecast.Lane(tool: entry.tool, account: entry.accountHash,
                                                   bucket: bucket.id, evidence: evidence, now: now)
                 guard !lane.points.isEmpty || !lane.cycles.isEmpty else { continue }

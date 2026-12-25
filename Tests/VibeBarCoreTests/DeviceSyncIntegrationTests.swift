@@ -1127,7 +1127,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
 
 
     func testQuotaMoneyBecomesAdmissibleOnUnchangedHead() async throws {
-        try await withQuotaPeers { writer, reader, _ in
+        try await withQuotaPeers(includeAmounts: true) { writer, reader, _ in
             let now: Int64 = 1_800_000_000
             let money = try XCTUnwrap(SyncQuotaMoney(unit: "USD", limitMicros: 100, remainingMicros: 80, observedAt: now + 305))
             let bucket = DeviceSyncQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "W", usedPercent: 20, money: money)
@@ -1515,7 +1515,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
     }
 
     func testAmountPublicationThrottlesAndReusesAcknowledgedBytesAfterRestart() async throws {
-        try await withQuotaPeers { writer, reader, writerID in
+        try await withQuotaPeers(includeAmounts: true) { writer, reader, writerID in
             let start = Date(timeIntervalSince1970: 1_800_000_000)
             let identity = AccountIdentity(id: "fixture", tool: .claude, accountId: "fixture-org", source: .oauthCLI)
             func reading(used: Double, observed: Date) -> DeviceSyncLocalQuota {
