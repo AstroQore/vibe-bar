@@ -46,6 +46,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// installed browser. Mirrored into `BrowserCookieImportPreference`.
     public var cookieImportBrowsers: [String]?
     public var grokDesktopHookEnabled = false
+    public var grokDesktopHookDrainPending = false
     /// L1 providers shown on the Overview surface. Hiding one keeps its
     /// credentials, refresh schedule, and history intact; it only removes the
     /// provider's Overview card, totals contribution, status tile, and tab.
@@ -574,6 +575,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case subscriptionNameFormat
         case cookieImportBrowsers
         case grokDesktopHookEnabled
+        case grokDesktopHookDrainPending
         case visibleCoreProviders
         case coreProviderOrder
         case miscProviders
@@ -628,6 +630,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             (try? c.decodeIfPresent(UpdateChannel.self, forKey: .updateChannel))
             ?? Self.default.updateChannel
         grokDesktopHookEnabled = try c.decodeIfPresent(Bool.self, forKey: .grokDesktopHookEnabled) ?? false
+        grokDesktopHookDrainPending = try c.decodeIfPresent(Bool.self, forKey: .grokDesktopHookDrainPending) ?? false
         self.menuBarTextEnabled = try c.decodeIfPresent(Bool.self, forKey: .menuBarTextEnabled) ?? Self.default.menuBarTextEnabled
         self.menuBarBlockAlertSuppressed = try c.decodeIfPresent(Bool.self, forKey: .menuBarBlockAlertSuppressed)
             ?? Self.default.menuBarBlockAlertSuppressed
@@ -887,6 +890,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try c.encode(updateChannel, forKey: .updateChannel)
         try c.encode(grokDesktopHookEnabled, forKey: .grokDesktopHookEnabled)
+        try c.encode(grokDesktopHookDrainPending, forKey: .grokDesktopHookDrainPending)
         try c.encode(menuBarTextEnabled, forKey: .menuBarTextEnabled)
         try c.encode(menuBarBlockAlertSuppressed, forKey: .menuBarBlockAlertSuppressed)
         try c.encode(menuBarAutoRepairEnabled, forKey: .menuBarAutoRepairEnabled)

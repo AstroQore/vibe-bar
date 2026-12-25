@@ -2000,7 +2000,12 @@ capture against § 8 before committing it — a screenshot is source content.
   acknowledge unchanged revisions after ledger commit, and recheck privacy
   at commit. Resolve sealed headless stops against daemon directory names
   for up to seven days, including expiry scans after disable. Drain verified
-  stops before disabling. Import complete interrupted writes and quarantine up
+  stops before disabling. Persist drain-pending to stop producers while
+  keeping verified rows readable until the ledger commits. Privacy erase
+  discards the inbox immediately. On receipt days max-merge CLI tokens and
+  cost separately, replacing only the saved desktop share, even when the
+  new share is zero and the daily series omits that day.
+  Import complete interrupted writes and quarantine up
   to three damaged inboxes. Log only recovery and expiry counts. Prefer CLI turns with
   committed ledger evidence. Preserve ambiguous hook copies and receipts.
   Never log stdin. The Grok scanner owns desktop generations separately

@@ -86,14 +86,27 @@ public enum GrokDesktopHook {
 
     private struct Consent: Decodable {
         let grokDesktopHookEnabled: Bool
+        let grokDesktopHookDrainPending: Bool?
         struct Cost: Decodable { let privacyModeEnabled: Bool }
         let costData: Cost
     }
 
-    private static func allowed(_ directory: Int32, requireEnabled: Bool = true) -> Bool {
+    private static func allowed(_ directory: Int32, requireEnabled: Bool = true, collecting: Bool = false) -> Bool {
         let data = readFile(directory, "settings.json", maximum: 8 * limit)
         guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
-        return (!requireEnabled || settings.grokDesktopHookEnabled) && !settings.costData.privacyModeEnabled
+        return (!collecting || settings.grokDesktopHookDrainPending != true)
+            && (!requireEnabled || settings.grokDesktopHookEnabled) && !settings.costData.privacyModeEnabled
+    }
+
+    // A failed settings flush must not let an active producer race the final page.
+    package static func drainPending(home: String) -> Bool {
+        let fd = directory(home)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let data = readFile(fd, "settings.json", maximum: 8 * limit)
+        guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
+        return settings.grokDesktopHookDrainPending == true && settings.grokDesktopHookEnabled
+            && !settings.costData.privacyModeEnabled
     }
 
     private static func readFile(_ directory: Int32, _ name: String, maximum: Int = limit) -> Data {
@@ -359,7 +372,7 @@ public enum GrokDesktopHook {
         guard fd >= 0 else { return }
         defer { close(fd) }
         // Recheck consent after scanner maintenance or a privacy erase.
-        guard allowed(fd), flock(fd, LOCK_SH) == 0, allowed(fd) else { return }
+        guard allowed(fd, collecting: true), flock(fd, LOCK_SH) == 0, allowed(fd, collecting: true) else { return }
         guard let row = try? Envelope(turn, home: home, date: date) else { mark(fd); return }
         let db = database(fd, create: true)
         defer { db?.close() }
@@ -376,6 +389,7 @@ public enum GrokDesktopHook {
         package var expired: Set<String> = []
         package var next: Int64 = 0
         package var recovered = false
+        package var complete = false
     }
 
     package static func pending(home: String, after: Int64 = 0, now: Date = Date()) -> Page {
@@ -389,9 +403,13 @@ public enum GrokDesktopHook {
         let maintenance = after == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
         guard maintenance || flock(fd, LOCK_SH) == 0, allowed(fd, requireEnabled: false) else { return page }
         let enabled = allowed(fd)
+        var complete = after != 0 || maintenance
         let files = maintenance ? outstanding(fd, home: home) : []
         guard let db = database(fd, create: !files.isEmpty, recover: maintenance,
-                                onRecovery: { page.recovered = true }) else { return page }
+                                onRecovery: { page.recovered = true }) else {
+            page.complete = complete && files.isEmpty && faccessat(fd, file, F_OK, 0) != 0 && errno == ENOENT
+            return page
+        }
         defer { db.close() }
         if maintenance {
             // The exclusive snapshot excludes live temporary writers. Allow
@@ -404,6 +422,7 @@ public enum GrokDesktopHook {
                     continue
                 }
                 if store(row, db: db, maximum: capacity) == true { unlinkat(fd, name, 0) }
+                else { complete = false }
             }
             if faccessat(fd, marker, F_OK, 0) == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
                 clearMarkerIfEmpty(db, fd: fd, home: home)
@@ -415,7 +434,9 @@ public enum GrokDesktopHook {
         defer { sqlite3_finalize(query) }
         sqlite3_bind_int64(query, 1, after)
         var names: [String: String]?
-        while sqlite3_step(query) == SQLITE_ROW {
+        var step = sqlite3_step(query)
+        while step == SQLITE_ROW {
+            defer { step = sqlite3_step(query) }
             page.next = sqlite3_column_int64(query, 0)
             let first = Date(timeIntervalSince1970: sqlite3_column_double(query, 1))
             guard let text = db.columnText(query, 2),
@@ -427,6 +448,7 @@ public enum GrokDesktopHook {
             } else { continue }
             page.revisions.append(row.revision)
         }
+        page.complete = complete && step == SQLITE_DONE
         return page
     }
 

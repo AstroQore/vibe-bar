@@ -252,6 +252,132 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: base.path).contains { $0.hasPrefix(file) })
     }
 
+    func testRefreshQueueKeepsLastToggleAcrossPassiveRefreshes() {
+        for last in [false, true] {
+            var queue = GrokHookRefreshQueue()
+            XCTAssertTrue(queue.begin(offer: false, request: nil))
+            XCTAssertFalse(queue.begin(offer: false, request: !last))
+            XCTAssertFalse(queue.begin(offer: false, request: last))
+            XCTAssertFalse(queue.begin(offer: true, request: nil))
+            let retry = queue.finish()
+            XCTAssertEqual(retry?.request, last)
+            XCTAssertEqual(retry?.offer, true)
+            XCTAssertTrue(queue.begin(offer: true, request: last))
+            XCTAssertNil(queue.finish())
+        }
+    }
+
+    func testFailedDisableRetriesVerifiedStopsAndRejectsNewOnes() async throws {
+        try enable()
+        try invoke(payload())
+        let url = base.appendingPathComponent("ledger.sqlite3")
+        let ledger = try UsageEventLedger(url: url)
+        let db = try XCTUnwrap(TimelineSQLite(url: url))
+        defer { db.close() }
+        XCTAssertTrue(db.exec("""
+            CREATE TRIGGER fail_drain BEFORE INSERT ON grok_desktop_receipts
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+            """))
+        var settings = AppSettings.default
+        settings.grokDesktopHookEnabled = true
+        settings.grokDesktopHookDrainPending = true
+        try JSONEncoder().encode(settings).write(to: base.appendingPathComponent("settings.json"))
+        XCTAssertTrue(GrokDesktopHook.drainPending(home: home.path))
+        let done = await CostUsageScanner.drainBeforeDisabling(home: home.path, ledger: ledger, retentionDays: 30)
+        XCTAssertFalse(done)
+        try invoke(payload("after-disable"))
+        let later = Date().addingTimeInterval(8 * 86400)
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path, now: later).records.map { $0.turn.generation_id }, ["turn"])
+        XCTAssertTrue(db.exec("DROP TRIGGER fail_drain"))
+        let scan = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: later, eventSink: ledger)
+        XCTAssertEqual(scan?.allTimeTokens, 100737)
+        let retried = await CostUsageScanner.drainBeforeDisabling(home: home.path, ledger: ledger, retentionDays: 30)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).next, 0)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: Date()))
+        XCTAssertEqual(summary.requests, 1)
+    }
+
+    func testPrivacyErasesPendingDrain() throws {
+        try enable()
+        try invoke(payload())
+        var settings = AppSettings.default
+        settings.grokDesktopHookEnabled = true
+        settings.grokDesktopHookDrainPending = true
+        settings.costData.privacyModeEnabled = true
+        try JSONEncoder().encode(settings).write(to: base.appendingPathComponent("settings.json"))
+        XCTAssertFalse(GrokDesktopHook.drainPending(home: home.path))
+        GrokDesktopHook.erase(home: home.path)
+        try enable()
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).next, 0)
+    }
+
+    func testCompleteScanPreservesHistoryOnlyCLI() async throws {
+        try await exerciseHistory(partial: false, crossingMidnight: false)
+    }
+
+    func testPartialScanPreservesHistoryOnlyCLI() async throws {
+        try await exerciseHistory(partial: true, crossingMidnight: false)
+    }
+
+    func testCompleteScanWithdrawsAbsentDesktopDayAcrossMidnight() async throws {
+        try await exerciseHistory(partial: false, crossingMidnight: true)
+    }
+
+    func testPartialScanWithdrawsAbsentDesktopDayAcrossMidnight() async throws {
+        try await exerciseHistory(partial: true, crossingMidnight: true)
+    }
+
+    private func exerciseHistory(partial: Bool, crossingMidnight: Bool) async throws {
+        try enable()
+        let now = Date()
+        let day = Calendar.current.startOfDay(for: now)
+        let original = crossingMidnight ? Calendar.current.date(byAdding: .day, value: -1, to: day)! : day
+        let file = base.appendingPathComponent("cost_history.json")
+        let seed = CostHistoryStore(fileURL: file)
+        if !crossingMidnight {
+            await seed.mergeSeries([DailyCostPoint(date: original, costUSD: 8, totalTokens: 999)], tool: .grok)
+            await seed.flushPendingWrites()
+        }
+        let host = home.appendingPathComponent(".grok/agent-host/sessions")
+        let cli = host.appendingPathComponent("desktop/usage.json")
+        try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if partial {
+            let bad = host.appendingPathComponent("broken")
+            try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+            try Data("{".utf8).write(to: bad.appendingPathComponent("usage.json"))
+        }
+        let ledger = try UsageEventLedger(url: base.appendingPathComponent("ledger.sqlite3"))
+        var stop = try turn()
+        stop.model_id = "grok-build"
+        GrokDesktopHook.append(stop, home: home.path, date: original)
+        for phase in 0...3 {
+            if phase == 2 {
+                let stamp = ISO8601DateFormatter().string(from: now)
+                try Data(#"""
+                {"sessionId":"desktop","turns":[{"turnId":"turn","endedAt":"\#(stamp)",
+                 "primaryModelId":"grok-build","inputTokens":50,"outputTokens":10}]}
+                """#.utf8).write(to: cli)
+            }
+            let result = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+            let scan = try XCTUnwrap(result)
+            XCTAssertEqual(scan.scanCoverage?.isComplete, !partial)
+            let share = try XCTUnwrap(scan.scanCoverage?.grokDesktopShares[original])
+            XCTAssertEqual(share.totalTokens, phase < 2 ? 100737 : 0)
+            if phase < 2 { XCTAssertGreaterThan(share.costUSD, 0) }
+            let history = CostHistoryStore(fileURL: file)
+            let saved = await history.mergeAndAugment(scan)
+            await history.flushPendingWrites()
+            if crossingMidnight {
+                XCTAssertEqual(saved.dailyHistory.map(\.date), [phase < 2 ? original : day])
+                XCTAssertEqual(saved.allTimeTokens, phase < 2 ? 100737 : 60)
+            } else {
+                XCTAssertEqual(saved.allTimeTokens - share.totalTokens, 999)
+                XCTAssertEqual(saved.allTimeCostUSD - share.costUSD, 8, accuracy: 1e-9)
+            }
+        }
+    }
+
     func testDisableDrainsVerifiedAndExpiresSealedAfterSevenDays() async throws {
         try enable()
         try invoke(payload())

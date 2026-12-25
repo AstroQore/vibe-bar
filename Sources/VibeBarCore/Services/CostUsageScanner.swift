@@ -1883,12 +1883,14 @@ public enum CostUsageScanner {
 
     // A final pass during shutdown consumes only the inbox, without starting
     // another CLI discovery pass or publishing an incomplete daily snapshot.
-    static func drainBeforeDisabling(home: String, ledger: UsageEventLedger, retentionDays: Int) async {
+    @discardableResult
+    static func drainBeforeDisabling(home: String, ledger: UsageEventLedger, retentionDays: Int) async -> Bool {
         let now = Date()
-        _ = await drainGrokDesktop(homeDirectory: home, now: now,
+        let result = await drainGrokDesktop(homeDirectory: home, now: now,
             cutoff: retentionCutoff(now: now, retentionDays: retentionDays), pricing: CostPricingContext(),
             eventSink: ledger, epoch: GrokDesktopHook.epoch(home), version: UsageIdentityProjection(.grok, now: now).version,
             initial: CostAggregator(tool: .grok, now: now), cliTurns: [], summarize: false)
+        return result.complete
     }
 
     private static func drainGrokDesktop(
@@ -1904,6 +1906,7 @@ public enum CostUsageScanner {
         repeat {
             let page = GrokDesktopHook.pending(home: homeDirectory, after: cursor, now: now)
             if page.recovered { SafeLog.warn("Quarantined damaged Grok desktop inbox and requested rebuild") }
+            if !summarize && !page.complete { complete = false }
             cursor = page.next
             var rows: [PricedUsageEvent] = []
             var loops: [String: Int] = [:]
@@ -1934,7 +1937,7 @@ public enum CostUsageScanner {
                 }
             }
         } while cursor != 0 && !Task.isCancelled
-        return (aggregator, desktopDays, hasDesktop, complete)
+        return (aggregator, desktopDays, hasDesktop, complete && cursor == 0 && !Task.isCancelled)
     }
 
     /// The order sessions are read in, which decides who keeps a turn two

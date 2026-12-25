@@ -12,7 +12,7 @@ final class GrokDesktopHookController: ObservableObject {
     private weak var store: SettingsStore?
     private var library: AgentLibraryService?
     private let askedKey = "grokDesktopHookOffered"
-    private var pending = false
+    private var queue = GrokHookRefreshQueue()
 
     private weak var cost: CostUsageService?
 
@@ -22,6 +22,7 @@ final class GrokDesktopHookController: ObservableObject {
         store = settings
         library = try? AgentLibraryService(homeDirectory: URL(fileURLWithPath: RealHomeDirectory.path))
         scanObservation = cost.$lastRefreshedAt.sink { [weak self] _ in
+            if self?.store?.settings.grokDesktopHookDrainPending == true { self?.refresh() }
             self?.truncated = GrokDesktopHook.truncated(home: RealHomeDirectory.path)
         }
         observation = settings.$settings
@@ -34,27 +35,34 @@ final class GrokDesktopHookController: ObservableObject {
 
     func refresh(offer: Bool = false, request: Bool? = nil) {
         guard let store, let library else { return }
-        guard !busy else { pending = true; return }
+        guard queue.begin(offer: offer, request: request) else { return }
         busy = true
         Task {
             defer {
                 busy = false
-                if pending {
-                    pending = false
-                    refresh(offer: true)
+                if let retry = queue.finish() {
+                    refresh(offer: retry.offer, request: retry.request)
                 }
             }
             let visible = store.settings.isCoreProviderVisible(.grok)
-            let enabled = visible && request != false && store.settings.grokDesktopHookEnabled
-            if !enabled && store.settings.grokDesktopHookEnabled {
-                await cost?.drainGrokDesktopBeforeDisabling()
-                store.settings.grokDesktopHookEnabled = false
+            let disabling = !visible || request == false ||
+                (store.settings.grokDesktopHookDrainPending && request != true)
+            let enabled = !disabling && store.settings.grokDesktopHookEnabled && !store.settings.grokDesktopHookDrainPending
+            if disabling && store.settings.grokDesktopHookEnabled {
+                // Freeze producers first. Leave read/commit consent in place
+                // across failures and restarts until a full pass succeeds.
+                store.settings.grokDesktopHookDrainPending = true
                 store.flush()
+                if await cost?.drainGrokDesktopBeforeDisabling() == true {
+                    store.settings.grokDesktopHookEnabled = false
+                    store.settings.grokDesktopHookDrainPending = false
+                    store.flush()
+                }
             }
             truncated = GrokDesktopHook.truncated(home: RealHomeDirectory.path)
             do {
                 status = try await library.reconcileDesktopHook(enabled: enabled)
-                guard visible, !enabled, status == .absent, request == true ||
+                guard visible, !disabling, !enabled, status == .absent, request == true ||
                         (offer && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.grokapp.desktop") != nil
                          && !UserDefaults.standard.bool(forKey: askedKey)) else { return }
                 let plan = try await library.desktopPlan()
@@ -79,6 +87,7 @@ final class GrokDesktopHookController: ObservableObject {
                       store.settings.isCoreProviderVisible(.grok) else { return }
                 let result = try await library.applyHookPlan(plan)
                 guard result.problems.isEmpty else { status = .invalid; return }
+                store.settings.grokDesktopHookDrainPending = false
                 store.settings.grokDesktopHookEnabled = true
                 store.flush()
                 status = try await library.reconcileDesktopHook(enabled: true)

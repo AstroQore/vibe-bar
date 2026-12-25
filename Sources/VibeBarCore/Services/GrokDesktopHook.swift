@@ -20,3 +20,29 @@ extension GrokDesktopTurn {
                      nativeIdentity: name.flatMap { UsageNativeIdentity("event-model", generation_id, $0) })
     }
 }
+
+/// Coalesce passive refreshes without overwriting the last explicit toggle.
+public struct GrokHookRefreshQueue {
+    public struct Retry {
+        public var offer: Bool
+        public var request: Bool?
+    }
+
+    public init() {}
+    private var running = false
+    private var pending: Retry?
+
+    public mutating func begin(offer: Bool, request: Bool?) -> Bool {
+        guard running else {
+            running = true
+            return true
+        }
+        pending = Retry(offer: offer || pending?.offer == true, request: request ?? pending?.request)
+        return false
+    }
+
+    public mutating func finish() -> Retry? {
+        defer { running = false; pending = nil }
+        return pending
+    }
+}

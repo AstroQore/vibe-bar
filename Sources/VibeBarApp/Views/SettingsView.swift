@@ -1624,7 +1624,7 @@ private struct GrokDesktopHookRow: View {
 
     var body: some View {
         HStack {
-            Toggle(isOn: Binding(get: { store.settings.grokDesktopHookEnabled },
+            Toggle(isOn: Binding(get: { store.settings.grokDesktopHookEnabled && !store.settings.grokDesktopHookDrainPending },
                                  set: { controller.refresh(request: $0) })) {
                 Text(L10n.Settings.GrokDesktopHook.title)
             }

@@ -317,13 +317,34 @@ public actor CostHistoryStore {
         for (day, breakdowns) in dailyModels {
             modelsByKey[dateFormatter.string(from: day)] = breakdowns
         }
+        // Receipt days obey the same invariant on full and partial scans:
+        // max(saved CLI, observed CLI) + current desktop, per metric. Only
+        // the persisted desktop share is reversible. A zero receipt can
+        // arrive without a series point when the CLI winner crossed midnight.
+        var receiptDays = Set<String>()
+        for (date, share) in desktopShares {
+            let key = dateFormatter.string(from: date)
+            receiptDays.insert(key)
+            guard let i = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) else { continue }
+            let previous = storage.entries[i].grokDesktop
+            guard previous != share else { continue }
+            storage.entries[i].totalTokens = max(0, storage.entries[i].totalTokens - (previous?.totalTokens ?? 0))
+                + share.totalTokens
+            storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - (previous?.costUSD ?? 0))
+                + share.costUSD
+            storage.entries[i].grokDesktop = share
+            storage.entries[i].models = nil
+            if storage.entries[i].totalTokens == 0 && storage.entries[i].costUSD == 0 {
+                storage.entries.remove(at: i)
+            }
+        }
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
             // A day is replaced only where the scan says it covered it: a
             // point alone (a session that ran past midnight) is not proof
             // the scan saw the whole day, and falls back to the max-merge.
-            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
+            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key), !receiptDays.contains(key),
                replacement?.coveredKeys.contains(key) ?? true,
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
@@ -335,16 +356,6 @@ public actor CostHistoryStore {
                 // The models follow whichever side won the token max: a
                 // fresh scan that saw at least as much of the day is the
                 // better witness; a rotated-away day keeps its stored mix.
-                // On partial scans compare CLI to CLI. Retain rotated usage
-                // while allowing a late CLI winner to lower the desktop share.
-                if let share = desktopShares[point.date] {
-                    let previous = storage.entries[idx].grokDesktop
-                    storage.entries[idx].totalTokens = max(0, storage.entries[idx].totalTokens - (previous?.totalTokens ?? 0))
-                        + share.totalTokens
-                    storage.entries[idx].costUSD = max(0, storage.entries[idx].costUSD - (previous?.costUSD ?? 0))
-                        + share.costUSD
-                    storage.entries[idx].grokDesktop = share
-                }
                 let freshWins = point.totalTokens >= storage.entries[idx].totalTokens
                 storage.entries[idx].costUSD = max(storage.entries[idx].costUSD, point.costUSD)
                 storage.entries[idx].totalTokens = max(storage.entries[idx].totalTokens, point.totalTokens)
@@ -370,6 +381,7 @@ public actor CostHistoryStore {
                 entry.tool == toolKey
                     && entry.date >= replacement.fromKey
                     && replacement.coveredKeys.contains(entry.date)
+                    && !receiptDays.contains(entry.date)
                     && !adjusted.contains(entry.date)
                     && !reported.contains(entry.date)
             }
@@ -442,15 +454,8 @@ public actor CostHistoryStore {
                         dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
-        // A partial ledger subtotal cannot replace CLI history preserved only in JSON.
-        if snapshot.tool == .grok, let coverage = snapshot.scanCoverage, coverage.isComplete,
-           !coverage.grokDesktopShares.isEmpty {
-            let days = Set(coverage.grokDesktopShares.keys.map { dateFormatter.string(from: $0) })
-            replacement = DayReplacement(fromKey: "", coveredKeys: days, wholeHistory: false)
-        }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
-            var coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
-            coveredKeys.formUnion(coverage.grokDesktopShares.keys.map { dateFormatter.string(from: $0) })
+            let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
                 replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
             } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {
