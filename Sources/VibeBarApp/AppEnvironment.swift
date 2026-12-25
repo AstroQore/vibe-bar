@@ -7,6 +7,8 @@ import VibeBarCore
 final class AppEnvironment: ObservableObject {
     let accountStore: AccountStore
     let settingsStore: SettingsStore
+    @Published var consoleCreditReadings: [ConsoleCreditProvider: ConsoleCreditReading] = [:]
+    @Published var consoleCreditTasks: [ConsoleCreditProvider: Task<Void, Never>] = [:]
     let quotaService: QuotaService
     let scheduler: QuotaRefreshScheduler
     let serviceStatus: ServiceStatusController
@@ -356,13 +358,6 @@ final class AppEnvironment: ObservableObject {
             intervalProvider: { [weak settings] in
                 settings?.refreshIntervalSeconds ?? AppSettings.default.refreshIntervalSeconds
             }
-            // Deliberately no `onRefreshTriggered`. Quota refresh is cheap
-            // (in-memory plus a couple of HTTPS calls) and the user can set
-            // it as low as a few minutes; a full cost scan is a filesystem
-            // walk over every session transcript on the machine and takes
-            // minutes on a large history. Chaining them meant the scan ran
-            // essentially back-to-back forever. The cost scan now has its
-            // own fixed cadence — see `scheduleCostScanLoop`.
         )
         self.scheduler = scheduler
 
@@ -472,6 +467,12 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData.privacyModeEnabled)
             .removeDuplicates()
             .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
+            .store(in: &cancellables)
+
+        settings.$settings
+            .map(\.enabledConsoleCredits)
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.applyConsoleCreditSettings(enabled) }
             .store(in: &cancellables)
 
         quotaAlerts.install()
@@ -589,6 +590,9 @@ final class AppEnvironment: ObservableObject {
         // with (the cost rescan). See `DemoMode`.
         guard !isDemo else { return }
 
+        scheduler.onRefreshTriggered = { [weak self] in
+            self?.refreshEnabledConsoleCredits(automatically: true)
+        }
         scheduler.start()
         serviceStatus.start()
         settings.$settings
@@ -991,6 +995,7 @@ final class AppEnvironment: ObservableObject {
 
     func refreshAll() {
         reloadProviderCredentialsAndRefresh()
+        refreshEnabledConsoleCredits()
         Task { @MainActor [weak self] in
             await self?.remoteProbeService.refresh()
         }
@@ -1015,6 +1020,8 @@ final class AppEnvironment: ObservableObject {
     func refresh(tools: [ToolType]) {
         let tools = tools.filter { !RetiredQuotaProviders.contains($0) }
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
+        if tools.contains(.codex) { refreshConsoleCredits(.openAI) }
+        if tools.contains(.claude) { refreshConsoleCredits(.anthropic) }
         refreshWebCookiePresence()
         for tool in tools {
             recheckPrimaryRouteHealth(provider: tool)

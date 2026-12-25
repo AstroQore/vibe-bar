@@ -95,6 +95,25 @@ final class VibeBarCredentialVaultCacheTests: XCTestCase {
         super.tearDown()
     }
 
+    func testOpenAIConsoleTokenCanBeSavedReplacedAndClearedInVault() throws {
+        let fake = try FakeKeychain(entries: [entry("other", "fixture-other")])
+        try VibeBarCredentialVault.withBackendForTesting(fake.backend) {
+            try OpenAIConsoleCredentialStore.write("  sess-fixture  ")
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.read(), "sess-fixture")
+            XCTAssertThrowsError(try OpenAIConsoleCredentialStore.write("sk-fixture")) { error in
+                XCTAssertEqual(error as? APICreditReadFailure, .requiresConsoleSession)
+            }
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.read(), "sess-fixture")
+            try OpenAIConsoleCredentialStore.write("sess-replacement")
+            VibeBarCredentialVault.invalidateCache()
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.read(), "sess-replacement")
+            try OpenAIConsoleCredentialStore.clear()
+            try OpenAIConsoleCredentialStore.clear()
+            XCTAssertThrowsError(try OpenAIConsoleCredentialStore.read())
+            XCTAssertEqual(try VibeBarCredentialVault.readString(service: service, account: "other"), "fixture-other")
+        }
+    }
+
     func testReadsAfterInvalidationDecodeTheVaultOnce() throws {
         let keychain = try FakeKeychain(entries: [entry("museAgent", "m"), entry("devin", "d"), entry("cursor", "c")])
         try VibeBarCredentialVault.withBackendForTesting(keychain.backend) {
