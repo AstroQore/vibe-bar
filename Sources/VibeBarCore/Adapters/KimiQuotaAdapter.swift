@@ -288,6 +288,9 @@ public struct KimiQuotaAdapter: QuotaAdapter {
             let data = try await request(Self.usageRequest(authToken: authToken))
             let legacy = try KimiResponseParser.parse(data: data, now: queriedAt)
             let buckets = membership.buckets + legacy.buckets.filter { $0.id == "kimi.rate" }
+            guard !buckets.isEmpty else {
+                throw QuotaError.parseFailure("Kimi response had no usable usage windows.")
+            }
             return KimiResponseParser.Snapshot(buckets: KimiResponseParser.canonicalBucketOrder(buckets))
         } catch is CancellationError {
             throw CancellationError()
@@ -295,6 +298,7 @@ public struct KimiQuotaAdapter: QuotaAdapter {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            guard !membership.buckets.isEmpty else { throw error }
             return membership
         }
     }
@@ -581,28 +585,35 @@ enum KimiResponseParser {
         let response = try decodeMembership(data: data)
         var buckets: [QuotaBucket] = []
 
+        let fiveHourSeconds = 5 * 3_600
+        let weeklySeconds = 7 * 86_400
         let fiveHour = makeRateBucket(
             id: "kimi.rate",
             title: "5 Hours",
             shortLabel: "5h",
             from: response.ratelimitCode5h,
-            windowSeconds: 5 * 3600
+            windowSeconds: fiveHourSeconds
         )
 
-        // The coding windows share usage. Positive five-hour usage makes a
-        // zero weekly ratio suspect even when a limit and reset are present.
         if let limit = response.ratelimitCode7d,
            let ratio = limit.ratio, ratio >= 0,
            limit.limit.map({ $0 > 0 }) ?? (ratio > 0),
-           ratio > 0 || (fiveHour?.usedPercent ?? 0) == 0,
            let weekly = makeRateBucket(
                id: "kimi.weekly",
                title: "Weekly",
                shortLabel: "Wk",
                from: limit,
-               windowSeconds: 7 * 86_400
+               windowSeconds: weeklySeconds
            ), let resetAt = weekly.resetAt, resetAt.timeIntervalSince1970 > 0 {
-            buckets.append(weekly)
+            let weeklyStart = resetAt.addingTimeInterval(-Double(weeklySeconds))
+            let fiveHourStart = fiveHour?.resetAt?.addingTimeInterval(-Double(fiveHourSeconds))
+            // Five-hour usage must count toward Weekly when the entire shorter
+            // window began after the weekly reset.
+            let isPlaceholder = ratio == 0 && (fiveHour?.usedPercent ?? 0) > 0
+                && (fiveHourStart.map { weeklyStart < $0 } ?? false)
+            if !isPlaceholder {
+                buckets.append(weekly)
+            }
         }
         if let fiveHour {
             buckets.append(fiveHour)

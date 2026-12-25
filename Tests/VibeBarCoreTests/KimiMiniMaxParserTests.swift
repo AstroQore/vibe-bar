@@ -229,7 +229,7 @@ final class KimiParserTests: XCTestCase {
         XCTAssertEqual(snapshot.buckets.first?.usedPercent, 0)
     }
 
-    func testMembershipDropsZeroWeeklyWithPositiveFiveHourUsage() throws {
+    func testMembershipDropsZeroWeeklyWhenFiveHourUsageFallsWithinWeek() throws {
         let data = Data("""
         {
           "ratelimitCode7d": {"enabled":true,"limit":100,"ratio":0,"resetTime":"2026-08-25T01:47:00Z"},
@@ -241,6 +241,31 @@ final class KimiParserTests: XCTestCase {
         let snapshot = try KimiResponseParser.parseMembership(data: data)
         XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate", "kimi.monthly"])
         XCTAssertEqual(snapshot.buckets.map(\.usedPercent), [34, 43])
+    }
+
+    func testMembershipKeepsZeroWeeklyWhenResetFallsInsideFiveHourWindow() throws {
+        let data = Data("""
+        {
+          "ratelimitCode7d": {"limit":100,"ratio":0,"resetTime":"2026-08-31T01:47:00Z"},
+          "ratelimitCode5h": {"ratio":0.34,"resetTime":"2026-08-24T05:47:00Z"}
+        }
+        """.utf8)
+
+        let snapshot = try KimiResponseParser.parseMembership(data: data)
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.weekly", "kimi.rate"])
+        XCTAssertEqual(snapshot.buckets.map(\.usedPercent), [0, 34])
+    }
+
+    func testMembershipKeepsZeroWeeklyWhenFiveHourResetIsMissing() throws {
+        let data = Data("""
+        {
+          "ratelimitCode7d": {"limit":100,"ratio":0,"resetTime":"2026-08-25T01:47:00Z"},
+          "ratelimitCode5h": {"ratio":0.34}
+        }
+        """.utf8)
+
+        let snapshot = try KimiResponseParser.parseMembership(data: data)
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.weekly", "kimi.rate"])
     }
 
     func testMembershipKeepsZeroWeeklyWhenFiveHourIsAlsoZero() throws {
@@ -271,6 +296,47 @@ final class KimiParserTests: XCTestCase {
         )
 
         XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate"])
+    }
+
+    func testMembershipWithNoUsableQuotaPropagatesBillingFailure() async throws {
+        let membership = Data(#"{"ratelimitCode7d":{"ratio":0}}"#.utf8)
+        let recorder = KimiRequestRecorder(responses: [
+            "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats": .success(membership),
+            "/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages": .failure(.network("timeout"))
+        ])
+
+        do {
+            _ = try await KimiQuotaAdapter.fetchSnapshot(
+                authToken: "synthetic.header.signature",
+                queriedAt: now,
+                request: { try await recorder.data(for: $0) }
+            )
+            XCTFail("Expected the Billing timeout")
+        } catch {
+            XCTAssertEqual(error as? QuotaError, .network("timeout"))
+        }
+    }
+
+    func testMembershipWithNoUsableQuotaRejectsBillingWeeklyOnly() async throws {
+        let membership = Data(#"{"ratelimitCode7d":{"ratio":0}}"#.utf8)
+        let billing = Data("""
+        {"usages":[{"scope":"FEATURE_CODING","detail":{"limit":"1000","used":"234"}}]}
+        """.utf8)
+        let recorder = KimiRequestRecorder(responses: [
+            "/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats": .success(membership),
+            "/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages": .success(billing)
+        ])
+
+        do {
+            _ = try await KimiQuotaAdapter.fetchSnapshot(
+                authToken: "synthetic.header.signature",
+                queriedAt: now,
+                request: { try await recorder.data(for: $0) }
+            )
+            XCTFail("Expected a failure when Billing could only supply Weekly")
+        } catch {
+            XCTAssertEqual(error as? QuotaError, .parseFailure("Kimi response had no usable usage windows."))
+        }
     }
 
     func testLegacyFallbackIgnoresWeeklyPlaceholdersAndMissingDetail() async throws {
