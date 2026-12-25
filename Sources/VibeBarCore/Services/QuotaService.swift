@@ -86,6 +86,7 @@ public final class QuotaService: ObservableObject {
     private var subjectLoadReadingIDs: [String: UUID]?
     private var subjectLoadTask: Task<Void, Never>?
     private var deferredSubjectClears: Set<String> = []
+    private var sampledReadings: [String: (id: UUID, at: Date)] = [:]
     private var readingTaskIDs: [String: UUID] = [:]
     private var readingTasks: [String: Task<Void, Never>] = [:]
     private var subjectPersistenceGeneration: UInt64 = 0
@@ -547,6 +548,7 @@ public final class QuotaService: ObservableObject {
             await pendingSubject?.value
             guard let self else { return }
             await (self.isolatedPersistence?.cache ?? .shared).delete(accountId: accountId)
+            self.sampledReadings.removeValue(forKey: accountId)
             defer { self.pendingSubjectClears.remove(accountId) }
             let subject = self.subjects.removeValue(forKey: accountId)
             let key = QuotaAccountReadingStore.key(accountId)
@@ -618,9 +620,7 @@ public final class QuotaService: ObservableObject {
         quota.buckets.removeAll { $0.id == bucket.id }
         quota.buckets.append(bucket)
         quota.queriedAt = Date()
-        // This is an enrichment of an existing provider reading. A new
-        // sample would overwrite the raw point in the same slot.
-        store(success: quota, recordSamples: false)
+        store(success: quota, patchedBucket: bucket)
         return true
     }
 
@@ -1125,7 +1125,7 @@ public final class QuotaService: ObservableObject {
 
     // MARK: - Private
 
-    private func store(success: AccountQuota, now: Date = Date(), recordSamples: Bool = true,
+    private func store(success: AccountQuota, now: Date = Date(), patchedBucket: QuotaBucket? = nil,
                        skipCacheWrite: Bool = false,
                        persistBeforeSampling: @escaping @MainActor () async -> Bool = { true }) {
         let restored = clearedSyncAccounts.remove(success.accountId) != nil
@@ -1163,16 +1163,38 @@ public final class QuotaService: ObservableObject {
             // work: the cache write is an encode plus an atomic file write, and
             // the two stores parse and prune their whole file.
             if !skipCacheWrite { await (isolatedPersistence?.cache ?? .shared).save(quota) }
-            guard recordSamples, await persistBeforeSampling() else { return }
-            await (isolatedPersistence?.fill ?? .shared).observe(quota, now: now, retentionDays: retention)
-            await (isolatedPersistence?.history ?? .shared).observe(quota, now: now, retentionDays: retention)
-            await self?.refreshObservations(for: quota)
-            await self?.refreshSubscriptionHistory(for: quota)
-            self?.capacityEvidenceRevision &+= 1
-            // Runs last so the forecast sees the observation this very refresh
-            // just recorded. Refresh-time only — the history chart must never
-            // pay for a forecast at render time.
-            await self?.recordForecastObservations(for: quota, retentionDays: retention)
+            guard await persistBeforeSampling(), let self else { return }
+
+            var sampledQuota = quota
+            let sampledAt: Date
+            if let patchedBucket {
+                // A patch enriches one accepted raw reading. Its sample
+                // belongs to that reading's slot and trusted interval.
+                guard let sampledReading = self.sampledReadings[quota.accountId],
+                      sampledReading.id == quota.readingID else { return }
+                sampledQuota.buckets = [patchedBucket]
+                sampledQuota.resetCredits = nil
+                sampledAt = sampledReading.at
+            } else {
+                sampledQuota.buckets = Self.samplingBuckets(for: quota)
+                sampledAt = now
+            }
+            await (isolatedPersistence?.fill ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
+            await (isolatedPersistence?.history ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
+            if patchedBucket == nil {
+                self.sampledReadings[quota.accountId] = quota.readingID.map { ($0, sampledAt) }
+            }
+            await self.refreshObservations(for: sampledQuota)
+            await self.refreshSubscriptionHistory(for: sampledQuota)
+            self.capacityEvidenceRevision &+= 1
+            // Forecasts see the just-recorded sample. A patch uses the local
+            // enriched bucket even if a shared snapshot is being displayed.
+            await self.recordForecastObservations(
+                for: sampledQuota,
+                retentionDays: retention,
+                now: patchedBucket == nil ? Date() : sampledAt,
+                usesSharedQuota: patchedBucket == nil
+            )
         }
     }
 
@@ -1217,6 +1239,13 @@ public final class QuotaService: ObservableObject {
         await isolatedPersistence.forecast.close()
     }
 
+    private static func samplingBuckets(for quota: AccountQuota) -> [QuotaBucket] {
+        guard quota.tool == .claude else { return quota.buckets }
+        // The provider's weekly Routines alias may be shown while the app
+        // fetches the daily budget. Keep it out of the daily history lane.
+        return quota.buckets.filter { $0.id != "daily_routines" || $0.shortLabel.contains("/") }
+    }
+
     /// Snapshot the pace forecast for every bucket that has one, so the history
     /// chart can later draw what was predicted instead of re-deriving it with
     /// hindsight. Buckets without enough information to forecast are skipped
@@ -1224,13 +1253,15 @@ public final class QuotaService: ObservableObject {
     private func recordForecastObservations(
         for quota: AccountQuota,
         retentionDays: Int,
-        now: Date = Date()
+        now: Date,
+        usesSharedQuota: Bool
     ) async {
-        let shared = synchronizedSelection.sharedSnapshots[quota.accountId]
+        let shared = usesSharedQuota ? synchronizedSelection.sharedSnapshots[quota.accountId] : nil
         let quota = shared == nil ? quota : synchronizedQuotas[quota.accountId] ?? quota
         let context = shared.map { synchronizedActivity[$0.tool] ?? .empty }
             ?? activityContextProvider?(quota.tool) ?? .empty
-        let inputs = quota.buckets.compactMap { bucket -> ForecastInput? in
+        let buckets = usesSharedQuota ? Self.samplingBuckets(for: quota) : quota.buckets
+        let inputs = buckets.compactMap { bucket -> ForecastInput? in
             if shared != nil, let resetAt = bucket.resetAt, resetAt <= now { return nil }
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
             let evidence = shared.map { _ in synchronizedSelection.forecastEvidence[key] ?? .empty }

@@ -168,7 +168,9 @@ final class QuotaAccountSubjectTests: XCTestCase {
         XCTAssertEqual(derived.snapshot?.readingID, back.snapshot?.readingID)
         XCTAssertEqual(hash(derived), aHash)
         XCTAssertEqual(derived.trustedIntervals, back.trustedIntervals)
-        XCTAssertEqual(derived.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [26])
+        XCTAssertEqual(derived.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [27])
+        XCTAssertEqual(derived.trustedEvidence(for: bucketID)?.observations.map(\.sampledAt),
+                       back.trustedEvidence(for: bucketID)?.observations.map(\.sampledAt))
     }
 
     func testRefillObservedInAnUntrustedReadingCannotCloseATrustedCycle() async throws {
@@ -965,6 +967,49 @@ final class QuotaAccountSubjectTests: XCTestCase {
         let updated = quota.localQuotaForSync(account)
         XCTAssertEqual(updated.snapshot?.buckets.first { $0.id == patch.id }?.usedPercent, 40)
         XCTAssertEqual(updated.trustedEvidence(for: bucketID)?.observations.map(\.sampledAt), [at])
+    }
+
+    func testRoutinePatchRecordsRealBudgetInTrustedFillHistoryAndForecast() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let quota = service(home, QuotaSubjectTestVault().store())
+        let account = AccountIdentity(id: identity.id, tool: .claude, source: .webCookie)
+        let at = QuotaService.quantizedForecastClock(Date().addingTimeInterval(-600))
+        var reading = snapshot("user@example.com", 24, at)
+        reading.tool = .claude
+        let routine = QuotaBucket(id: "daily_routines", title: "Weekly", shortLabel: "Routine wk",
+                                  usedPercent: 80, resetAt: at.addingTimeInterval(4 * 86_400),
+                                  rawWindowSeconds: 604_800)
+        reading.buckets.append(routine)
+        let raw = quota.storeReading(reading, identity: account, now: at)
+        await quota.finishPersistence()
+        let otherBefore = quota.localQuotaForSync(account).trustedEvidence(for: bucketID)?.observations
+
+        let reset = at.addingTimeInterval(12 * 3_600)
+        let patch = QuotaBucket(id: routine.id, title: "Today · 7 / 20", shortLabel: "7/20",
+                                usedPercent: 35, resetAt: reset, rawWindowSeconds: 86_400)
+        XCTAssertTrue(quota.replaceBucket(patch, for: account.id, readingID: raw.readingID))
+        await quota.finishPersistence()
+
+        let local = quota.localQuotaForSync(account)
+        XCTAssertEqual(local.trustedEvidence(for: bucketID)?.observations, otherBefore)
+        let evidence = try XCTUnwrap(local.trustedEvidence(for: routine.id))
+        XCTAssertEqual(evidence.observations.map(\.usedPercent), [35])
+        XCTAssertEqual(evidence.observations.map(\.sampledAt), [at])
+        let cycle = try XCTUnwrap(evidence.cycles.first)
+        XCTAssertEqual(evidence.cycles.count, 1)
+        XCTAssertFalse(cycle.isCompleted)
+        XCTAssertEqual(cycle.lastUsedPercent, 35)
+        XCTAssertEqual(cycle.lastSeenAt, at)
+        XCTAssertEqual(cycle.windowEnd, reset)
+
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        let timeline = UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL)
+        let points = await timeline.points(accountId: account.id, bucketId: routine.id)
+        await timeline.close()
+        XCTAssertEqual(points.map(\.sampledAt), [at])
+        XCTAssertEqual(points.map(\.resetAt), [reset])
+        XCTAssertEqual(points.map(\.rawWindowSeconds), [86_400])
     }
 
     func testLegacyStableIdentityTagsAndReadingEmailPrecedence() {
