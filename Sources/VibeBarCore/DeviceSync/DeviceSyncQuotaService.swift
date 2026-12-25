@@ -39,11 +39,9 @@ public actor DeviceSyncQuotaService {
     private var workspace: String?
     private var didLoadPublication = false
     private var publication: SyncQuota.Record?
-    /// The payload last committed, `published_at` left out: what a viewer
-    /// reads apart from the time. A change test that only sees the decoded
-    /// record cannot tell that a record shed its additions to fit, so the
-    /// bytes decide whether a change reaches the Relay.
-    private var publishedShape: SyncJSON?
+    /// The exact acknowledged payload, used both for the next comparison
+    /// and to preserve fields this version does not interpret.
+    private var publishedWire: SyncJSON?
     // Local-only writer metadata. Both values are existing quota HMACs.
     private var publicationAccounts: [String: String] = [:]
     private static let publicationAccountsKey = "quota_publication_accounts"
@@ -70,7 +68,7 @@ public actor DeviceSyncQuotaService {
         pending = false
         didLoadPublication = false
         publication = nil
-        publishedShape = nil
+        publishedWire = nil
         publicationAccounts = [:]
     }
 
@@ -203,9 +201,10 @@ public actor DeviceSyncQuotaService {
         defer { publishing = false }
         if !didLoadPublication {
             let rows = try await engine.publishedRecords(collection: SyncQuota.collection)
-            let stored = rows.first { SyncQuota.Record($0, now: time) != nil }
+            // Writer history retains the empty tombstone after a deletion.
+            let stored = rows.first { $0["kind"] == .string("quota_snapshot") }
             publication = stored.flatMap { SyncQuota.Record($0, now: time) }
-            publishedShape = stored.map(Self.shape)
+            publishedWire = stored
             publicationAccounts = try await engine.store.metadata(Self.publicationAccountsKey)?
                 .dictionary?.reduce(into: [:]) { $0[$1.key.text] = $1.value.text } ?? [:]
             didLoadPublication = true
@@ -263,6 +262,8 @@ public actor DeviceSyncQuotaService {
         }
         func withRetiredProviders(_ presentation: SyncQuotaPresentation?) -> SyncQuotaPresentation {
             var result = presentation ?? SyncQuotaPresentation()
+            result.hiddenBuckets = nil
+            result.hiddenAmounts = nil
             result.hiddenProviders = (result.hiddenProviders ?? []).union(RetiredQuotaProviders.tools)
             return result
         }
@@ -311,21 +312,13 @@ public actor DeviceSyncQuotaService {
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
         let next = SyncQuota.Record(publishedAt: time, entries: sorted, presentation: arrangement, sharedPool: pool)
-        var payload: SyncJSON?
-        if !sorted.isEmpty {
-            // Product splits are dropped before the record is refused.
-            payload = try next.fittedWire()
-            try syncRequire(payload != nil, "quota_payload_size")
-        }
-        // A record that sheds its additions to fit reads back without them,
-        // so the change test above sees a difference that the bytes do not
-        // carry (after a restart, or while the shed parts move). Nothing a
-        // viewer can read changed: keep the payload that is there.
-        if let payload, !deferred, Self.shape(payload) == publishedShape {
-            // Nothing was committed now: the throttle still counts from the
-            // payload that is there.
-            publication = SyncQuota.Record(publishedAt: publication?.publishedAt ?? time, entries: sorted,
-                                           presentation: arrangement, sharedPool: pool)
+        // Build from the complete candidate, keeping extensions from the
+        // acknowledged wire record at matching account and bucket identities.
+        let payload = try next.fittedWire(preserving: publishedWire, withoutAmounts: true)
+        // Compare the fitted shape to the actual committed bytes. In
+        // particular a discarded share or a change to only last_attempt_at
+        // must not trigger repeated publication.
+        if !deferred, payload.map(Self.shape) == publishedWire.map(Self.shape) {
             pending = false
             return
         }
@@ -345,8 +338,8 @@ public actor DeviceSyncQuotaService {
             try await engine.submit(collection: SyncQuota.collection, changes: [
                 .init(identifier: SyncQuota.identifier, payload: payload)
             ])
-            publication = sorted.isEmpty ? nil : next
-            publishedShape = payload.map(Self.shape)
+            publication = payload.flatMap { SyncQuota.Record($0, now: time) }
+            publishedWire = payload
             pending = deferred
         } catch {
             // The Relay may have accepted this commit. Reconcile the outbox
@@ -356,7 +349,10 @@ public actor DeviceSyncQuotaService {
         }
     }
 
-    private static func shape(_ payload: SyncJSON) -> SyncJSON { payload.setting("published_at", nil) }
+    private static func shape(_ payload: SyncJSON) -> SyncJSON {
+        let accounts = payload["accounts"]?.items?.map { $0.setting("last_attempt_at", nil) }
+        return payload.setting("published_at", nil).setting("accounts", accounts.map(SyncJSON.array))
+    }
 
     private func readForecastPeers(_ members: [SyncDeviceInfo], now: Int64) async throws {
         let heads = try await engine.store.visibleHeads(collection: SyncQuotaForecast.collection)

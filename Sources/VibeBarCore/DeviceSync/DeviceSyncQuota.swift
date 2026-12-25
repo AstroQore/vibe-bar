@@ -32,10 +32,11 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
     /// `usedPercent`, in the wire's closed vocabulary (`SyncQuotaShares`).
     /// Nil when the reading had no split or no percentage.
     public let shares: [QuotaBucketShare]?
+    public let money: SyncQuotaMoney?
 
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
                 resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false,
-                grantExpiresAt: Date? = nil, shares: [QuotaBucketShare]? = nil) {
+                grantExpiresAt: Date? = nil, shares: [QuotaBucketShare]? = nil, money: SyncQuotaMoney? = nil) {
         self.id = id
         self.title = title
         self.shortLabel = shortLabel
@@ -47,13 +48,14 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
         self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
         self.shares = shares.flatMap { $0.isEmpty ? nil : $0 }
+        self.money = money
     }
 
     /// The same bucket without its product split.
     var withoutShares: DeviceSyncQuotaBucket {
         .init(id: id, title: title, shortLabel: shortLabel, groupTitle: groupTitle, usedPercent: usedPercent,
               resetAt: resetAt, windowSeconds: windowSeconds, notStarted: notStarted, hasRollingReset: hasRollingReset,
-              grantExpiresAt: grantExpiresAt)
+              grantExpiresAt: grantExpiresAt, money: money)
     }
 }
 
@@ -269,6 +271,7 @@ enum SyncQuota {
         /// Optional additions (plan badge, refresh state, per-device tag);
         /// omitted from the wire when absent.
         var extras: SyncQuotaAccountExtras = .none
+        var resetCredits: SyncQuotaResetCredits?
 
         var key: Key { .init(tool: tool, accountHash: accountHash) }
 
@@ -277,19 +280,12 @@ enum SyncQuota {
                   fetchedAt: Date(timeIntervalSince1970: TimeInterval(fetchedAt)), source: source)
         }
 
-        var wire: SyncJSON { wire(additions: .all) }
-
-        func wire(includingExtras: Bool) -> SyncJSON { wire(additions: includingExtras ? .all : .none) }
-
-        func wire(additions: Record.Additions) -> SyncJSON {
+        func wire(now: Int64) -> SyncJSON {
             let base = SyncJSON.object(["provider": .string(tool.rawValue), "account": .string(accountHash),
                 "fetched_at": .int(fetchedAt), "plan": plan.map(SyncJSON.string) ?? .null,
-                "buckets": .array(buckets.map(SyncQuota.bucketWire))])
-            switch additions {
-            case .all: return extras.applied(to: base)
-            case .marker: return SyncQuotaAccountExtras(deviceLocal: extras.deviceLocal).applied(to: base)
-            case .none: return base
-            }
+                "buckets": .array(buckets.map { SyncQuota.bucketWire($0, now: now) })])
+            return extras.applied(to: base)
+                .setting("reset_credits", resetCredits?.wire(bucketIDs: buckets.map(\.id), now: now))
         }
 
         /// Whether the two differ in anything but `last_attempt_at`. The
@@ -311,35 +307,12 @@ enum SyncQuota {
         /// Which of `entries` this Mac draws as one shared pool, for viewers.
         let sharedPool: SyncQuotaSharedPool?
 
-        /// Which optional additions a payload carries beside the documented
-        /// shape.
-        enum Additions {
-            /// The presentation and every per-account addition.
-            case all
-            /// Only what a viewer needs to read the record safely: an empty
-            /// `presentation` object, which marks a writer that flags its
-            /// device-local tags, and each account's `device_local` flag.
-            case marker
-            /// The documented shape alone.
-            case none
-        }
-
-        var wire: SyncJSON { wire(additions: .all) }
-
-        /// `includingAdditions: false` leaves out the optional presentation
-        /// and per-account additions, the documented shape alone.
-        func wire(includingAdditions: Bool) -> SyncJSON { wire(additions: includingAdditions ? .all : .none) }
-
-        func wire(additions: Additions) -> SyncJSON {
-            let base = SyncJSON.object(["kind": .string("quota_snapshot"), "schema": .int(1),
-                "published_at": .int(publishedAt),
-                "accounts": .array(entries.map { $0.wire(additions: additions) })])
-            switch additions {
-            case .all:
-                return base.setting("presentation", presentation?.wire).setting("shared_pool", sharedPool?.wire)
-            case .marker: return base.setting("presentation", .object([:]))
-            case .none: return base
-            }
+        var wire: SyncJSON {
+            .object(["kind": .string("quota_snapshot"), "schema": .int(1),
+                     "published_at": .int(publishedAt),
+                     "accounts": .array(entries.map { $0.wire(now: publishedAt) }),
+                     "presentation": presentation?.wire ?? .object([:])])
+                .setting("shared_pool", sharedPool?.wire)
         }
 
         init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil,
@@ -350,47 +323,23 @@ enum SyncQuota {
             self.sharedPool = sharedPool
         }
 
-        /// The record without any product split.
-        var withoutShares: Record {
-            .init(publishedAt: publishedAt, entries: entries.map {
-                Entry(tool: $0.tool, accountHash: $0.accountHash, fetchedAt: $0.fetchedAt, plan: $0.plan,
-                      buckets: $0.buckets.map(\.withoutShares), extras: $0.extras)
-            }, presentation: presentation, sharedPool: sharedPool)
-        }
-
-        /// The payload to publish within `limit`: the full record when it
-        /// fits, else the record without product splits (shares are the
-        /// first thing to go), else that without the presentation, the shared
-        /// pool and the other optional per-account additions, else the
-        /// documented shape alone, else nil. The third form still carries an
-        /// empty `presentation` object and each account's `device_local` flag
-        /// (`Additions.marker`), so a viewer keeps knowing which tags are per
-        /// device and this writer reads the same shape back after a restart.
-        /// The plain base form is the last resort: a viewer then folds none of
-        /// this writer's accounts (it only folds flagged ones), which is
-        /// recoverable, whereas refusing would withhold every reading.
-        func fittedWire(limit: Int = SyncQuota.limit) throws -> SyncJSON? {
+        func fittedWire(limit: Int = SyncQuota.limit, preserving previous: SyncJSON? = nil,
+                        withoutAmounts: Bool = false) throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
-            let full = wire
-            if try full.encoded().count <= limit { return full }
-            let bare = withoutShares
-            let unshared = bare.wire
-            if try unshared.encoded().count <= limit { return unshared }
-            let minimal = bare.wire(additions: .marker)
-            if try minimal.encoded().count <= limit { return minimal }
-            let plain = bare.wire(additions: .none)
-            return try plain.encoded().count <= limit ? plain : nil
+            let candidate = previous.map { SyncQuotaFitting.preservingExtensions(in: wire, from: $0) } ?? wire
+            let prepared = withoutAmounts ? SyncQuotaFitting.stripAmounts(candidate) : candidate
+            return try SyncQuotaFitting.fit(prepared, limit: limit).snapshot
         }
 
         init?(_ wire: SyncJSON, now: Int64) {
             guard wire["kind"] == .string("quota_snapshot"), wire["schema"] == .int(1),
-                  let publishedAt = wire["published_at"]?.number, (1...max(1, now + 300)).contains(publishedAt),
-                  let accounts = wire["accounts"]?.items, accounts.count <= maximumAccounts,
+                  let accounts = wire["accounts"]?.items,
                   let bytes = try? wire.encoded().count, bytes <= limit else { return nil }
             var seen: Set<Key> = []
-            self.publishedAt = publishedAt
-            presentation = SyncQuotaPresentation(wire: wire["presentation"])
-            entries = accounts.compactMap {
+            let publishedAt = SyncQuotaWire.observed(wire["published_at"], now: now)
+            self.publishedAt = publishedAt ?? 0
+            presentation = publishedAt.flatMap { _ in SyncQuotaPresentation(wire: wire["presentation"]) }
+            entries = accounts.prefix(maximumAccounts).compactMap {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
             }
@@ -489,21 +438,24 @@ enum SyncQuota {
               let hash = wire["account"]?.text, hash.utf8.count == 43,
               (try? SyncCrypto.binary(wire["account"], 32)) != nil,
               let fetchedAt = wire["fetched_at"]?.number, (1...max(1, now + 300)).contains(fetchedAt),
-              let buckets = wire["buckets"]?.items, buckets.count <= maximumBuckets else { return nil }
-        var seen: Set<String> = []
-        return Entry(tool: tool, accountHash: hash, fetchedAt: fetchedAt, plan: safeLabel(wire["plan"]?.text, limit: 96),
-                     buckets: buckets.compactMap {
-            guard let bucket = decodeBucket($0), seen.insert(bucket.id).inserted else { return nil }
+              let buckets = wire["buckets"]?.items else { return nil }
+        var seen: Set<SyncJSONKey> = []
+        let decoded = buckets.prefix(maximumBuckets).compactMap { item -> DeviceSyncQuotaBucket? in
+            guard let bucket = decodeBucket(item, now: now), seen.insert(SyncJSONKey(bucket.id)).inserted else { return nil }
             return bucket
-        }, extras: SyncQuotaAccountExtras(wire: wire, now: now))
+        }
+        return Entry(tool: tool, accountHash: hash, fetchedAt: fetchedAt, plan: safeLabel(wire["plan"]?.text, limit: 96),
+                     buckets: decoded, extras: SyncQuotaAccountExtras(wire: wire, now: now),
+                     resetCredits: SyncQuotaResetCredits(wire: wire["reset_credits"], bucketIDs: decoded.map(\.id), now: now))
     }
 
     static func ppm(_ percent: Double) -> Int64 { Int64((percent * 10_000).rounded()) }
 
-    private static func bucketWire(_ bucket: DeviceSyncQuotaBucket) -> SyncJSON {
+    private static func bucketWire(_ bucket: DeviceSyncQuotaBucket, now: Int64) -> SyncJSON {
+        let usedPPM = bucket.usedPercent.map(ppm)
         var wire = SyncJSON.object(["id": .string(bucket.id), "title": .string(bucket.title), "short_label": .string(bucket.shortLabel),
                  "group_title": bucket.groupTitle.map(SyncJSON.string) ?? .null,
-                 "used_ppm": bucket.usedPercent.map { .int(ppm($0)) } ?? .null,
+                 "used_ppm": usedPPM.map(SyncJSON.int) ?? .null,
                  "reset_at": bucket.resetAt.flatMap(seconds).map(SyncJSON.int) ?? .null,
                  "window_seconds": bucket.windowSeconds.map { .int(Int64($0)) } ?? .null,
                  "not_started": .bool(bucket.notStarted), "rolling_reset": .bool(bucket.hasRollingReset)])
@@ -511,11 +463,11 @@ enum SyncQuota {
         if bucket.usedPercent != nil, let shares = bucket.shares, !shares.isEmpty {
             wire = wire.setting("shares", SyncQuotaShares.wire(shares))
         }
-        guard let deadline = bucket.grantExpiresAt.flatMap(seconds) else { return wire }
-        return wire.setting("grant_expires_at", .int(deadline))
+        return wire.setting("grant_expires_at", bucket.grantExpiresAt.flatMap(seconds).map(SyncJSON.int))
+            .setting("money", bucket.money?.wire(usedPPM: usedPPM, now: now))
     }
 
-    private static func decodeBucket(_ wire: SyncJSON) -> DeviceSyncQuotaBucket? {
+    private static func decodeBucket(_ wire: SyncJSON, now: Int64) -> DeviceSyncQuotaBucket? {
         guard let id = safeLabel(wire["id"]?.text, limit: 160),
               let title = safeLabel(wire["title"]?.text, limit: 160),
               let shortLabel = safeLabel(wire["short_label"]?.text, limit: 80),
@@ -525,15 +477,16 @@ enum SyncQuota {
         let expires = wire["grant_expires_at"]?.number
         guard wire["grant_expires_at"] == nil || expires.map((1...32_503_680_000).contains) == true else { return nil }
         let window = wire["window_seconds"]?.number
-        guard ppm.map((0...1_000_000).contains) ?? (wire["used_ppm"] == .null),
-              reset.map((1...32_503_680_000).contains) ?? (wire["reset_at"] == .null),
-              window.map((1...63_072_000).contains) ?? (wire["window_seconds"] == .null) else { return nil }
+        guard ppm.map((0...1_000_000).contains) ?? ((wire["used_ppm"] ?? .null) == .null),
+              reset.map((1...32_503_680_000).contains) ?? ((wire["reset_at"] ?? .null) == .null),
+              window.map((1...63_072_000).contains) ?? ((wire["window_seconds"] ?? .null) == .null) else { return nil }
         return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(wire["group_title"]?.text, limit: 160),
                      usedPercent: ppm.map { Double($0) / 10_000 }, resetAt: reset.map { Date(timeIntervalSince1970: Double($0)) },
                      windowSeconds: window.map(Int.init), notStarted: notStarted, hasRollingReset: wire["rolling_reset"]?.boolean ?? false,
                      grantExpiresAt: expires.map { Date(timeIntervalSince1970: Double($0)) },
                      // Unlike `grant_expires_at`, malformed shares drop only the shares.
-                     shares: SyncQuotaShares.decode(wire["shares"], bucketPPM: ppm))
+                     shares: SyncQuotaShares.decode(wire["shares"], bucketPPM: ppm),
+                     money: SyncQuotaMoney(wire: wire["money"], usedPPM: ppm, now: now))
     }
 
     static func safeLabel(_ raw: String?, limit: Int) -> String? {

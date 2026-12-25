@@ -26,10 +26,13 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
     /// page is shown — ChatGPT Chat while its own switch is off. A viewer
     /// places their accounts with `notVisibleOnMac`.
     public var hiddenProviders: Set<ToolType>?
+    public var hiddenBuckets: [SyncQuotaHiddenBucket]?
+    public var hiddenAmounts: [SyncQuotaHiddenAmount]?
 
     public init(coreOrder: [ToolType]? = nil, visibleCore: Set<ToolType>? = nil, miscOrder: [ToolType]? = nil,
                 visibleMisc: Set<ToolType>? = nil, displayMode: DisplayMode? = nil, staleAfterSeconds: Int? = nil,
-                hiddenProviders: Set<ToolType>? = nil) {
+                hiddenProviders: Set<ToolType>? = nil, hiddenBuckets: [SyncQuotaHiddenBucket]? = nil,
+                hiddenAmounts: [SyncQuotaHiddenAmount]? = nil) {
         self.coreOrder = coreOrder.map(Self.companies)
         self.visibleCore = visibleCore.map { Set(Self.companies(Array($0))) }
         self.miscOrder = miscOrder.map(Self.miscProviders)
@@ -37,6 +40,8 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
         self.displayMode = displayMode
         self.staleAfterSeconds = staleAfterSeconds.flatMap { Self.staleRange.contains($0) ? $0 : nil }
         self.hiddenProviders = hiddenProviders.map { Set($0.filter(\.isQuotaProvider)) }
+        self.hiddenBuckets = hiddenBuckets
+        self.hiddenAmounts = hiddenAmounts
     }
 
     /// The Mac's default quota refresh interval (`AppSettings.default`).
@@ -95,8 +100,8 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
 
     // MARK: Wire
 
-    /// The object to publish; nil when every field is nil. Sets are sorted so
-    /// the same presentation always encodes to the same bytes.
+    /// The object to publish, including the empty capability marker.
+    /// Sets and hidden entries are sorted for deterministic bytes.
     public var wire: SyncJSON? {
         var fields: [SyncJSONKey: SyncJSON] = [:]
         func list(_ tools: [ToolType]) -> SyncJSON { .array(tools.prefix(Self.maximumEntries).map { .string($0.rawValue) }) }
@@ -107,7 +112,9 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
         if let displayMode { fields["display_mode"] = .string(displayMode.rawValue) }
         if let staleAfterSeconds { fields["stale_after_seconds"] = .int(Int64(staleAfterSeconds)) }
         if let hiddenProviders { fields["hidden_providers"] = list(hiddenProviders.sorted { $0.rawValue < $1.rawValue }) }
-        return fields.isEmpty ? nil : .object(fields)
+        fields["hidden_buckets"] = hiddenBuckets.flatMap { SyncQuotaHiddenList.buckets.encode($0.map(\.wire)) }
+        fields["hidden_amounts"] = hiddenAmounts.flatMap { SyncQuotaHiddenList.amounts.encode($0.map(\.wire)) }
+        return .object(fields)
     }
 
     /// Reads a published `presentation` value. Nil when it is absent, not an
@@ -133,7 +140,18 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
                   miscOrder: tools("misc_order"), visibleMisc: tools("visible_misc").map(Set.init),
                   displayMode: wire["display_mode"]?.text.flatMap(DisplayMode.init(rawValue:)),
                   staleAfterSeconds: stale, hiddenProviders: tools("hidden_providers").map(Set.init))
-        guard self.wire != nil else { return nil }
+        let known = Set(ToolType.allCases.filter(\.isQuotaProvider).map(\.rawValue))
+        hiddenBuckets = SyncQuotaHiddenList.buckets.decode(wire["hidden_buckets"], knownProviders: known)?.compactMap { item in
+            guard let provider = item["provider"]?.text else { return nil }
+            if let id = item["bucket"]?.text { return .init(provider: provider, target: .bucket(id)) }
+            return item["group"]?.text.map { .init(provider: provider, target: .group($0)) }
+        }
+        hiddenAmounts = SyncQuotaHiddenList.amounts.decode(wire["hidden_amounts"], knownProviders: known)?.compactMap { item in
+            guard let provider = item["provider"]?.text,
+                  let amountClass = item["class"]?.text.flatMap(SyncQuotaHiddenAmountClass.init(rawValue:)) else { return nil }
+            return .init(provider: provider, amountClass: amountClass)
+        }
+        guard self.wire?.dictionary?.values.contains(where: { $0.items != [] }) == true else { return nil }
     }
 
     // MARK: Normalisation
