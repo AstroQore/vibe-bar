@@ -210,9 +210,8 @@ with the companies or providers it does not name, in the default order.
 The object is ignored when it is not an object, exceeds 8 KiB, or leaves
 no usable field. An explicit empty `visible_core` or `visible_misc` list
 is usable and hides every provider in that section. When several devices
-publish a presentation, a viewer uses the one whose newest `fetched_at` (never after now)
-is the most recent; a later `published_at`, then the lower device UUID,
-break ties. Without a presentation a viewer uses the Mac's defaults: the
+publish a presentation, a viewer ranks choices by the newest `published_at`,
+then the lower device UUID. Without a presentation a viewer uses the Mac's defaults: the
 default company and Misc orders, everything visible, remaining shown, and
 a stale bound of 1,200 seconds (twice the default 600-second refresh).
 

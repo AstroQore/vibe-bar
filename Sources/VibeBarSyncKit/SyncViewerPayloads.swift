@@ -176,9 +176,7 @@ public struct SyncViewQuota: Sendable, Equatable {
     public let accounts: [SyncViewQuotaAccount]
     /// Devices that reported each account ID before snapshot selection chose its newest reading.
     public let readingDevicesByAccountID: [String: Set<String>]
-    /// The presentation of the snapshot whose newest reading is the most
-    /// recent (see `SyncViewerPayloads.quotaSnapshot`); nil when no device
-    /// published one.
+    /// The choices of the most recently published presentation, if any.
     public let presentation: SyncQuotaPresentation?
     /// The device that published `presentation`.
     public let presentationDevice: String?
@@ -189,7 +187,7 @@ public struct SyncViewQuota: Sendable, Equatable {
     /// device can anchor a fold under a portable tag.
     public let annotatingDevices: Set<String>
     /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
-    /// authoritative first: ranked like `presentation`, by the snapshot's
+    /// authoritative first: ranked by the snapshot's
     /// newest reading, then `published_at`, then the lower device id. Each
     /// carries its `publisher`, so `SyncQuotaLayout` applies it only to
     /// readings that device published.
@@ -374,22 +372,18 @@ public enum SyncViewerPayloads {
 
     /// `quota`, plus the arrangement to show it in.
     ///
-    /// When several Macs publish a `presentation`, the one used comes from
-    /// the snapshot whose newest account reading (`fetched_at`, never after
-    /// `now`) is the most recent: the Mac that read a provider last is the one
-    /// the person most likely just used, and its order and visibility are the
-    /// current ones. A later `published_at`, then the lower device id, break
-    /// ties. A snapshot without a valid `presentation` does not compete.
+    /// The newest `published_at` ranks valid presentations, with the lower
+    /// device id breaking ties. Account observation times do not affect it.
     public static func quotaSnapshot(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuota {
         var selected: [String: SyncViewQuotaAccount] = [:]
         var estimatesByAccount: [String: [QuotaEstimateCandidate]] = [:]
         var portableDevices = Set<String>()
         var readingDevices: [String: Set<String>] = [:]
-        var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
+        var arrangement: (presentation: SyncQuotaPresentation, published: Int64, device: String)?
         var annotating: Set<String> = []
         var pools: [(pool: SyncQuotaSharedPool, rank: (Date, Int64), device: String)] = []
         let wall = Date(timeIntervalSince1970: Double(now))
-        for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
+        for (device, payloads) in records.sorted(by: { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }) {
             guard payloads.count == 1, let payload = payloads.first,
                   payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
                   let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
@@ -419,8 +413,8 @@ public enum SyncViewerPayloads {
             // shed its arrangement to fit still flags its device-local tags.
             if case .object = payload["presentation"] { annotating.insert(device) }
             if let presentation = SyncQuotaPresentation(wire: payload["presentation"]),
-               arrangement.map({ (newest, published) > $0.rank }) ?? true {
-                arrangement = (presentation, (newest, published), device)
+               arrangement.map({ published > $0.published }) ?? true {
+                arrangement = (presentation, published, device)
             }
             if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], bucketKeysByAccount: carried) {
                 pools.append((pool.published(by: device), (newest, published), device))

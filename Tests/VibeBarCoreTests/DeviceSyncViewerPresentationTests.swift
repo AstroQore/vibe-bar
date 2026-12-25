@@ -357,20 +357,20 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertNil(SyncQuotaPresentation(wire: .object([:])))
     }
 
-    func testThePresentationOfTheMostRecentlyFetchedSnapshotWins() {
+    func testThePresentationOfTheMostRecentlyPublishedSnapshotWins() {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
         let older = snapshot([account("codex", tag: 1, fetched: now - 600, buckets: buckets)],
                              presentation: .object(["core_order": .array([.string("gemini")])]), published: now)
         let newer = snapshot([account("claude", tag: 2, fetched: now - 5, buckets: buckets)],
                              presentation: .object(["core_order": .array([.string("claude")])]), published: now - 300)
         let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
-        XCTAssertEqual(quota.presentation?.coreOrder, [.claude])
-        XCTAssertEqual(quota.presentationDevice, server)
-        // A reading dated after now does not make its snapshot the newest.
+        XCTAssertEqual(quota.presentation?.coreOrder, [.gemini])
+        XCTAssertEqual(quota.presentationDevice, mac)
+        // Account time is independent of presentation rank.
         let ahead = snapshot([account("claude", tag: 2, fetched: now + 200, buckets: buckets)],
-                             presentation: .object(["core_order": .array([.string("devin")])]))
+                             presentation: .object(["core_order": .array([.string("devin")])]), published: now + 1)
         let guarded = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [ahead]], now: now)
-        XCTAssertEqual(guarded.presentation?.coreOrder, [.gemini])
+        XCTAssertEqual(guarded.presentation?.coreOrder, [.devin])
     }
 
     func testOlderMacsChatSnapshotCannotReenterThePhoneQuotaLayout() {
@@ -379,7 +379,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                                account("codex", tag: 2, fetched: now - 100, buckets: [bucket("weekly", "Weekly", short: "wk")])],
                               presentation: .object(["core_order": .array([.string("gemini")])]))
         let other = snapshot([account("codex", tag: 2, fetched: now - 5, buckets: [bucket("weekly", "Weekly", short: "wk")])],
-                             presentation: .object(["core_order": .array([.string("codex")])]))
+                             presentation: .object(["core_order": .array([.string("codex")])]), published: now + 1)
         let quota = SyncViewerPayloads.quotaSnapshot([mac: [oldMac], server: [other]], now: now)
         XCTAssertEqual(quota.accounts.map(\.tool), [.codex])
         XCTAssertEqual(quota.accounts.first?.buckets.map(\.id), ["weekly"])
