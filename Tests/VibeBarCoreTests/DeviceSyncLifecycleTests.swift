@@ -72,6 +72,7 @@ private actor InMemoryDeviceSyncRelay {
     private(set) var requests = 0
     private(set) var longPolls = 0
     private(set) var immediateRequests = 0
+    private var heldLongPoll: AsyncStream<Void>?
     private var heldImmediate: AsyncStream<Void>?
 
     private let pageSize: Int?
@@ -252,6 +253,7 @@ private actor InMemoryDeviceSyncRelay {
         self.retryAfter = retryAfter
     }
 
+    func holdNextLongPoll(_ gate: AsyncStream<Void>) { heldLongPoll = gate }
     func holdNextImmediatePage(_ gate: AsyncStream<Void>) { heldImmediate = gate }
 
     func send(_ request: URLRequest) async throws -> SyncRelayClient.Response {
@@ -308,6 +310,10 @@ private actor InMemoryDeviceSyncRelay {
             if wait != "0" {
                 longPolls += 1
                 longTimeout = request.timeoutInterval
+                if let gate = heldLongPoll {
+                    heldLongPoll = nil
+                    for await _ in gate { break }
+                }
                 if let cancellationResponse {
                     self.cancellationResponse = nil
                     do { try await Task.sleep(for: .seconds(120)) }
@@ -476,13 +482,29 @@ final class DeviceSyncLifecycleTests: XCTestCase {
 
         _ = try await engine.start()
         try await eventually { await relay.longPolls > 0 }
-        let beforeSleep = await relay.requests
         signals.yield(.willSleep)
         try await eventually { await engine.snapshot.local == .unknown }
+
+        // Freeze the wake drain, then the long poll that echoes our new heartbeat.
+        // A request count alone cannot tell which response has already been applied.
+        let (drain, releaseDrain) = AsyncStream.makeStream(of: Void.self)
+        let (echo, releaseEcho) = AsyncStream.makeStream(of: Void.self)
+        defer { releaseDrain.finish(); releaseEcho.finish() }
+        await relay.holdNextImmediatePage(drain)
+        await relay.holdNextLongPoll(echo)
+        let immediate = await relay.immediateRequests
+        let polls = await relay.longPolls
         signals.yield(.didWake)
-        try await eventually { await relay.requests > beforeSleep }
+        try await eventually { await relay.immediateRequests > immediate }
         let afterWake = await engine.snapshot.local
         XCTAssertEqual(afterWake, .unknown)
+
+        releaseDrain.finish()
+        try await eventually { await relay.longPolls > polls }
+        let newBaseline = await engine.snapshot.local
+        XCTAssertEqual(newBaseline, .unknown)
+        releaseEcho.finish()
+        try await eventually { await engine.snapshot.local == .current }
         await engine.stop()
     }
 
@@ -1167,7 +1189,15 @@ extension DeviceSyncLifecycleTests {
         try await eventually { await reader.snapshot.devices[fixture.ownerID] == .unknown }
         fixture.time.advance(.seconds(1_500))
         try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall - 180, sleep: false))
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        defer { release.finish() }
+        await fixture.relay.holdNextImmediatePage(gate)
+        let immediate = await fixture.relay.immediateRequests
         signals.yield(.didWake)
+        try await eventually { await fixture.relay.immediateRequests > immediate }
+        let beforeDrain = await reader.snapshot.devices[fixture.ownerID]
+        XCTAssertEqual(beforeDrain, .unknown)
+        release.finish()
         try await eventually { await reader.snapshot.devices[fixture.ownerID] == .current }
 
         fixture.time.advance(.seconds(1_020))
