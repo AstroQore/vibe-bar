@@ -2479,6 +2479,53 @@ capture against § 8 before committing it — a screenshot is source content.
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.
+- **The exit region guard asks a provider's own host which country it sees.**
+  AQ routes each provider through a proxy rule for one country; a broken
+  rule must stop a background refresh, not send the account out from
+  somewhere else. This is a request of its own kind off this Mac.
+  - *One code path.* `ExitRegionGuard` (`Sources/VibeBarCore/Services/`) and
+    nothing else sends it: `GET https://<host>/cdn-cgi/trace`, on the host the
+    adapter is about to contact, because proxy rules are per domain. It
+    carries no cookie, key, account or query, follows no redirect, uses no
+    cache, opens its own connection, and leaves the proxy settings alone, as
+    the adapters do.
+  - *What is kept.* The two-letter country and the time, in memory. The
+    answer also names the exit IP; the parser reads the `loc=` line only, and
+    the address is never stored, logged, synced, shown or given to MCP. The
+    country is shown on the card and in Settings; `logSafeMessage` and
+    `agentFacingMessage` leave it out.
+  - *Off until a list is written.* `AppSettings.exitRegionGuard` is
+    `{ "rules": { "<company id>": ["JP"] } }`, edited in `ExitRegionGuardRow`
+    on each core company's page and on TypeSafe's. There is no master
+    switch. A `ToolType` raw value as the key overrides the company; that is
+    how TypeSafe's row is stored, and it works hand-written for any other misc
+    provider, which has no row.
+  - *Fail closed where a check exists.* Every traceable host of the tool must
+    answer with an allowed country. Another country, `XX`, `T1`, no `loc`, a
+    redirect, a non-200 or five seconds without an answer gives
+    `QuotaError.exitRegionBlocked`, and the provider is sent nothing, sign-in
+    refresh included. It is not a credential state, so the card says so at
+    once over the last reading. A host without a trace (Google, Cursor,
+    GitHub and others) **cannot be verified and refreshes as usual**, and
+    Settings says so.
+  - *The table is the contract.* `ExitRegionHosts` lists every host each
+    `ToolType` and billing console contacts. `ExitRegionHostTableTests` reads
+    the adapters' sources and fails on an unlisted host. An endpoint moved by
+    an environment override (`OPENROUTER_API_URL`, `Z_AI_API_HOST`, …) is not
+    followed.
+  - *Every background path asks.* `QuotaService.refresh` covers the scheduler
+    and every direct caller. Paths beside it ask for themselves: console
+    credit reads, the Claude routines web view, the Claude organization
+    lookup, `HiddenCookieRefresher`, Gemini cookie validation, the Cursor
+    cost ledger and the account-events probe. A new one must too. Sign-in
+    windows the person opens, `ChatGPTChatProbe`, status pages and the model
+    layer do not ask.
+  - *Passes are reused for 60 s* per host, and dropped on wake, on a network
+    path change and on a settings edit; failures are never reused. A proxy
+    app switching nodes changes no network path, so that window remains.
+  - *Limits.* A trace speaks for the IPv4 or IPv6 route its own connection
+    took. A provider connection already open keeps its route. Web views and
+    command-line tools connect from other processes.
 - **Performance.** Avoid `TimelineView(.periodic(...))` in deep view
   trees that may be eagerly instantiated; prefer scoping to the visible
   surface. The mini window's screen position is persisted to its own
@@ -3156,7 +3203,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.38.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.40.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

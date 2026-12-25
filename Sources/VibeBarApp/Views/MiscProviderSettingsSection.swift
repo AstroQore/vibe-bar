@@ -334,7 +334,10 @@ struct MiscProviderCredentialRows: View {
                 EnterpriseHostField(tool: .openRouter, instanceID: instanceID, prompt: L10n.Settings.Misc.Prompt.openRouterHost)
             }
         case .typeSafe:
-            CookieSourceControls(tool: .typeSafe, instanceID: instanceID, manualPrompt: L10n.Settings.Route.browserCookies)
+            VStack(alignment: .leading, spacing: 4) {
+                CookieSourceControls(tool: .typeSafe, instanceID: instanceID, manualPrompt: L10n.Settings.Misc.Prompt.typeSafe)
+                ExitRegionGuardRow(tool: .typeSafe)
+            }
         case .deepSeek:
             ApiKeyField(
                 tool: .deepSeek,

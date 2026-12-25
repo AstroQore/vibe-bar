@@ -176,6 +176,8 @@ final class ClaudeWebLoginController: NSObject, NSWindowDelegate, WKNavigationDe
 
     private static func cacheClaudeOrganizationID(from cookieHeader: String) {
         Task.detached {
+            // Also reached from the silent import, not only from a sign-in.
+            guard await ExitRegionGuard.shared.evaluate(.tool(.claude)).allowsRequest else { return }
             _ = try? await ClaudeOrganizationIDFetcher.fetch(cookieHeader: cookieHeader)
         }
     }

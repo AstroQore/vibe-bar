@@ -50,6 +50,8 @@ public struct TypeSafeQuotaAdapter: QuotaAdapter {
             throw QuotaError.accessProtection(status)
         case let .failure(.httpStatus(status)):
             throw QuotaError.httpStatus(status)
+        case let .failure(.exitRegionBlocked(country, allowed)):
+            throw QuotaError.exitRegionBlocked(country: country, allowed: allowed)
         }
     }
 }

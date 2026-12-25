@@ -172,6 +172,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         setMiscProviderInstanceVisible(true, forID: ToolType.typeSafe.rawValue)
     }
 
+    /// Countries each provider may be reached through (`ExitRegionGuard`).
+    /// Empty by default, which checks nothing.
+    public var exitRegionGuard: ExitRegionSettings = .default
+
     /// Quota alerts — system notifications for thresholds, unused windows,
     /// expiring reset credits and low balances. Off by default. What was
     /// already announced is kept in `~/.vibebar/quota_alert_state.json`, not
@@ -617,6 +621,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case memory
         case modelEndpoints
         case enabledConsoleCredits
+        case exitRegionGuard
         case quotaAlerts
         case usagePage
         case deviceSync
@@ -885,6 +890,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         let enabledConsoleCredits = (try? c.decode([String].self, forKey: .enabledConsoleCredits)) ?? []
         self.enabledConsoleCredits = Set(enabledConsoleCredits.compactMap(ConsoleCreditProvider.init(rawValue:)))
         self.unrecognizedConsoleCredits = Set(enabledConsoleCredits).subtracting(self.enabledConsoleCredits.map(\.rawValue))
+        self.exitRegionGuard =
+            (try? c.decodeIfPresent(ExitRegionSettings.self, forKey: .exitRegionGuard)) ?? .default
         // Absent (every file written before alerts existed) is "off".
         self.quotaAlerts =
             (try? c.decodeIfPresent(QuotaAlertSettings.self, forKey: .quotaAlerts))
@@ -967,6 +974,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(memory, forKey: .memory)
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(unrecognizedConsoleCredits.union(enabledConsoleCredits.map(\.rawValue)).sorted(), forKey: .enabledConsoleCredits)
+        try c.encode(exitRegionGuard, forKey: .exitRegionGuard)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
         try c.encode(usagePage, forKey: .usagePage)
         try c.encode(deviceSync, forKey: .deviceSync)
