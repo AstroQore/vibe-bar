@@ -182,22 +182,11 @@ extension ToolType {
     /// Apple clients only: how far past its canvas the mark is drawn, as a
     /// multiple of the canvas.
     ///
-    /// All dedicated and linked tools render at the same overshoot. A 1.0 for
-    /// Codex and Claude once let the paths reach the canvas edge, and the
-    /// anti-aliased boundary read as a thin halo around the glyph while the
-    /// 1.25 brands overshot and got clipped to crisp edges. Same scale, same
-    /// edge treatment. The misc marks were authored with a wider margin.
+    /// Misc artwork fills its viewBox. Overshooting it would crop the
+    /// silhouette. Dedicated marks keep their built-in margin compensation.
     public var markDrawScale: Double {
-        switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .copilot, .cursor, .muse, .museAgent, .devin, .mistralVibe:
-            return 1.25
-        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
-            return 1.36
-        case .vercelTokenPass:
-            return 1.0
-        case .zai:
-            return 1.5
-        }
+        if self == .noQuotaHarness { return 1.36 }
+        return isMiscPageProvider ? 1 : 1.25
     }
 
     /// Apple clients only: the SF Symbol drawn when this tool's asset is

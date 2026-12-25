@@ -35,7 +35,7 @@ struct MiscProviderSettingsSection: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 .help(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: tool.menuTitle))
-                ToolBrandBadge(tool: tool, iconSize: 17, containerSize: 24)
+                ToolBrandBadge(tool: tool, iconSize: 17, containerSize: 24, tokenPlanVariant: instance.tokenPlanVariant)
                 Text(tool.menuTitle)
                     .font(.system(size: 13, weight: .semibold))
                 if copyCount > 1 {

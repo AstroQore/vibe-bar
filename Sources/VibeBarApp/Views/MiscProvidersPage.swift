@@ -105,7 +105,8 @@ private struct MiscProviderCard: View {
             ToolBrandBadge(
                 tool: tool,
                 iconSize: max(17, density.bucketTitleFontSize + 1),
-                containerSize: 26
+                containerSize: 26,
+                tokenPlanVariant: instance.tokenPlanVariant
             )
             VStack(alignment: .leading, spacing: 2) {
                 Text(tool.menuTitle)
@@ -317,6 +318,9 @@ private struct MiscProviderInstanceStatusRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 6) {
+                if let variant = instance.tokenPlanVariant {
+                    ToolBrandIconView(tool: instance.tool, size: 13, tokenPlanVariant: variant)
+                }
                 Text(title)
                     .font(.system(size: density.subtitleFontSize, weight: .semibold))
                     .foregroundStyle(.secondary)

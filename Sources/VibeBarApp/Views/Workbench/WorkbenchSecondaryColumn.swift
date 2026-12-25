@@ -122,6 +122,7 @@ struct WorkbenchNavigationRow<Mark: View, Accessory: View>: View {
     let isCollapsed: Bool
     /// A row for something switched off: quieter, still selectable.
     let isDimmed: Bool
+    let dimsMarkSeparately: Bool
     let action: () -> Void
     let mark: Mark
     let accessory: Accessory
@@ -136,6 +137,7 @@ struct WorkbenchNavigationRow<Mark: View, Accessory: View>: View {
         isSelected: Bool,
         isCollapsed: Bool = false,
         isDimmed: Bool = false,
+        dimsMarkSeparately: Bool = true,
         action: @escaping () -> Void,
         @ViewBuilder mark: () -> Mark,
         @ViewBuilder accessory: () -> Accessory
@@ -146,6 +148,7 @@ struct WorkbenchNavigationRow<Mark: View, Accessory: View>: View {
         self.isSelected = isSelected
         self.isCollapsed = isCollapsed
         self.isDimmed = isDimmed
+        self.dimsMarkSeparately = dimsMarkSeparately
         self.action = action
         self.mark = mark()
         self.accessory = accessory()
@@ -185,7 +188,7 @@ struct WorkbenchNavigationRow<Mark: View, Accessory: View>: View {
             HStack(spacing: Metrics.markSpacing) {
                 mark
                     .frame(width: Metrics.markSize, height: Metrics.markSize)
-                    .opacity(quiet ? 0.48 : 1)
+                    .opacity(quiet && dimsMarkSeparately ? 0.48 : 1)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
                         .font(.system(size: Metrics.titleSize, weight: level == .window ? .semibold : .medium))
