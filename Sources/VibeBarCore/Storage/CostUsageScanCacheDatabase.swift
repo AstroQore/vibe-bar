@@ -127,7 +127,7 @@ final class CostUsageScanCacheDatabase {
 
     /// Repair a readable database with a corrupt header under the write lock.
     /// The quarantined copy retains every row from before the repair.
-    func recoverHeader() -> Bool {
+    func recoverHeader(to expected: Header, quarantiningLegacy legacy: URL) -> Bool {
         guard begin() else { return false }
         defer { rollback() }
         invalidHeader = false
@@ -142,16 +142,33 @@ final class CostUsageScanCacheDatabase {
         } catch {
             return false
         }
-        // Start a fresh header generation. Force live sources through the
-        // parser, but keep still-readable rows for sources that disappeared.
+        // An undecodable header cannot identify a previously imported JSON
+        // generation. Preserve any leftover separately rather than replay it
+        // over the SQLite rows that survived.
+        do {
+            let old = try LegacyScanCacheJSON(url: legacy)
+            let store = LastGoodStateFile(url: legacy, maxBytes: .max)
+            guard case .quarantined = quarantineLegacy(legacy, generation: old.generation, using: store) else {
+                return false
+            }
+        } catch is LegacyScanCacheJSON.Missing {
+            // No leftover to preserve.
+        } catch {
+            return false
+        }
+        // Write a valid header in the repair transaction. There is no
+        // intermediate "unmigrated" state for a competing scan to observe.
         guard db.exec("""
             INSERT OR IGNORE INTO scan_legacy_entries SELECT key FROM scan_entries;
             UPDATE scan_entries SET size = -1;
-            DELETE FROM scan_header;
-            COMMIT;
             """) else { return false }
-        writing = false
+        var repaired = expected
+        repaired.historyEvidenceLost = true
         invalidHeader = false
+        guard commit(repaired) else {
+            invalidHeader = true
+            return false
+        }
         recoveredDamage = true
         return true
     }
@@ -298,12 +315,12 @@ final class CostUsageScanCacheDatabase {
     }
 
     @discardableResult
-    func expireLegacyEntries(_ keys: [String], before cutoff: Date) -> Bool {
+    func expireLegacyEntries(_ keys: [String], before cutoff: Date?) -> Bool {
         var changed = false
         for key in keys {
             guard let old = entry(key) else { continue }
-            let events = old.events.filter { $0.date >= cutoff }
-            guard events.count != old.events.count else { continue }
+            let events = cutoff.map { cutoff in old.events.filter { $0.date >= cutoff } } ?? old.events
+            guard events.isEmpty || events.count != old.events.count else { continue }
             changed = true
             let entry = Entry(mtime: old.mtime, size: old.size, events: events,
                               usageParserVersion: old.usageParserVersion,
@@ -399,6 +416,9 @@ final class CostUsageScanCacheDatabase {
             // Preserve even partially damaged generations before departing
             // from the original bytes. A failed copy leaves migration pending.
             if skippedEntry { try quarantine.copyToQuarantine(now: Date()) }
+            if skippedEntry || expected.historyEvidenceLost == true {
+                header.historyEvidenceLost = true
+            }
             header.importedLegacy = reader.generation
             guard commit(header) else { return .deferred }
             return .committed(header, preservedDamage: skippedEntry)

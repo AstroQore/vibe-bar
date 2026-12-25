@@ -750,6 +750,8 @@ public struct CostScanCoverage: Sendable, Equatable {
     /// the current parser): the pass ran to the end, and no file failed to
     /// read. A timed-out scan never produces a snapshot at all.
     public let isComplete: Bool
+    /// Live coverage can recover even when a damaged cache obscures historical usage.
+    var allowsHistoryReplacement = true
     /// Local start-of-day of every day some file the scan read was active
     /// on — from the rollout's start (its file name, else its first request)
     /// to its last write. A day missing here may still have had usage in

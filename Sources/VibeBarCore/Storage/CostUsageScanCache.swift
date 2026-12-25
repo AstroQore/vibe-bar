@@ -211,6 +211,8 @@ public struct CostUsageScanCache: Codable {
         // Gemini telemetry stays suppressed even after the chat file vanishes.
         var coveredSessions: [String]?
         var importedLegacy: LegacyScanCacheJSON.Generation?
+        // Coverage of today's sources cannot prove which older events damage hid.
+        var historyEvidenceLost: Bool?
 
         init(schemaVersion: Int, retentionDays: Int?) {
             self.schemaVersion = schemaVersion
@@ -222,11 +224,16 @@ public struct CostUsageScanCache: Codable {
     private var detachedEntries: [String: FileEntry]?
     private var database: CostUsageScanCacheDatabase?
     private var recoveredDamage = false
+    private var preserveLegacyEntries = false
     private var hasUnseenLegacyEntries = false
-    var canReplaceHistory: Bool {
+    var canCompleteScan: Bool {
         guard let database else { return false }
-        return !recoveredDamage && !hasUnseenLegacyEntries && !database.recoveredDamage
+        return !recoveredDamage && !database.recoveredDamage
             && database.isUsable && !database.checkpointFailed
+    }
+
+    var allowsHistoryReplacement: Bool {
+        header.historyEvidenceLost != true && !hasUnseenLegacyEntries
     }
 
     public var schemaVersion: Int { header.schemaVersion }
@@ -383,21 +390,16 @@ public struct CostUsageScanCache: Codable {
 
     mutating func prune(known: Set<String>, cutoff: Date?) {
         let knownKeys = Set(known.map(Self.entryKey(for:)))
-        let keys = detachedEntries.map { Array($0.keys) } ?? database?.discardableKeys() ?? []
+        let protectLegacy = preserveLegacyEntries || header.historyEvidenceLost == true
+        let keys = detachedEntries.map { Array($0.keys) }
+            ?? (protectLegacy ? database?.discardableKeys() : database?.keys()) ?? []
         for key in keys where !knownKeys.contains(key) {
             setEntry(nil, forKey: key)
         }
-        // Migrated entries for vanished logs cannot be recreated. Keep them
-        // until the requested retention window expires, or a fresh parse
-        // replaces them. Ordinary scan entries keep their existing pruning.
-        guard let database else { return }
+        guard protectLegacy, let database else { return }
         let unseen = database.legacyKeys().filter { !knownKeys.contains($0) }
-        if let cutoff, database.expireLegacyEntries(unseen, before: cutoff) {
-            dirty = true
-        }
-        // Without the rotated logs, a lower fresh total is not evidence
-        // that the cost already associated with their days should be replaced.
-        hasUnseenLegacyEntries = !unseen.isEmpty
+        if database.expireLegacyEntries(unseen, before: cutoff) { dirty = true }
+        hasUnseenLegacyEntries = database.legacyKeys().contains { !knownKeys.contains($0) }
     }
 
     public static func entryKey(for path: String) -> String {
@@ -467,8 +469,13 @@ public struct CostUsageScanCache: Codable {
         let cutoff = CostUsageScanner.retentionCutoff(now: now, retentionDays: retentionDays)
         guard let database = CostUsageScanCacheDatabase(url: url) else { return cache }
         cache.database = database
+        // Hashed legacy keys predate source-kind metadata. An AntiGravity
+        // entry may be a .pb whose bytes cannot reproduce its RPC usage.
+        cache.preserveLegacyEntries = tool == .antigravity
+        let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
         var header = database.readHeader()
-        if database.invalidHeader, database.recoverHeader() {
+        if database.invalidHeader,
+           database.recoverHeader(to: cache.header, quarantiningLegacy: legacy) {
             header = database.readHeader()
         }
         cache.recoveredDamage = database.recoveredDamage
@@ -476,15 +483,22 @@ public struct CostUsageScanCache: Codable {
             cache.database = nil
             return cache
         }
-        let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
         if header == nil {
+            // The quarantine may have completed immediately before a crash.
+            if database.recoveredDamage || !LastGoodStateFile(url: url, maxBytes: .max).quarantinedNames().isEmpty
+                || !LastGoodStateFile(url: legacy, maxBytes: .max).quarantinedNames().isEmpty {
+                cache.header.historyEvidenceLost = true
+            }
             switch database.migrate(from: legacy, expected: cache.header, cutoff: cutoff) {
-            case .absent: break
+            case .absent:
+                if cache.header.historyEvidenceLost == true { database.commit(cache.header) }
             case .committed(let migrated, let preservedDamage):
                 header = migrated
                 cache.recoveredDamage = cache.recoveredDamage || preservedDamage
             case .quarantined:
                 cache.recoveredDamage = true
+                cache.header.historyEvidenceLost = true
+                database.commit(cache.header)
             case .deferred:
                 // The source scan can proceed, but a checkpoint must not
                 // create the header that would suppress the next import.
@@ -505,6 +519,7 @@ public struct CostUsageScanCache: Codable {
                 cache.header = header
             } else {
                 cache.header.importedLegacy = header.importedLegacy
+                cache.header.historyEvidenceLost = header.historyEvidenceLost
                 database.reset(to: cache.header, cutoff: cutoff)
             }
         }
@@ -522,6 +537,10 @@ public struct CostUsageScanCache: Codable {
     }
 
     public mutating func saveIfDirty(homeDirectory: String, tool: ToolType) {
+        if database?.recoveredDamage == true, header.historyEvidenceLost != true {
+            header.historyEvidenceLost = true
+            dirty = true
+        }
         guard dirty else { return }
         save(homeDirectory: homeDirectory, tool: tool)
         dirty = false

@@ -440,7 +440,7 @@ public actor CostHistoryStore {
             DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
                            totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
         }
-        if dateRepair, snapshot.scanCoverage?.isComplete != true, !totals.isEmpty {
+        if dateRepair, (snapshot.scanCoverage?.isComplete != true || snapshot.scanCoverage?.allowsHistoryReplacement == false), !totals.isEmpty {
             // Defer only days with an outstanding transfer. Every other
             // day can still advance while a different source is offline.
             if storage.pendingStepMoves != receipts {
@@ -454,7 +454,7 @@ public actor CostHistoryStore {
                         dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
-        if let coverage = snapshot.scanCoverage, coverage.isComplete {
+        if let coverage = snapshot.scanCoverage, coverage.isComplete, coverage.allowsHistoryReplacement {
             let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
                 replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
