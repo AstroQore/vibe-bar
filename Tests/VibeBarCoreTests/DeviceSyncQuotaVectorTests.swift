@@ -173,6 +173,34 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         XCTAssertNotNil(after.snapshot?["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
     }
 
+    func testFittingAndWithdrawalPreservePresentationMarkerState() throws {
+        let now: Int64 = 1_800_000_000
+        let tag = String(repeating: "A", count: 43)
+        let money = try XCTUnwrap(SyncQuotaMoney(unit: "USD", limitMicros: 100, remainingMicros: 80, observedAt: now))
+        let bucket = DeviceSyncQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "W", usedPercent: 20, money: money)
+        let account = SyncQuota.Entry(tool: .claude, accountHash: tag, fetchedAt: now, plan: nil, buckets: [bucket],
+                                      extras: .init(deviceLocal: true))
+        let base = SyncQuota.Record(publishedAt: now, entries: [account]).wire
+        XCTAssertEqual(base["presentation"], .object([:]), "the Mac adds its own marker")
+        let markers: [SyncJSON?] = [nil, .null, .string("invalid"), .object([:])]
+        for marker in markers {
+            let input = base.setting("presentation", marker)
+            let fitted = try SyncQuotaFitting.fit(input)
+            try compare(try XCTUnwrap(fitted.snapshot), input, name: "full fit")
+            let expected = SyncQuotaFitting.stripAmounts(input)
+            let reduced = try SyncQuotaFitting.fit(input, limit: expected.encoded().count)
+            XCTAssertEqual(reduced.stages, ["shares_and_estimates", "amounts_and_hiding"])
+            try compare(try XCTUnwrap(reduced.snapshot), expected, name: "second cohort")
+            let publication = try SyncQuotaFitting.publication(input, now: now, enabled: true)
+            try compare(try XCTUnwrap(publication.before.snapshot), input, name: "before withdrawal")
+            try compare(try XCTUnwrap(publication.after.snapshot), expected, name: "after withdrawal")
+            for payload in [fitted.snapshot, reduced.snapshot, publication.after.snapshot] {
+                let viewed = SyncViewerPayloads.quotaSnapshot(["writer": [try XCTUnwrap(payload)]], now: now)
+                XCTAssertEqual(viewed.annotatingDevices, marker == .object([:]) ? ["writer"] : [])
+            }
+        }
+    }
+
     func testWithdrawalPreservesHiddenListsAgainstReference() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "quota", withExtension: "json", subdirectory: "device-sync-v2"))
         let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])

@@ -265,6 +265,32 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(quota.presentation?.displayMode, .used)
     }
 
+    func testExplicitEmptyVisibilityWinsAndHidesOnlyItsSection() {
+        let reading = bucket("weekly", "Weekly", short: "wk")
+        let older = snapshot([account("codex", tag: 1, fetched: now - 60, buckets: [reading])],
+                             presentation: .object(["display_mode": .string("used")]), published: now - 60)
+        let fresh = [
+            account("codex", tag: 1, fetched: now, buckets: [reading]),
+            account("zai", tag: 2, fetched: now, buckets: [reading])
+        ]
+        let cases: [(String, ToolType, ToolType)] = [
+            ("visible_core", .codex, .zai), ("visible_misc", .zai, .codex)
+        ]
+        for (field, hidden, shown) in cases {
+            let presentation = SyncJSON.object([SyncJSONKey(field): .array([])])
+            let newer = snapshot(fresh, presentation: presentation)
+            let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
+            XCTAssertEqual(quota.presentationDevice, server, field)
+            XCTAssertEqual(quota.presentation?.wire, presentation, field)
+            let layout = SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now)))
+            XCTAssertEqual(layout.notVisibleOnMac.flatMap(\.members).map { $0.account.tool }, [hidden], field)
+            XCTAssertEqual((layout.primary + layout.misc).flatMap(\.members).map { $0.account.tool }, [shown], field)
+        }
+        let noChoices = SyncJSON.object(["core_order": .array([]), "hidden_providers": .array([])])
+        XCTAssertNil(SyncQuotaPresentation(wire: noChoices))
+        XCTAssertNil(SyncQuotaPresentation(wire: .object([:])))
+    }
+
     func testThePresentationOfTheMostRecentlyFetchedSnapshotWins() {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
         let older = snapshot([account("codex", tag: 1, fetched: now - 600, buckets: buckets)],

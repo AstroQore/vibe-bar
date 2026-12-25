@@ -151,7 +151,11 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
                   let amountClass = item["class"]?.text.flatMap(SyncQuotaHiddenAmountClass.init(rawValue:)) else { return nil }
             return .init(provider: provider, amountClass: amountClass)
         }
-        guard self.wire?.dictionary?.values.contains(where: { $0.items != [] }) == true else { return nil }
+        // An explicitly empty allowlist turns off that whole section.
+        // Empty order and hiding lists have no effect on the layout.
+        let hidesWholeSection = wire["visible_core"] == .array([]) || wire["visible_misc"] == .array([])
+        guard hidesWholeSection || self.wire?.dictionary?.values.contains(where: { $0.items != [] }) == true
+        else { return nil }
     }
 
     // MARK: Normalisation

@@ -194,8 +194,9 @@ a newer writer's companies do not void the order. A reader maps a core ID
 to its company representative, drops duplicates, and completes an order
 with the companies or providers it does not name, in the default order.
 The object is ignored when it is not an object, exceeds 8 KiB, or leaves
-no usable field. When several devices publish one, a viewer uses the
-presentation of the snapshot whose newest `fetched_at` (never after now)
+no usable field. An explicit empty `visible_core` or `visible_misc` list
+is usable and hides every provider in that section. When several devices
+publish a presentation, a viewer uses the one whose newest `fetched_at` (never after now)
 is the most recent; a later `published_at`, then the lower device UUID,
 break ties. Without a presentation a viewer uses the Mac's defaults: the
 default company and Misc orders, everything visible, remaining shown, and
@@ -229,7 +230,8 @@ configurations omit the list keys and keep the presentation object. A malformed,
 oversized, unsorted or repeated list is removed as a unit. An unknown provider
 or amount class is skipped after the list has passed validation.
 
-Fit `presentation` to 8 KiB first. Remove entries from the ends of
+Fit a `presentation` object to 8 KiB first. Fitting preserves an absent or
+non-object value. Remove entries from the ends of
 `hidden_buckets`, `hidden_amounts`, and `hidden_providers` in that order,
 then alternate `visible_misc` with `misc_order`, then `visible_core` with
 `core_order`. If the full record then exceeds 400 KiB, remove all bucket
