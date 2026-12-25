@@ -29,7 +29,6 @@ public enum ExitRegionHosts {
         case let .tool(tool): hosts(for: tool)
         case .console(.anthropic): [.traceable("platform.claude.com")]
         case .console(.openAI): [.traceable("api.openai.com")]
-        case .console(.typeSafe): [.traceable("console.typesafe.ai")]
         }
     }
 
@@ -71,6 +70,7 @@ public enum ExitRegionHosts {
         case .ollama: [.untraceable("ollama.com")]
         case .openRouter: [.traceable("openrouter.ai")]
         case .deepSeek: [.untraceable("api.deepseek.com")]
+        case .typeSafe: [.traceable("console.typesafe.ai")]
         case .warp: [.untraceable("app.warp.dev")]
         // Vibe Bar asks another local program (Antigravity's language server
         // or CLI, `kiro-cli`), which makes its own requests.
@@ -78,10 +78,15 @@ public enum ExitRegionHosts {
         }
     }
 
-    /// The hosts behind one company page, each once, in table order.
+    /// The hosts one list covers, each once, in table order.
     public static func hosts(
-        company: CompanyID, consoles: Set<ConsoleCreditProvider> = []
+        in scope: ExitRegionScope, consoles: Set<ConsoleCreditProvider> = []
     ) -> [ExitRegionHost] {
+        let company: CompanyID
+        switch scope {
+        case let .tool(tool): return hosts(for: tool)
+        case let .company(id): company = id
+        }
         let tools = ToolType.quotaProviderCases
             .filter { !RetiredQuotaProviders.contains($0) }
             .map(ExitRegionSubject.tool)

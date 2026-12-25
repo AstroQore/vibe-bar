@@ -14,6 +14,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// credential value.
     case credentialRejected(String)
     case network(String)
+    case accessProtection(Int)
+    case httpStatus(Int)
     case rateLimited
     case openCodeGoSubscriptionRequired
     /// Cursor.app is signed in, but stores its token encrypted at rest
@@ -42,6 +44,9 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
             return m.isEmpty
                 ? L10n.Error.network
                 : L10n.Error.networkWithReason(reason: m)
+        case .accessProtection: return L10n.Error.consoleAccessProtection
+        case let .httpStatus(status):
+            return L10n.Settings.Models.Error.http(status: status)
         case .rateLimited:     return L10n.Error.rateLimited
         case .openCodeGoSubscriptionRequired: return L10n.Error.openCodeGoSubscriptionRequired
         // Stop-gap copy until the catalogue has `error.cursorSessionEncrypted`
@@ -50,7 +55,9 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
         // the actionable half.
         case .cursorSessionEncrypted: return L10n.Settings.cursorNoSession
         case let .exitRegionBlocked(country, allowed):
-            return ExitRegionCopy.blocked(country: country, allowed: allowed)
+            let allowed = allowed.joined(separator: ", ")
+            return country.map { L10n.Error.ExitRegion.blocked(country: $0, allowed: allowed) }
+                ?? L10n.Error.ExitRegion.unknown(allowed: allowed)
         // The adapter's own diagnosis is the whole point of the payload:
         // "no Coding Plan subscription on this account" is actionable in a
         // way "Response format changed" never was. Only a genuinely empty
@@ -108,7 +115,7 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
         switch self {
         case .noCredential, .needsLogin, .credentialRejected, .cursorSessionEncrypted:
             return true
-        case .network, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
+        case .network, .accessProtection, .httpStatus, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
             return false
         }
     }

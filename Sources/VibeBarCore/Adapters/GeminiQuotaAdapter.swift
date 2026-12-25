@@ -181,7 +181,7 @@ public struct GeminiQuotaAdapter: QuotaAdapter {
             // route/argument that WebKit can learn.
             return message.contains("Gemini Web batchexecute HTTP")
         case .noCredential, .needsLogin, .credentialRejected,
-             .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .cursorSessionEncrypted, .notImplemented, .unknown:
+             .accessProtection, .httpStatus, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .cursorSessionEncrypted, .notImplemented, .unknown:
             return false
         }
     }

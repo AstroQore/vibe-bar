@@ -28,6 +28,10 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
             throw QuotaError.parseFailure("")
         case .failure(.temporarilyUnavailable):
             throw QuotaError.network("")
+        case let .failure(.accessProtection(status)):
+            throw QuotaError.accessProtection(status)
+        case let .failure(.httpStatus(status)):
+            throw QuotaError.httpStatus(status)
         case .failure(.rateLimited):
             throw QuotaError.rateLimited
         case let .failure(.exitRegionBlocked(country, allowed)):

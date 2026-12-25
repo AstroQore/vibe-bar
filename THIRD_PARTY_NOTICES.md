@@ -73,8 +73,12 @@ portions is included in this repository at the local license link above.
   come from its `icons/metaai.svg` and `icons/meta.svg` as published in the
   npm package `@lobehub/icons-static-svg@1.95.0`, drawn the same
   single-colour way with the viewBox padded. The marks themselves remain
-  Meta's trademarks. No other provider icon
-  comes from this project.
+  Meta's trademarks.
+- The Misc marks for GitHub Copilot, OpenCode Go, Kilo, Kiro, Ollama,
+  Z.ai, Kimi, MiniMax, Bailian, Volcengine, Hunyuan, Tencent Cloud, Spark and Baidu,
+  and the Skills page's Hermes Agent mark, use monochrome paths from
+  `@lobehub/icons-static-svg@1.107.0`. The SVG headers identify the
+  individual sources and small-size adaptations.
 - License: [MIT](Resources/ThirdPartyLicenses/LobeIcons.txt)
   ([upstream](https://github.com/lobehub/lobe-icons/blob/master/LICENSE))
 - Copyright: Copyright (c) 2023 LobeHub
@@ -86,9 +90,8 @@ portions is included in this repository at the local license link above.
   the X logo taken from that project's `icons/x.svg` at release 16.35.0, with
   the viewBox padded so the mark sits in the middle 80% like the other icons.
   It names The X Subscription on the SpaceXAI card.
-  `Resources/ProviderIcons/ProviderIcon-deepseek.svg` comes from
-  [`icons/deepseek.svg` at revision 8f56a0b](https://github.com/simple-icons/simple-icons/blob/8f56a0b75ca568d873cde654c11728507621c689/icons/deepseek.svg)
-  with a padded viewBox, and identifies the DeepSeek API billing card.
+  The OpenRouter, Xiaomi (MiMo), Warp, DeepSeek and Vercel marks use
+  simplified paths from the same release, fitted to square viewBoxes.
 - License: [CC0 1.0](Resources/ThirdPartyLicenses/SimpleIcons.txt)
   ([upstream](https://github.com/simple-icons/simple-icons/blob/develop/LICENSE.md));
   the marks remain their respective owners' trademarks, per the project's

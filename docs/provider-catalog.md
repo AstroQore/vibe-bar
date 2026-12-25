@@ -113,6 +113,7 @@ quota; another client may lay companies out however its surfaces need.
 | OpenRouter | `openrouter` | misc | *not applicable* | *not applicable* |
 | Warp | `warp` | misc | *not applicable* | *not applicable* |
 | DeepSeek | `deepseek` | misc | *not applicable* | *not applicable* |
+| TypeSafe | `typesafe` | misc | *not applicable* | *not applicable* |
 
 ## OpenAI
 
@@ -279,6 +280,7 @@ last three columns are other names the code gives the same provider (`ToolType.d
 | OpenRouter | OpenRouter | `openrouter` | *not applicable* | `openRouter` | OpenRouter | `openrouter` | OpenRouter | OpenRouter | OpenRouter |
 | Warp | Warp | `warp` | *not applicable* | `warp` | Warp | `warp` | Warp | Warp | Warp |
 | DeepSeek | DeepSeek | `deepseek` | *not applicable* | `deepSeek` | DeepSeek | `deepseek` | DeepSeek | DeepSeek | DeepSeek |
+| TypeSafe | TypeSafe | `typesafe` | *not applicable* | `typeSafe` | TypeSafe | `typesafe` | TypeSafe | TypeSafe | TypeSafe |
 
 ## Harnesses with no tracked quota
 
@@ -374,6 +376,7 @@ another family's model is priced from that family's table at scan time
 | `openrouter` | `ProviderIcon-openrouter` | SubProvider OpenRouter | SubProvider OpenRouter |
 | `warp` | `ProviderIcon-warp` | SubProvider Warp | SubProvider Warp |
 | `deepseek` | `ProviderIcon-deepseek` | SubProvider DeepSeek | SubProvider DeepSeek |
+| `typesafe` | `ProviderIcon-typesafe` | SubProvider TypeSafe | SubProvider TypeSafe |
 
 ## Open questions
 

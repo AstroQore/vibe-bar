@@ -165,8 +165,10 @@ final class HiddenCookieRefresher {
         if let task = inflight[tool] { return await task.value }
         guard let config = Registry.config(for: tool) else { return false }
         let task = Task { [weak self] () -> Bool in
-            guard let self, await ExitRegionGuard.shared.evaluate(.tool(tool)).allowsRequest else { return false }
-            return await self.performRefresh(config)
+            guard let self else { return false }
+            return await ExitRegionGuard.shared.run(.tool(tool), refused: { _, _ in false }) {
+                await self.performRefresh(config)
+            }
         }
         inflight[tool] = task
         let result = await task.value

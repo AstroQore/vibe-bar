@@ -163,6 +163,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     /// Console billing sources individually enabled on this Mac.
     public var enabledConsoleCredits: Set<ConsoleCreditProvider> = []
+    // Preserve opt-ins from builds that know about other console readers.
+    private var unrecognizedConsoleCredits: Set<String> = []
+
+    mutating func migrateTypeSafeConsoleCreditOptIn() {
+        guard unrecognizedConsoleCredits.remove("typeSafe") != nil else { return }
+        guard !miscProviderInstances.contains(where: { $0.tool == .typeSafe && $0.isVisible }) else { return }
+        setMiscProviderInstanceVisible(true, forID: ToolType.typeSafe.rawValue)
+    }
 
     /// Countries each provider may be reached through (`ExitRegionGuard`).
     /// Empty by default, which checks nothing.
@@ -881,6 +889,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             ?? .default
         let enabledConsoleCredits = (try? c.decode([String].self, forKey: .enabledConsoleCredits)) ?? []
         self.enabledConsoleCredits = Set(enabledConsoleCredits.compactMap(ConsoleCreditProvider.init(rawValue:)))
+        self.unrecognizedConsoleCredits = Set(enabledConsoleCredits).subtracting(self.enabledConsoleCredits.map(\.rawValue))
         self.exitRegionGuard =
             (try? c.decodeIfPresent(ExitRegionSettings.self, forKey: .exitRegionGuard)) ?? .default
         // Absent (every file written before alerts existed) is "off".
@@ -964,7 +973,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(mcpServer, forKey: .mcpServer)
         try c.encode(memory, forKey: .memory)
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
-        try c.encode(enabledConsoleCredits.map(\.rawValue).sorted(), forKey: .enabledConsoleCredits)
+        try c.encode(unrecognizedConsoleCredits.union(enabledConsoleCredits.map(\.rawValue)).sorted(), forKey: .enabledConsoleCredits)
         try c.encode(exitRegionGuard, forKey: .exitRegionGuard)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
         try c.encode(usagePage, forKey: .usagePage)

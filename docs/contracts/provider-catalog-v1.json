@@ -138,6 +138,11 @@
       "id" : "deepseek",
       "name" : "DeepSeek",
       "quotaPlacement" : "misc"
+    },
+    {
+      "id" : "typesafe",
+      "name" : "TypeSafe",
+      "quotaPlacement" : "misc"
     }
   ],
   "harnesses" : [
@@ -325,7 +330,7 @@
   "markAssets" : [
     {
       "file" : "ProviderIcon-alibaba.svg",
-      "sha256" : "e52a73b0ba75225967c559f8be1315ede1bd6ef6a80287525f7f6a365735cd79"
+      "sha256" : "17c0a1896f28b0f08202054eb96b94bbd6fceb247ac5c3de3b25ba21dfc08d37"
     },
     {
       "file" : "ProviderIcon-anthropic.svg",
@@ -337,7 +342,7 @@
     },
     {
       "file" : "ProviderIcon-baiduQianfan.svg",
-      "sha256" : "abbcc5bb99c2ac793b9cb7619bbf0974990d8a0483697105a2c3c661b40f9a63"
+      "sha256" : "3aebe0e8a47c9b1f1e484667553d56ba76a186ddb9cf993f2a2214e78e36e4d7"
     },
     {
       "file" : "ProviderIcon-claude.svg",
@@ -357,7 +362,7 @@
     },
     {
       "file" : "ProviderIcon-copilot.svg",
-      "sha256" : "945934ed46f6fb1f8b3fdef5465264051068664c477004195a56a89d03c1d994"
+      "sha256" : "3f08c13585fd2aca87ca17bda616fbaad6b79a26b8fb2b9ea2144fdfbed69046"
     },
     {
       "file" : "ProviderIcon-cursor.svg",
@@ -365,7 +370,7 @@
     },
     {
       "file" : "ProviderIcon-deepseek.svg",
-      "sha256" : "aae370a3a8781bc1bbe044b69456c88fb2800895ee41bc5b7624e74c14ecdb94"
+      "sha256" : "2ac1d004e8c41622612d26bc0c5f10a6097fd2f69c0975f90d029a8ee648702e"
     },
     {
       "file" : "ProviderIcon-devin.svg",
@@ -389,19 +394,19 @@
     },
     {
       "file" : "ProviderIcon-iflytek.svg",
-      "sha256" : "a114e905a20d34162c534685ebb8b9de12cbe314cb25c82a28408e5ceec55a5b"
+      "sha256" : "f6fdce6ec55902af534a7c16fd1fcb73ac4ae161e7ccad32c6381a6dbe8ae83f"
     },
     {
       "file" : "ProviderIcon-kilo.svg",
-      "sha256" : "52578058aa5da6f2783981162f36a3bd8bbd9b128e2778332ea63e1aac2284f2"
+      "sha256" : "71453ff75e42e20fa343b829b15094c85009731dbd1a083856ef4d1d5ee52532"
     },
     {
       "file" : "ProviderIcon-kimi.svg",
-      "sha256" : "e9b60edf4d7fc7d15d43c5f9251a9f1c931a3d738f62b2f348833e0d769a1cc6"
+      "sha256" : "2928d8811e9abc76d8e6ae6ee638ddafbdebbc97b81f4e7109e6f03ccf3de858"
     },
     {
       "file" : "ProviderIcon-kiro.svg",
-      "sha256" : "573b22d098743f669364c82180432a82714588b6d25a6686869f2db99fd6e2e5"
+      "sha256" : "8eee4458f2bf2a9430172ec71564336a872be91527c0bc001fc4ad0e210b88ac"
     },
     {
       "file" : "ProviderIcon-metaai.svg",
@@ -409,11 +414,11 @@
     },
     {
       "file" : "ProviderIcon-mimo.svg",
-      "sha256" : "e1cf3c5ae7b3cb20770ee8c6a57225f63b94d2fb5b4fe0b55e727cdceabca3a5"
+      "sha256" : "bec9f4aaf15b5e88f74e5abadba6683a4d2f40d71c918ed072508dc242db830d"
     },
     {
       "file" : "ProviderIcon-minimax.svg",
-      "sha256" : "07b86f4995e398083daf28d80fd1ddf68b291461e64fb818459e8fa8ee6456a5"
+      "sha256" : "920ef47b31062882837c5c6a63ec2d72b14d85bd4196e28510d8afd029ea9684"
     },
     {
       "file" : "ProviderIcon-mistral-vibe.svg",
@@ -433,15 +438,15 @@
     },
     {
       "file" : "ProviderIcon-ollama.svg",
-      "sha256" : "49d74a903070a8fd526a7d3d8ef27fcce7827183b63ab5e03a5d32b9baf8acd2"
+      "sha256" : "c77451d69538f949588c3206fb5a53e0eeeb7bf0a2230402c640e563554497ba"
     },
     {
       "file" : "ProviderIcon-opencodego.svg",
-      "sha256" : "6c1688e66e63a0415f43f150b6f329074095f76e875cd708878447220606532a"
+      "sha256" : "09da1ede339a2e124436e055f68dd0bbf07cd9d2bc7c69d7f55db2e654420f6f"
     },
     {
       "file" : "ProviderIcon-openrouter.svg",
-      "sha256" : "8b65de7e42abd33acbaa4b5016ea7f2383cb5f7cdbbbc059f993a838c18a25e1"
+      "sha256" : "5522d036a9fb6cc7ebe7b981eb6151b6f695dda3f43d5e2abf015439cf06f515"
     },
     {
       "file" : "ProviderIcon-spacexai.svg",
@@ -449,19 +454,23 @@
     },
     {
       "file" : "ProviderIcon-tencentHunyuan.svg",
-      "sha256" : "c143b405c1b9a2425c803f18ed7ed896fbdd956b14fbdf40a38e28a6d3c2d98b"
+      "sha256" : "255f93a4912cc1bfb810e5c122ef1563f496c7b2ad8ffb2bd1bd3d57d7233764"
+    },
+    {
+      "file" : "ProviderIcon-typesafe.svg",
+      "sha256" : "688c42061e4b5ffc2b1c0201b9da0dd4424828fe13f07764de04548ac4866d2f"
     },
     {
       "file" : "ProviderIcon-vercel.svg",
-      "sha256" : "5c158d5673e01e5a0922b375ebc7231d962141293fc1b619a9f0131213b1a452"
+      "sha256" : "7eafa264e2a4ddcb4f8d249936a4419a5ad14be333135764c8a851b84201a6aa"
     },
     {
       "file" : "ProviderIcon-volcengine.svg",
-      "sha256" : "1f18521c5f3cc24973d0664e739be5f9cac57a623e014ab113d54cecfa811e9c"
+      "sha256" : "672d97a9b5fb9cbeede72842a244afa8b4e8294e0652a4c2a667356b81528ef7"
     },
     {
       "file" : "ProviderIcon-warp.svg",
-      "sha256" : "fd62dfca5b87dc61cf5c3168096f7becea935730b31c26ed7c37864e077bd0a1"
+      "sha256" : "d43702346ef45cf032ea2a6a96e94d0e331a967b43daa3ca2c34d51f54fb4c92"
     },
     {
       "file" : "ProviderIcon-xsubscription.svg",
@@ -469,7 +478,7 @@
     },
     {
       "file" : "ProviderIcon-zai.svg",
-      "sha256" : "586f658fe329a52e5f25e5f9b63e506721b96c2ed64cc5deb0b5087f27780598"
+      "sha256" : "1cdd92c0c924f739a438bd6c2b55c7ef66141dfe74766ad481f2c821e388fdf4"
     }
   ],
   "marks" : [
@@ -620,6 +629,10 @@
     {
       "id" : "deepseek",
       "resourceName" : "ProviderIcon-deepseek"
+    },
+    {
+      "id" : "typesafe",
+      "resourceName" : "ProviderIcon-typesafe"
     }
   ],
   "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id names the thing, never a hierarchy that could move (a company's name may be part of a product's recognisable name); a mark's id is the id of the entity it stands for (a company's CompanyID, a product's or SubProvider's ProductID or SubProviderID, a harness-only mark's HarnessID, a pool's PoolID), one id however many entities wear it, and where a company and its only SubProvider would both claim a mark it belongs to the one the artwork depicts; a published id is never renamed or reused, and a later arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a harness under, for display: a harness's `companyID` is not a claim about who made it. `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the reference client's layout, not an obligation on other clients. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `grouping` is `byNamingRules` (each bucket goes through quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). `retiredQuotaProviders` lists ToolType raw values retained for decoding and naming; clients omit those accounts and buckets from live quota surfaces. `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool falls back to; it is not proof of what a request was billed to, and one usage event is never counted against more than one SubProvider. A price family's `noQuotaModelIDPrefixes` and `noQuotaProviderAliases` say only which table a no-quota harness's model label is tried against: not that the model has a price there, not who built it, and not the complete pricing algorithm. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches. Evolution: adding an entity or a confirmed relation is a data change and leaves schemaVersion alone; adding an optional field or an entity kind is a structural minor bump; removing a field, changing a field's meaning or reusing an id is breaking and needs a new schema. Consumers must ignore optional fields they do not know and keep or safely skip ids they do not know. A consumer identifies the data it built against by this file's SHA-256 or the source revision it was generated from; there is no hand-maintained revision counter.",
@@ -1251,6 +1264,22 @@
           "grouping" : "byNamingRules",
           "tool" : "deepSeek",
           "toolName" : "DeepSeek"
+        }
+      ]
+    },
+    {
+      "companyID" : "typesafe",
+      "id" : "typesafe",
+      "markID" : "typesafe",
+      "name" : "TypeSafe",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "byNamingRules",
+          "tool" : "typeSafe",
+          "toolName" : "TypeSafe"
         }
       ]
     }

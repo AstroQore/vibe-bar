@@ -178,8 +178,16 @@ public enum MockDataProvider {
                 APICreditWallet(unit: "CNY", observedAt: now, total: 60, toppedUp: 50, granted: 10),
                 APICreditWallet(unit: "USD", observedAt: now, total: 0, toppedUp: 0, granted: 0),
             ]
-            return ProviderExtras(tool: .deepSeek, updatedAt: now,
+            return ProviderExtras(tool: tool, updatedAt: now,
                                   apiCredits: APICredits(wallets: wallets, source: .officialAPI))
+        case .typeSafe:
+            let grant = APICreditGrant(
+                provider: .typeSafe, providerID: "demo", kind: .promotional, state: .available,
+                remaining: 4, limit: 5, expiresAt: now.addingTimeInterval(7 * 86_400)
+            )
+            let wallet = APICreditWallet(unit: "USD", observedAt: now, total: 12, grants: [grant])
+            return ProviderExtras(tool: tool, updatedAt: now,
+                                  apiCredits: APICredits(wallets: [wallet], source: .consoleSession))
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             // Misc / partial-primary providers don't carry credits or
             // overage extras in the mock. The Cursor card surfaces
@@ -337,7 +345,7 @@ public enum MockDataProvider {
                 QuotaBucket(id: "monthly", title: "Monthly", shortLabel: "Monthly",
                             usedPercent: 14, resetAt: now.addingTimeInterval(14 * 24 * 3600), rawWindowSeconds: 2_592_000)
             ]
-        case .deepSeek:
+        case .deepSeek, .typeSafe:
             buckets = []
         case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             // Misc providers' mock data lands in subsequent phases as
@@ -364,7 +372,7 @@ public enum MockDataProvider {
             email: account.email,
             queriedAt: now,
             error: nil,
-            providerExtras: account.tool == .deepSeek ? sampleExtras(for: account.tool, now: now) : nil
+            providerExtras: [.deepSeek, .typeSafe].contains(account.tool) ? sampleExtras(for: account.tool, now: now) : nil
         )
     }
 }

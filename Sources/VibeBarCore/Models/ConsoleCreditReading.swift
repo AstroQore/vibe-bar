@@ -58,9 +58,8 @@ package struct ConsoleCreditObservation: Sendable {
     package let result: Result<APICredits, APICreditReadFailure>
     let session: Session
 
-    /// The read `ExitRegionGuard` refused, or nil when it may go ahead.
-    package static func refusal(_ decision: ExitRegionDecision) -> Self? {
-        guard case let .blocked(country, allowed) = decision else { return nil }
-        return Self(result: .failure(.exitRegionBlocked(country: country, allowed: allowed)), session: .unknown)
+    /// A read `ExitRegionGuard` refused.
+    package static func refused(country: String?, allowed: [String]) -> Self {
+        Self(result: .failure(.exitRegionBlocked(country: country, allowed: allowed)), session: .unknown)
     }
 }

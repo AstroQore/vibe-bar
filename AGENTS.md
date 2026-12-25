@@ -2496,9 +2496,10 @@ capture against § 8 before committing it — a screenshot is source content.
     `agentFacingMessage` leave it out.
   - *Off until a list is written.* `AppSettings.exitRegionGuard` is
     `{ "rules": { "<company id>": ["JP"] } }`, edited in `ExitRegionGuardRow`
-    on each core company's page. There is no master switch. A `ToolType` raw
-    value as the key overrides the company (hand-written; Settings offers no
-    row for misc providers).
+    on each core company's page and on TypeSafe's. There is no master
+    switch. A `ToolType` raw value as the key overrides the company; that is
+    how TypeSafe's row is stored, and it works hand-written for any other misc
+    provider, which has no row.
   - *Fail closed where a check exists.* Every traceable host of the tool must
     answer with an allowed country. Another country, `XX`, `T1`, no `loc`, a
     redirect, a non-200 or five seconds without an answer gives
@@ -3202,7 +3203,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.38.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.40.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

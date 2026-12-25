@@ -169,7 +169,7 @@ final class ExitRegionGuardTests: XCTestCase {
     func testCheckNowReportsCountriesWithoutARuleAndNeverTheAddress() async {
         let stub = TraceStub { host in host == "grok.com" ? (200, "JP") : (500, "JP") }
         let sut = Self.make(.default, stub)
-        let hosts = ExitRegionHosts.hosts(company: .spaceXAI)
+        let hosts = ExitRegionHosts.hosts(in: .company(.spaceXAI))
         let before = await sut.lastResults(hosts)
         XCTAssertEqual(before.filter { $0.answer == .notChecked }.count, 3)
         let results = await sut.check(hosts)
@@ -223,17 +223,80 @@ final class ExitRegionGuardTests: XCTestCase {
             wallets: [APICreditWallet(unit: "USD", observedAt: start, total: 5, grants: [])], source: .consoleSession
         )
         reading.record(ConsoleCreditObservation(result: .success(credits), session: .identified(1)), startedAt: start)
-        let refusal = try XCTUnwrap(ConsoleCreditObservation.refusal(.blocked(country: "HK", allowed: ["JP"])))
+        let refusal = ConsoleCreditObservation.refused(country: "HK", allowed: ["JP"])
         for _ in 0..<3 { reading.record(refusal, startedAt: start) }
         XCTAssertEqual(reading.credits, credits)
         XCTAssertEqual(reading.failure, .exitRegionBlocked(country: "HK", allowed: ["JP"]))
         XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: 600, now: start.addingTimeInterval(600)))
-        XCTAssertNil(ConsoleCreditObservation.refusal(.unverified))
-        XCTAssertNil(ConsoleCreditObservation.refusal(.allowed))
-        XCTAssertNil(ConsoleCreditObservation.refusal(.notGuarded))
+    }
+
+    // MARK: - Paths beside QuotaService
+
+    func testABlockedConsoleReadNeverCallsItsReader() async {
+        let country = Locked("HK"), reads = Locked(0)
+        let sut = Self.make(ExitRegionSettings(rules: ["openai": ["JP"]]), TraceStub { _ in (200, country.value) })
+        let read: @Sendable () async -> ConsoleCreditObservation = {
+            await sut.run(.console(.openAI), refused: ConsoleCreditObservation.refused) {
+                reads.value += 1
+                return ConsoleCreditObservation(result: .failure(.sessionExpired), session: .unknown)
+            }
+        }
+        let blocked = await read()
+        XCTAssertEqual(blocked.result, .failure(.exitRegionBlocked(country: "HK", allowed: ["JP"])))
+        XCTAssertEqual(reads.value, 0)
+        country.value = "JP"
+        let read2 = await read()
+        XCTAssertEqual(read2.result, .failure(.sessionExpired))
+        XCTAssertEqual(reads.value, 1)
+    }
+
+    /// The hidden refresher's own consoles cannot be verified today, so this
+    /// runs its shape against a host that can.
+    func testABlockedPageLoadNeverStarts() async {
+        let loads = Locked(0)
+        let sut = Self.make(ExitRegionSettings(rules: ["kimi": ["JP"], "tencent": ["JP"]]), TraceStub { _ in (200, "HK") })
+        for (tool, expected) in [(ToolType.kimi, 0), (.tencentHunyuan, 1)] {
+            let changed = await sut.run(.tool(tool), refused: { _, _ in false }) { loads.value += 1; return true }
+            XCTAssertEqual(loads.value, expected, tool.rawValue)
+            XCTAssertEqual(changed, expected == 1)
+        }
+    }
+
+    /// The app target has no test bundle, so its call sites are checked in the
+    /// source: each must ask the guard before it starts its request.
+    func testAppPathsAskBeforeTheyStart() throws {
+        let app = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/VibeBarApp")
+        for (file, ask, start) in [
+            ("Controllers/ConsoleCreditRefresh.swift", ".run(\n                .console(provider)", "ConsoleCreditReader()"),
+            ("HiddenCookieRefresher.swift", ".run(.tool(tool)", "self.performRefresh(config)"),
+            ("AppEnvironment.swift", ".evaluate(.tool(.claude)).allowsRequest", "ClaudeRoutineBudgetWebViewFetcher.fetch()"),
+            ("ClaudeWebLoginController.swift", ".evaluate(.tool(.claude)).allowsRequest", "ClaudeOrganizationIDFetcher.fetch(")
+        ] {
+            let code = try String(contentsOf: app.appendingPathComponent(file), encoding: .utf8)
+            let asked = try XCTUnwrap(code.range(of: "ExitRegionGuard.shared" + ask), file)
+            let started = try XCTUnwrap(code.range(of: start), file)
+            XCTAssertLessThan(asked.lowerBound, started.lowerBound, file)
+        }
     }
 
     // MARK: - QuotaService
+
+    @MainActor
+    func testABlockedTypeSafeRefreshNeverReachesItsAdapter() async throws {
+        let stub = TraceStub { _ in (200, "HK") }
+        let adapter = CountingAdapter(tool: .typeSafe)
+        var rules = ExitRegionSettings.default
+        rules.setRegions(["JP"], for: .tool(.typeSafe))
+        let service = try makeQuotaService(
+            adapters: [.typeSafe: adapter], mockProvider: { false }, exitRegionGuard: Self.make(rules, stub)
+        )
+        let quota = await service.refresh(AccountIdentity(id: "synthetic-typesafe", tool: .typeSafe, source: .webCookie))
+        XCTAssertEqual(quota.error, .exitRegionBlocked(country: "HK", allowed: ["JP"]))
+        XCTAssertEqual(adapter.fetches.value, 0)
+        XCTAssertEqual(stub.hosts, ["console.typesafe.ai"])
+    }
 
     @MainActor
     func testABlockedRefreshNeverReachesTheAdapterAndKeepsTheLastReading() async throws {
@@ -301,12 +364,12 @@ final class ExitRegionSettingsTests: XCTestCase {
         XCTAssertEqual(legacy.exitRegionGuard, .default)
 
         var settings = AppSettings.default
-        settings.exitRegionGuard.setRegions(["jp", " TW ", "JP"], for: .anthropic)
+        settings.exitRegionGuard.setRegions(["jp", " TW ", "JP"], for: .company(.anthropic))
         let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         XCTAssertEqual(decoded, settings)
-        XCTAssertEqual(decoded.exitRegionGuard.regions(for: .anthropic), ["JP", "TW"])
+        XCTAssertEqual(decoded.exitRegionGuard.regions(for: .company(.anthropic)), ["JP", "TW"])
 
-        settings.exitRegionGuard.setRegions([], for: .anthropic)
+        settings.exitRegionGuard.setRegions([], for: .company(.anthropic))
         XCTAssertEqual(settings.exitRegionGuard, .default)
     }
 
@@ -349,7 +412,8 @@ final class ExitRegionHostTableTests: XCTestCase {
         ("AlibabaQuota", [.tool(.alibaba)]), ("AlibabaTokenPlan", [.tool(.alibabaTokenPlan)]),
         ("Baidu", [.tool(.baiduQianfan)]), ("ChatGPTChat", [.tool(.chatgptChat)]),
         ("Claude", [.tool(.claude)]), ("Codex", [.tool(.codex)]),
-        ("ConsoleCredit", ConsoleCreditProvider.allCases.map { .console($0) }),
+        ("ConsoleCredit", ConsoleCreditProvider.allCases.map { .console($0) } + [.tool(.typeSafe)]),
+        ("TypeSafe", [.tool(.typeSafe)]),
         ("Copilot", [.tool(.copilot)]), ("Cursor", [.tool(.cursor)]), ("DeepSeek", [.tool(.deepSeek)]),
         ("Devin", [.tool(.devin)]), ("Gemini", [.tool(.gemini)]), ("Grok", [.tool(.grok)]),
         ("IFlyTek", [.tool(.iflytek)]), ("Kilo", [.tool(.kilo)]), ("Kimi", [.tool(.kimi)]),
@@ -416,17 +480,17 @@ final class ExitRegionHostTableTests: XCTestCase {
 
     func testCompanyPagesListTheirToolsHosts() {
         XCTAssertEqual(
-            ExitRegionHosts.hosts(company: .anthropic, consoles: [.anthropic]).map(\.name),
+            ExitRegionHosts.hosts(in: .company(.anthropic), consoles: [.anthropic]).map(\.name),
             ["claude.ai", "api.anthropic.com", "platform.claude.com"]
         )
-        XCTAssertEqual(ExitRegionHosts.hosts(company: .openAI).map(\.name), ["chatgpt.com", "auth.openai.com"])
-        XCTAssertFalse(ExitRegionHosts.hosts(company: .googleAI).contains(where: \.isTraceable))
+        XCTAssertEqual(ExitRegionHosts.hosts(in: .company(.openAI)).map(\.name), ["chatgpt.com", "auth.openai.com"])
+        XCTAssertFalse(ExitRegionHosts.hosts(in: .company(.googleAI)).contains(where: \.isTraceable))
         for tool in ToolType.coreProviderRepresentatives {
             guard let company = ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)?.company.id else {
                 XCTFail(tool.rawValue)
                 continue
             }
-            XCTAssertFalse(ExitRegionHosts.hosts(company: company).isEmpty, company.rawValue)
+            XCTAssertFalse(ExitRegionHosts.hosts(in: .company(company)).isEmpty, company.rawValue)
         }
     }
 }

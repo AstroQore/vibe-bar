@@ -11,6 +11,50 @@ final class MiscQuotaAggregatorTests: XCTestCase {
 
     private let queriedAt = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testTypeSafePreservesEachSuccessfulSlotWalletInStableOrder() {
+        let account = AccountIdentity(id: "typesafe-fixture", tool: .typeSafe, source: .browserCookie)
+        let wallets = [20, 50].map { total in
+            APICreditWallet(
+                unit: "USD", observedAt: queriedAt, total: Decimal(total), granted: Decimal(total / 2),
+                grants: [
+                    APICreditGrant(
+                        provider: .typeSafe, providerID: "fixture-\(total)", kind: .promotional,
+                        state: .available, remaining: Decimal(total / 2)
+                    )
+                ]
+            )
+        }
+        let slotIDs = [
+            UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+            UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        ]
+        let topupURL = URL(string: "https://example.com/top-up")!
+        let successes = zip(slotIDs, wallets).map { slotID, wallet in
+            MiscQuotaAggregator.SlotResult(
+                slotID: slotID, sourceLabel: "Fixture", outcome: .success(AccountQuota(
+                    accountId: account.id, tool: .typeSafe, buckets: [],
+                    providerExtras: ProviderExtras(
+                        tool: .typeSafe, updatedAt: queriedAt,
+                        apiCredits: APICredits(wallets: [wallet], source: .consoleSession, topupURL: topupURL)
+                    )
+                ))
+            )
+        }
+        let failed = MiscQuotaAggregator.SlotResult(
+            slotID: UUID(), sourceLabel: "Expired fixture", outcome: .failure(.needsLogin)
+        )
+
+        for results in [successes + [failed], [failed] + Array(successes.reversed())] {
+            let quota = MiscQuotaAggregator.aggregate(
+                tool: .typeSafe, account: account, results: results, queriedAt: queriedAt
+            )
+            XCTAssertNil(quota.error)
+            XCTAssertEqual(quota.apiCredits?.wallets, wallets)
+            XCTAssertEqual(quota.apiCredits?.source, .consoleSession)
+            XCTAssertEqual(quota.apiCredits?.topupURL, topupURL)
+        }
+    }
+
     func testTwoSlotsAverageZeroAndHundredToFifty() {
         let resetA = queriedAt.addingTimeInterval(3600)
         let resetB = queriedAt.addingTimeInterval(7200)

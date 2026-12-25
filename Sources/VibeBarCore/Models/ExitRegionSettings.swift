@@ -8,7 +8,8 @@ import Foundation
 public struct ExitRegionSettings: Codable, Equatable, Sendable {
     /// Keyed by a `CompanyID` raw value, or by a `ToolType` raw value for a
     /// rule that covers one tool and takes precedence over its company's.
-    /// Settings only offers the core companies; a tool rule is hand-written.
+    /// Settings offers the core companies and TypeSafe; any other rule is
+    /// hand-written.
     public private(set) var rules: [String: [String]]
 
     /// What this build could not read, handed back unchanged on save. A rule
@@ -67,12 +68,12 @@ public struct ExitRegionSettings: Codable, Equatable, Sendable {
         if case let .string(text) = value { text } else { nil }
     }
 
-    public func regions(for company: CompanyID) -> [String] { rules[company.rawValue] ?? [] }
+    public func regions(for scope: ExitRegionScope) -> [String] { rules[scope.ruleKey] ?? [] }
 
-    public mutating func setRegions(_ codes: [String], for company: CompanyID) {
+    public mutating func setRegions(_ codes: [String], for scope: ExitRegionScope) {
         let codes = Self.normalized(codes)
-        unreadRules.removeValue(forKey: company.rawValue)
-        rules[company.rawValue] = codes.isEmpty ? nil : codes
+        unreadRules.removeValue(forKey: scope.ruleKey)
+        rules[scope.ruleKey] = codes.isEmpty ? nil : codes
     }
 
     private static func normalized(_ codes: [String]) -> [String] {
@@ -100,6 +101,20 @@ public struct ExitRegionSettings: Codable, Equatable, Sendable {
     )
 }
 
+/// What one list in Settings covers.
+public enum ExitRegionScope: Hashable, Sendable {
+    case company(CompanyID)
+    /// A misc provider, which has no company page.
+    case tool(ToolType)
+
+    var ruleKey: String {
+        switch self {
+        case let .company(company): company.rawValue
+        case let .tool(tool): tool.rawValue
+        }
+    }
+}
+
 /// Something about to send a request with an account attached.
 public enum ExitRegionSubject: Hashable, Sendable {
     /// Everything `tool`'s refresh path contacts.
@@ -114,8 +129,6 @@ public enum ExitRegionSubject: Hashable, Sendable {
             ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)?.company.id.rawValue
         case .console(.openAI): CompanyID.openAI.rawValue
         case .console(.anthropic): CompanyID.anthropic.rawValue
-        // TypeSafe is in no quota catalogue, so it has no company page yet.
-        case .console(.typeSafe): "typesafe"
         }
     }
 }

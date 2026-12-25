@@ -41,13 +41,14 @@ public struct MiscCookieAutoImporter: Sendable {
         spec: MiscCookieResolver.Spec,
         account: AccountIdentity,
         resolutions: [MiscCookieResolver.Resolution],
+        retryFailure: @Sendable (QuotaError) -> Bool = { _ in true },
         resolutionFilter: @Sendable (MiscCookieResolver.Resolution) -> Bool = { _ in true },
         fetch: @Sendable @escaping (MiscCookieResolver.Resolution) async throws -> AccountQuota
     ) async -> [MiscQuotaAggregator.SlotResult] {
         let first = await MiscQuotaAggregator.gatherSlotResults(resolutions, fetch: fetch)
         guard !Task.isCancelled else { return first }
         let failedSlotIDs = Set(first.compactMap { result -> UUID? in
-            guard case .failure = result.outcome else { return nil }
+            guard case let .failure(error) = result.outcome, retryFailure(error) else { return nil }
             return result.slotID
         })
         guard (resolutions.isEmpty || !failedSlotIDs.isEmpty), isEnabled() else { return first }

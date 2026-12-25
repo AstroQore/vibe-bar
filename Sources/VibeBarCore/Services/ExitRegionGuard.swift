@@ -133,6 +133,16 @@ public actor ExitRegionGuard {
         return .blocked(country: nil, allowed: state.current.rules.allowedRegions(for: subject) ?? [])
     }
 
+    /// Runs `operation` only when a request about `subject` may leave.
+    public nonisolated func run<Value: Sendable>(
+        _ subject: ExitRegionSubject,
+        refused: @Sendable (_ country: String?, _ allowed: [String]) -> Value,
+        operation: @Sendable () async -> Value
+    ) async -> Value {
+        if case let .blocked(country, allowed) = await evaluate(subject) { return refused(country, allowed) }
+        return await operation()
+    }
+
     /// "Check now": asks every host that can answer, list or no list.
     public func check(_ hosts: [ExitRegionHost]) async -> [ExitRegionHostResult] {
         _ = await lookups(hosts.filter(\.isTraceable), generation: state.current.generation, usingPasses: false)

@@ -61,6 +61,7 @@ public enum ProviderCatalog {
         misc(.openRouter, "OpenRouter"),
         misc(.warp, "Warp"),
         misc(.deepSeek, "DeepSeek"),
+        misc(.typeSafe, "TypeSafe"),
     ]
 
     // MARK: Products
@@ -118,6 +119,7 @@ public enum ProviderCatalog {
         whole(.openRouter, .openRouter, "OpenRouter", [(.openRouter, "OpenRouter")]),
         whole(.warp, .warp, "Warp", [(.warp, "Warp")]),
         whole(.deepSeek, .deepSeek, "DeepSeek", [(.deepSeek, "DeepSeek")]),
+        whole(.typeSafe, .typeSafe, "TypeSafe", [(.typeSafe, "TypeSafe")]),
     ]
 
     /// The bucket of Cursor's that is Grok Bot rather than Cursor.
@@ -244,6 +246,7 @@ public enum ProviderCatalog {
         mark(.openRouter, "ProviderIcon-openrouter"),
         mark(.warp, "ProviderIcon-warp"),
         mark(.deepSeek, "ProviderIcon-deepseek"),
+        mark(.typeSafe, "ProviderIcon-typesafe"),
     ]
 
     // MARK: - Lookups by identifier

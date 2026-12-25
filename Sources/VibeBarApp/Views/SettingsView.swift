@@ -798,9 +798,6 @@ struct SettingsView: View {
                         settingsSection(L10n.Onboarding.Step.BrowserCookies.title) {
                             MiscProviderLandingView()
                         }
-                        settingsSection(DecisionProviderKind.typeSafe.displayName) {
-                            ConsoleCreditSettingsRow(provider: .typeSafe)
-                        }
                     }
                     }
 

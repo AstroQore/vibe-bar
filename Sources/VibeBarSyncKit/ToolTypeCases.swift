@@ -95,6 +95,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     case openRouter
     case warp
     case deepSeek
+    case typeSafe
     /// Usage of the local harnesses that draw on no quota Vibe Bar tracks —
     /// DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code
     /// (`Harness.quotaTool == nil`). Not a provider: it exists so the usage
@@ -148,7 +149,7 @@ extension ToolType {
     public var supportsTokenCost: Bool {
         switch self {
         case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe, .noQuotaHarness: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .typeSafe, .warp, .noQuotaHarness:
             return false
         }
     }

@@ -145,7 +145,7 @@ public struct ZaiQuotaAdapter: QuotaAdapter {
             return true
         case .parseFailure(let message):
             return message.contains("empty body")
-        case .noCredential, .network, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .cursorSessionEncrypted,
+        case .noCredential, .network, .accessProtection, .httpStatus, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .cursorSessionEncrypted,
              .notImplemented, .unknown:
             return false
         }

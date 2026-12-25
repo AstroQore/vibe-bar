@@ -5,6 +5,7 @@ public struct APICreditCardProjection: Sendable {
     public struct Row: Identifiable, Equatable, Sendable {
         public let id: String
         public let unit: String
+        public let walletNumber: Int?
         public let amount: Decimal
         public let grant: APICreditGrant?
         public let isPending: Bool
@@ -16,9 +17,15 @@ public struct APICreditCardProjection: Sendable {
     public let nextChangeAt: Date?
 
     public init(credits: APICredits, now: Date) {
-        let walletRows = credits.wallets.compactMap { wallet -> Row? in
-            guard let total = wallet.total else { return nil }
-            return Row(id: wallet.unit, unit: wallet.unit, amount: total, grant: nil,
+        let unitCounts = Dictionary(grouping: credits.wallets, by: \.unit).mapValues(\.count)
+        let wallets = credits.wallets.enumerated().map { index, wallet in
+            let number = unitCounts[wallet.unit, default: 0] > 1 ? index + 1 : nil
+            let id = number.map { "\(wallet.unit):\($0)" } ?? wallet.unit
+            return (wallet: wallet, number: number, id: id)
+        }
+        let walletRows = wallets.compactMap { entry -> Row? in
+            guard let total = entry.wallet.total else { return nil }
+            return Row(id: entry.id, unit: entry.wallet.unit, walletNumber: entry.number, amount: total, grant: nil,
                        isPending: false, expiresSoon: false)
         }.sorted {
             let leftPositive = $0.amount > 0
@@ -30,14 +37,15 @@ public struct APICreditCardProjection: Sendable {
         let warningInterval: TimeInterval = 7 * 24 * 60 * 60
         var grantRows: [Row] = []
         var changes: [Date] = []
-        for wallet in credits.wallets {
-            for grant in wallet.grants {
+        for entry in wallets {
+            for grant in entry.wallet.grants {
                 guard grant.isVisible(at: now) else { continue }
                 let state = grant.state(at: now)
                 let warningDate = grant.expiresAt?.addingTimeInterval(-warningInterval)
                 let expiresSoon = state == .available && warningDate.map { $0 <= now } == true
                 grantRows.append(Row(
-                    id: wallet.unit + ":" + grant.id, unit: wallet.unit, amount: grant.remaining, grant: grant,
+                    id: entry.id + ":" + grant.id, unit: entry.wallet.unit, walletNumber: entry.number,
+                    amount: grant.remaining, grant: grant,
                     isPending: state == .pending, expiresSoon: expiresSoon
                 ))
                 changes.append(contentsOf: [grant.startsAt, warningDate, grant.expiresAt].compactMap { $0 })
