@@ -81,8 +81,11 @@ public struct QuotaAlertState: Codable, Equatable, Sendable {
         /// When the alert was recorded (sent, or silently baselined).
         public var at: Date
         /// The window's reset (or the credit's expiry) it was said for. Nil
-        /// for a balance. Undated windows use the end of the reading segment.
+        /// for a balance or a pool without a fixed deadline.
         public var cycle: Date?
+        var lowCount: Int?
+        var lastLow: Date?
+        var firedUsage: Double?
 
         public init(at: Date, cycle: Date?) {
             self.at = at
@@ -129,7 +132,7 @@ public struct QuotaAlertEvaluation: Sendable, Equatable {
 ///    for. The same reset read again — within `sameCycleTolerance`, because
 ///    Codex quotes its reset from the read time — says nothing; a new reset
 ///    is a new cycle. A same-clock redemption starts a new segment.
-///    Without a fixed deadline, use the reading time and window length.
+///    Undated marks last until usage falls below the threshold.
 /// 3. **The first look is silent.** The first evaluation of an (account,
 ///    kind) pair after the feature or the kind is switched on only records
 ///    what is already true: enabling alerts at 90% used does not send "80%"
@@ -230,14 +233,11 @@ public enum QuotaAlertEvaluator {
             // The numbers of a window that already ended belong to that
             // window; the next read will show the new one.
             if let resetAt = bucket.resetAt, resetAt <= now { continue }
-            let span = TimeInterval(max(1, bucket.rawWindowSeconds ?? 86400))
-            let segment = floor(snapshot.queriedAt.timeIntervalSince1970 / span) + 1
-            let cycle = (bucket.hasRollingReset ? nil : bucket.resetAt)
-                ?? Date(timeIntervalSince1970: segment * span)
+            // Neither midnight nor a rolling window edge proves a refill.
+            let cycle = bucket.hasRollingReset ? nil : bucket.resetAt
             let start = snapshot.redemptionStarts[bucket.id]
             var crossed: [(threshold: Int, key: String)] = []
             for threshold in settings.usageThresholds {
-                guard bucket.usedPercent >= Double(threshold) else { continue }
                 let base = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
                     .joined(separator: "|")
                 // Keep both groups through A→B→A. Existing marks use the
@@ -246,9 +246,40 @@ public enum QuotaAlertEvaluator {
                 let match = marks.first { key, mark in
                     (key == base || key.hasPrefix(prefix)) && sameCycle(mark.cycle, cycle)
                 }
-                if let match, start.map({ $0 <= match.value.at }) ?? true { continue }
-                let key = match?.key ?? (marks[base] == nil ? base : prefix + String(cycle.timeIntervalSince1970))
+                if bucket.usedPercent < Double(threshold) {
+                    guard let (key, mark) = match else { continue }
+                    if cycle == nil {
+                        marks[key] = nil
+                    } else if snapshot.queriedAt > (mark.lastLow ?? mark.at) {
+                        // Count distinct observations, never repeated evaluations
+                        // of the same cached snapshot. Ignore brief provider dips.
+                        let previous = mark.firedUsage ?? Double(threshold)
+                        let material = SubscriptionHistoryStore.isMaterialRefill(
+                            tool: snapshot.tool, previous: previous, peak: previous, current: bucket.usedPercent)
+                        if material {
+                            let count = (mark.lowCount ?? 0) + 1
+                            if count >= 3 {
+                                marks[key] = nil
+                            } else {
+                                marks[key]?.lowCount = count
+                                marks[key]?.lastLow = snapshot.queriedAt
+                            }
+                        } else {
+                            marks[key]?.lowCount = nil
+                            marks[key]?.lastLow = nil
+                        }
+                    }
+                    continue
+                }
+                if let match, start.map({ $0 <= match.value.at }) ?? true {
+                    marks[match.key]?.lowCount = nil
+                    marks[match.key]?.lastLow = nil
+                    continue
+                }
+                let suffix = cycle.map { String($0.timeIntervalSince1970) } ?? "undated"
+                let key = match?.key ?? (marks[base] == nil ? base : prefix + suffix)
                 marks[key] = .init(at: now, cycle: match?.value.cycle ?? cycle)
+                marks[key]?.firedUsage = bucket.usedPercent
                 crossed.append((threshold, key))
             }
             // One read past two thresholds is one piece of news: the higher.

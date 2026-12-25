@@ -13,6 +13,8 @@ public actor SubscriptionHistoryStore {
     private struct Storage: Codable {
         var checkpoints: [SubscriptionHistoryKey: Checkpoint]?
         var boundaryRepairVersion: Int?
+        // Also fences stale lanes if the process stops between JSON and SQLite commits.
+        var retentionCutoff: Date?
 
         var schemaVersion: Int
         var legacyTimelineImported: Bool
@@ -193,8 +195,10 @@ public actor SubscriptionHistoryStore {
         if storage.checkpoints == nil { storage.checkpoints = [:] }
         for key in keys.sorted(by: { ($0.accountId, $0.bucketId) < ($1.accountId, $1.bucketId) }) {
             guard let rows = journal.rows[key], !rows.isEmpty else { continue }
+            if now == nil, let cutoff = storage.retentionCutoff, let last = rows.last, last.at < cutoff { continue }
             let positions = index[key] ?? []
-            let active = positions.first { !storage.samples[$0].isCompleted }.map { storage.samples[$0] }
+            let active = positions.map { storage.samples[$0] }.filter { !$0.isCompleted }
+                .max { $0.lastSeenAt < $1.lastSeenAt }
             // Only derived rows came from this journal. A legacy completion
             // may coincide with the first observation of the next window.
             var checkpoint = storage.checkpoints?[key] ?? Checkpoint(
@@ -206,7 +210,10 @@ public actor SubscriptionHistoryStore {
                 checkpoint.ignoredFuture = ignored
             }
             let tail = rows.filter { $0.at > checkpoint.through && checkpoint.ignoredFuture?.contains($0.id) != true }
-            guard let latest = tail.last else { continue }
+            guard let latest = tail.last else {
+                storage.checkpoints?[key] = checkpoint
+                continue
+            }
             let frozen = positions.filter {
                 let s = storage.samples[$0]
                 return s.isCompleted && (s.derivedAt.map { $0 <= checkpoint.through } ?? true)
@@ -238,7 +245,10 @@ public actor SubscriptionHistoryStore {
                 let prefix = tail.prefix { $0.at <= cut }
                 let head = Self.derive(seed: checkpoint.open, readings: Array(prefix),
                                        receipts: events, previous: previous)
-                if let last = prefix.last, let summary = head.last, summary.lastSeenAt == last.at,
+                if let last = prefix.last, head.isEmpty, checkpoint.open == nil {
+                    // No deadline yet. This prefix produced no state to carry forward.
+                    checkpoint.through = last.at
+                } else if let last = prefix.last, let summary = head.last, summary.lastSeenAt == last.at,
                    cycles.starts(with: head.dropLast()) {
                     let spent = Set(head.compactMap(\.creditResetID))
                     let rest = Self.derive(seed: summary, readings: Array(tail.dropFirst(prefix.count)),
@@ -353,6 +363,7 @@ public actor SubscriptionHistoryStore {
         }
         // Version 1 can also come from a development build. Recheck the
         // remaining evidence and write only if the repair changed a sample.
+        let beforeRepair = storage.samples
         let repaired = !isFileUnreadable && (storage.boundaryRepairVersion ?? 0) < Self.currentBoundaryRepairVersion
             && Self.repairAntigravityRefills(in: &storage.samples)
         if needsAntigravityRefillRepair && !isFileUnreadable {
@@ -371,6 +382,18 @@ public actor SubscriptionHistoryStore {
             for i in storage.samples.indices where storage.samples[i].derivedAt == nil &&
                 storage.samples[i].refilledEarly && storage.samples[i].resetConfirmedAt != nil {
                 storage.samples[i].resetConfidence = .stable
+            }
+            // Only freeze lanes whose open projection was actually repaired.
+            // Other lanes must keep their replay tail for late evidence.
+            let prior = Self.buildIndex(beforeRepair)
+            for sample in storage.samples where !sample.isCompleted {
+                let key = SubscriptionHistoryKey(accountId: sample.accountId, bucketId: sample.bucketId)
+                guard var checkpoint = storage.checkpoints?[key],
+                      !(prior[key] ?? []).contains(where: { beforeRepair[$0] == sample }) else { continue }
+                checkpoint.open = sample
+                checkpoint.through = sample.lastSeenAt
+                checkpoint.firstTailID = journal.rows[key]?.first { $0.at > sample.lastSeenAt }?.id
+                storage.checkpoints?[key] = checkpoint
             }
             storage.boundaryRepairVersion = Self.currentBoundaryRepairVersion
         }
@@ -1026,7 +1049,7 @@ public actor SubscriptionHistoryStore {
                 if let previous {
                     var inferred = ResetCredits.inferredRedemptions(
                         previous: previous.tokens, previousObservedAt: previous.observedAt,
-                        current: tokens, now: now)
+                        current: tokens, now: now, replenishable: quota.tool == .claude)
                     if credits?.inferenceRequiresObservedReset == true {
                         inferred = inferred.filter { event in
                             quota.buckets.contains { bucket in
@@ -1218,7 +1241,7 @@ public actor SubscriptionHistoryStore {
         return distance <= oldUsageTolerance(details.previousUsedPercent)
     }
 
-    private static func oldUsageTolerance(_ previous: Double) -> Double {
+    static func oldUsageTolerance(_ previous: Double) -> Double {
         max(0.5, min(5, previous * 0.1))
     }
 
@@ -1527,6 +1550,9 @@ public actor SubscriptionHistoryStore {
                     return false
                 }
             }
+            if let cutoff = storage.retentionCutoff {
+                journal.discardExpiredLanes(before: cutoff)
+            }
             if let latest = journal.rows.compactMap({ key, rows in
                 let ignored = storage.checkpoints?[key]?.ignoredFuture
                 return rows.last { ignored?.contains($0.id) != true }?.at
@@ -1558,6 +1584,7 @@ public actor SubscriptionHistoryStore {
     private func pruneInPlace(_ storage: inout Storage, retentionDays: Int, now: Date) -> Bool {
         guard !CostDataSettings.isUnlimitedRetention(retentionDays) else { return false }
         let cutoff = now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+        storage.retentionCutoff = cutoff
         let before = storage.samples.count
         let receiptCount = storage.redemptions?.count ?? 0
         let grantCount = storage.resetCreditGrants?.count ?? 0

@@ -7,7 +7,7 @@ struct ResetReading: Codable, Equatable, Sendable {
     let account: String
     let tool: ToolType
     let bucket: String
-    let at: Date
+    var at: Date
     let queried: Date
     let used: Double
     let deadline: Date?
@@ -58,6 +58,9 @@ extension SubscriptionHistoryStore {
                 if let end = r.deadline {
                     anchor(&old, to: end, seconds: r.seconds)
                     old.awaitingAnchor = nil
+                    if let start = old.windowStart, abs(r.at.timeIntervalSince(start)) <= maximumPollGap {
+                        old.estimatePaused = nil
+                    }
                 }
                 accumulate(r.used, now: r.at, in: &old)
                 current = old
@@ -95,9 +98,12 @@ extension SubscriptionHistoryStore {
             }
             let significant = material && (moved || r.deadline == nil || r.tool == .antigravity)
             if expired || credit != nil || significant {
-                let proof = evidence(readings, from: i, old: old, scheduled: expired)
+                let proof = evidence(readings, from: i, old: old, scheduled: expired,
+                                     credit: credit, receipts: credits)
                 if proof.reverted {
-                    // A→B→A. Keep the precursor intact for a later real drop.
+                    // Revoke the entire empty run, even after the initial
+                    // stability delay. Reprocessing its suffix would split it again.
+                    if let end = proof.discardUntil { excluded.formUnion(i..<end) }
                     continue
                 }
                 if !expired && proof.crossedAgain && credit == nil {
@@ -108,7 +114,7 @@ extension SubscriptionHistoryStore {
                 if expired || credit != nil || (proof.second != nil && (proof.newAnchor != nil || empty)) {
                     excluded.formUnion(proof.conflicts)
                     let boundary = r.at
-                    details.nextResetAt = r.deadline ?? proof.newAnchor
+                    details.nextResetAt = proof.newAnchor ?? r.deadline
                     let end = proof.newAnchor ?? r.deadline ?? r.at
                     let gap = missedCandidate || (old.rawWindowSeconds.map {
                         r.at.timeIntervalSince(old.windowEnd) >= Double($0)
@@ -131,7 +137,9 @@ extension SubscriptionHistoryStore {
                     prior = boundary
                     if let credit { credits.removeAll { $0.id == credit.id } }
                     var next = r.open(end)
-                    if proof.newAnchor == nil {
+                    // Lookahead can establish the eventual deadline, but the
+                    // start is observed at first use, not at the idle wake.
+                    if r.deadline == nil {
                         next.awaitingAnchor = true
                         next.windowStart = nil
                     }
@@ -166,6 +174,7 @@ extension SubscriptionHistoryStore {
         var conflicts: [Int] = []
         var second: Date?
         var stable: Date?
+        var discardUntil: Int?
         var reverted = false
         var crossedAgain = false
     }
@@ -173,27 +182,79 @@ extension SubscriptionHistoryStore {
     /// Compare against the first anchor, never against the last jittered
     /// timestamp. Idle slides and missing clocks do not vote for the old side.
     private static func evidence(_ rows: [ResetReading], from i: Int, old: SubscriptionWindowSample,
-                                 scheduled: Bool) -> Evidence {
+                                 scheduled: Bool, credit: ResetCreditEvent?,
+                                 receipts: [ResetCreditEvent]) -> Evidence {
         let first = rows[i]
         var proof = Evidence(newAnchor: first.deadline)
         var since = first.at
         var last = first.at
         var oldRun = 0
         var same = deadlinesMatch(old.windowEnd, first.deadline)
+        let undatedEmpty = first.deadline == nil && first.used <= idle && !scheduled && credit == nil
+        var checkDip = same && first.tool == .antigravity && !scheduled && credit == nil
+        var lowRun = 1
+        var staleThrough = i
         for j in rows.indices.dropFirst(i + 1) {
             let r = rows[j]
-            if r.rolling { continue }
-            // Ignore only an isolated jump to the old value bracketed
-            // by low readings. A monotonic burn is real usage.
-            if same, j + 1 < rows.count,
-               abs(r.used - old.lastUsedPercent) <= idle,
-               abs(rows[j-1].used - first.used) <= idle,
-               abs(rows[j+1].used - first.used) <= idle,
-               rows[j+1].at.timeIntervalSince(rows[j-1].at) <= rollbackGrace {
-                proof.conflicts.append(j)
-                continue
+            if r.rolling || j <= staleThrough { continue }
+            let originalClock = deadlinesMatch(old.windowEnd, r.deadline)
+            if checkDip && lowRun < 3 {
+                if originalClock && abs(r.used - old.lastUsedPercent) <= abs(r.used - first.used) {
+                    // A delayed clock change can corroborate the first dip.
+                    // Group intervening returns only when a new anchor follows.
+                    let next = rows[(j + 1)...].prefix {
+                        $0.at.timeIntervalSince(first.at) <= rollbackGrace
+                    }.firstIndex { !deadlinesMatch(old.windowEnd, $0.deadline) }
+                    guard let next, let end = rows[next].deadline,
+                          abs(rows[next].used - first.used) <= idle else {
+                        proof.reverted = true
+                        break
+                    }
+                    proof.newAnchor = end
+                    proof.conflicts.append(contentsOf: j..<next)
+                    staleThrough = next - 1
+                    same = false
+                    checkDip = false
+                    continue
+                }
+                lowRun += 1
             }
-            let returned = !same && !r.idle && r.deadline != nil && deadlinesMatch(old.windowEnd, r.deadline)
+            // A run of cached pre-redemption values can be bracketed by
+            // increasing usage. A second receipt or a new clock ends the run.
+            if same, credit != nil, originalClock, abs(r.used - old.lastUsedPercent) <= idle,
+               r.at.timeIntervalSince(first.at) <= rollbackGrace {
+                var k = j + 1
+                while k < rows.count, deadlinesMatch(old.windowEnd, rows[k].deadline),
+                      abs(rows[k].used - old.lastUsedPercent) <= idle { k += 1 }
+                if k < rows.count, deadlinesMatch(old.windowEnd, rows[k].deadline),
+                   rows[k].at.timeIntervalSince(first.at) <= rollbackGrace,
+                   rows[k].used >= rows[j-1].used - idle,
+                   isMaterialRefill(tool: r.tool, previous: r.used, peak: r.used, current: rows[k].used),
+                   !receipts.contains(where: { $0.id != credit?.id && $0.occurredAt > rows[k-1].at &&
+                       $0.occurredAt <= rows[k].at && ($0.clears?.contains(r.bucket) ?? true) }) {
+                    proof.conflicts.append(contentsOf: j..<k)
+                    staleThrough = k - 1
+                    continue
+                }
+            }
+            if undatedEmpty && proof.newAnchor == nil && r.deadline != nil {
+                if originalClock && !r.idle {
+                    if j + 1 < rows.count, deadlinesMatch(old.windowEnd, rows[j + 1].deadline),
+                       !rows[j + 1].idle, rows[j + 1].used >= old.lastUsedPercent - oldUsageTolerance(old.lastUsedPercent),
+                       r.used >= old.lastUsedPercent - oldUsageTolerance(old.lastUsedPercent) {
+                        proof.reverted = true
+                        proof.discardUntil = j
+                        break
+                    }
+                    proof.conflicts.append(j)
+                    continue
+                }
+                if j+1 < rows.count, rows[j+1].deadline == nil, rows[j+1].used <= idle {
+                    proof.conflicts.append(j)
+                    continue
+                }
+            }
+            let returned = !same && !r.idle && r.deadline != nil && originalClock
             if returned {
                 proof.conflicts.append(j)
                 if scheduled { since = r.at; last = r.at; continue }
@@ -233,8 +294,8 @@ extension SubscriptionHistoryStore {
                 proof.second = r.at
             }
             if r.at.timeIntervalSince(since) >= rollbackGrace, proof.second != nil {
-                proof.stable = r.at
-                break
+                proof.stable = proof.stable ?? r.at
+                if !undatedEmpty || proof.newAnchor != nil { break }
             }
         }
         return proof

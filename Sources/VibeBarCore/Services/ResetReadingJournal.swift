@@ -81,17 +81,32 @@ final class ResetReadingJournal {
 
     func append(_ batch: [ResetReading]) {
         load()
-        let fresh = batch.filter { row in
-            guard let lane = rows[row.key] else { return true }
-            return !lane.contains { $0.id == row.id }
+        var fresh = [ResetReading]()
+        var replaced = [ResetReading]()
+        for var row in batch {
+            if let i = rows[row.key]?.firstIndex(where: { $0.id == row.id }),
+               let original = rows[row.key]?[i] {
+                // An enriched response is still the original observation.
+                row.at = original.at
+                guard original != row else { continue }
+                rows[row.key]?[i] = row
+                replaced.append(original)
+            } else {
+                // Record clock correction atomically with the new observation.
+                // JSON can still be throttled when this journal is reopened.
+                let ceiling = row.at.addingTimeInterval(3600)
+                while let last = rows[row.key]?.last, last.at > ceiling {
+                    replaced.append(last)
+                    rows[row.key]?.removeLast()
+                }
+                let late = rows[row.key]?.last.map { $0.at > row.at } ?? false
+                rows[row.key, default: []].append(row)
+                if late { rows[row.key]?.sort { $0.at < $1.at } }
+            }
+            fresh.append(row)
         }
         guard !fresh.isEmpty else { return }
-        for row in fresh {
-            let late = rows[row.key]?.last.map { $0.at > row.at } ?? false
-            rows[row.key, default: []].append(row)
-            if late { rows[row.key]?.sort { $0.at < $1.at } }
-        }
-        if !commit(fresh) {
+        if !commit(fresh, replacing: replaced) {
             // Keep accepting observations in memory. JSON snapshots from
             // this point must not claim the on-disk tail is complete.
             db?.close()
@@ -99,10 +114,13 @@ final class ResetReadingJournal {
         }
     }
 
-    private func commit(_ fresh: [ResetReading]) -> Bool {
+    private func commit(_ fresh: [ResetReading], replacing: [ResetReading]) -> Bool {
         guard let db, let insert = db.prepare("INSERT INTO readings VALUES (?,?)") else { return false }
         defer { sqlite3_finalize(insert) }
         guard db.exec("BEGIN IMMEDIATE") else { return false }
+        for previous in replacing {
+            guard deleteOriginal(previous, in: db) else { db.exec("ROLLBACK"); return false }
+        }
         for row in fresh {
             guard let data = try? JSONEncoder().encode(row) else { db.exec("ROLLBACK"); return false }
             sqlite3_reset(insert)
@@ -112,6 +130,33 @@ final class ResetReadingJournal {
         }
         guard db.exec("COMMIT") else { db.exec("ROLLBACK"); return false }
         return true
+    }
+
+    private func deleteOriginal(_ original: ResetReading, in db: TimelineSQLite) -> Bool {
+        guard let query = db.prepare("SELECT rowid,payload FROM readings WHERE t = ?") else { return false }
+        defer { sqlite3_finalize(query) }
+        db.bindDouble(query, 1, original.at.timeIntervalSinceReferenceDate)
+        while sqlite3_step(query) == SQLITE_ROW {
+            guard let text = db.columnText(query, 1),
+                  let row = try? JSONDecoder().decode(ResetReading.self, from: Data(text.utf8)),
+                  row.key == original.key, row.id == original.id else { continue }
+            guard let delete = db.prepare("DELETE FROM readings WHERE rowid = ?") else { return false }
+            defer { sqlite3_finalize(delete) }
+            sqlite3_bind_int64(delete, 1, sqlite3_column_int64(query, 0))
+            return sqlite3_step(delete) == SQLITE_DONE
+        }
+        return false
+    }
+
+    func discardExpiredLanes(before cutoff: Date) {
+        let expired = rows.compactMapValues { lane -> Date? in
+            guard let last = lane.last, last.at < cutoff else { return nil }
+            return last.at
+        }
+        if !expired.isEmpty {
+            trim(before: cutoff, through: expired, force: true)
+            lastPrune = nil
+        }
     }
 
     /// Only after a successful history checkpoint. Keep a day of overlap
@@ -164,7 +209,9 @@ final class ResetReadingJournal {
         attempted = false
         lastPrune = nil
         rows = [:]
-        for suffix in ["", "-journal", "-wal", "-shm"] {
+        var state = LastGoodStateFile(url: url, maxBytes: .max)
+        state.removeAll()
+        for suffix in ["-journal", "-wal", "-shm"] {
             try? FileManager.default.removeItem(atPath: url.path + suffix)
         }
     }

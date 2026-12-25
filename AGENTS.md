@@ -520,19 +520,24 @@ The subscription history actor serializes the percentage journal next to
 since the Foundation reference date. Each payload holds the reading UUID,
 account and bucket keys, provider, acceptance and query times, percentage,
 optional deadline and window length, idle and rolling flags and optional
-plan and poll interval. A refresh appends in one transaction. A writable
-open recovers interrupted commits. A corrupt journal and its sidecars are
-quarantined together before rebuilding. Future schemas stay in place.
+plan and poll interval. A refresh appends in one transaction. A patch to the
+same lane and UUID replaces the payload at its original acceptance time.
+A clock correction removes invalid future readings in that transaction.
+A writable open recovers interrupted commits. A corrupt journal and its
+sidecars are quarantined together before rebuilding. Future schemas stay in place.
 Missing evidence freezes the saved projection and JSON writes continue. No history writes go through AppSettings.
 
 `ResetDerivation.swift` replays a lane from its open-cycle summary. The
 initial horizon is 72 hours with a day of overlap. Keep transitions that
 straddle the cut together. Verify split replay against full replay before
 advancing a checkpoint, including when capacity is paused. Each lane
-retains all readings after its checkpoint. A successful JSON save precedes deletion
-and incremental vacuum. Explicit erase also removes the journal and the
-one-time migration backup. After quitting, rollback is possible by restoring
-the original JSON from the backup and setting the journal aside.
+retains all readings after its checkpoint. A successful JSON save precedes compaction
+and incremental vacuum. A prefix without a deadline or seed can advance
+with an empty summary. The JSON retention cutoff fences expired inactive
+lanes until their rows are deleted. A migration that changes an open window
+must also update its checkpoint. Explicit erase removes the journal, its
+quarantined copies and the one-time migration backup. After quitting, rollback
+is possible by restoring the original JSON from the backup and setting the journal aside.
 
 For offline review, build once with `swift build --product ResetAudit`.
 Use a copy of the history and a standalone SQLite backup made with the
@@ -583,12 +588,13 @@ other client's keys — but an unparsable one is copied to
 nothing else (`AtomicWriteLeftovers`).
 
 `quota_alert_state.json` is the quota alerts' record of what was already
-said, owned by `QuotaAlertStateStore` (Core, an actor): one mark per (kind,
-account, bucket or credit, threshold) with the window reset it was said for,
-and the (kind, account) pairs that have had their silent first look. It is
-written only when an evaluation changed it — a refresh that sends nothing and
-re-arms nothing writes nothing — and never holds a setting; the user's choices
-are `AppSettings.quotaAlerts`. It keeps a `.bak` like the files above, but its
+said, owned by `QuotaAlertStateStore` (Core, an actor). It records the silent
+first look and keeps threshold marks by account, bucket and fixed deadline.
+An undated mark carries a nil cycle until usage falls below the threshold.
+For a fixed deadline, a matched redemption or three distinct, materially
+lower readings below the threshold re-arm the alert. Partial counts survive
+a restart. The store writes only on state changes. Settings live in
+`AppSettings.quotaAlerts`. It keeps a `.bak` like the files above, but its
 loss is mild by design: an account with no record gets a silent first look
 again, so the worst case is one missed alert, never a burst of repeats. An
 unreadable file is left alone and the store runs in memory.

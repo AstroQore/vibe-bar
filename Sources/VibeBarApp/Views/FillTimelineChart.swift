@@ -107,7 +107,7 @@ struct FillTimelineChart: View {
             let samples = quotaService.historyByAccountBucket[input.key] ?? []
             let visible = Array(samples.sorted { cycleDate($0) < cycleDate($1) }.suffix(input.limit))
             cycles = visible
-            earlyCount = visible.count { $0.resetPresentation.showsMarker }
+            earlyCount = visible.count { $0.countsAsEarlyRefill }
         }
     }
 

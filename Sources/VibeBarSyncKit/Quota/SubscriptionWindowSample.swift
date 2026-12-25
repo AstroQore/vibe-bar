@@ -117,6 +117,9 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
                           isConfirmed: resetConfirmedAt != nil, isCompleted: isCompleted)
     }
 
+    /// The chart counts confirmed early refills, including early redemptions.
+    package var countsAsEarlyRefill: Bool { refilledEarly && resetPresentation.showsMarker }
+
     public var hasEarlyResetMarker: Bool { resetPresentation.isConfirmedEarly }
 
     public var isCompleted: Bool { completedAt != nil }
