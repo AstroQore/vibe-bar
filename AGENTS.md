@@ -458,6 +458,9 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── scan_cache/
 ├── service_status.json
 ├── cost_history.json
+├── subscription_history.json  (cycle summaries, credit records and replay checkpoints)
+├── subscription_history.json.before-derivation (one pre-upgrade recovery copy)
+├── subscription_history.readings.sqlite3 (per-reading reset journal)
 ├── usage_events.sqlite3        (local usage ledger)
 ├── sync/                       (opt-in device sync state)
 ├── mini_window_geometry.json
@@ -508,6 +511,38 @@ after it returns. A rebuild asked for during a pass is run by that pass.
 `MemoryEngineLifecycle` decides (evaluation tickets, engine generations, a
 paused binding keeping its engine and watcher); note bodies are never
 logged — only counts and timings.
+
+### Subscription resets
+
+The subscription history actor serializes the percentage journal next to
+`VibeBarLocalStore.subscriptionHistoryURL`. SQLite schema 1 has a
+`readings(t REAL, payload TEXT)` table and a time index. Time is seconds
+since the Foundation reference date. Each payload holds the reading UUID,
+account and bucket keys, provider, acceptance and query times, percentage,
+optional deadline and window length, idle and rolling flags and optional
+plan. A refresh appends in one transaction. A future, unreadable or damaged
+journal is left in place. No history writes go through AppSettings.
+
+`ResetDerivation.swift` replays a lane from its open-cycle summary. The
+initial horizon is 72 hours with a day of overlap. Keep transitions that
+straddle the cut together. A successful JSON checkpoint precedes deletion
+and incremental vacuum. Explicit erase also removes the journal and the
+one-time migration backup. After quitting, rollback is possible by restoring
+the original JSON from the backup and setting the journal aside.
+
+For offline review, build once with `swift build --product ResetAudit`.
+Use a copy of the history and a standalone SQLite backup made with the
+SQLite backup API. Copying just the main database of a live WAL store can
+omit committed rows. Then run this binary directly, offline, from the checkout.
+
+```sh
+.build/debug/ResetAudit /path/to/subscription_history.json /path/to/fill_timeline.sqlite3
+```
+
+The command previews the migration in memory and opens SQLite immutable
+and read-only. CSV bucket numbers are local to the report. Seconds are
+relative to the first history sample in each lane. Missing values stay
+blank. The audit cannot recover readings overwritten within a fill slot.
 
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,

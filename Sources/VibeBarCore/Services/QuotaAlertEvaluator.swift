@@ -7,6 +7,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
     /// What the notification calls the account when the tool has several —
     /// already masked (`EmailMasker`). Nil names the provider alone.
     public var accountLabel: String?
+    public var alertEpochs: [String: Date]
     public var buckets: [QuotaBucket]
     public var resetCredits: ResetCredits?
     /// A dollar balance, for providers that report one.
@@ -21,6 +22,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         tool: ToolType,
         accountLabel: String? = nil,
         buckets: [QuotaBucket],
+        alertEpochs: [String: Date] = [:],
         resetCredits: ResetCredits? = nil,
         balanceUSD: Double? = nil,
         queriedAt: Date,
@@ -30,6 +32,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         self.tool = tool
         self.accountLabel = accountLabel
         self.buckets = buckets
+        self.alertEpochs = alertEpochs
         self.resetCredits = resetCredits
         self.balanceUSD = balanceUSD
         self.queriedAt = queriedAt
@@ -225,13 +228,15 @@ public enum QuotaAlertEvaluator {
             // window; the next read will show the new one.
             if let resetAt = bucket.resetAt, resetAt <= now { continue }
             // A trailing-window reset moves on its own and is no cycle.
-            let cycle = bucket.hasRollingReset ? nil : bucket.resetAt
+            let cycle = bucket.hasRollingReset ? nil : (snapshot.alertEpochs[bucket.id] ?? bucket.resetAt)
             var crossed: [(threshold: Int, key: String)] = []
             for threshold in settings.usageThresholds {
                 let key = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
                     .joined(separator: "|")
                 if bucket.usedPercent < Double(threshold) {
-                    marks.removeValue(forKey: key)
+                    if snapshot.alertEpochs[bucket.id] == nil || !sameCycle(marks[key]?.cycle, cycle) {
+                        marks.removeValue(forKey: key)
+                    }
                     continue
                 }
                 if let mark = marks[key], sameCycle(mark.cycle, cycle) { continue }
@@ -266,8 +271,9 @@ public enum QuotaAlertEvaluator {
                   bucket.remainingPercent >= minimumRemaining
             else { continue }
             let key = [QuotaAlert.Kind.unusedBeforeReset.rawValue, snapshot.accountId, bucket.id].joined(separator: "|")
-            if let mark = marks[key], sameCycle(mark.cycle, resetAt) { continue }
-            marks[key] = .init(at: now, cycle: resetAt)
+            let epoch = snapshot.alertEpochs[bucket.id] ?? resetAt
+            if let mark = marks[key], sameCycle(mark.cycle, epoch) { continue }
+            marks[key] = .init(at: now, cycle: epoch)
             out.append(QuotaAlert(
                 kind: .unusedBeforeReset, accountId: snapshot.accountId, tool: snapshot.tool,
                 accountLabel: snapshot.accountLabel, bucketId: bucket.id, bucketTitle: bucket.title,

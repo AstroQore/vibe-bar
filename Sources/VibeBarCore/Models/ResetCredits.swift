@@ -203,8 +203,7 @@ public extension ResetCredits {
                 events.append(ResetCreditEvent(
                     id: PrivacyPreservingHash.fileComponent(
                         prefix: "reset-inferred",
-                        rawValue: token.id + ":" + String(token.remaining - index) + ":"
-                            + String(Int(now.timeIntervalSince1970))),
+                        rawValue: token.id + ":" + String(token.remaining - index)),
                     occurredAt: now, inferred: true, observedAfter: previousObservedAt,
                     clears: token.clears))
             }

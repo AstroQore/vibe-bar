@@ -64,6 +64,59 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
     /// rather than read from a receipt.
     public var creditResetInferred: Bool?
 
+    public enum Confidence: String, Codable, Hashable, Sendable { case stable, tentative }
+    public var resetConfidence: Confidence?
+    /// Acceptance clock of the transition (the nominal deadline can be earlier).
+    public var derivedAt: Date?
+    public var alertDeadline: Date?
+    public var estimatePaused: Bool?
+    public var isStableCycle: Bool {
+        isCompleted && hasObservationGap != true && resetConfidence != .tentative
+            && (!refilledEarly || resetConfirmedAt != nil || creditRedemptionDate != nil)
+    }
+
+    /// Time at which the stable evidence span was observed.
+    public var resetConfirmedAt: Date?
+    /// The new window began after at least one whole unobserved window.
+    public var hasObservationGap: Bool?
+    /// A receipt may clear several buckets, but only one cycle per bucket.
+    public var creditResetID: String?
+
+    /// The evidence-backed classification shared by the history surfaces.
+    public enum ResetPresentation: Hashable, Sendable {
+        case scheduled, earlyRestarted, earlyUnchanged, earlyUnclear, redeemed, unconfirmed
+
+        public init(kind: ResetKind?, hasCredit: Bool, isConfirmed: Bool, isCompleted: Bool) {
+            guard isCompleted else { self = .unconfirmed; return }
+            if hasCredit { self = .redeemed; return }
+            if kind == .onSchedule { self = .scheduled; return }
+            guard isConfirmed else { self = .unconfirmed; return }
+            self = switch kind {
+            case .earlyClockRestarted: .earlyRestarted
+            case .earlyClockUnchanged: .earlyUnchanged
+            case .earlyUnclear: .earlyUnclear
+            default: .unconfirmed
+            }
+        }
+
+        public var isConfirmedEarly: Bool {
+            switch self {
+            case .earlyRestarted, .earlyUnchanged, .earlyUnclear: true
+            default: false
+            }
+        }
+
+        public var showsMarker: Bool { isConfirmedEarly || self == .redeemed }
+    }
+
+    public var resetPresentation: ResetPresentation {
+        guard resetConfidence != .tentative, hasObservationGap != true else { return .unconfirmed }
+        return ResetPresentation(kind: resetKind, hasCredit: creditRedemptionDate != nil,
+                          isConfirmed: resetConfirmedAt != nil, isCompleted: isCompleted)
+    }
+
+    public var hasEarlyResetMarker: Bool { resetPresentation.isConfirmedEarly }
+
     public var isCompleted: Bool { completedAt != nil }
 
     /// The credit spent on this refill, whichever record holds it.
@@ -134,6 +187,9 @@ public struct QuotaResetDetails: Codable, Hashable, Sendable {
     public var nextUsedPercent: Double
     public var observedAfter: Date
     public var observedBefore: Date
+    /// Adapter timestamp of the first post-reset reading, when it precedes
+    /// acceptance. History keeps acceptance time for trusted sync intervals.
+    public var observedReadingAt: Date?
     /// Confirmed redemption near this transition, not a falling grant count.
     public var creditRedeemedAt: Date?
     public var plan: String?

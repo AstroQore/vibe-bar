@@ -307,6 +307,8 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         public let isCompleted: Bool
         public let resetKind: SubscriptionWindowSample.ResetKind?
         public let creditRedeemedAt: Date?
+        public var hasGap = false
+        public let hasEarlyResetMarker: Bool
 
         /// What was left when the window refilled — and the bar's height.
         ///
@@ -316,27 +318,14 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         /// cycle the same arithmetic reads as "remaining right now".
         public var wastedPercent: Double { max(0, 100 - usedPercent) }
 
-        /// Did this window refill before it said it would? Same question, and
-        /// the same answer, as `SubscriptionWindowSample.refilledEarly`.
-        public var refilledEarly: Bool {
-            switch resetKind {
-            case .earlyClockRestarted, .earlyClockUnchanged, .earlyUnclear: true
-            case .onSchedule, .unobserved, nil: false
-            }
+        public var resetPresentation: SubscriptionWindowSample.ResetPresentation {
+            .init(kind: resetKind, hasCredit: creditRedeemedAt != nil,
+                  isConfirmed: hasEarlyResetMarker, isCompleted: isCompleted)
         }
 
-        /// What the provider did to the clock, when it did anything unusual.
-        /// Empty for an ordinary on-schedule reset — the two early shapes mean
-        /// opposite things, so the copy says which (see `AGENTS.md` § 11).
-        public var resetDescription: String {
-            if creditRedeemedAt != nil { return L10n.ResetJournal.credit }
-            return switch resetKind {
-            case .earlyClockRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
-            case .earlyClockUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
-            case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
-            case .onSchedule, .unobserved, nil: ""
-            }
-        }
+        public var refilledEarly: Bool { resetPresentation.showsMarker }
+
+        public var resetDescription: String { resetPresentation.descriptionText ?? "" }
 
         public init(
             id: String,
@@ -345,7 +334,8 @@ public struct ResetHistoryComparison: Equatable, Sendable {
             usedPercent: Double,
             isCompleted: Bool,
             resetKind: SubscriptionWindowSample.ResetKind? = nil,
-            creditRedeemedAt: Date? = nil
+            creditRedeemedAt: Date? = nil,
+            hasEarlyResetMarker: Bool = false
         ) {
             self.id = id
             self.start = start
@@ -354,6 +344,7 @@ public struct ResetHistoryComparison: Equatable, Sendable {
             self.isCompleted = isCompleted
             self.resetKind = resetKind
             self.creditRedeemedAt = creditRedeemedAt
+            self.hasEarlyResetMarker = hasEarlyResetMarker
         }
     }
 
@@ -656,15 +647,17 @@ public struct ResetHistoryComparison: Equatable, Sendable {
                 // the boundary it advertised — an early refill genuinely ended
                 // sooner, and the tooltip should say when it actually happened.
                 let end = sample.isCompleted ? (sample.completedAt ?? sample.windowEnd) : sample.windowEnd
-                let cycle = Cycle(
+                var cycle = Cycle(
                     id: "\(input.id).\(end.timeIntervalSinceReferenceDate)",
                     start: min(start, end),
                     end: end,
                     usedPercent: sample.peakUsedPercent,
                     isCompleted: sample.isCompleted,
-                    resetKind: sample.resetKind,
-                    creditRedeemedAt: sample.creditRedemptionDate
+                    resetKind: sample.isStableCycle ? sample.resetKind : nil,
+                    creditRedeemedAt: sample.isStableCycle ? sample.creditRedemptionDate : nil,
+                    hasEarlyResetMarker: sample.hasEarlyResetMarker
                 )
+                cycle.hasGap = sample.hasObservationGap == true
                 if sample.isCompleted {
                     completed.append(cycle)
                 } else if hasCurrentCycle, open == nil || cycle.end > open!.end {
@@ -964,5 +957,18 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         return L10n.ResetHistory.Verdict.clean(
             percent: Lane.percentText(totals.usedPercent)
         )
+    }
+}
+
+
+extension SubscriptionWindowSample.ResetPresentation {
+    public var descriptionText: String? {
+        switch self {
+        case .earlyRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
+        case .earlyUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
+        case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
+        case .redeemed: L10n.ResetJournal.credit
+        case .scheduled, .unconfirmed: nil
+        }
     }
 }

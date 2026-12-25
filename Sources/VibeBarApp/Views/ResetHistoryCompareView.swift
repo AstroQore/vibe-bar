@@ -250,49 +250,6 @@ enum ResetHistoryLanes {
 
 // MARK: - Memo
 
-/// One built comparison, kept until its inputs change.
-///
-/// The aggregation walks every recorded cycle on the Mac, which is not work a
-/// `body` may do per render (`AGENTS.md` § 7). Equality on the inputs is what
-/// makes the memo cheap: `[SubscriptionWindowSample]` short-circuits on
-/// identical storage, so an unchanged history costs one pointer compare per
-/// lane.
-@MainActor
-final class ResetHistoryComparisonCache {
-    private struct Key: Equatable {
-        let inputs: [ResetHistoryLaneInput]
-        let axis: ResetHistoryAxis
-        let window: ResetHistoryComparison.Window
-        let hour: Double
-    }
-
-    private var key: Key?
-    private var value: ResetHistoryComparison?
-
-    func comparison(
-        inputs: [ResetHistoryLaneInput],
-        axis: ResetHistoryAxis,
-        window: ResetHistoryComparison.Window,
-        now: Date = Date()
-    ) -> ResetHistoryComparison {
-        // The clock decides only whether a cycle has closed since the last
-        // build, so it is quantized to the hour. This module starts no timer
-        // of its own: the next quota refresh redraws it.
-        let hour = (now.timeIntervalSinceReferenceDate / 3_600).rounded(.down) * 3_600
-        let candidate = Key(inputs: inputs, axis: axis, window: window, hour: hour)
-        if let key, key == candidate, let value { return value }
-        let built = ResetHistoryComparison.build(
-            inputs: inputs,
-            axis: axis,
-            window: window,
-            now: Date(timeIntervalSinceReferenceDate: hour)
-        )
-        key = candidate
-        value = built
-        return built
-    }
-}
-
 // MARK: - Card
 
 /// Every weekly-and-longer quota's reset history as one table: how much of
@@ -346,7 +303,19 @@ struct ResetHistoryCompareCard: View {
     /// sits in an Overview column, a provider page's wide column and a full
     /// Workbench page, and only one of those is a function of the popover.
     @State private var cardWidth: CGFloat = 0
-    @State private var cache = ResetHistoryComparisonCache()
+    private struct ComparisonInput: Equatable {
+        let history: Int
+        let readings: UInt64
+        let sync: UInt64
+        let accounts: [AccountIdentity]
+        let tools: [ToolType]?
+        let visible: [ToolType]
+        let axis: ResetHistoryAxis
+        let window: ResetHistoryComparison.Window
+        let hour: Double
+    }
+
+    @State private var comparison: ResetHistoryComparison?
 
     private var window: ResetHistoryComparison.Window {
         chosenWindow ?? ResetHistoryComparison.defaultWindow(
@@ -365,31 +334,39 @@ struct ResetHistoryCompareCard: View {
     }
 
     var body: some View {
-        let comparison = cache.comparison(
-            inputs: ResetHistoryLanes.inputs(environment: environment, tools: tools),
-            axis: axis,
-            window: window
-        )
+        let input = ComparisonInput(
+            history: quotaService.resetJournalRevision, readings: quotaService.capacityEvidenceRevision,
+            sync: quotaService.deviceSyncQuotaRevision, accounts: environment.accountStore.accounts, tools: tools,
+            visible: ToolType.dedicatedCardProviders.filter { settingsStore.settings.isCoreProviderVisible($0) },
+            axis: axis, window: window, hour: floor(Date().timeIntervalSinceReferenceDate / 3600))
         CardShell(density: density, spacing: 8) {
             header
-            summary(comparison)
-                // Inside the shell, so this is the card's *content* width —
-                // the shell's own width would include its padding and make
-                // every plot look wider than it is.
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { width in
-                    cardWidth = width
+            if let comparison {
+                summary(comparison)
+                    // Inside the shell, so this is the card's *content* width —
+                    // the shell's own width would include its padding and make
+                    // every plot look wider than it is.
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { width in
+                        cardWidth = width
+                    }
+                if comparison.isEmpty {
+                    Text(L10n.ResetHistory.compareEmpty)
+                        .font(.system(size: density.subtitleFontSize))
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    ResetHistoryCompareView(comparison: comparison, density: density)
                 }
-            if comparison.isEmpty {
-                Text(L10n.ResetHistory.compareEmpty)
-                    .font(.system(size: density.subtitleFontSize))
-                    .foregroundStyle(.tertiary)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: .infinity)
-            } else {
-                ResetHistoryCompareView(comparison: comparison, density: density)
             }
+        }
+        .onChange(of: input, initial: true) { _, value in
+            comparison = ResetHistoryComparison.build(
+                inputs: ResetHistoryLanes.inputs(environment: environment, tools: value.tools),
+                axis: value.axis, window: value.window,
+                now: Date(timeIntervalSinceReferenceDate: value.hour * 3600))
         }
     }
 
@@ -1208,8 +1185,10 @@ private struct ResetHistoryLanesCanvas: View, Equatable {
         // Above the bar rather than inside it: a cycle that expired untouched
         // fills its track to the top, where a marker would be the same colour
         // as the fill under it.
-        if cycle.isCompleted && (cycle.refilledEarly || cycle.creditRedeemedAt != nil) {
-            let kind = ResetJournalKind(resetKind: cycle.resetKind, creditRedeemedAt: cycle.creditRedeemedAt)
+        if cycle.hasGap {
+            context.draw(Image(systemName: "questionmark"), at: CGPoint(x: rect.midX, y: layout.laneTop(laneIndex) + 6))
+        } else if cycle.resetPresentation.showsMarker {
+            let kind = ResetJournalKind(cycle.resetPresentation)
             let diameter = min(12, rect.width)
             let marker = CGRect(x: rect.midX - diameter / 2, y: layout.laneTop(laneIndex) + 1, width: diameter, height: diameter)
             kind.drawMarker(&context, in: marker)
