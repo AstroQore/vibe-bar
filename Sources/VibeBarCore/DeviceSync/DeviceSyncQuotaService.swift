@@ -4,7 +4,7 @@ public actor DeviceSyncQuotaService {
     private let engine: DeviceSyncEngine
     private struct Peer: Sendable {
         var head: Data
-        var entries: [SyncQuota.Entry]
+        let payload: SyncJSON?
     }
 
     private struct ForecastPeer {
@@ -39,8 +39,7 @@ public actor DeviceSyncQuotaService {
     private var workspace: String?
     private var didLoadPublication = false
     private var publication: SyncQuota.Record?
-    /// The exact acknowledged payload, used both for the next comparison
-    /// and to preserve fields this version does not interpret.
+    /// The exact acknowledged payload used for the next comparison.
     private var publishedWire: SyncJSON?
     // Local-only writer metadata. Both values are existing quota HMACs.
     private var publicationAccounts: [String: String] = [:]
@@ -93,14 +92,16 @@ public actor DeviceSyncQuotaService {
             // encrypted record key from another device.
             let rows = try await engine.store.visible(owner: device.id, collection: SyncQuota.collection,
                                                       limit: 2, maximumPayloadBytes: SyncQuota.limit)
-            let entries = rows.count == 1 ? SyncQuota.Record(rows[0], now: time)?.entries ?? [] : []
-            peers[device.id] = Peer(head: head, entries: entries.filter { !RetiredQuotaProviders.contains($0.tool) })
+            peers[device.id] = Peer(head: head, payload: rows.count == 1 ? rows.first : nil)
         }
 
         var nextChange = Int64.max
         var winners: [SyncQuota.Key: DeviceSyncQuotaSnapshot] = [:]
         for device in group.peers.sorted(by: { $0.id < $1.id }) {
-            for entry in peers[device.id]?.entries ?? [] where SyncQuota.isRecent(entry.fetchedAt, now: time) {
+            guard let payload = peers[device.id]?.payload else { continue }
+            nextChange = min(nextChange, SyncQuota.nextObservationAdmission(in: payload, now: time))
+            for entry in SyncQuota.Record(payload, now: time)?.entries ?? []
+                where !RetiredQuotaProviders.contains(entry.tool) && SyncQuota.isRecent(entry.fetchedAt, now: time) {
                 if entry.fetchedAt > time {
                     nextChange = min(nextChange, entry.fetchedAt)
                     continue
@@ -290,7 +291,7 @@ public actor DeviceSyncQuotaService {
             && publication?.sharedPool?.name == SyncQuotaSharedPool.xSubscriptionName
             && publication?.sharedPool?.percentFrom == nil
         let replacesExpired = previous.contains { entries[$0.key] != nil && !SyncQuota.isRecent($0.fetchedAt, now: time) }
-        if let publication, time < publication.publishedAt + SyncQuota.minimumInterval,
+        if let publication, let publishedAt = publication.publishedAt, time < publishedAt + SyncQuota.minimumInterval,
            !replacesCursorWithGrok, !exitsUnifiedPool, !replacesExpired, !switchedSubject {
             guard removed else { return }
             let retained = previous.filter {
@@ -312,9 +313,7 @@ public actor DeviceSyncQuotaService {
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
         let next = SyncQuota.Record(publishedAt: time, entries: sorted, presentation: arrangement, sharedPool: pool)
-        // Build from the complete candidate, keeping extensions from the
-        // acknowledged wire record at matching account and bucket identities.
-        let payload = try next.fittedWire(preserving: publishedWire, withoutAmounts: true)
+        let payload = try next.fittedWire(withoutAmounts: true)
         // Compare the fitted shape to the actual committed bytes. In
         // particular a discarded share or a change to only last_attempt_at
         // must not trigger repeated publication.

@@ -6,7 +6,7 @@ import XCTest
 final class DeviceSyncQuotaVectorTests: XCTestCase {
     private let amountDecodes: Set<String> = [
         "full", "no-optionals", "absent-reset_credits", "absent-money",
-        "observed-future-300", "observed-future-301", "published-out-of-domain",
+        "observed-future-300", "observed-future-301",
         "reset-too-many-for-available", "reset-missing-bucket", "reset-no-clears-left",
         "reset-duplicate-clears", "reset-invalid-inventory",
         "money-exact", "money-one-step-over", "money-wide", "money-wide-over",
@@ -14,6 +14,11 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         "hidden-buckets-bucket-before-group", "hidden-buckets-group-before-bucket",
         "hidden-buckets-duplicate", "hidden-buckets-overflow", "hidden-buckets-both-keys",
         "hidden-amount-unknown-class", "hidden-unknown-provider", "empty-lists-marker"
+    ]
+
+    private let recordDecodes: Set<String> = [
+        "account-limit", "bucket-limit", "nullable-absent",
+        "record-invalid-published_at", "record-missing-published", "published-out-of-domain"
     ]
 
     // Every untested kind has a stated scope boundary. Within decode, the
@@ -47,7 +52,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
                 covered[kind, default: 0] += 1
                 continue
             }
-            if kind == "decode" && !amountDecodes.contains(name) {
+            if kind == "decode" && !amountDecodes.union(recordDecodes).contains(name) {
                 omitted[kind, default: []].append(name)
                 continue
             }
@@ -60,7 +65,9 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
                 let expectedSnapshot = try XCTUnwrap(expected["snapshot"], name)
                 XCTAssertEqual(record.entries.count, expectedSnapshot["accounts"]?.items?.count, name)
                 try compare(amountProjection(record.wire), amountProjection(expectedSnapshot), name: name)
-                if name == "published-out-of-domain" { XCTAssertNil(record.presentation, name) }
+                if recordDecodes.contains(name) {
+                    try compare(record.wire, expectedSnapshot, name: name)
+                }
                 visitedDecodes.insert(name)
             case "fit_snapshot":
                 let actual = try SyncQuotaFitting.fit(input)
@@ -86,11 +93,11 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
             }
             covered[kind, default: 0] += 1
         }
-        XCTAssertEqual(visitedDecodes, amountDecodes)
-        XCTAssertEqual(covered, ["decode": 28, "fit_snapshot": 10, "fit_presentation": 1, "publication": 4])
-        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 77, "merge": 58, "tag": 9])
+        XCTAssertEqual(visitedDecodes, amountDecodes.union(recordDecodes))
+        XCTAssertEqual(covered, ["decode": 33, "fit_snapshot": 10, "fit_presentation": 1, "publication": 4])
+        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 72, "merge": 58, "tag": 9])
         XCTAssertEqual(covered.values.reduce(0, +) + omitted.values.flatMap { $0 }.count, cases.count)
-        print("V2-QUOTA vectors covered: 43 (28 decode, 10 fit_snapshot, 1 fit_presentation, 4 publication)")
+        print("V2-QUOTA vectors covered: 48 (33 decode, 10 fit_snapshot, 1 fit_presentation, 4 publication)")
         print("V2-QUOTA decode scope exclusions (legacy/base fields, shares, pool, wallet and estimate validation):",
               omitted["decode", default: []].joined(separator: ", "))
         for kind in unsupportedKinds.keys.sorted() {
@@ -138,23 +145,12 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         XCTAssertEqual(SyncQuotaPresentation(hiddenBuckets: [], hiddenAmounts: []).wire, .object([:]))
     }
 
-    func testRebuildPreservesExtensionsAndRefitsCompleteStrippedCandidate() throws {
+    func testRefitsCompleteStrippedCandidate() throws {
         let money: SyncJSON = .object(["unit": .string("USD"), "future": .string(String(repeating: "x", count: 200))])
         let bucket: SyncJSON = .object(["id": .string("weekly"), "shares": .array([.int(1)]), "money": money])
         let account: SyncJSON = .object(["provider": .string("claude"), "account": .string("test"),
                                          "buckets": .array([bucket])])
-        let base: SyncJSON = .object(["accounts": .array([account]), "presentation": .object([:])])
-        let previous = base.setting("future_record", .int(9)).setting("presentation", .object(["future_presentation": .int(8)]))
-            .setting("accounts", .array([account.setting("future_account", .int(7)).setting("buckets", .array([
-                bucket.setting("future_bucket", .string("e\u{301}"))
-            ]))]))
-        let rebuilt = SyncQuotaFitting.preservingExtensions(in: base, from: previous)
-        XCTAssertEqual(rebuilt, previous)
-        let oldAccount = try XCTUnwrap(previous["accounts"]?.items?.first)
-        let newTag = base.setting("accounts", .array([account.setting("account", .string("another"))]))
-        let retagged = SyncQuotaFitting.preservingExtensions(in: newTag, from: previous)
-        XCTAssertNil(retagged["accounts"]?.items?.first?["future_account"])
-        XCTAssertNotNil(oldAccount["future_account"])
+        let rebuilt: SyncJSON = .object(["accounts": .array([account]), "presentation": .object([:])])
         let stripped = SyncQuotaFitting.stripAmounts(rebuilt)
         let limit = try stripped.encoded().count
         let before = try SyncQuotaFitting.fit(rebuilt, limit: limit)
@@ -163,6 +159,58 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         XCTAssertNil(before.snapshot?["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
         XCTAssertEqual(after.snapshot, stripped)
         XCTAssertNotNil(after.snapshot?["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
+    }
+
+    func testWithdrawalPreservesHiddenListsAgainstReference() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "quota", withExtension: "json", subdirectory: "device-sync-v2"))
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(file["cases"] as? [String: [String: Any]])
+        let vector = try XCTUnwrap(cases["withdraw-amounts"])
+        let records = try XCTUnwrap(vector["records"] as? [String: Any])
+        let raw = try json(XCTUnwrap(records.values.first))
+        let presentation = try XCTUnwrap(raw["presentation"])
+            .setting("hidden_buckets", .array([.object(["provider": .string("claude"), "bucket": .string("weekly")])]))
+            .setting("hidden_amounts", .array([.object(["provider": .string("claude"), "class": .string("extra_usage")])]))
+        let now = try XCTUnwrap(vector["now"] as? Int64)
+        let result = try SyncQuotaFitting.publication(raw.setting("presentation", presentation), now: now, enabled: true)
+        // quota.py publication_snapshots at 7ad59f5, hashed with wire.canonical.
+        XCTAssertEqual(digest(try XCTUnwrap(result.before.snapshot).encoded()),
+                       "a5e32710c82a5afe6e734f6f2e3ab273c779c9b3e04ec91590f4d09859cff596")
+        XCTAssertEqual(digest(try XCTUnwrap(result.after.snapshot).encoded()),
+                       "23d0ad7aaa5fe61404b3803ac81d921bbae7bd73db421f68ccbaa9279418e8bb")
+        for side in [result.before, result.after] {
+            XCTAssertEqual(side.stages, [])
+            XCTAssertEqual(side.presentationRemoved, [])
+        }
+    }
+
+    func testAmountRoundTripUsesReaderTimeAndExactBucketID() throws {
+        let now: Int64 = 1_800_000_000
+        let bucket: SyncJSON = .object(["id": .string(" weekly"), "title": .string("Weekly"),
+            "short_label": .string("W"), "not_started": .bool(false), "used_ppm": .int(200_000),
+            "money": .object(["unit": .string("USD"), "limit_micros": .int(100), "remaining_micros": .int(80),
+                              "observed_at": .int(now - 60)])])
+        let reset: SyncJSON = .object(["available": .int(1), "observed_at": .int(now - 60),
+            "credits": .array([.object(["expires_at": .int(now + 600), "clears": .array([.string(" weekly")])])])])
+        let account: SyncJSON = .object(["provider": .string("claude"), "account": .string(String(repeating: "A", count: 43)),
+            "fetched_at": .int(now), "buckets": .array([bucket]), "reset_credits": reset])
+        for stamp in [SyncJSON.int(now - 600), .int(now + 301), .null] {
+            let payload: SyncJSON = .object(["schema": .int(1), "kind": .string("quota_snapshot"),
+                "published_at": stamp, "accounts": .array([account]), "presentation": .object(["display_mode": .string("used")])])
+            let decoded = try XCTUnwrap(SyncQuota.Record(payload, now: now))
+            let encoded = try XCTUnwrap(decoded.wire["accounts"]?.items?.first)
+            XCTAssertEqual(encoded["reset_credits"], reset)
+            XCTAssertEqual(encoded["buckets"]?.items?.first?["id"], bucket["id"])
+            XCTAssertEqual(encoded["buckets"]?.items?.first?["money"], bucket["money"])
+        }
+    }
+
+    func testLabelsRejectAtSignInsideCombinedGrapheme() {
+        let label = "a@\u{0301}b"
+        XCTAssertNil(SyncQuotaWire.label(label, limit: 160))
+        XCTAssertNil(SyncQuotaWire.safeLabel(label, limit: 160))
+        XCTAssertEqual(SyncQuotaPresentation(hiddenBuckets: [.init(provider: "claude", target: .bucket(label))]).wire,
+                       .object([:]))
     }
 
     private func amountProjection(_ wire: SyncJSON) -> SyncJSON {

@@ -1167,6 +1167,22 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         try await afterDeletion.publish(local: oversized, enabled: true, presentation: presentation, now: at(now + 840))
         let unchanged = try await engine.store.writerRecords(collection: "quota", owner: owner)
         XCTAssertEqual(unchanged.first?.number, tombstone.number, "a restart must not replace the same tombstone")
+        let oldAccount = try XCTUnwrap(first["accounts"]?.items?.first)
+        let oldBucket = try XCTUnwrap(oldAccount["buckets"]?.items?.first)
+        let extended = first.setting("future_record", .int(1))
+            .setting("accounts", .array([oldAccount.setting("future_account_amount", .int(2))
+                .setting("buckets", .array([oldBucket.setting("future_bucket_amount", .int(3))]))]))
+        try await engine.submit(collection: "quota", changes: [.init(identifier: "quota", payload: extended)])
+        let rebuilding = DeviceSyncQuotaService(engine: engine)
+        try await rebuilding.publish(local: [failing(used: 45, attempt: now + 955)], enabled: true,
+                                     presentation: presentation, now: at(now + 960))
+        let rebuilt = try await published()
+        let rebuiltAccount = try XCTUnwrap(rebuilt["accounts"]?.items?.first)
+        XCTAssertEqual(rebuiltAccount["account"], oldAccount["account"])
+        XCTAssertEqual(rebuiltAccount["buckets"]?.items?.first?["id"], oldBucket["id"])
+        XCTAssertNil(rebuilt["future_record"])
+        XCTAssertNil(rebuiltAccount["future_account_amount"])
+        XCTAssertNil(rebuiltAccount["buckets"]?.items?.first?["future_bucket_amount"])
         await engine.stop()
     }
 

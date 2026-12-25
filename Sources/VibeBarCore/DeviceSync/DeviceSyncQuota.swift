@@ -300,7 +300,9 @@ enum SyncQuota {
     }
 
     struct Record: Sendable {
-        let publishedAt: Int64
+        let publishedAt: Int64?
+        private let validationTime: Int64
+        private let hasPresentation: Bool
         let entries: [Entry]
         /// How this Mac arranges its quota surfaces, for viewers.
         let presentation: SyncQuotaPresentation?
@@ -309,26 +311,26 @@ enum SyncQuota {
 
         var wire: SyncJSON {
             .object(["kind": .string("quota_snapshot"), "schema": .int(1),
-                     "published_at": .int(publishedAt),
-                     "accounts": .array(entries.map { $0.wire(now: publishedAt) }),
-                     "presentation": presentation?.wire ?? .object([:])])
+                     "accounts": .array(entries.map { $0.wire(now: validationTime) })])
+                .setting("published_at", publishedAt.map(SyncJSON.int))
+                .setting("presentation", hasPresentation ? presentation?.wire ?? .object([:]) : nil)
                 .setting("shared_pool", sharedPool?.wire)
         }
 
         init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil,
              sharedPool: SyncQuotaSharedPool? = nil) {
             self.publishedAt = publishedAt
+            validationTime = publishedAt
+            hasPresentation = true
             self.entries = entries
             self.presentation = presentation
             self.sharedPool = sharedPool
         }
 
-        func fittedWire(limit: Int = SyncQuota.limit, preserving previous: SyncJSON? = nil,
-                        withoutAmounts: Bool = false) throws -> SyncJSON? {
+        func fittedWire(limit: Int = SyncQuota.limit, withoutAmounts: Bool = false) throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
-            let candidate = previous.map { SyncQuotaFitting.preservingExtensions(in: wire, from: $0) } ?? wire
-            let prepared = withoutAmounts ? SyncQuotaFitting.stripAmounts(candidate) : candidate
-            return try SyncQuotaFitting.fit(prepared, limit: limit).snapshot
+            return try SyncQuotaFitting.fit(withoutAmounts ? SyncQuotaFitting.stripAmounts(wire) : wire,
+                                           limit: limit).snapshot
         }
 
         init?(_ wire: SyncJSON, now: Int64) {
@@ -337,7 +339,9 @@ enum SyncQuota {
                   let bytes = try? wire.encoded().count, bytes <= limit else { return nil }
             var seen: Set<Key> = []
             let publishedAt = SyncQuotaWire.observed(wire["published_at"], now: now)
-            self.publishedAt = publishedAt ?? 0
+            self.publishedAt = publishedAt
+            validationTime = now
+            hasPresentation = wire["presentation"] != nil
             presentation = publishedAt.flatMap { _ in SyncQuotaPresentation(wire: wire["presentation"]) }
             entries = accounts.prefix(maximumAccounts).compactMap {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
@@ -347,6 +351,25 @@ enum SyncQuota {
                 ($0.tool.rawValue + "/" + $0.accountHash, Set($0.buckets.map(\.id)))
             }, uniquingKeysWith: { $0.union($1) }))
         }
+    }
+
+    /// The selection cache must expire when a reading rejected as too far
+    /// in the future becomes admissible, even if its record head is unchanged.
+    static func nextObservationAdmission(in payload: SyncJSON, now: Int64) -> Int64 {
+        var next = Int64.max
+        func consider(_ value: SyncJSON?) {
+            guard let stamp = value?.number, (1...SyncJSON.limit).contains(stamp),
+                  stamp - 300 > now else { return }
+            next = min(next, stamp - 300)
+        }
+        for account in (payload["accounts"]?.items ?? []).prefix(maximumAccounts) {
+            consider(account["fetched_at"])
+            consider(account["reset_credits"]?["observed_at"])
+            for bucket in (account["buckets"]?.items ?? []).prefix(maximumBuckets) {
+                consider(bucket["money"]?["observed_at"])
+            }
+        }
+        return next
     }
 
     static func portableAccountFields(_ local: DeviceSyncLocalQuota) -> [SyncCrypto.Field]? {
@@ -468,7 +491,7 @@ enum SyncQuota {
     }
 
     private static func decodeBucket(_ wire: SyncJSON, now: Int64) -> DeviceSyncQuotaBucket? {
-        guard let id = safeLabel(wire["id"]?.text, limit: 160),
+        guard let id = SyncQuotaWire.label(wire["id"]?.text, limit: 160),
               let title = safeLabel(wire["title"]?.text, limit: 160),
               let shortLabel = safeLabel(wire["short_label"]?.text, limit: 80),
               let notStarted = wire["not_started"]?.boolean else { return nil }

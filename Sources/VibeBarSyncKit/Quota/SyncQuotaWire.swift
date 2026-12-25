@@ -27,7 +27,7 @@ package enum SyncQuotaWire {
 
     /// The protocol reader's label rule. Preserve the exact UTF-8 spelling.
     package static func label(_ raw: String?, limit: Int) -> String? {
-        guard let raw, !raw.isEmpty, raw.utf8.count <= limit, !raw.contains("@"),
+        guard let raw, !raw.isEmpty, raw.utf8.count <= limit, !raw.utf8.contains(0x40),
               !raw.unicodeScalars.contains(where: {
                   [.control, .format].contains($0.properties.generalCategory)
               }),
@@ -38,7 +38,7 @@ package enum SyncQuotaWire {
     /// A label safe to publish: bounded, no control or format characters, no
     /// `@`, no UUID and nothing credential-shaped.
     package static func safeLabel(_ raw: String?, limit: Int) -> String? {
-        guard let raw, raw.utf8.count <= limit, !raw.contains("@"),
+        guard let raw, raw.utf8.count <= limit, !raw.utf8.contains(0x40),
               !raw.unicodeScalars.contains(where: {
                   CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
               }),
