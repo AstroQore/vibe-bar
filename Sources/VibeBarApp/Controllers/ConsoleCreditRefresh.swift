@@ -26,7 +26,6 @@ extension AppEnvironment {
             let access = ConsoleBrowserCreditAccess(allowKeychainPrompt: allowKeychainPrompt)
             let observation = switch provider {
             case .anthropic: await AnthropicConsoleCreditReader().readObservation(using: access)
-            case .typeSafe: await TypeSafeConsoleCreditReader().readObservation(using: access)
             case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
             }
             await self?.finishConsoleCreditRefresh(provider, observation: observation, startedAt: startedAt)

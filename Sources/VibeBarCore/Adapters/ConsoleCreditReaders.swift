@@ -72,8 +72,7 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
 
     private func readOrganizations(cookie: String) async throws(APICreditReadFailure) -> APICredits {
         let headers = ["Cookie": cookie]
-        let data = try await http.get(Self.organizationsURL, headers: headers)
-        let organizations = try Self.parseOrganizations(data)
+        let organizations = try await http.get(Self.organizationsURL, provider: .anthropic, headers: headers, parse: Self.parseOrganizations)
         var wallets: [APICreditWallet] = []
         var walletNumbers: [Int] = []
         var denied = 0
@@ -84,8 +83,10 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
             let url = Self.organizationsURL.appending(path: organization.uuidString.lowercased())
                 .appending(path: "prepaid/credits")
             do {
-                let data = try await http.get(url, headers: headers)
-                wallets.append(try Self.parseWallet(data, observedAt: observedAt))
+                let wallet = try await http.get(url, provider: .anthropic, headers: headers) { data throws(APICreditReadFailure) in
+                    try Self.parseWallet(data, observedAt: observedAt)
+                }
+                wallets.append(wallet)
                 walletNumbers.append(index + 1)
             } catch .sessionExpired {
                 throw .sessionExpired
@@ -183,34 +184,30 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
 }
 
 public struct TypeSafeConsoleCreditReader: APICreditReader {
-    private static let endpoint = URL(string: "https://console.typesafe.ai/api/billing/overview")!
+    static let endpoint = URL(string: "https://console.typesafe.ai/api/billing/overview")!
     private let http: ConsoleCreditHTTP
-    private let resolve: @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]
+    public init() { self.init(http: ConsoleCreditHTTP()) }
 
-    public init() {
-        self.init(http: ConsoleCreditHTTP()) {
-            ConsoleCreditBrowserSession.typeSafe.candidates(allowKeychainPrompt: $0.allowKeychainPrompt)
+    init(http: ConsoleCreditHTTP) { self.http = http }
+
+    public func readCredits(using credential: String) async -> Result<APICredits, APICreditReadFailure> {
+        guard let header = TypeSafeQuotaAdapter.cookieSpec.minimizedHeader(from: credential) else {
+            return .failure(.noCredential)
+        }
+        do throws(APICreditReadFailure) {
+            return .success(try await readOverview(cookie: header))
+        } catch {
+            return .failure(error)
         }
     }
 
-    init(http: ConsoleCreditHTTP, resolve: @escaping @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]) {
-        self.http = http
-        self.resolve = resolve
-    }
-
-    public func readCredits(using credential: ConsoleBrowserCreditAccess) async -> Result<APICredits, APICreditReadFailure> {
-        await readObservation(using: credential).result
-    }
-
-    package func readObservation(using credential: ConsoleBrowserCreditAccess) async -> ConsoleCreditObservation {
-        await readBrowserCredits(candidates: resolve(credential), read: readOverview)
-    }
-
     private func readOverview(cookie: String) async throws(APICreditReadFailure) -> APICredits {
-        let data = try await http.get(Self.endpoint, headers: [
-            "Cookie": cookie, "Origin": "https://console.typesafe.ai"
-        ])
-        return try Self.parse(data, observedAt: Date())
+        try await http.get(
+            Self.endpoint, provider: .typeSafe, headers: ["Cookie": cookie, "Origin": "https://console.typesafe.ai"],
+            referer: "https://console.typesafe.ai/billing"
+        ) { data throws(APICreditReadFailure) in
+            try Self.parse(data, observedAt: Date())
+        }
     }
 
     static func parse(_ data: Data, observedAt: Date) throws(APICreditReadFailure) -> APICredits {
@@ -221,7 +218,8 @@ public struct TypeSafeConsoleCreditReader: APICreditReader {
             guard let remaining = credit.amount("remaining") else { return nil }
             return credit.grant(
                 namespace: "typesafe-console", fallbackID: String(index), kind: credit.grantKind, remaining: remaining,
-                limit: credit.amount("amount"), expiresAt: credit.creditDate("expiresAt"), observedAt: observedAt
+                limit: credit.amount("amount"), expiresAt: credit.creditDate("expiresAt"), observedAt: observedAt,
+                issuedAt: credit.creditDate("createdAt")
             )
         }
         guard total != nil || !grants.isEmpty else { throw .decodingFailed }
@@ -245,8 +243,12 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
     public func readCredits(using credential: String) async -> Result<APICredits, APICreditReadFailure> {
         do throws(APICreditReadFailure) {
             let token = try OpenAIConsoleCredentialStore.validatedToken(credential)
-            let data = try await http.get(Self.endpoint, headers: ["Authorization": "Bearer \(token)"])
-            return .success(try Self.parse(data, observedAt: Date()))
+            let credits = try await http.get(
+                Self.endpoint, provider: .openAI, headers: ["Authorization": "Bearer \(token)"]
+            ) { data throws(APICreditReadFailure) in
+                try Self.parse(data, observedAt: Date())
+            }
+            return .success(credits)
         } catch {
             return .failure(error)
         }

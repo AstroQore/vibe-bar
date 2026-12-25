@@ -14,6 +14,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// credential value.
     case credentialRejected(String)
     case network(String)
+    case accessProtection(Int)
+    case httpStatus(Int)
     case rateLimited
     case openCodeGoSubscriptionRequired
     /// Cursor.app is signed in, but stores its token encrypted at rest
@@ -38,6 +40,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
             return m.isEmpty
                 ? L10n.Error.network
                 : L10n.Error.networkWithReason(reason: m)
+        case let .accessProtection(status), let .httpStatus(status):
+            return L10n.Settings.Models.Error.http(status: status)
         case .rateLimited:     return L10n.Error.rateLimited
         case .openCodeGoSubscriptionRequired: return L10n.Error.openCodeGoSubscriptionRequired
         // Stop-gap copy until the catalogue has `error.cursorSessionEncrypted`
@@ -96,7 +100,7 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
         switch self {
         case .noCredential, .needsLogin, .credentialRejected, .cursorSessionEncrypted:
             return true
-        case .network, .rateLimited, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
+        case .network, .accessProtection, .httpStatus, .rateLimited, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
             return false
         }
     }

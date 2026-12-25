@@ -33,7 +33,7 @@ struct APICreditRows: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(reading.rows) { row in
-                    CreditAmountRow(label: rowLabel(for: row),
+                    CreditAmountRow(label: walletLabel(for: row),
                                     value: amountText(for: row), density: density,
                                     isCompact: isCompact, isWarning: row.expiresSoon)
                     if let expiry = row.grant?.expiresAt {
@@ -45,6 +45,13 @@ struct APICreditRows: View {
             }
             .task(id: RefreshKey(credits: credits, locale: locale)) { await updateRows() }
         }
+    }
+
+    private func walletLabel(for row: APICreditCardProjection.Row) -> String {
+        let label = rowLabel(for: row)
+        guard let number = row.walletNumber else { return label }
+        let account = L10n.Workbench.Usage.Quota.Column.account + " " + AppLocale.number(number)
+        return account + " · " + label
     }
 
     private func rowLabel(for row: APICreditCardProjection.Row) -> String {

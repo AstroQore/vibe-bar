@@ -1,6 +1,7 @@
 import Foundation
 
 public enum APICreditReadFailure: Error, Equatable, Sendable {
+    case accessProtection(Int), httpStatus(Int)
     case noCredential, requiresConsoleSession, vaultUnavailable, browserUnavailable, sessionExpired, denied, decodingFailed, temporarilyUnavailable, rateLimited
 }
 

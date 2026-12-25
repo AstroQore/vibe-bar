@@ -123,7 +123,7 @@ public enum CostUsagePricing {
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass,
-             .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
+             .kilo, .kiro, .ollama, .openRouter, .deepSeek, .typeSafe, .warp, .noQuotaHarness:
             return false
         }
     }

@@ -17,8 +17,8 @@ extension AppSettings {
         SyncQuotaPresentation(
             coreOrder: orderedCoreProviders,
             visibleCore: Set(visibleCoreProviderList),
-            miscOrder: miscProviderInstances.map(\.tool),
-            visibleMisc: Set(visibleMiscProviderList),
+            miscOrder: miscProviderInstances.map(\.tool).filter { $0 != .typeSafe },
+            visibleMisc: Set(visibleMiscProviderList).subtracting([.typeSafe]),
             displayMode: displayMode,
             staleAfterSeconds: quotaStaleAfterSeconds,
             hiddenProviders: RetiredQuotaProviders.tools

@@ -34,7 +34,9 @@ public struct DeviceSyncQuotaInput {
         let cursor = local.first { $0.identity.tool == .cursor }
         let eligible = QuotaAccountPolicy.publishableAccountIDs(local.map(\.identity), settings: settings,
                                                                grok: grok?.snapshot)
-        accounts = local.map { $0.withPublicationEligibility(eligible.contains($0.identity.id)) }
+        // TypeSafe is local until the wire vocabulary and peer viewers can represent it.
+        accounts = local.filter { $0.identity.tool != .typeSafe }
+            .map { $0.withPublicationEligibility(eligible.contains($0.identity.id)) }
         func failed(_ account: DeviceSyncLocalQuota) -> Bool {
             account.state == .refreshFailed || account.state == .needsSignIn
         }

@@ -39,7 +39,8 @@ public enum MiscQuotaAggregator {
     ///   plan / email come from the first successful slot that
     ///   contained that bucket / field. `resetAt` is the earliest
     ///   non-nil reset across successful slots (most pessimistic). The
-    ///   returned `error` is `nil`.
+    ///   returned `error` is `nil`. API wallets remain separate and
+    ///   are ordered by slot ID so response timing cannot swap them.
     /// - When every slot failed: the returned quota has empty buckets
     ///   and carries the first failure as `error`, so the existing
     ///   card-error rendering keeps working.
@@ -73,7 +74,7 @@ public enum MiscQuotaAggregator {
         let aggregatedBuckets = mergeBuckets(from: successes)
         let plan = successes.compactMap(\.plan).first
         let email = successes.compactMap(\.email).first ?? account.email
-        let providerExtras = successes.compactMap(\.providerExtras).first
+        let providerExtras = mergeProviderExtras(from: results, successes: successes)
 
         var quota = AccountQuota(
             accountId: account.id,
@@ -150,6 +151,26 @@ public enum MiscQuotaAggregator {
             ],
             queriedAt: queriedAt
         )
+    }
+
+    private static func mergeProviderExtras(
+        from results: [SlotResult], successes: [AccountQuota]
+    ) -> ProviderExtras? {
+        let firstExtras = successes.lazy.compactMap(\.providerExtras).first
+        guard var extras = firstExtras, successes.count > 1 else { return firstExtras }
+        let credits: [APICredits] = results
+            .sorted { ($0.slotID?.uuidString ?? "") < ($1.slotID?.uuidString ?? "") }
+            .compactMap { result in
+                if case let .success(quota) = result.outcome { return quota.providerExtras?.apiCredits }
+                return nil
+            }
+        guard let first = credits.first else { return extras }
+        extras.apiCredits = credits.count == 1 ? first : APICredits(
+            wallets: credits.flatMap(\.wallets),
+            source: first.source,
+            topupURL: first.topupURL
+        )
+        return extras
     }
 
     private static func mergeBuckets(from successes: [AccountQuota]) -> [QuotaBucket] {
