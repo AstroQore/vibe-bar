@@ -31,6 +31,8 @@ public actor CostHistoryStore {
         /// rotate away — AntiGravity keeps ~9 days of conversations, and
         /// "Model detail is unavailable" for anything older was this.
         var models: [ModelEntry]?
+        // The replaceable part of a Grok day. Pre-hook entries were all CLI.
+        var grokDesktop: DailyCostPoint? = nil
     }
 
     struct ModelEntry: Codable, Equatable {
@@ -261,7 +263,8 @@ public actor CostHistoryStore {
         tool: ToolType,
         retentionDays: Int,
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
-        replacement: DayReplacement?
+        replacement: DayReplacement?,
+        desktopShares: [Date: DailyCostPoint] = [:]
     ) {
         let replacingFrom = replacement?.movedUsage == nil || replacement?.repairOtherDays == true
             ? replacement?.fromKey : nil
@@ -314,19 +317,41 @@ public actor CostHistoryStore {
         for (day, breakdowns) in dailyModels {
             modelsByKey[dateFormatter.string(from: day)] = breakdowns
         }
+        // Receipt days obey the same invariant on full and partial scans:
+        // max(saved CLI, observed CLI) + current desktop, per metric. Only
+        // the persisted desktop share is reversible. A zero receipt can
+        // arrive without a series point when the CLI winner crossed midnight.
+        var receiptDays = Set<String>()
+        for (date, share) in desktopShares {
+            let key = dateFormatter.string(from: date)
+            receiptDays.insert(key)
+            guard let i = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) else { continue }
+            let previous = storage.entries[i].grokDesktop
+            guard previous != share else { continue }
+            storage.entries[i].totalTokens = max(0, storage.entries[i].totalTokens - (previous?.totalTokens ?? 0))
+                + share.totalTokens
+            storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - (previous?.costUSD ?? 0))
+                + share.costUSD
+            storage.entries[i].grokDesktop = share
+            storage.entries[i].models = nil
+            if storage.entries[i].totalTokens == 0 && storage.entries[i].costUSD == 0 {
+                storage.entries.remove(at: i)
+            }
+        }
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
             // A day is replaced only where the scan says it covered it: a
             // point alone (a session that ran past midnight) is not proof
             // the scan saw the whole day, and falls back to the max-merge.
-            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
+            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key), !receiptDays.contains(key),
                replacement?.coveredKeys.contains(key) ?? true,
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 storage.entries[idx].costUSD = point.costUSD
                 storage.entries[idx].totalTokens = point.totalTokens
                 storage.entries[idx].models = Self.persistedModels(from: modelsByKey[key])
+                storage.entries[idx].grokDesktop = desktopShares[point.date]
             } else if let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 // The models follow whichever side won the token max: a
                 // fresh scan that saw at least as much of the day is the
@@ -343,7 +368,8 @@ public actor CostHistoryStore {
                     date: key,
                     costUSD: point.costUSD,
                     totalTokens: point.totalTokens,
-                    models: Self.persistedModels(from: modelsByKey[key])
+                    models: Self.persistedModels(from: modelsByKey[key]),
+                    grokDesktop: desktopShares[point.date]
                 ))
             }
         }
@@ -355,6 +381,7 @@ public actor CostHistoryStore {
                 entry.tool == toolKey
                     && entry.date >= replacement.fromKey
                     && replacement.coveredKeys.contains(entry.date)
+                    && !receiptDays.contains(entry.date)
                     && !adjusted.contains(entry.date)
                     && !reported.contains(entry.date)
             }
@@ -450,7 +477,8 @@ public actor CostHistoryStore {
             tool: snapshot.tool,
             retentionDays: retentionDays,
             dailyModels: snapshot.dailyModelBreakdown,
-            replacement: replacement
+            replacement: replacement,
+            desktopShares: snapshot.scanCoverage?.grokDesktopShares ?? [:]
         )
         return augmentedSnapshot(snapshot, retentionDays: retentionDays)
     }
@@ -715,7 +743,8 @@ public actor CostHistoryStore {
     public func applyPricingRevision(_ changes: [PricingRevisionCostChange]) -> Bool {
         guard !changes.isEmpty else { return false }
         var byDay: [String: [PricingRevisionCostChange]] = [:]
-        for change in changes where change.deltaUSD.isFinite && change.deltaUSD != 0 {
+        for change in changes where change.deltaUSD.isFinite && change.grokDesktopDeltaUSD.isFinite
+            && (change.deltaUSD != 0 || change.grokDesktopDeltaUSD != 0) {
             byDay["\(change.tool.rawValue)\u{0}\(change.day)", default: []].append(change)
         }
         guard !byDay.isEmpty else { return false }
@@ -725,11 +754,28 @@ public actor CostHistoryStore {
             let entry = storage.entries[idx]
             guard let dayChanges = byDay["\(entry.tool)\u{0}\(entry.date)"] else { continue }
             let total = dayChanges.reduce(0.0) { $0 + $1.deltaUSD }
-            storage.entries[idx].costUSD = max(0, entry.costUSD + total)
+            // Move the reversible baseline with the total. A receipt not yet
+            // merged into history will bring its full price on the next scan.
+            let desktopDelta = dayChanges.reduce(0.0) { $0 + $1.grokDesktopDeltaUSD }
+            if desktopDelta != 0 {
+                let old = entry.grokDesktop
+                let previous = old?.costUSD ?? 0
+                let revised = old == nil ? 0 : max(0, previous + desktopDelta)
+                let cli = max(0, entry.costUSD - previous + (total - desktopDelta))
+                storage.entries[idx].costUSD = cli + revised
+                if let old {
+                    storage.entries[idx].grokDesktop = DailyCostPoint(
+                        date: old.date, costUSD: revised, totalTokens: old.totalTokens
+                    )
+                }
+            } else {
+                storage.entries[idx].costUSD = max(0, entry.costUSD + total)
+            }
             if var models = entry.models {
                 for change in dayChanges {
                     guard let m = models.firstIndex(where: { $0.name == change.model }) else { continue }
-                    models[m].costUSD = max(0, models[m].costUSD + change.deltaUSD)
+                    let delta = change.deltaUSD - (entry.grokDesktop == nil ? change.grokDesktopDeltaUSD : 0)
+                    models[m].costUSD = max(0, models[m].costUSD + delta)
                 }
                 storage.entries[idx].models = models.sorted { $0.costUSD > $1.costUSD }
             }

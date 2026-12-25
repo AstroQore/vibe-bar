@@ -88,11 +88,19 @@ public actor SessionDetailStatsService {
     }
 
     public static func supports(_ summary: SessionSummary) -> Bool {
-        summary.provider == .antigravity
+        summary.provider == .antigravity ||
+            (summary.provider == .cursor && (summary.providerVariant == "grok-host:active" ||
+                                             summary.providerVariant == "grok-host:archived"))
     }
 
     public func stats(for summary: SessionSummary) async -> SessionStats? {
         guard Self.supports(summary) else { return nil }
+        if summary.provider == .cursor {
+            // The index already carries the daemon conversation ID. No
+            // transcript or session database is needed for this join.
+            let rows = await ledgerUsage?(.grok, summary.sessionID) ?? []
+            return Self.joinStats(summary: summary, facts: nil, ledger: rows, resolveModel: { $0 })
+        }
         let path = summary.sourcePath
         let revision = await ledgerRevision?() ?? 0
         let key = await Task.detached(priority: .userInitiated) {
@@ -151,6 +159,13 @@ public actor SessionDetailStatsService {
         facts: AntigravitySessionFacts?,
         ledger: [UsageLedgerSessionModelUsage],
         resolveModel: (String) -> String = { $0 }
+    ) -> SessionStats? {
+        joinStats(summary: summary, facts: facts, ledger: ledger, resolveModel: resolveModel)
+    }
+
+    private static func joinStats(
+        summary: SessionSummary, facts: AntigravitySessionFacts?,
+        ledger: [UsageLedgerSessionModelUsage], resolveModel: (String) -> String
     ) -> SessionStats? {
         guard facts != nil || !ledger.isEmpty else { return nil }
         var stats = SessionStats()

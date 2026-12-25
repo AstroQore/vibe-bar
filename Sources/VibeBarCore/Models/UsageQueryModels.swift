@@ -824,7 +824,11 @@ public struct PricingRevisionCostChange: Equatable, Sendable {
     public let model: String
     public let deltaUSD: Double
 
-    public init(tool: ToolType, day: String, model: String, deltaUSD: Double) {
+    /// Portion of deltaUSD owned by reversible desktop receipts.
+    public let grokDesktopDeltaUSD: Double
+
+    public init(tool: ToolType, day: String, model: String, deltaUSD: Double, grokDesktopDeltaUSD: Double = 0) {
+        self.grokDesktopDeltaUSD = grokDesktopDeltaUSD
         self.tool = tool
         self.day = day
         self.model = model

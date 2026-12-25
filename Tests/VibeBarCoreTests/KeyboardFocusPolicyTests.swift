@@ -35,8 +35,8 @@ final class KeyboardFocusPolicyTests: XCTestCase {
         // borderless and non-activating, so it never receives an initial
         // responder.
         let popoverHost = try XCTUnwrap(sources["StatusItemController.swift"])
-        let workbenchHost = try XCTUnwrap(sources["WorkbenchWindowController.swift"])
-        let onboardingHost = try XCTUnwrap(sources["OnboardingWindowController.swift"])
+        let workbenchHost = try XCTUnwrap(sources["Controllers/WorkbenchWindowController.swift"])
+        let onboardingHost = try XCTUnwrap(sources["Controllers/OnboardingWindowController.swift"])
         let miniWindowHost = try XCTUnwrap(sources["MiniQuotaWindowController.swift"])
         XCTAssertEqual(popoverHost.numberOfOccurrences(of: ".vibeBarNoInitialFocus()"), 1)
         XCTAssertEqual(workbenchHost.numberOfOccurrences(of: ".vibeBarNoInitialFocus()"), 1)
@@ -59,7 +59,7 @@ final class KeyboardFocusPolicyTests: XCTestCase {
 
     func testPolicyClearsOnlyTheResponderAndLeavesTraversalIntact() throws {
         let sources = try appSources()
-        let source = try XCTUnwrap(sources["InitialFocusPolicy.swift"])
+        let source = try XCTUnwrap(sources["Views/InitialFocusPolicy.swift"])
 
         XCTAssertTrue(source.contains("makeFirstResponder(nil)"))
         XCTAssertFalse(source.contains("initialFirstResponder"))
@@ -92,7 +92,7 @@ final class KeyboardFocusPolicyTests: XCTestCase {
         XCTAssertFalse(files.isEmpty, "No Swift sources under \(root.path)")
         return try Dictionary(uniqueKeysWithValues: files.map { relative in
             let url = root.appendingPathComponent(relative)
-            return (url.lastPathComponent, try String(contentsOf: url, encoding: .utf8))
+            return (relative, try String(contentsOf: url, encoding: .utf8))
         })
     }
 

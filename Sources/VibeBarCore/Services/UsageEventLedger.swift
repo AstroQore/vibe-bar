@@ -309,6 +309,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // Unknown historical shapes remain reconstructible from the
                 // on-disk scan cache; only those take the full reset path.
                 let reset = """
+                    DROP TABLE IF EXISTS grok_desktop_receipts;
+                    DROP TABLE IF EXISTS grok_cli_turns;
+                    DROP TABLE IF EXISTS grok_rebuild_turns;
                     DROP TABLE IF EXISTS usage_events;
                     DROP TABLE IF EXISTS usage_daily_rollups;
                     DROP TABLE IF EXISTS ingested_files;
@@ -324,6 +327,17 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
         let schema = """
+            CREATE TABLE IF NOT EXISTS grok_cli_turns (
+                source TEXT PRIMARY KEY, owner TEXT NOT NULL, day TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS grok_cli_owner ON grok_cli_turns(owner);
+            CREATE TABLE IF NOT EXISTS grok_rebuild_turns (
+                owner TEXT NOT NULL, source TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(owner, source)
+            );
+            CREATE INDEX IF NOT EXISTS grok_rebuild_day ON grok_rebuild_turns(day);
+            CREATE TABLE IF NOT EXISTS grok_desktop_receipts (
+                source TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, replaced INTEGER DEFAULT 0, loop INTEGER DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS usage_events (
                 id INTEGER PRIMARY KEY,
                 tool TEXT NOT NULL,
@@ -1369,6 +1383,118 @@ public actor UsageEventLedger: CostUsageEventSink {
         .codex, .grok, .mistralVibe, .devin, .antigravity, .muse, .gemini, .noQuotaHarness
     ]
 
+    // Upgrade before either folding details away or comparing a desktop stop.
+    // A rotated CLI file may never be readable again. Only successful, committed
+    // session rows qualify, never another desktop receipt or a rollup estimate.
+    private func backfillGrokCLI() throws {
+        guard try scalarText("SELECT value FROM ledger_meta WHERE key='grok_cli_backfill'", []) == nil else { return }
+        try execute("BEGIN IMMEDIATE")
+        defer { if sqlite3_get_autocommit(database) == 0 { try? execute("ROLLBACK") } }
+        let rows = try prepare("""
+            SELECT session_id, message_id, source_key, day FROM usage_events
+            WHERE tool=? AND source_key GLOB 'grok-session-v1-*'
+              AND session_id <> '' AND message_id <> '' AND \(Self.succeededOrUnknownSQL)
+            """)
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(ToolType.grok.rawValue)], to: rows)
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let session = columnText(rows, 0), let id = columnText(rows, 1),
+                  let owner = columnText(rows, 2), let day = columnText(rows, 3) else { throw UsageLedgerError.statement }
+            try run("INSERT OR IGNORE INTO grok_cli_turns(source, owner, day) VALUES(?,?,?)",
+                    [.text(GrokDesktopTurn.source(session, id)), .text(owner), .text(day)])
+        }
+        try execute("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('grok_cli_backfill','1')")
+        try execute("COMMIT")
+    }
+
+    // The queue is disposable only after this actor has committed it. Keep
+    // first-seen dates through folding and remember positive CLI replacements.
+    func reconcileGrokDesktop(
+        _ rows: [PricedUsageEvent], home: String, epoch: UInt64, now: Date, cutoff: Date?, version: Int,
+        summarize: Bool = true, loops: [String: Int] = [:]
+    ) throws -> (CostUsageScanner.CostAggregator, [Date: DailyCostPoint])? {
+        guard !passIngestFailures.contains(.grok), !Task.isCancelled else { throw UsageLedgerError.statement }
+        try backfillGrokCLI()
+        // Only committed winners qualify, including a session currently
+        // unreadable or already folded. Parsed candidates are not evidence.
+        var remove = try dayColumn("""
+            SELECT r.source FROM grok_desktop_receipts r
+            JOIN grok_cli_turns c ON c.source=r.source WHERE r.replaced=0
+            """, [])
+        var incoming: [PricedUsageEvent] = []
+        for row in rows {
+            guard let key = row.event.sourceKey else { continue }
+            if try scalarText("SELECT source FROM grok_desktop_receipts WHERE source=? AND (replaced=1 OR loop>?)",
+                              [.text(key), .integer(Int64(loops[key] ?? 0))]) != nil { continue }
+            if try scalarText("SELECT source FROM grok_cli_turns WHERE source=?", [.text(key)]) != nil {
+                remove.insert(key)
+            }
+            incoming.append(row)
+        }
+        if !incoming.isEmpty || !remove.isEmpty {
+            let log = VibeBarLocalStore.baseDirectory(homeDirectory: home).appendingPathComponent(GrokDesktopHook.file)
+            var batch = UsageEventFileBatch(tool: .grok, filePath: log.path, mtime: now, size: 0,
+                events: incoming, retainedSince: cutoff, usageParserVersion: version)
+            batch.supersededSources = remove
+            batch.desktopQueue = true
+            batch.desktopConsent = (home, epoch)
+            batch.desktopLoops = loops
+            try ingest(batch)
+        }
+        guard summarize else { return nil }
+        let labels = try dayColumn("SELECT DISTINCT day FROM grok_desktop_receipts", [])
+        let days = Set(labels.compactMap(dayFormatter.date(from:)))
+        guard !days.isEmpty else { return nil }
+        var totals = CostUsageScanner.CostAggregator(tool: .grok, now: now)
+        let query = try prepare("""
+            SELECT ts, NULL, model, fresh_input + output + cache_read + cache_creation, cost_micros, 1
+              FROM usage_events WHERE tool = ? AND ts >= ? AND \(Self.succeededOrUnknownSQL)
+            UNION ALL
+            SELECT NULL, day, model, fresh_input + output + cache_read + cache_creation, cost_micros, requests
+              FROM usage_daily_rollups WHERE tool = ? AND day >= ?
+            """)
+        defer { sqlite3_finalize(query) }
+        bindAll([.text(ToolType.grok.rawValue), .integer(Int64((cutoff ?? .distantPast).timeIntervalSince1970)),
+                 .text(ToolType.grok.rawValue), .text(cutoff.map(dayString(for:)) ?? "")], to: query)
+        while true {
+            let step = sqlite3_step(query)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let model = columnText(query, 2) else { throw UsageLedgerError.statement }
+            let day = columnText(query, 1).flatMap(dayFormatter.date(from:))
+            totals.add(at: day ?? Date(timeIntervalSince1970: sqlite3_column_double(query, 0)), model: model,
+                       input: Int(sqlite3_column_int64(query, 3)), output: 0, cache: 0,
+                       costUSD: sqlite3_column_double(query, 4) / 1e6,
+                       requests: Int(sqlite3_column_int64(query, 5)), dailyOnly: day != nil)
+        }
+        // Keep a zero share for days whose last desktop turn moved to CLI.
+        var shares = Dictionary(uniqueKeysWithValues: days.map {
+            ($0, DailyCostPoint(date: $0, costUSD: 0, totalTokens: 0))
+        })
+        let desktop = try prepare("""
+            SELECT day, SUM(tokens), SUM(cost_micros) FROM (
+                SELECT day, fresh_input + output + cache_read + cache_creation AS tokens, cost_micros
+                FROM usage_events WHERE tool=? AND source_key GLOB 'grok-desktop-v1-*'
+                  AND \(Self.succeededOrUnknownSQL)
+                UNION ALL
+                SELECT day, fresh_input + output + cache_read + cache_creation, cost_micros
+                FROM usage_source_rollups WHERE tool=? AND source_key GLOB 'grok-desktop-v1-*'
+            ) GROUP BY day
+            """)
+        defer { sqlite3_finalize(desktop) }
+        bindAll([.text(ToolType.grok.rawValue), .text(ToolType.grok.rawValue)], to: desktop)
+        while true {
+            let step = sqlite3_step(desktop)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let key = columnText(desktop, 0), let day = dayFormatter.date(from: key)
+            else { throw UsageLedgerError.statement }
+            shares[day] = DailyCostPoint(date: day, costUSD: sqlite3_column_double(desktop, 2) / 1e6,
+                                         totalTokens: Int(sqlite3_column_int64(desktop, 1)))
+        }
+        return (totals, shares)
+    }
+
     /// Throwing form of `consume`, for tests and for callers that want to
     /// see ingest failures.
     public func ingest(_ batch: UsageEventFileBatch) throws {
@@ -1383,9 +1509,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         optimizeStorage()
         let parserVersion = batch.usageParserVersion ?? 1
         let stored = try storedFingerprint(tool: batch.tool, fileKey: fileKey)
-        let metadataOnly = stored.map {
+        let metadataOnly = !batch.desktopQueue && (stored.map {
             $0.size == batch.size && abs($0.mtime - batch.mtime.timeIntervalSince1970) <= 1.0
-        } ?? false
+        } ?? false)
         if metadataOnly, let stored, stored.usageParserVersion >= parserVersion { return }
         let floor = try detailFloorDay(for: batch.tool)
         let replacesSourceRows = Self.sourceReplacedTools.contains(batch.tool)
@@ -1395,14 +1521,38 @@ public actor UsageEventLedger: CostUsageEventSink {
         // instead of being dropped.
         let stagesRollups = try !metadataOnly && replacesSourceRows && isRollupRebuildPending(batch.tool)
         var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
+        if replacesSourceRows { coveredSources.formUnion(batch.supersededSources) }
         var writtenKeys: Set<String> = []
         var changedIdentityMetadata = false
         var staged: [StagedRollupKey: StagedRollup] = [:]
         // A source of a tool whose sources still change after their day was
         // folded (`foldedSourceTools`) re-applies its folded share instead.
         let tracksFoldedShare = !metadataOnly && !stagesRollups && Self.foldedSourceTools.contains(batch.tool)
+        // Pre-upgrade Grok rollups have no per-session shares. Never add
+        // old CLI rows on top of those totals when a session changes.
+        let legacyFloor = batch.tool == .grok && !batch.desktopQueue && tracksFoldedShare && floor != nil
+            ? try scalarText("SELECT value FROM ledger_meta WHERE key = 'grok_share_floor'", []) ?? floor : nil
+        var attributedDays: [String: Set<String>] = [:]
+        // A scan can replace only days it read. The scanner cuts at local
+        // midnight, so the same inclusive day bounds identities and shares.
+        let retainedDay = batch.retainedSince.map(dayString(for:)) ?? ""
+        let grokCLI = !metadataOnly && batch.tool == .grok && !batch.desktopQueue
+        func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String, staging: Bool = false) throws {
+            guard grokCLI, event.requestStatus != .failed,
+                  let session = event.sessionId, !session.isEmpty,
+                  let id = event.messageId, !id.isEmpty else { return }
+            let table = staging ? "grok_rebuild_turns" : "grok_cli_turns"
+            try run("INSERT OR REPLACE INTO \(table)(source, owner, day) VALUES(?,?,?)",
+                    [.text(GrokDesktopTurn.source(session, id)), .text(batchSource), .text(day)])
+        }
         try execute("BEGIN IMMEDIATE")
         do {
+            if grokCLI {
+                try run("DELETE FROM grok_cli_turns WHERE owner=? AND day>=?",
+                        [.text(batchSource), .text(retainedDay)])
+                try run("DELETE FROM grok_rebuild_turns WHERE owner=? AND day>=?",
+                        [.text(batchSource), .text(retainedDay)])
+            }
             let statement = metadataOnly ? nil : try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
             let metadataUpdate = parserVersion > 1 ? try prepare(Self.updateUsageMetadataSQL) : nil
@@ -1422,7 +1572,21 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // the whole batch rather than half of it.
                 if Task.isCancelled { throw CancellationError() }
                 let event = priced.event
-                let day = dayString(for: event.date)
+                var date = event.date
+                if batch.desktopQueue, let key = event.sourceKey {
+                    try run("""
+                        INSERT INTO grok_desktop_receipts(source, ts, day, loop) VALUES(?, ?, ?, ?)
+                        ON CONFLICT(source) DO UPDATE SET loop=max(loop, excluded.loop)
+                        """, [.text(key), .integer(Int64(date.timeIntervalSince1970)), .text(dayString(for: date)),
+                              .integer(Int64(batch.desktopLoops[key] ?? 0))])
+                    if batch.supersededSources.contains(key) { continue }
+                    let first = try prepare("SELECT ts FROM grok_desktop_receipts WHERE source = ?")
+                    defer { sqlite3_finalize(first) }
+                    bindAll([.text(key)], to: first)
+                    guard sqlite3_step(first) == SQLITE_ROW else { throw UsageLedgerError.statement }
+                    date = Date(timeIntervalSince1970: sqlite3_column_double(first, 0))
+                }
+                let day = dayString(for: date)
                 let sourceKey = replacesSourceRows ? (event.sourceKey ?? batchSource) : event.sourceKey
                 if replacesSourceRows, let sourceKey { coveredSources.insert(sourceKey) }
                 let cacheCreation = Int64(max(0, event.cacheCreation ?? 0))
@@ -1437,11 +1601,25 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // into `usage_daily_rollups`; re-inserting them would double
                 // count every historical day on the next full re-scan.
                 if let floor, day <= floor {
+                    if let legacyFloor, day <= legacyFloor {
+                        // An upgrade may have reconstructed this source below
+                        // the old floor. Only its own attributed days are safe
+                        // to restage; skipping them would withdraw the share.
+                        guard let sourceKey else { continue }
+                        if attributedDays[sourceKey] == nil {
+                            attributedDays[sourceKey] = try dayColumn(
+                                "SELECT DISTINCT day FROM usage_source_rollups WHERE tool = ? AND source_key = ?",
+                                [.text(batch.tool.rawValue), .text(sourceKey)]
+                            )
+                        }
+                        guard attributedDays[sourceKey]?.contains(day) == true else { continue }
+                    }
                     if stagesRollups || tracksFoldedShare, let sourceKey, event.requestStatus != .failed {
                         let key = StagedRollupKey(
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
                         )
+                        try acceptCLI(event, day: day, staging: stagesRollups)
                         staged[key, default: StagedRollup()].add(
                             freshInput: freshInput, output: output, cacheRead: cacheRead,
                             cacheCreation: cacheCreation, costMicros: priced.costMicros
@@ -1449,7 +1627,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     }
                     continue
                 }
-                let timestamp = Int64(event.date.timeIntervalSince1970.rounded(.down))
+                let timestamp = Int64(date.timeIntervalSince1970.rounded(.down))
                 let key: String
                 if let positionalKeys {
                     guard let savedKey = positionalKeys[index] else { continue }
@@ -1510,6 +1688,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                     guard sqlite3_step(statement) == SQLITE_DONE else {
                         throw UsageLedgerError.statement
                     }
+                    if grokCLI {
+                        // An unchanged row may win without an UPDATE. Verify
+                        // the exact persisted owner before renewing its proof.
+                        let winner = try scalarText("""
+                            SELECT source_key FROM usage_events
+                            WHERE dedupe_key=? AND tool=? AND \(Self.succeededOrUnknownSQL)
+                            """, [.text(key), .text(batch.tool.rawValue)])
+                        if winner == batchSource { try acceptCLI(event, day: day) }
+                    }
                 }
                 // A fingerprint match or a losing upsert may enrich only
                 // the existing winner from the same source. Keep all local
@@ -1525,6 +1712,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     changedIdentityMetadata = changedIdentityMetadata || sqlite3_changes(database) > 0
                 }
             }
+            for key in batch.supersededSources {
+                try run("UPDATE grok_desktop_receipts SET replaced = 1 WHERE source = ?", [.text(key)])
+            }
             if !metadataOnly, replacesSourceRows {
                 try deleteSourceRowsMissing(
                     from: writtenKeys,
@@ -1534,7 +1724,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     retainedSince: batch.retainedSince
                 )
                 if tracksFoldedShare {
-                    try applyFoldedShares(staged, tool: batch.tool, sources: coveredSources)
+                    try applyFoldedShares(staged, tool: batch.tool, sources: coveredSources, retainedDay: retainedDay)
                 }
                 if stagesRollups {
                     try replaceStagedRollups(
@@ -1562,7 +1752,13 @@ public actor UsageEventLedger: CostUsageEventSink {
                     .real(batch.mtime.timeIntervalSince1970), .integer(batch.size), .integer(Int64(parserVersion))
                 ]
             )
-            try execute("COMMIT")
+            if let consent = batch.desktopConsent {
+                try GrokDesktopHook.commit(home: consent.home, epoch: consent.epoch, requireEnabled: !batch.events.isEmpty) {
+                    try execute("COMMIT")
+                }
+            } else {
+                try execute("COMMIT")
+            }
             if !metadataOnly {
                 contentRevisionValue &+= 1
             } else if changedIdentityMetadata {
@@ -1864,6 +2060,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 prefix: "cursor-ledger-v1",
                 rawValue: sourceKey
             )
+        }
+        if tool == .grok, let sourceKey, sourceKey.hasPrefix("grok-desktop-v1-") {
+            return "f:" + sourceKey
         }
         if tool == .grok || tool == .devin || tool == .noQuotaHarness, let eventID = event.messageId, let sourceKey {
             // A Grok turn has an id of its own (`_meta.eventId`), unique per
@@ -2182,6 +2381,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 }
                 try run("DELETE FROM ingested_files WHERE tool = ?", [.text(migration.tool.rawValue)])
                 if migration.rebuildsRollups {
+                    if migration.tool == .grok { try execute("DELETE FROM grok_rebuild_turns") }
                     try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [.text(migration.tool.rawValue)])
                     try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [.text(migration.tool.rawValue)])
                     try run("DELETE FROM usage_source_rollups WHERE tool = ?", [.text(migration.tool.rawValue)])
@@ -2441,11 +2641,11 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Tools whose one source can still change after the day it is dated
     /// on was folded into rollups. A Mistral Vibe session is one event
     /// dated at its start that keeps growing for as long as the session
-    /// runs; Grok, Codex and the rest log each request once and never
-    /// revise it. For these tools the ledger keeps each source's share of a
+    /// runs. A Grok desktop stop can be revised or replaced by delayed
+    /// CLI usage. For these tools the ledger keeps each source's share of a
     /// folded day (`usage_source_rollups`), so a re-read source moves the
     /// day's rollup by the difference.
-    static let foldedSourceTools: Set<ToolType> = [.mistralVibe]
+    static let foldedSourceTools: Set<ToolType> = [.mistralVibe, .grok]
 
     /// Each source's share of the detail rows being folded, recorded beside
     /// the rollup they are folded into. Same predicate as `rollupSQL`.
@@ -2483,14 +2683,15 @@ public actor UsageEventLedger: CostUsageEventSink {
     private func applyFoldedShares(
         _ staged: [StagedRollupKey: StagedRollup],
         tool: ToolType,
-        sources: Set<String>
+        sources: Set<String>,
+        retainedDay: String
     ) throws {
         var previous: [StagedRollupKey: StagedRollup] = [:]
         let select = try prepare(
             """
             SELECT day, harness, model, requests, fresh_input, output, cache_read,
                    cache_creation, cost_micros, unpriced
-              FROM usage_source_rollups WHERE tool = ? AND source_key = ?
+              FROM usage_source_rollups WHERE tool = ? AND source_key = ? AND day >= ?
             """
         )
         do {
@@ -2498,7 +2699,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             for source in sources.sorted() {
                 sqlite3_reset(select)
                 sqlite3_clear_bindings(select)
-                bindAll([.text(tool.rawValue), .text(source)], to: select)
+                bindAll([.text(tool.rawValue), .text(source), .text(retainedDay)], to: select)
                 while true {
                     let step = sqlite3_step(select)
                     if step == SQLITE_DONE { break }
@@ -2519,7 +2720,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 }
             }
         }
-        let current = staged.filter { sources.contains($0.key.source) }
+        let current = staged.filter { $0.key.day >= retainedDay && sources.contains($0.key.source) }
         guard !previous.isEmpty || !current.isEmpty else { return }
         let adjust = try prepare(
             """
@@ -2561,13 +2762,13 @@ public actor UsageEventLedger: CostUsageEventSink {
             """,
             [.text(tool.rawValue)]
         )
-        let delete = try prepare("DELETE FROM usage_source_rollups WHERE tool = ? AND source_key = ?")
+        let delete = try prepare("DELETE FROM usage_source_rollups WHERE tool = ? AND source_key = ? AND day >= ?")
         do {
             defer { sqlite3_finalize(delete) }
             for source in sources.sorted() {
                 sqlite3_reset(delete)
                 sqlite3_clear_bindings(delete)
-                bindAll([.text(tool.rawValue), .text(source)], to: delete)
+                bindAll([.text(tool.rawValue), .text(source), .text(retainedDay)], to: delete)
                 guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
             }
         }
@@ -2627,6 +2828,14 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
             let ambiguous = try ambiguousRebuildDays(tool, ownHarnesses: ownHarnesses)
             for day in candidates.subtracting(ambiguous).sorted() {
+                // A staged identity can supersede a desktop stop only when
+                // its day is actually published by this transaction.
+                if tool == .grok {
+                    try run("""
+                        INSERT OR REPLACE INTO grok_cli_turns(source, owner, day)
+                        SELECT source, owner, day FROM grok_rebuild_turns WHERE day = ?
+                        """, [.text(day)])
+                }
                 try run(
                     "DELETE FROM usage_daily_rollups WHERE tool = ? AND day = ? AND harness IN (?, ?)",
                     [toolBinding, .text(day), .text(ownHarnesses[0]), .text(ownHarnesses[1])]
@@ -2655,8 +2864,12 @@ public actor UsageEventLedger: CostUsageEventSink {
                 )
             }
             if Self.foldedSourceTools.contains(tool) {
-                // The rebuilt days now hold exactly what the sources staged:
-                // that is each source's folded share from here on.
+                // A skipped day kept its original total. Never publish a
+                // withdrawable share for usage that did not enter that total.
+                for day in candidates.intersection(ambiguous) {
+                    try run("DELETE FROM usage_rollup_rebuild WHERE tool = ? AND day = ?",
+                            [toolBinding, .text(day)])
+                }
                 try run("DELETE FROM usage_source_rollups WHERE tool = ?", [toolBinding])
                 try run(
                     """
@@ -2671,6 +2884,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     [toolBinding]
                 )
             }
+            if tool == .grok { try execute("DELETE FROM grok_rebuild_turns") }
             try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [toolBinding])
             try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [toolBinding])
             try run(
@@ -2754,6 +2968,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         detailDays: Int = UsageEventLedger.defaultDetailDays,
         retentionDays: Int
     ) throws {
+        try backfillGrokCLI()
         let today = calendar.startOfDay(for: now)
         let detailFrom = calendar.date(byAdding: .day, value: -max(0, detailDays), to: today) ?? today
         let rollupCutoffDay = dayString(for: detailFrom)
@@ -2781,12 +2996,17 @@ public actor UsageEventLedger: CostUsageEventSink {
             // `finishRollupRebuildIfPending`.
             try recordAntigravityFolds(before: rollupCutoffDay)
             try run(Self.rollupSQL, [.text(rollupCutoffDay)])
+            try run("INSERT OR IGNORE INTO ledger_meta(key, value) VALUES('grok_share_floor', ?)",
+                    [.text(try detailFloorDay(for: .grok) ?? "")])
             try run(Self.sourceShareFoldSQL, [.text(rollupCutoffDay)])
             try run(
                 "DELETE FROM usage_events WHERE day < ? AND tool NOT IN \(Self.rebuildingToolsSQL)",
                 [.text(rollupCutoffDay)]
             )
             if let retentionDay {
+                try run("DELETE FROM grok_cli_turns WHERE day < ?", [.text(retentionDay)])
+                try run("DELETE FROM grok_rebuild_turns WHERE day < ?", [.text(retentionDay)])
+                try run("DELETE FROM grok_desktop_receipts WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM antigravity_legacy_files WHERE last_day < ?", [.text(retentionDay)])
                 // Every table that holds a day's usage — the per-source
                 // shares and a pending rebuild's staging included — loses
@@ -2875,6 +3095,9 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_events")
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
+            try execute("DELETE FROM grok_desktop_receipts")
+            try execute("DELETE FROM grok_cli_turns")
+            try execute("DELETE FROM grok_rebuild_turns")
             try execute("DELETE FROM antigravity_folded")
             try execute("DELETE FROM antigravity_replay")
             try execute("DELETE FROM antigravity_legacy_files")
@@ -2941,11 +3164,15 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard stored != revision else { return nil }
 
         var deltas: [CostChangeKey: Int64] = [:]
+        var desktopDeltas: [CostChangeKey: Int64] = [:]
         func record(_ row: RepricingRow, from old: Int64?, to new: Int64?) {
             let change = (new ?? 0) - (old ?? 0)
             guard change != 0 else { return }
             let key = CostChangeKey(tool: row.tool, day: row.day, model: row.model)
             deltas[key, default: 0] += change
+            if row.tool == .grok, row.sourceKey?.hasPrefix("grok-desktop-v1-") == true {
+                desktopDeltas[key, default: 0] += change
+            }
         }
 
         var lastID: Int64 = 0
@@ -3058,7 +3285,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                 .map { key, micros in
                     PricingRevisionCostChange(
                         tool: key.tool, day: key.day, model: key.model,
-                        deltaUSD: Double(micros) / 1_000_000
+                        deltaUSD: Double(micros) / 1_000_000,
+                        grokDesktopDeltaUSD: Double(desktopDeltas[key, default: 0]) / 1_000_000
                     )
                 }
                 .sorted { ($0.tool.rawValue, $0.day, $0.model) < ($1.tool.rawValue, $1.day, $1.model) }
@@ -3173,7 +3401,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     output: sqlite3_column_int64(statement, 5),
                     cacheRead: sqlite3_column_int64(statement, 6),
                     cacheCreation: sqlite3_column_int64(statement, 7),
-                    serviceTier: nil, sourceKey: nil, costMicros: nil
+                    serviceTier: nil, sourceKey: source, costMicros: nil
                 ),
                 source: source,
                 unpriced: sqlite3_column_int64(statement, 9)
