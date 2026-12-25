@@ -1582,7 +1582,10 @@ public actor SubscriptionHistoryStore {
     /// position an index is holding.
     @discardableResult
     private func pruneInPlace(_ storage: inout Storage, retentionDays: Int, now: Date) -> Bool {
-        guard !CostDataSettings.isUnlimitedRetention(retentionDays) else { return false }
+        guard !CostDataSettings.isUnlimitedRetention(retentionDays) else {
+            storage.retentionCutoff = nil
+            return false
+        }
         let cutoff = now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
         storage.retentionCutoff = cutoff
         let before = storage.samples.count

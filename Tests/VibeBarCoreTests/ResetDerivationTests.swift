@@ -698,3 +698,36 @@ extension ResetDerivationTests {
         XCTAssertEqual(recovered.last?.lastSeenAt,at(600))
     }
 }
+
+extension ResetDerivationTests {
+    func testOverlappingAlertAnchorsPreferNearest() {
+        let key = QuotaAlert.Kind.usageThreshold.rawValue + "|synthetic|weekly|80"
+        var state = QuotaAlertState.empty
+        state.baselined.insert(QuotaAlert.Kind.usageThreshold.rawValue + "|synthetic")
+        state.marks[key] = .init(at: at(0), cycle: at(a))
+        state.marks[key + "|later"] = .init(at: at(600), cycle: at(a + 800))
+        for (offset, count) in [(300,1),(500,0)] {
+            let r = row((900,85,a + offset), window: week, tool: .claude)
+            let input = QuotaAlertSnapshot(accountId: r.account, tool: r.tool, buckets: quota(r, credits: []).buckets,
+                                           redemptionStarts: [r.bucket: at(300)], queriedAt: r.at)
+            let result = QuotaAlertEvaluator.evaluate(snapshots: [input], settings: .init(enabled: true),
+                                                      state: state, now: r.at, maxReadingAge: 900)
+            XCTAssertEqual(result.alerts.count, count)
+        }
+    }
+
+    func testUnlimitedRetentionClearsPriorCutoff() async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        await store.prune(retentionDays: 30, now: at(60 * 86400))
+        await store.prune(retentionDays: 0, now: at(60 * 86400))
+        await store.flushPendingWrites()
+        await store.closeReadingJournal()
+        // Recovery after a clock correction and a journal-only commit.
+        let journal = ResetReadingJournal(history: file)
+        journal.append([row((0,40,a), window: week, tool: .codex)])
+        journal.closeDatabase()
+        let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(recovered.first?.lastUsedPercent, 40)
+    }
+}

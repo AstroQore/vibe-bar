@@ -243,8 +243,15 @@ public enum QuotaAlertEvaluator {
                 // Keep both groups through A→B→A. Existing marks use the
                 // unsuffixed key. A group keeps its first anchor despite drift.
                 let prefix = base + "|"
-                let match = marks.first { key, mark in
+                // Two tolerance bands can overlap. Prefer the nearest
+                // original deadline, breaking ties by the persisted key.
+                let match = marks.filter { key, mark in
                     (key == base || key.hasPrefix(prefix)) && sameCycle(mark.cycle, cycle)
+                }.min { lhs, rhs in
+                    guard let cycle else { return lhs.key < rhs.key }
+                    let left = abs(lhs.value.cycle?.timeIntervalSince(cycle) ?? 0)
+                    let right = abs(rhs.value.cycle?.timeIntervalSince(cycle) ?? 0)
+                    return (left, lhs.key) < (right, rhs.key)
                 }
                 if bucket.usedPercent < Double(threshold) {
                     guard let (key, mark) = match else { continue }
