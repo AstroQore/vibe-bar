@@ -32,6 +32,9 @@ extension AppEnvironment {
                 case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
                 }
             }
+            if !Task.isCancelled, case let .success(credits) = observation.result {
+                await APICreditForecastStore.shared.observe(credits)
+            }
             await self?.finishConsoleCreditRefresh(provider, observation: observation, startedAt: startedAt)
         }
     }

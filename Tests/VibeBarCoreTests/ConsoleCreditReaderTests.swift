@@ -106,7 +106,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "opaque=fixture; another=synthetic")
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             let data = Data("""
-            {"billing":{"balance":"8.50","purchased":7,"freeCreditsRemaining":3,"spent":2,"credits":[{"id":"fixture","remaining":2.5,"amount":5,"createdAt":"2023-01-01T00:00:00Z","expiresAt":"2099-12-31T00:00:00Z"}]}}
+            {"billing":{"balance":"8.50","purchased":7,"freeCreditsRemaining":3,"spent":2,"credits":[{"id":"fixture","reason":"signup_bonus","remaining":2.5,"amount":5,"createdAt":"2023-01-01T00:00:00Z","expiresAt":"2099-12-31T00:00:00Z"}]}}
             """.utf8)
             return (data, Self.response(request, 200))
         })
@@ -121,6 +121,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertNil(wallet.granted)
         XCTAssertNil(wallet.spend)
         XCTAssertEqual(wallet.grants.map(\.remaining), [2.5])
+        XCTAssertEqual(wallet.grants.map(\.kind), [.promotional])
         XCTAssertEqual(wallet.grants.compactMap(\.limit), [5])
         XCTAssertNotNil(wallet.grants.first?.issuedAt)
         XCTAssertNotNil(wallet.grants.first?.expiresAt)

@@ -461,6 +461,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── usage_events.sqlite3        (local usage ledger)
 ├── sync/                       (opt-in device sync state)
 ├── mini_window_geometry.json
+├── api_credit_history.json   (recent API grant balance observations)
 ├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
@@ -541,6 +542,13 @@ other client's keys — but an unparsable one is copied to
 `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` — the temporaries of an
 `.atomic` write killed before its rename — older than ten minutes, and
 nothing else (`AtomicWriteLeftovers`).
+
+`api_credit_history.json` holds seven days of timestamps and balances per
+hashed API grant ID. It records successful provider reads for started,
+unexpired grants with a total and an expiry. The latest point in each hourly slot is
+kept alongside the current baseline. An increase restarts the series at the
+new balance. The actor uses `LastGoodStateFile` and runs in memory when the
+primary is unreadable. No balance observations are included in device sync.
 
 `quota_alert_state.json` is the quota alerts' record of what was already
 said, owned by `QuotaAlertStateStore` (Core, an actor): one mark per (kind,
@@ -3203,7 +3211,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.40.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.42.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
