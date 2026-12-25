@@ -23,8 +23,9 @@ final class QuotaShareBreakdownTests: XCTestCase {
             QuotaBucketShare(label: "Grok Build", usedPercent: 33), QuotaBucketShare(label: "Voice", usedPercent: 1),
             QuotaBucketShare(label: "Imagine", usedPercent: 5)
         ]))
-        XCTAssertEqual(breakdown.rows.map(\.label), ["Grok Build", "Grok Bot", "API", "Imagine", "Chat", "Voice", "Cursor"])
-        XCTAssertEqual(breakdown.rows.map(\.points), [33, 8, 5, 5, 1, 1, 1])
+        XCTAssertEqual(breakdown.rows.map(\.label), ["Grok Build", "Grok Bot", "API", "Imagine", "Chat", "Voice"],
+                       "Cursor was renamed Grok Build: one product, one row")
+        XCTAssertEqual(breakdown.rows.map(\.points), [34, 8, 5, 5, 1, 1])
     }
 
     func testASliverReadsAsBelowOnePointAndNothingUsedIsNoBreakdown() throws {
@@ -48,7 +49,7 @@ final class QuotaShareBreakdownTests: XCTestCase {
             QuotaBucketShare(label: "Cursor", usedPercent: 2)
         ]
         let breakdown = try XCTUnwrap(QuotaShareBreakdown(shares: shares))
-        XCTAssertEqual(breakdown.rows.map(\.label), ["Grok Bot", "Bugbot", "Cursor"])
+        XCTAssertEqual(breakdown.rows.map(\.label), ["Grok Bot", "Bugbot", "Grok Build"])
         XCTAssertEqual(QuotaShareVocabulary.syncLabel("bugbot"), "Bugbot")
 
         let published = try XCTUnwrap(SyncQuotaShares.publishable(shares, bucketPPM: 130_000))

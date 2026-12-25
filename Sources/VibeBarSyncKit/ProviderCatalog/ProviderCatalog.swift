@@ -89,9 +89,12 @@ public enum ProviderCatalog {
         whole(.glm, .zhipu, "GLM", [(.zai, "GLM Coding Plan")]),
         whole(.minimax, .minimax, "MiniMax", [(.minimax, "MiniMax Token Plan")]),
         whole(.kimi, .moonshot, "Kimi", [(.kimi, "Kimi Coding Plan")]),
-        SubProvider(id: .cursor, companyID: .spaceXAI, productID: nil, name: "Cursor",
+        // Cursor was renamed Grok Build. The id, the tool and every id stored
+        // under them stay `cursor`; only the name shown changed. The Cursor
+        // app's own sessions are still the `cursor` harness.
+        SubProvider(id: .cursor, companyID: .spaceXAI, productID: nil, name: "Grok Build",
                     quotaSources: [QuotaSource(tool: .cursor, buckets: .allExcept([grokBotBucketID]),
-                                               toolName: "Cursor", grouping: .byNamingRules)],
+                                               toolName: "Grok Build", grouping: .byNamingRules)],
                     brandMark: nil),
         // Grok Bot shares Cursor's adapter: its quota is Cursor's
         // `grok_bot_weekly` bucket, promoted to its own SubProvider with no
@@ -122,7 +125,7 @@ public enum ProviderCatalog {
         whole(.typeSafe, .typeSafe, "TypeSafe", [(.typeSafe, "TypeSafe")]),
     ]
 
-    /// The bucket of Cursor's that is Grok Bot rather than Cursor.
+    /// The bucket of Cursor's that is Grok Bot rather than Grok Build.
     public static let grokBotBucketID = "grok_bot_weekly"
 
     // MARK: Harnesses (usage axis)

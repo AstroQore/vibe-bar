@@ -34,10 +34,11 @@ struct ResetCreditsRecordCard: View {
         var out: [Record] = []
         // The ledger is keyed by account; one column per account id.
         var seen: Set<String> = []
-        for tool in ToolType.dedicatedCardProviders {
+        let visibility = environment.settingsStore.displayVisibility
+        for tool in ToolType.dedicatedCardProviders where visibility.showsMainQuota(tool) {
             let accounts = environment.accountStore.accounts(for: tool)
             for account in accounts where seen.insert(account.id).inserted {
-                let quota = quotaService.cachedQuota(for: account.id)
+                let quota = environment.displayedQuota(accountID: account.id)
                 let ledger = quotaService.resetCreditLedger[account.id] ?? []
                 guard ResetCreditLedgerDisplay.shows(credits: quota?.resetCredits, ledger: ledger) else { continue }
                 out.append(Record(
@@ -58,6 +59,7 @@ struct ResetCreditsRecordCard: View {
         for (accountId, ledger) in quotaService.resetCreditLedger where !ledger.isEmpty && seen.insert(accountId).inserted {
             let record = quotaService.resetRedemptions.first { $0.accountId == accountId }
                 ?? quotaService.resetCreditGrants.first { $0.accountId == accountId }
+            guard visibility.showsMainQuota(record?.resolvedTool ?? .codex) else { continue }
             out.append(Record(
                 tool: record?.resolvedTool ?? .codex,
                 accountId: accountId,

@@ -70,7 +70,10 @@ final class AppEnvironment: ObservableObject {
                     await quota.hasPublishedForecastLane(tool: tool, email: email)
                 }
             },
-            quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
+            quotaPresentation: { [weak self] in
+                guard let self else { return nil }
+                return settingsStore.settings.deviceSyncQuotaPresentation(registry: quotaService.fieldRegistry)
+            },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             privacyPauseChanged: { paused in privacyPaused.withLock { $0 = paused } },
@@ -595,6 +598,12 @@ final class AppEnvironment: ObservableObject {
             }
             .store(in: &cancellables)
 
+        settings.$displayVisibility
+            .dropFirst()
+            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
+            .sink { [weak eink] _ in eink?.displayedQuotasDidChange() }
+            .store(in: &cancellables)
+
         // The model layer's copy of its settings and the privacy switch. A
         // cheap struct compare, so it runs on every settings change rather
         // than behind a debounce: turning privacy mode on must stop the
@@ -873,7 +882,14 @@ final class AppEnvironment: ObservableObject {
         // editors see no Cursor quota, so nothing draws it twice or from a
         // copy that is no longer polled (`XSubscriptionPolicy`).
         if tool == .cursor, isXSubscriptionUnified { return nil }
-        return quotaService.cachedQuota(for: account.id)
+        return displayedQuota(accountID: account.id)
+    }
+
+    /// An account's reading as a surface draws it: what is switched off is
+    /// already gone (`DisplayVisibility.project`). Anything that records,
+    /// forecasts, publishes or answers an agent reads `quotaService` instead.
+    func displayedQuota(accountID: String) -> AccountQuota? {
+        quotaService.cachedQuota(for: accountID).map(settingsStore.displayVisibility.project)
     }
 
     /// The panel's brand marks, rasterized once.
@@ -1866,7 +1882,9 @@ extension AppEnvironment {
         let accounts = XSubscriptionPolicy.presentedAccounts(accountStore.accounts, grok: grokQuotaForXSubscription)
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
-            guard let quota = quotaService.localCachedQuota(for: account.id) else { return nil }
+            // A source that is switched off says nothing, here either.
+            guard let quota = quotaService.localCachedQuota(for: account.id).map(settingsStore.displayVisibility.project)
+            else { return nil }
             let label: String? = (countsByTool[account.tool] ?? 0) > 1
                 ? account.email.map(EmailMasker.mask)
                 : nil

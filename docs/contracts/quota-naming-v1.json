@@ -168,7 +168,7 @@
     "claude.sonnet": "Sonnet",
     "codex.all-models": "All",
     "codex.spark": "Spark",
-    "cursor.models": "Cursor",
+    "cursor.models": "Grok Build",
     "cursor.other-models": "Other",
     "devin.all-models": "All",
     "gemini.all-models": "All",
@@ -215,7 +215,7 @@
     },
     "cursor": {
       "company": "SpaceXSI",
-      "subProvider": "Cursor"
+      "subProvider": "Grok Build"
     },
     "deepSeek": {
       "company": "DeepSeek",

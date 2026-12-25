@@ -77,7 +77,7 @@ struct OverviewUsageMixCard: View {
     }
 
     private var visibleCostProviders: [ToolType] {
-        ToolType.costAwareProviders.filter { settingsStore.settings.isCoreProviderVisible($0) }
+        ToolType.costAwareProviders.filter(settingsStore.displayVisibility.showsUsage)
     }
 
     private var loadTaskID: String {

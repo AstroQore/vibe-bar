@@ -183,7 +183,7 @@ Mark: `spacexai`.
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Grok | `grok` | *unknown* (Q7) | `grok` | all | Grok | byNamingRules | `grok` |
-| Cursor | `cursor` | *unknown* (Q7) | `cursor` | all except `grok_bot_weekly` | Cursor | byNamingRules | `cursor` |
+| Grok Build | `cursor` | *unknown* (Q7) | `cursor` | all except `grok_bot_weekly` | Grok Build | byNamingRules | `cursor` |
 | Grok Bot | `grok-bot` | *unknown* (Q7) | `cursor` | only `grok_bot_weekly` | *not applicable* | ungrouped | `grok-bot` |
 
 **Harnesses filed under SpaceXSI** (usage axis)
@@ -191,13 +191,13 @@ Mark: `spacexai`.
 | Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
 | Grok Build | `grokBuild` | `grok` | Grok (`grok`) | yes | `grok` |
-| Cursor | `cursor` | `cursor` | Cursor (`cursor`) | yes | `cursor` |
-| Grok Bot | `grokBot` | `cursor` | Cursor (`cursor`) | no | `grok-bot` |
+| Cursor | `cursor` | `cursor` | Grok Build (`cursor`) | yes | `cursor` |
+| Grok Bot | `grokBot` | `cursor` | Grok Build (`cursor`) | no | `grok-bot` |
 
 Grok Bot's usage is filed with Cursor's on the ledger: its dashboard rows are stored on
 Cursor's ledger tool, and the ledger stores a tool, not a bucket, so its classification is
-that tool's SubProvider, Cursor. Every per-tool or per-SubProvider ledger total counts them
-as Cursor's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.
+that tool's SubProvider, Grok Build. Every per-tool or per-SubProvider ledger total counts them
+as Grok Build's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.
 The harness keeps its own name and mark (Q6).
 
 ## Meta AI
@@ -355,7 +355,7 @@ another family's model is priced from that family's table at scan time
 | `zhipu` | `ProviderIcon-zai` | company Zhipu | SubProvider GLM |
 | `minimax` | `ProviderIcon-minimax` | SubProvider MiniMax | SubProvider MiniMax |
 | `kimi` | `ProviderIcon-kimi` | SubProvider Kimi | SubProvider Kimi |
-| `cursor` | `ProviderIcon-cursor` | SubProvider Cursor | SubProvider Cursor; harness Cursor |
+| `cursor` | `ProviderIcon-cursor` | SubProvider Grok Build | SubProvider Grok Build; harness Cursor |
 | `muse-code` | `ProviderIcon-muse` | SubProvider Muse Code | SubProvider Muse Code; harness Muse Code |
 | `muse-agent` | `ProviderIcon-museagent` | SubProvider Muse | SubProvider Muse; harness Muse |
 | `meta-ai` | `ProviderIcon-metaai` | company Meta AI | company Meta AI |
@@ -416,15 +416,15 @@ The quota axis says SpaceXSI and Google AI; the price tables call themselves "xA
 
 **Q5. Cursor and Bugbot.** Status: *conflicting*.
 
-Cursor is its own SpaceXSI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under "Grok Build: Review Agents". The catalogue has no Bugbot entry.
+Cursor was renamed Grok Build: the SubProvider shows the new name and keeps the id `cursor`; the harness of the Cursor app's own sessions is still Cursor. The Bugbot share label is filed under it and wears its mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under "Grok Build: Review Agents". The catalogue has no Bugbot entry.
 
-- Bugbot's parent SubProvider: Cursor, or Grok.
+- Bugbot's parent SubProvider: Grok Build, or Grok.
 - Bugbot's mark: Cursor's, Grok's, or a new one.
 - The Cursor harness: keep it separate, or fold it into Grok Build.
 
 **Q6. Grok Bot's usage.** Status: *unknown*.
 
-Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is "grok-bot", or whose model name starts with "grok-bot", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Cursor, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.
+Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is "grok-bot", or whose model name starts with "grok-bot", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Grok Build, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.
 
 - (a) Keep it: local sessions without usage, dashboard usage stamped harness Grok Bot and filed with Cursor's (today).
 - (b) Stop attributing those events to Grok Bot and leave them under Cursor.
@@ -433,7 +433,7 @@ Grok Bot's local cache gives sessions only, with no model, tokens or cost. Curso
 
 The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXSI shows. Which accounts form the pool stays the publishing Mac's runtime decision.
 
-- (a) A product or SubProvider whose members are Grok, Cursor, Grok Bot and Bugbot.
+- (a) A product or SubProvider whose members are Grok, Grok Build, Grok Bot and Bugbot.
 - (b) A plan or bundle that stays a pool definition outside the product levels (today).
 
 **Q8. The `grok` SubProvider's name.** Status: *unknown*.

@@ -170,7 +170,7 @@ public extension MenuBarFieldCatalog {
     /// two levels of the same tree. One spelling of the key lives here so the
     /// two surfaces cannot drift into storing "Codex" under two names.
     static func subProviderLabelKey(tool: ToolType, name: String) -> String {
-        "subprovider:\(tool.rawValue)/\(name)"
+        "subprovider:\(tool.rawValue)/\(tool.storedSubProviderName(name))"
     }
 
     /// Collapse the selected fields into rendered entries.

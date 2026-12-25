@@ -193,16 +193,16 @@ public enum MCPToolCatalog {
             Subscription quota per account from the local cache and synchronized devices — no network call. \
             When synchronized, accounts[].source identifies the device and when it fetched the snapshot. \
             This is the quota axis: L1 company (OpenAI, Anthropic, Google AI, SpaceXSI, Meta AI), L2 \
-            SubProvider (ChatGPT Agentic, Claude, Gemini Web, AntiGravity, Grok, Cursor, Muse Code, Muse), L3 \
+            SubProvider (ChatGPT Agentic, Claude, Gemini Web, AntiGravity, Grok, Grok Build, Muse Code, Muse), L3 \
             buckets ('5 Hours', 'Weekly', per-model groups). Answers 'how much Codex / Claude / Gemini / \
-            Grok / Cursor / Muse Code / Muse do I have left'. Percentages come back both used and remaining. \
+            Grok / Grok Build / Muse Code / Muse do I have left'. Percentages come back both used and remaining. \
             Ollama's reported credit wallet is under accounts[].ollamaCredits, separate from quota buckets. \
             Claude's prepaid credit wallet is under accounts[].prepaidCredits: state is 'available' (balanceUSD), \
             'empty' (read, nothing in it) or 'unread' (unreadReason, httpStatus; never report it as zero), and \
             lastReading is an earlier refresh's balance with its own readAt. Privacy mode omits balanceUSD. \
             A Grok account on The X Subscription reports subProvider 'X Subscription': its Weekly bucket is \
             the one pool shared by Grok Chat, Imagine, Voice, Grok Bot, Grok Build and Cursor, split by \
-            product in buckets[].shares; the Cursor account is then omitted unless tools names 'cursor'. \
+            product in buckets[].shares; the Grok Build account (tool key 'cursor') is then omitted unless tools names 'cursor'. \
             Manual usage-limit resets (Codex, Claude, Grok) are under accounts[].resetCredits: how many are \
             left and, per credit, when it expires and which bucket ids it clears. \
             ChatGPT Agentic accounts may carry accounts[].usageBreakdown: Codex use by feature, surface and \

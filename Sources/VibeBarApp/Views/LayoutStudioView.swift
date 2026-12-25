@@ -189,6 +189,7 @@ struct LayoutStudioView: View {
             if model.undoStack.count > 40 { model.undoStack.removeFirst() }
         }
         .onChange(of: quotaService.fieldRegistry) { _, _ in rebuildFieldOptions() }
+        .onChange(of: settingsStore.displayVisibility) { _, _ in rebuildFieldOptions() }
         .vibeBarControlFocus()
     }
 
@@ -822,7 +823,9 @@ struct LayoutStudioView: View {
 
     private func rebuildFieldOptions() {
         fieldOptions = MenuBarFieldCatalog.mergedFields(registry: quotaService.fieldRegistry)
-        einkSections = EInkFieldSection.sections(registry: quotaService.fieldRegistry)
+        einkSections = EInkFieldSection.sections(
+                registry: quotaService.fieldRegistry, visibility: settingsStore.displayVisibility
+            )
     }
 
     // MARK: - E-ink context

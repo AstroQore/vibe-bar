@@ -370,7 +370,13 @@ public final class EInkSyncService: ObservableObject {
 
     /// Called after the Mac wakes: the loops were asleep with it, so the data
     /// on the panel is as old as the sleep was long.
-    public func wakeFromSleep() {
+    public func wakeFromSleep() { refreshEverything() }
+
+    /// Called when a source is switched on or off, so a panel does not keep
+    /// a hidden quota until its next interval.
+    public func displayedQuotasDidChange() { refreshEverything() }
+
+    private func refreshEverything() {
         guard canSync else { return }
         for group in settings.groups where group.enabled {
             Task { [weak self] in _ = await self?.runGroup(group, force: false, advance: false) }

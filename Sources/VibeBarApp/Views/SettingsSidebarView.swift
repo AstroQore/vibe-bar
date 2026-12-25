@@ -250,7 +250,7 @@ struct SettingsSidebarView: View {
             providerAccessory(enabled: enabled)
         }
         .contextMenu {
-            Button(enabled ? L10n.Settings.Sidebar.hideFromOverview : L10n.Onboarding.Subscriptions.showInOverview) {
+            Button(enabled ? SourceSwitchCopy.hideProvider : SourceSwitchCopy.showProvider) {
                 settingsStore.settings.setCoreProviderVisible(!enabled, for: tool)
             }
         }
@@ -276,7 +276,7 @@ struct SettingsSidebarView: View {
             providerAccessory(enabled: enabled)
         }
         .contextMenu {
-            Button(enabled ? L10n.Settings.Sidebar.disableProvider : L10n.Settings.Sidebar.enableProvider) {
+            Button(enabled ? SourceSwitchCopy.hideProvider : SourceSwitchCopy.showProvider) {
                 settingsStore.settings.setMiscProviderInstanceVisible(!enabled, forID: instance.id)
             }
         }

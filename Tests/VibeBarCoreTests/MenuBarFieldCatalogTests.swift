@@ -52,7 +52,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
     func testCursorFieldsUseMonthlyModelsAndWeeklyBotLabels() throws {
         XCTAssertEqual(
             try XCTUnwrap(MenuBarFieldCatalog.field(id: "cursor.models")).title,
-            "Cursor Models · Monthly"
+            "Grok Build Models · Monthly"
         )
         XCTAssertEqual(
             try XCTUnwrap(MenuBarFieldCatalog.field(id: "cursor.other_models")).title,
@@ -117,7 +117,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
                 ["ChatGPT Agentic"],
                 ["Claude"],
                 ["Gemini Web", "AntiGravity"],
-                ["Grok", "Cursor", "Grok Bot"],
+                ["Grok", "Grok Build", "Grok Bot"],
                 ["Muse Code", "Muse"],
                 ["Devin"],
                 ["Mistral Vibe"]
@@ -149,12 +149,12 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             ["gemini_five_hour", "gemini_weekly", "claude_gpt_five_hour", "claude_gpt_weekly"]
         )
         XCTAssertEqual(try XCTUnwrap(byName["Grok"]).bucketIds, ["weekly"])
-        XCTAssertEqual(try XCTUnwrap(byName["Cursor"]).bucketIds, ["models", "other_models"])
+        XCTAssertEqual(try XCTUnwrap(byName["Grok Build"]).bucketIds, ["models", "other_models"])
         XCTAssertEqual(try XCTUnwrap(byName["Grok Bot"]).bucketIds, ["grok_bot_weekly"])
 
         // Cursor and Grok Bot share one adapter, so the tool alone can't
         // identify a section — the id has to carry the SubProvider name.
-        XCTAssertEqual(try XCTUnwrap(byName["Cursor"]).tool, .cursor)
+        XCTAssertEqual(try XCTUnwrap(byName["Grok Build"]).tool, .cursor)
         XCTAssertEqual(try XCTUnwrap(byName["Grok Bot"]).tool, .cursor)
         XCTAssertEqual(try XCTUnwrap(byName["Grok Bot"]).id, "cursor/Grok Bot")
     }
@@ -195,7 +195,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
         )
         XCTAssertEqual(onlyCursor.map(\.company), ["SpaceXSI"])
         XCTAssertEqual(onlyCursor.first?.accentTool, .cursor)
-        XCTAssertEqual(onlyCursor.flatMap { $0.subProviders.map(\.name) }, ["Cursor"])
+        XCTAssertEqual(onlyCursor.flatMap { $0.subProviders.map(\.name) }, ["Grok Build"])
     }
 
     func testGeminiCLIModelIdsMigrateToWebBuckets() {

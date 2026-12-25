@@ -37,7 +37,7 @@ struct SubscriptionCreditRows: View {
            let extras = quota.providerExtras, extras.tool == quota.tool {
             switch (quota.tool, extras.subscriptionCredits) {
             case (.codex, .codex(let balance)):
-                CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+                CreditAmountRow(label: SourceSwitchCopy.subscriptionCredits,
                                 value: credits(balance),
                                 density: density)
             case (.claude, .claude(let prepaid, let promotions)):
@@ -65,7 +65,7 @@ struct SubscriptionCreditRows: View {
                 case .unread(let reason, nil):
                     if let failure = reason.failureText {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(L10n.Quota.Misc.creditBalance)
+                            Text(SourceSwitchCopy.subscriptionCredits)
                                 .font(.system(size: density.bucketTitleFontSize - 1))
                             Spacer(minLength: 8)
                             failureLine(failure).multilineTextAlignment(.trailing)
@@ -86,7 +86,7 @@ struct SubscriptionCreditRows: View {
 private extension SubscriptionCreditRows {
     /// An empty wallet has no currency, so its 0 is drawn plain.
     func prepaidRow(_ balance: Double) -> some View {
-        CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+        CreditAmountRow(label: SourceSwitchCopy.subscriptionCredits,
                         value: balance > 0 ? usd(balance) : credits(0), density: density)
     }
 
@@ -134,7 +134,8 @@ struct QuotaCreditCaption: View {
 
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled, let accountId,
-           let credit = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits?
+           let quota = quotaService.cachedQuota(for: accountId),
+           let credit = settingsStore.displayVisibility.project(quota).providerExtras?.subscriptionCredits?
                .promotion(for: bucket, at: now) {
             HStack(spacing: 4) {
                 if let amount = credit.amount {

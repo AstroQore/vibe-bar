@@ -121,7 +121,7 @@ public actor ServiceStatusClient {
             let key = "xai/" + group
             let names = byService.keys.filter { $0 == group || $0.hasPrefix(group + ": ") }.sorted()
             guard !names.isEmpty else { continue }
-            sections.append(.init(id: key, name: group == "Grok Build" ? "Grok Build (Cursor)" : group))
+            sections.append(.init(id: key, name: group))
             for name in names {
                 let reports = byService[name] ?? []
                 let active = reports.filter { !$0.isResolved }

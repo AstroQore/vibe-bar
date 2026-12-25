@@ -93,9 +93,9 @@ final class PartialPrimaryToolTypeTests: XCTestCase {
         XCTAssertTrue(ToolType.cursor.supportsTokenCost)
         XCTAssertTrue(ToolType.cursor.supportsStatusPage)
         XCTAssertFalse(ToolType.cursor.isMiscPageProvider)
-        XCTAssertEqual(ToolType.cursor.productName, "Cursor")
+        XCTAssertEqual(ToolType.cursor.productName, "Grok Build")
         XCTAssertEqual(ToolType.cursor.vendorName, ToolType.grok.vendorName)
-        XCTAssertEqual(ToolType.cursor.toolName, "Cursor")
+        XCTAssertEqual(ToolType.cursor.toolName, "Grok Build")
     }
 
     func testGoogleAIPairSupportsStatusPage() {

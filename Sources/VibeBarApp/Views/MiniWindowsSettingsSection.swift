@@ -82,6 +82,10 @@ struct MiniWindowsSettingsSection: View {
             rebuildRegistryCaches()
             rebuildLiveness()
         }
+        .onChange(of: settingsStore.displayVisibility) { _, _ in
+            rebuildRegistryCaches()
+            rebuildLiveness()
+        }
         .onReceive(quotaService.$lastSuccessByAccount) { _ in
             rebuildLiveness()
         }
@@ -96,7 +100,9 @@ struct MiniWindowsSettingsSection: View {
     private func rebuildRegistryCaches() {
         cachedSections = pickerSections()
         mergedOptionsById = Dictionary(
-            MenuBarFieldCatalog.mergedFields(registry: quotaService.fieldRegistry).map { ($0.id, $0) },
+            MenuBarFieldCatalog.mergedFields(registry: quotaService.fieldRegistry)
+                .filter { settingsStore.displayVisibility.showsBucket(tool: $0.tool, id: $0.bucketId) }
+                .map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
     }
@@ -476,7 +482,13 @@ struct MiniWindowsSettingsSection: View {
             guard let index = sections.firstIndex(where: { $0.tool == discovered.tool }) else { continue }
             sections[index].entries.append(PickerEntry(option: option, discovered: discovered))
         }
-        return sections
+        // A source that is off is offered nowhere. A field of its already in
+        // the window stays saved, and is back when the source is.
+        let visibility = settingsStore.displayVisibility
+        for index in sections.indices {
+            sections[index].entries.removeAll { !visibility.showsBucket(tool: $0.option.tool, id: $0.option.bucketId) }
+        }
+        return sections.filter { !$0.entries.isEmpty }
     }
 
     /// The unified tree above holds everything the window shows; this list is
@@ -928,13 +940,12 @@ struct MiniWindowsSettingsSection: View {
     }
 
     private func applyMove(fieldID: String, to index: Int, rows: [ArrangeRow]) {
-        // Reorder the *resolvable* rows, then keep any unresolvable ids
-        // (fields of a build this one doesn't know) at the tail unchanged.
+        // Reorder the rows on screen. Ids without a row — another build's
+        // field, or a source that is switched off — keep their places.
         var ordered = rows.map(\.id).filter { $0 != fieldID }
         ordered.insert(fieldID, at: min(index, ordered.count))
         update { config in
-            let leftovers = config.fieldIds.filter { !ordered.contains($0) }
-            config.fieldIds = ordered + leftovers
+            config.fieldIds = DisplayVisibility.reordering(config.fieldIds, to: ordered)
         }
     }
 
@@ -947,8 +958,7 @@ struct MiniWindowsSettingsSection: View {
         var ordered = rows
         ordered.swapAt(index, target)
         update { config in
-            let leftovers = config.fieldIds.filter { !ordered.contains($0) }
-            config.fieldIds = ordered + leftovers
+            config.fieldIds = DisplayVisibility.reordering(config.fieldIds, to: ordered)
         }
     }
 

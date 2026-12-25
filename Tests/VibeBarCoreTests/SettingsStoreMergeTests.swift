@@ -336,6 +336,25 @@ final class SettingsStoreAdoptionTests: XCTestCase {
         )
     }
 
+    /// A client that does not know the source switches rewrites the file
+    /// without them. That turns nothing back on and is no news.
+    func testAWriterThatDropsTheSourceSwitchesDoesNotResetThem() throws {
+        try writeFile(#"{"refreshIntervalSeconds":600}"#)
+        let store = try makeStore()
+        let duet = try XCTUnwrap(DisplayItemCatalog.item(.claudeDuet))
+        store.settings.setDisplayItem(duet, on: false)
+        store.flush()
+
+        try writeFile(#"{"refreshIntervalSeconds":120}"#)
+
+        waitForAdoption(store) { $0.settings.refreshIntervalSeconds == 120 }
+        XCTAssertFalse(store.settings.isDisplayItemOn(duet))
+        XCTAssertNil(store.replacedByAnotherWriter)
+        store.settings.refreshIntervalSeconds = 300
+        store.flush()
+        XCTAssertEqual(try fileObject()["displayItems"] as? [String: Bool], ["claude/duet": false])
+    }
+
     /// The case that motivates the notice, and the one a naive "did my
     /// in-memory copy differ" check misses entirely: our edit was saved, so it
     /// matches the baseline, and only the record of having made it survives.

@@ -54,6 +54,20 @@ enum SettingsSectionID: String {
         }
     }
 
+    /// The company whose sources this section switches.
+    var company: ToolType? {
+        switch self {
+        case .openAI: .codex
+        case .anthropic: .claude
+        case .googleAI: .gemini
+        case .xAI: .grok
+        case .metaAI: .muse
+        case .cognition: .devin
+        case .mistralAI: .mistralVibe
+        default: nil
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .menuBar: "menubar.rectangle"
@@ -148,12 +162,6 @@ struct SettingsView: View {
     private let intervalOptions = AppSettings.refreshIntervalOptions
     private let popoverRefreshCooldownOptions: [Int] = [60, 120, 300, 600]
     private let costRetentionOptions = CostDataSettings.retentionOptions
-    @State private var openAICookieDeleteFailed: Bool = false
-    @State private var claudeCookieDeleteFailed: Bool = false
-    @State private var geminiCookieDeleteFailed: Bool = false
-    @State private var grokCookieDeleteFailed: Bool = false
-    @State private var museKeychainAuthorizing: Bool = false
-    @State private var museKeychainDenied: Bool = false
     @State private var costDataClearStatus: String?
     @State private var launchAtLoginStatusText: String = LoginItemController.statusText
     @State private var launchAtLoginError: String?
@@ -322,470 +330,9 @@ struct SettingsView: View {
                     .id(SettingsSectionID.layout.rawValue)
                     }
 
-                    if selectedSection == .openAI {
-                    settingsSection("OpenAI") {
-                        coreProviderSummary(
-                            representative: .codex,
-                            healthProviders: [.codex]
-                        )
-                        coreProviderPlanBadgeRows(for: [.codex])
-                        Divider()
-                            .padding(.vertical, 2)
-                        Picker(L10n.Settings.usageSource, selection: $settingsStore.settings.codexUsageMode) {
-                            ForEach(CodexUsageMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        Text(settingsStore.settings.codexUsageMode.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button {
-                                environment.importOpenAIBrowserCookies()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
-                            }
-                            .disabled(environment.isImportingOpenAIBrowserCookies)
-                            Button {
-                                environment.openOpenAIWebLogin()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.crop.circle.badge.key")
-                            }
-                            Button(role: .destructive) {
-                                openAICookieDeleteFailed = !environment.deleteOpenAIWebCookies()
-                            } label: {
-                                Label(L10n.Settings.deleteCookies, systemImage: "trash")
-                            }
-                            .disabled(!environment.hasOpenAIWebCookies)
-                        }
-                        .disabled(DemoMode.isEnabled)
-                        if environment.hasOpenAIWebCookies {
-                            Text(L10n.Onboarding.Cookies.saved)
-                                .font(.caption2).foregroundStyle(.green)
-                        }
-                        if let status = environment.openAIBrowserCookieImportStatus {
-                            BrowserCookieImportStatusText(status: status)
-                        }
-                        if openAICookieDeleteFailed {
-                            Text(L10n.Settings.couldNotDeleteCookies)
-                                .font(.caption2).foregroundStyle(.orange)
-                        }
-                        Divider()
-                            .padding(.vertical, 2)
-                        ConsoleCreditSettingsRow(provider: .openAI)
-                        Divider()
-                        connectionHealthRows(provider: .codex)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .codex)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "OpenAI"), systemImage: "checkmark.circle")
-                        }
-                        ExitRegionGuardRow(company: .openAI)
-                    }
-                    .id(SettingsSectionID.openAI.id)
-                    }
-
-                    if selectedSection == .anthropic {
-                    settingsSection("Anthropic") {
-                        coreProviderSummary(
-                            representative: .claude,
-                            healthProviders: [.claude]
-                        )
-                        coreProviderPlanBadgeRows(for: [.claude])
-                        Divider()
-                            .padding(.vertical, 2)
-                        Picker(L10n.Settings.usageSource, selection: $settingsStore.settings.claudeUsageMode) {
-                            ForEach(ClaudeUsageMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        Text(settingsStore.settings.claudeUsageMode.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button {
-                                environment.importClaudeBrowserCookies()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
-                            }
-                            .disabled(environment.isImportingClaudeBrowserCookies)
-                            Button {
-                                environment.openClaudeWebLogin()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.crop.circle.badge.key")
-                            }
-                            Button(role: .destructive) {
-                                claudeCookieDeleteFailed = !environment.deleteClaudeWebCookies()
-                            } label: {
-                                Label(L10n.Settings.deleteCookies, systemImage: "trash")
-                            }
-                            .disabled(!environment.hasClaudeWebCookies)
-                        }
-                        if environment.hasClaudeWebCookies {
-                            Text(L10n.Onboarding.Cookies.saved)
-                                .font(.caption2).foregroundStyle(.green)
-                        }
-                        if let status = environment.claudeBrowserCookieImportStatus {
-                            BrowserCookieImportStatusText(status: status)
-                        }
-                        if claudeCookieDeleteFailed {
-                            Text(L10n.Settings.couldNotDeleteCookies)
-                                .font(.caption2).foregroundStyle(.orange)
-                        }
-                        Divider()
-                            .padding(.vertical, 2)
-                        ConsoleCreditSettingsRow(provider: .anthropic)
-                        Divider()
-                        connectionHealthRows(provider: .claude)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .claude)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "Anthropic"), systemImage: "checkmark.circle")
-                        }
-                        ExitRegionGuardRow(company: .anthropic)
-                    }
-                    .id(SettingsSectionID.anthropic.id)
-                    }
-
-                    if selectedSection == .googleAI {
-                    settingsSection("Google AI") {
-                        coreProviderSummary(
-                            representative: .gemini,
-                            healthProviders: [.gemini, .antigravity]
-                        )
-                        coreProviderPlanBadgeRows(for: [.gemini, .antigravity])
-                        Divider()
-                            .padding(.vertical, 2)
-                        Text(L10n.Settings.geminiShared)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        sourceSummary(label: L10n.Settings.geminiSource, value: L10n.Settings.webQuota)
-                        Text(GeminiUsageMode.webOnly.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack {
-                            Button {
-                                environment.importGeminiBrowserCookies()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.importGemini, systemImage: "safari")
-                            }
-                            .disabled(environment.isImportingGeminiBrowserCookies)
-                            Button(role: .destructive) {
-                                geminiCookieDeleteFailed = !environment.deleteGeminiWebCookies()
-                            } label: {
-                                Label(L10n.Settings.deleteGeminiCookies, systemImage: "trash")
-                            }
-                            .disabled(!environment.hasGeminiWebCookies)
-                        }
-                        if environment.hasGeminiWebCookies {
-                            Text(L10n.Settings.geminiCookiesSaved)
-                                .font(.caption2).foregroundStyle(.green)
-                        }
-                        if let status = environment.geminiBrowserCookieImportStatus {
-                            BrowserCookieImportStatusText(status: status)
-                        }
-                        if geminiCookieDeleteFailed {
-                            Text(L10n.Settings.couldNotDeleteGeminiCookies)
-                                .font(.caption2).foregroundStyle(.orange)
-                        }
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(provider: .gemini)
-
-                        Divider()
-                            .padding(.vertical, 2)
-
-                        Picker(L10n.Settings.antigravitySource, selection: $settingsStore.settings.antigravityUsageMode) {
-                            ForEach(AntigravityUsageMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        Text(settingsStore.settings.antigravityUsageMode.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        // Antigravity web-cookie controls are gated on the
-                        // spike outcome (plan §9). When the planner has the
-                        // flag off, only the local LSP probe runs and the
-                        // cookie controls would be dead UI.
-                        if AntigravitySourcePlanner.antigravityWebSourceAvailable {
-                            Text(L10n.Settings.antigravityCookieEnabled)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text(L10n.Settings.antigravityLocalOnly)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(provider: .antigravity)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .gemini)
-                            environment.recheckPrimaryRouteHealth(provider: .antigravity)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "Google AI"), systemImage: "checkmark.circle")
-                        }
-                        ExitRegionGuardRow(company: .googleAI)
-                    }
-                    .id(SettingsSectionID.googleAI.id)
-                    }
-
-                    if selectedSection == .xAI {
-                    settingsSection(ToolType.grok.vendorName) {
-                        coreProviderSummary(
-                            representative: .grok,
-                            healthProviders: [.grok]
-                        )
-                        coreProviderPlanBadgeRows(
-                            for: [.grok, .cursor],
-                            linked: [
-                                LinkedSubProvider(
-                                    mark: .grokBot,
-                                    title: ToolType.cursor
-                                        .quotaSubProviderName(bucketID: grokBotBucketID),
-                                    host: .cursor
-                                )
-                            ]
-                        )
-                        Divider()
-                            .padding(.vertical, 2)
-                        GrokDesktopHookRow(controller: environment.grokDesktopHook)
-                        Text(L10n.Settings.spaceXAIIntro)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        sourceSummary(label: L10n.Settings.usageSource, value: L10n.Common.auto)
-
-                        if GrokCredentialsStore.hasCredentials() {
-                            Label(L10n.Settings.grokAuthDetected, systemImage: "checkmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        } else {
-                            Label(L10n.Onboarding.Subscriptions.Grok.missing,
-                                  systemImage: "exclamationmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack {
-                            Button {
-                                environment.importGrokBrowserCookies()
-                            } label: {
-                                Label(L10n.Onboarding.Cookies.importGrok, systemImage: "safari")
-                            }
-                            .disabled(environment.isImportingGrokBrowserCookies)
-                            Button(role: .destructive) {
-                                grokCookieDeleteFailed = !environment.deleteGrokWebCookies()
-                            } label: {
-                                Label(L10n.Settings.deleteGrokCookies, systemImage: "trash")
-                            }
-                            .disabled(!environment.hasGrokWebCookies)
-                        }
-                        if environment.hasGrokWebCookies {
-                            Text(L10n.Settings.grokCookiesSaved)
-                                .font(.caption2).foregroundStyle(.green)
-                        }
-                        if let status = environment.grokBrowserCookieImportStatus {
-                            BrowserCookieImportStatusText(status: status)
-                        }
-                        if grokCookieDeleteFailed {
-                            Text(L10n.Settings.couldNotDeleteGrokCookies)
-                                .font(.caption2).foregroundStyle(.orange)
-                        }
-
-                        Divider()
-                            .padding(.vertical, 2)
-
-                        sourceSummary(label: L10n.Settings.cursorSource, value: L10n.Settings.cursorSourceValue)
-                        if environment.account(for: .cursor)?.source == .cliDetected {
-                            Label(L10n.Settings.cursorSessionDetected, systemImage: "checkmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        } else {
-                            Label(L10n.Settings.cursorNoSession,
-                                  systemImage: "exclamationmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        CookieSourceControls(
-                            tool: .cursor,
-                            instanceID: ToolType.cursor.rawValue,
-                            manualPrompt: "Paste cursor.com Cookie header (WorkosCursorSessionToken=...)",
-                            // Beside Grok's full-size buttons a small
-                            // text-only import reads as a lesser control than
-                            // the one directly above it.
-                            emphasis: .standard
-                        )
-
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(provider: .grok)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .grok)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: ToolType.grok.vendorName), systemImage: "checkmark.circle")
-                        }
-
-                        Link(L10n.Settings.openStatusPage(company: ToolType.grok.vendorName),
-                             destination: ToolType.grok.statusPageURL)
-                            .font(.caption2)
-                        ExitRegionGuardRow(company: .spaceXAI)
-                    }
-                    .id(SettingsSectionID.xAI.id)
-                    }
-
-                    if selectedSection == .metaAI {
-                    settingsSection("Meta AI") {
-                        coreProviderSummary(
-                            representative: .muse,
-                            healthProviders: ToolType.muse.coreProviderMembers
-                        )
-                        coreProviderPlanBadgeRows(for: ToolType.muse.coreProviderMembers)
-                        Divider()
-                            .padding(.vertical, 2)
-                        Text(L10n.Settings.MetaAI.intro)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        sourceSummary(label: L10n.Settings.usageSource, value: L10n.Settings.Route.museKeychain)
-                        museKeychainControls
-
-                        Divider()
-                            .padding(.vertical, 2)
-
-                        // Muse, the personal agent: a muse.ai web session in
-                        // the shared cookie slots, off until one is saved.
-                        sourceSummary(
-                            label: L10n.Settings.providerSource(provider: ToolType.museAgent.productName),
-                            value: L10n.Settings.Route.browserCookies
-                        )
-                        if environment.account(for: .museAgent)?.source == .browserCookie {
-                            Label(L10n.Settings.MuseAgent.sessionSaved, systemImage: "checkmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        } else {
-                            Label(L10n.Settings.MuseAgent.noSession, systemImage: "exclamationmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        CookieSourceControls(
-                            tool: .museAgent,
-                            instanceID: ToolType.museAgent.rawValue,
-                            manualPrompt: "Paste muse.ai Cookie header (hatch_sess=…; …)",
-                            emphasis: .standard
-                        )
-
-                        Text(L10n.Settings.MetaAI.networkNote)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(providers: ToolType.muse.coreProviderMembers)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .muse)
-                            environment.recheckPrimaryRouteHealth(provider: .museAgent)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "Meta AI"), systemImage: "checkmark.circle")
-                        }
-                        ExitRegionGuardRow(company: .metaAI)
-                    }
-                    .id(SettingsSectionID.metaAI.id)
-                    }
-
-                    if selectedSection == .cognition {
-                    settingsSection("Cognition") {
-                        coreProviderSummary(
-                            representative: .devin,
-                            healthProviders: [.devin]
-                        )
-                        coreProviderPlanBadgeRows(for: [.devin])
-                        Divider()
-                            .padding(.vertical, 2)
-                        Text(L10n.Settings.cognitionIntro)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        // The live route: the signed-in app.devin.ai session,
-                        // imported from a Chromium browser's localStorage.
-                        sourceSummary(label: L10n.Settings.usageSource, value: L10n.Settings.Route.browserCookies)
-                        CookieSourceControls(
-                            tool: .devin,
-                            instanceID: ToolType.devin.rawValue,
-                            manualPrompt: "Paste devin-auth1-token=…; devin-org-id=org-…",
-                            emphasis: .standard
-                        )
-
-                        // The fallback, always there once Devin has run.
-                        sourceSummary(label: L10n.Settings.usageSource, value: L10n.Settings.Route.devinStatusCache)
-                        if environment.account(for: .devin)?.allowsCLIFallback == true {
-                            Label(L10n.Settings.RouteHealth.cachedOnly, systemImage: "checkmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        } else {
-                            Label(L10n.Settings.Devin.noCache, systemImage: "exclamationmark.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(provider: .devin)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .devin)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "Cognition"), systemImage: "checkmark.circle")
-                        }
-
-                        Link(L10n.Settings.openStatusPage(company: "Cognition"),
-                             destination: ToolType.devin.statusPageURL)
-                            .font(.caption2)
-                        ExitRegionGuardRow(company: .cognition)
-                    }
-                    .id(SettingsSectionID.cognition.id)
-                    }
-
-                    if selectedSection == .mistralAI {
-                    settingsSection("Mistral AI") {
-                        coreProviderSummary(
-                            representative: .mistralVibe,
-                            healthProviders: [.mistralVibe]
-                        )
-                        coreProviderPlanBadgeRows(for: [.mistralVibe])
-                        Divider()
-                            .padding(.vertical, 2)
-                        Text(L10n.Settings.mistralAIIntro)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        sourceSummary(label: L10n.Settings.usageSource, value: L10n.Settings.Route.browserCookies)
-                        CookieSourceControls(
-                            tool: .mistralVibe,
-                            instanceID: ToolType.mistralVibe.rawValue,
-                            manualPrompt: "Paste console.mistral.ai Cookie header (ory_session_…=…; csrftoken=…)",
-                            emphasis: .standard
-                        )
-
-                        Divider()
-                            .padding(.vertical, 2)
-                        connectionHealthRows(provider: .mistralVibe)
-                        Button {
-                            environment.recheckPrimaryRouteHealth(provider: .mistralVibe)
-                        } label: {
-                            Label(L10n.Settings.checkConnections(company: "Mistral AI"), systemImage: "checkmark.circle")
-                        }
-
-                        Link(L10n.Settings.openStatusPage(company: "Mistral AI"),
-                             destination: ToolType.mistralVibe.statusPageURL)
-                            .font(.caption2)
-                        ExitRegionGuardRow(company: .mistralAI)
-                    }
-                    .id(SettingsSectionID.mistralAI.id)
+                    if let company = selectedSection.company {
+                    CompanySettingsPage(company: company, density: density)
+                        .id(company)
                     }
 
                     if selectedSection == .miscProviders {
@@ -913,203 +460,6 @@ struct SettingsView: View {
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
         SettingsSectionCard(title: title, density: density, content: content)
-    }
-
-    private func connectionHealthRows(provider: ToolType) -> some View {
-        connectionHealthRows(providers: [provider])
-    }
-
-    /// One "Connection health" block for every route of `providers`, for a
-    /// company page whose SubProviders each have routes of their own.
-    private func connectionHealthRows(providers: [ToolType]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L10n.Settings.connectionHealth)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ForEach(providers.flatMap(PrimaryProviderRoute.routes(for:))) { route in
-                let health = environment.routeHealth[route]
-                    ?? PrimaryProviderRouteHealth(
-                        route: route,
-                        status: .missing,
-                        detail: L10n.Settings.notChecked
-                    )
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(healthColor(health.status))
-                        .frame(width: 8, height: 8)
-                    Text(route.label)
-                        .font(.caption2)
-                        .fontWeight(.medium)
-                    Spacer(minLength: 12)
-                    Text(health.detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(health.checkedAt, style: .time)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 8)
-                .frame(minHeight: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(healthColor(health.status).opacity(health.status == .ok ? 0.08 : 0.04))
-                )
-            }
-        }
-    }
-
-    /// The Muse Code login lives in a Keychain item the `muse` CLI owns, so
-    /// macOS has to be asked once before background refreshes may read it.
-    /// The route health row already says which state it is in; this adds the
-    /// one control that changes it.
-    @ViewBuilder
-    private var museKeychainControls: some View {
-        let health = environment.routeHealth[.museKeychain]
-        if health?.status == .ok {
-            Label(L10n.Settings.Muse.keychainAccessAllowed, systemImage: "checkmark.circle")
-                .font(.caption2)
-                .foregroundStyle(.green)
-        } else if health?.status == .missing {
-            Label(L10n.Settings.Muse.noLogin, systemImage: "exclamationmark.circle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        } else {
-            Button {
-                authorizeMuseKeychainAccess()
-            } label: {
-                Label(L10n.Settings.Muse.allowKeychainAccess, systemImage: "key")
-            }
-            .disabled(museKeychainAuthorizing)
-            Text(L10n.Settings.Muse.allowKeychainAccessHelp)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if museKeychainDenied {
-                Text(L10n.Settings.Muse.keychainAccessDenied)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    /// Runs the one Keychain read allowed to prompt. The system dialog blocks
-    /// the calling thread until it is answered, so it never runs on the main
-    /// actor.
-    private func authorizeMuseKeychainAccess() {
-        museKeychainAuthorizing = true
-        museKeychainDenied = false
-        Task {
-            let allowed = await Task.detached(priority: .userInitiated) { () -> Bool in
-                (try? MuseCredentialReader.authorizeKeychainAccess()) != nil
-            }.value
-            museKeychainAuthorizing = false
-            museKeychainDenied = !allowed
-            environment.recheckPrimaryRouteHealth(provider: .muse)
-            if allowed { environment.refresh(.muse) }
-        }
-    }
-
-    private func coreProviderSummary(
-        representative: ToolType,
-        healthProviders: [ToolType]
-    ) -> some View {
-        let routes = healthProviders.flatMap(PrimaryProviderRoute.routes(for:))
-        let ready = routes.contains { route in
-            environment.routeHealth[route]?.status == .ok
-        }
-        return HStack(spacing: 10) {
-            // `statusProviderName` is the L1 vendor, so this is a company row.
-            CompanyBrandIconView(tool: representative, size: 20)
-                .frame(width: 24, height: 24)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(representative.statusProviderName)
-                    .font(.system(size: 13, weight: .semibold))
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(ready ? Color.green : Color.red)
-                        .frame(width: 7, height: 7)
-                    Text(ready ? L10n.Settings.ready : L10n.Settings.needsSetup)
-                        .font(.caption2)
-                        .foregroundStyle(ready ? Color.green : Color.red)
-                }
-            }
-            Spacer(minLength: 12)
-            Toggle(L10n.Onboarding.Subscriptions.showInOverview, isOn: coreProviderVisibilityBinding(representative))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .font(.caption)
-        }
-    }
-
-    private func coreProviderPlanBadgeRows(
-        for tools: [ToolType],
-        linked: [LinkedSubProvider] = []
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(L10n.Settings.planBadge)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ForEach(tools, id: \.self) { tool in
-                providerBadgeRow(tool)
-            }
-            ForEach(linked) { sub in
-                linkedSubProviderRow(sub)
-            }
-            Text(L10n.Settings.planBadgeDetail)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-    }
-
-    /// A SubProvider this company page covers that has no account of its own.
-    ///
-    /// Grok Bot is one: its quota arrives on Cursor's session, so it appears
-    /// in the roster — with its own mark and name, because it *is* a separate
-    /// SubProvider everywhere else in the app — but with the account it rides
-    /// named instead of a second plan field that would write the same value
-    /// twice.
-    private func linkedSubProviderRow(_ sub: LinkedSubProvider) -> some View {
-        HStack(spacing: 10) {
-            BrandMarkIconView(mark: sub.mark, size: 16)
-                .frame(width: 18, height: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(sub.title)
-                    .font(.system(size: 12, weight: .medium))
-                Text(autoPlanLabel(for: sub.host))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 8)
-            Text(L10n.Settings.planFollows(provider: sub.host.quotaSubProviderName()))
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .frame(width: 130, alignment: .trailing)
-        }
-    }
-
-    private func sourceSummary(label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(.secondary)
-        }
-        .font(.body)
-    }
-
-    private func coreProviderVisibilityBinding(_ tool: ToolType) -> Binding<Bool> {
-        Binding(
-            get: { settingsStore.settings.isCoreProviderVisible(tool) },
-            set: { settingsStore.settings.setCoreProviderVisible($0, for: tool) }
-        )
-    }
-
-    private func healthColor(_ status: PrimaryProviderRouteHealthStatus) -> Color {
-        switch status {
-        case .ok: return .green
-        case .missing: return .secondary
-        case .blocked, .failed: return .red
-        }
     }
 
     private func menuBarOverviewEditor() -> some View {
@@ -1249,30 +599,6 @@ struct SettingsView: View {
         }
     }
 
-    private func providerBadgeRow(_ tool: ToolType) -> some View {
-        HStack(spacing: 10) {
-            ToolBrandIconView(tool: tool, size: 16)
-                .frame(width: 18, height: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(providerBadgeTitle(for: tool))
-                    .font(.system(size: 12, weight: .medium))
-                Text(autoPlanLabel(for: tool))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 8)
-            DebouncedSettingsTextField(
-                prompt: L10n.Common.auto,
-                value: providerPlanLabelBinding(tool)
-            )
-            .frame(width: 130)
-        }
-    }
-
-    private func providerBadgeTitle(for tool: ToolType) -> String {
-        tool.quotaSubProviderName()
-    }
-
     private func fieldRowHorizontal(
         isOn: Binding<Bool>,
         field: MenuBarFieldOption,
@@ -1378,24 +704,6 @@ struct SettingsView: View {
                 settingsStore.settings.setMenuBarItem(item)
             }
         )
-    }
-
-    private func providerPlanLabelBinding(_ tool: ToolType) -> Binding<String> {
-        Binding(
-            get: { settingsStore.settings.providerPlanLabels[tool] ?? "" },
-            set: { value in
-                settingsStore.settings.setProviderPlanLabel(value, for: tool)
-            }
-        )
-    }
-
-    private func autoPlanLabel(for tool: ToolType) -> String {
-        let label = settingsStore.settings.planBadgeLabel(
-            for: tool,
-            quotaPlan: environment.quota(for: tool)?.plan,
-            accountPlan: environment.account(for: tool)?.plan
-        )
-        return label.map { "Auto: \($0)" } ?? "Auto: hidden until detected"
     }
 
     private func intervalLabel(_ seconds: Int) -> String {
@@ -1584,19 +892,9 @@ private struct UpdateSettingsRow: View {
 /// + L2 product name above its rows so a flat 20-row checklist
 /// stops asking the user to remember which "5 Hours" belongs to
 /// Codex and which to Claude.
-/// Cursor's bucket that is really Grok Bot's. Named once so the roster row,
+/// The `cursor` tool's bucket that is really Grok Bot's. Named once so the roster row,
 /// the mini-window section and `BrandMark.subProvider` cannot drift.
 let grokBotBucketID = "grok_bot_weekly"
-
-/// A SubProvider a company page lists but does not sign in separately.
-struct LinkedSubProvider: Identifiable {
-    let mark: BrandMark
-    let title: String
-    /// The account whose session and plan it rides on.
-    let host: ToolType
-
-    var id: String { title }
-}
 
 struct MiniWindowFieldProviderSection: Identifiable {
     let tool: ToolType
@@ -1612,9 +910,9 @@ struct MiniWindowFieldProviderSection: Identifiable {
         .init(tool: .antigravity, title: ToolType.antigravity.toolName,    fields: MenuBarFieldCatalog.antigravityFields),
         .init(tool: .grok,        title: ToolType.grok.toolName,           fields: MenuBarFieldCatalog.grokFields),
         .init(tool: .cursor,      title: ToolType.cursor.toolName,         fields: MenuBarFieldCatalog.cursorFields),
-        // Grok Bot shares Cursor's adapter but is a separate L2 SubProvider,
+        // Grok Bot shares Grok Build's adapter but is a separate L2 SubProvider,
         // so it gets its own header — and, since `BrandMark.subProvider`,
-        // its own mark — rather than an unexplained third row under Cursor.
+        // its own mark — rather than an unexplained third row under Grok Build.
         // Sectioning is keyed by title, not by tool, because two sections
         // legitimately share `.cursor`.
         .init(
@@ -1627,30 +925,4 @@ struct MiniWindowFieldProviderSection: Identifiable {
         .init(tool: .devin,       title: ToolType.devin.productName,       fields: MenuBarFieldCatalog.devinFields),
         .init(tool: .mistralVibe, title: ToolType.mistralVibe.productName, fields: MenuBarFieldCatalog.mistralVibeFields)
     ]
-}
-
-private struct GrokDesktopHookRow: View {
-    @ObservedObject var controller: GrokDesktopHookController
-    @EnvironmentObject var store: SettingsStore
-
-    var body: some View {
-        HStack {
-            Toggle(isOn: Binding(get: { store.settings.grokDesktopHookEnabled && !store.settings.grokDesktopHookDrainPending },
-                                 set: { controller.refresh(request: $0) })) {
-                Text(L10n.Settings.GrokDesktopHook.title)
-            }
-                .disabled(controller.busy || DemoMode.isEnabled || !store.settings.isCoreProviderVisible(.grok))
-            Spacer()
-            if controller.truncated {
-                Label(L10n.Settings.GrokDesktopHook.Status.truncated, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-            }
-            switch controller.status {
-            case .absent: Text(L10n.Settings.GrokDesktopHook.Status.absent)
-            case .registered: Text(L10n.Settings.GrokDesktopHook.Status.registered)
-            case .ambiguous: Text(L10n.Workbench.Library.Error.ambiguousDefinition).foregroundStyle(.orange)
-            case .invalid: Text(L10n.Settings.GrokDesktopHook.Status.invalid).foregroundStyle(.orange)
-            }
-        }
-        .onAppear { controller.refresh() }
-    }
 }

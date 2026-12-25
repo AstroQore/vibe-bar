@@ -117,7 +117,7 @@ struct ResetsPage: View {
         for tool in ToolType.dedicatedCardProviders {
             let accounts = environment.accountStore.accounts(for: tool)
             for account in accounts {
-                guard let quota = environment.quotaService.cachedQuota(for: account.id),
+                guard let quota = environment.displayedQuota(accountID: account.id),
                       !quota.buckets.isEmpty
                 else { continue }
                 let accountLabel = accounts.count > 1 ? account.displayLabel : nil
@@ -351,7 +351,7 @@ struct ResetsPage: View {
     private func subDailyLane(now: Date) -> some View {
         let events = UpcomingResets.events(environment: environment, now: now, horizonDays: 1)
             .filter { event in
-                guard let bucket = environment.quotaService.cachedQuota(for: event.accountId)?
+                guard let bucket = environment.displayedQuota(accountID: event.accountId)?
                     .bucket(id: event.bucketId) else { return false }
                 return (bucket.rawWindowSeconds ?? 86_400) < 86_400
             }
@@ -414,8 +414,10 @@ struct ResetsPage: View {
         // current quota when it still carries the bucket; a lane that no
         // longer exists keeps just its SubProvider name rather than leaking
         // a raw bucket id into copy.
+        let visibility = environment.settingsStore.displayVisibility
         for (key, samples) in quotaService.historyByAccountBucket {
-            let quota = environment.quotaService.cachedQuota(for: key.accountId)
+            guard let tool = samples.first?.tool, visibility.showsBucket(tool: tool, id: key.bucketId) else { continue }
+            let quota = environment.displayedQuota(accountID: key.accountId)
             for sample in samples {
                 let at = sample.completedAt ?? sample.windowEnd
                 guard at >= monthStart, at < monthEnd, at <= now,
@@ -444,7 +446,7 @@ struct ResetsPage: View {
         // the 24-hour timeline above the grid, not in day cells.
         for tool in ToolType.dedicatedCardProviders {
             for account in environment.accountStore.accounts(for: tool) {
-                guard let quota = environment.quotaService.cachedQuota(for: account.id) else { continue }
+                guard let quota = environment.displayedQuota(accountID: account.id) else { continue }
                 for bucket in quota.buckets {
                     guard let resetAt = bucket.countdownResetAt,
                           resetAt >= max(monthStart, now), resetAt < monthEnd,

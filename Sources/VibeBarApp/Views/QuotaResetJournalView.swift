@@ -96,11 +96,14 @@ struct QuotaResetJournalView: View {
     /// refills it happened between. A spent credit that was matched is the
     /// refill's own "Reset credit used" row.
     private var items: [ResetJournalItem] {
-        ResetJournalTimeline.items(
-            cycles: quotaService.historyByAccountBucket.values.flatMap { $0 },
-            featureResets: quotaService.featureResetHistory,
-            redemptions: quotaService.resetRedemptions,
-            grants: quotaService.resetCreditGrants,
+        let visibility = settingsStore.displayVisibility
+        return ResetJournalTimeline.items(
+            cycles: quotaService.historyByAccountBucket.values.flatMap { $0 }
+                .filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+            featureResets: quotaService.featureResetHistory
+                .filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+            redemptions: quotaService.resetRedemptions.filter { visibility.showsMainQuota($0.resolvedTool) },
+            grants: quotaService.resetCreditGrants.filter { visibility.showsMainQuota($0.resolvedTool) },
             tools: tools,
             accountId: accountId,
             bucketId: bucketId
@@ -265,7 +268,7 @@ struct QuotaResetJournalView: View {
         }
     }
     private func lane(_ sample: SubscriptionWindowSample) -> String {
-        let bucket = quotaService.cachedQuota(for: sample.accountId)?.bucket(id: sample.bucketId)
+        let bucket = environment.displayedQuota(accountID: sample.accountId)?.bucket(id: sample.bucketId)
         let title = bucket?.title ?? ResetHistoryLanes.retiredBucketTitle(
             tool: sample.tool, bucketId: sample.bucketId, registry: quotaService.fieldRegistry)
         return sample.tool.vendorName + " · " + sample.tool.nativeQuotaProductName(bucketID: sample.bucketId)

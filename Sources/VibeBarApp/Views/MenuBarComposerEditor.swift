@@ -1230,9 +1230,13 @@ struct MenuBarComposerEditor: View {
         optionsById = Dictionary(merged.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         liveFieldIds = MenuBarStripResolver.liveFieldIds(environment: environment)
 
+        // The palette offers what is switched on; blocks already on the
+        // strip keep their names either way (`optionsById`).
+        let visibility = settingsStore.displayVisibility
+        let shownTools = ToolType.dedicatedCardProviders.filter(visibility.showsQuota)
         var sections: [PaletteQuotaSection] = []
-        for tool in ToolType.dedicatedCardProviders {
-            let options = merged.filter { $0.tool == tool }
+        for tool in shownTools {
+            let options = merged.filter { $0.tool == tool && visibility.showsBucket(tool: tool, id: $0.bucketId) }
             guard !options.isEmpty else { continue }
             // One entry per L2 SubProvider, so Grok Bot is not filed under
             // Cursor — the quota axis, as `AGENTS.md` § 7.1 requires.
@@ -1254,14 +1258,14 @@ struct MenuBarComposerEditor: View {
             }
         }
         paletteQuotaSections = sections
-        paletteLogoTools = ToolType.dedicatedCardProviders
+        paletteLogoTools = shownTools
         // Every mark the Quota row can show that the Logo row could not: the
         // companies with a mark of their own, then the SubProviders with one.
         // Deduplicated by picture, so Gemini and AntiGravity offer Google AI
         // once.
         var brandLogos: [MenuBarBrandLogo] = []
         var marks = Set<BrandMark>()
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in shownTools {
             let logo = MenuBarBrandLogo.company(tool)
             if let mark = logo.brandMark, marks.insert(mark).inserted {
                 brandLogos.append(logo)

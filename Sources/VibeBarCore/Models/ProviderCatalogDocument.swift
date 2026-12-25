@@ -442,8 +442,8 @@ public enum ProviderCatalogDocument {
                     line()
                     line("Grok Bot's usage is filed with Cursor's on the ledger: its dashboard rows are stored on")
                     line("Cursor's ledger tool, and the ledger stores a tool, not a bucket, so its classification is")
-                    line("that tool's SubProvider, Cursor. Every per-tool or per-SubProvider ledger total counts them")
-                    line("as Cursor's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.")
+                    line("that tool's SubProvider, Grok Build. Every per-tool or per-SubProvider ledger total counts them")
+                    line("as Grok Build's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.")
                     line("The harness keeps its own name and mark (Q6).")
                 }
             }
@@ -736,9 +736,9 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Cursor and Bugbot.",
             status: .conflicting,
-            state: "Cursor is its own SpaceXSI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
+            state: "Cursor was renamed Grok Build: the SubProvider shows the new name and keeps the id `cursor`; the harness of the Cursor app's own sessions is still Cursor. The Bugbot share label is filed under it and wears its mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
             candidates: [
-                "Bugbot's parent SubProvider: Cursor, or Grok.",
+                "Bugbot's parent SubProvider: Grok Build, or Grok.",
                 "Bugbot's mark: Cursor's, Grok's, or a new one.",
                 "The Cursor harness: keep it separate, or fold it into Grok Build.",
             ]
@@ -746,7 +746,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Grok Bot's usage.",
             status: .unknown,
-            state: "Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is \"grok-bot\", or whose model name starts with \"grok-bot\", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Cursor, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.",
+            state: "Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is \"grok-bot\", or whose model name starts with \"grok-bot\", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Grok Build, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.",
             candidates: [
                 "(a) Keep it: local sessions without usage, dashboard usage stamped harness Grok Bot and filed with Cursor's (today).",
                 "(b) Stop attributing those events to Grok Bot and leave them under Cursor.",
@@ -757,7 +757,7 @@ public enum ProviderCatalogDocument {
             status: .unknown,
             state: "The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXSI shows. Which accounts form the pool stays the publishing Mac's runtime decision.",
             candidates: [
-                "(a) A product or SubProvider whose members are Grok, Cursor, Grok Bot and Bugbot.",
+                "(a) A product or SubProvider whose members are Grok, Grok Build, Grok Bot and Bugbot.",
                 "(b) A plan or bundle that stays a pool definition outside the product levels (today).",
             ]
         ),

@@ -141,6 +141,7 @@ struct EInkDisplaysSettingsSection: View {
             Task { await loadSnapshotAndPreviews() }
         }
         .onChange(of: quotaService.fieldRegistry) { _, _ in rebuildPickerSections() }
+        .onChange(of: settingsStore.displayVisibility) { _, _ in rebuildPickerSections() }
         .onChange(of: previewSignature) { _, _ in
             if selectedDevice != nil { Task { await refreshPreview() } }
         }
@@ -1504,7 +1505,9 @@ struct EInkDisplaysSettingsSection: View {
     }
 
     private func rebuildPickerSections() {
-        pickerSections = EInkFieldSection.sections(registry: quotaService.fieldRegistry)
+        pickerSections = EInkFieldSection.sections(
+            registry: quotaService.fieldRegistry, visibility: settingsStore.displayVisibility
+        )
     }
 
     /// A group's first pass belongs to the `task` that watches its revision —
@@ -1927,13 +1930,16 @@ struct EInkFieldSection: Identifiable {
     /// The mini window's own provider sections, plus whatever the live
     /// registry has discovered since. Shared with the Studio so both pickers
     /// offer the same buckets under the same headings.
-    static func sections(registry: QuotaFieldRegistry) -> [EInkFieldSection] {
+    static func sections(registry: QuotaFieldRegistry, visibility: DisplayVisibility) -> [EInkFieldSection] {
         var sections = MiniWindowFieldProviderSection.all.map {
             EInkFieldSection(tool: $0.tool, title: $0.title, options: $0.fields)
         }
         for discovered in registry.fields where MenuBarFieldCatalog.field(id: discovered.id) == nil {
             guard let index = sections.firstIndex(where: { $0.tool == discovered.tool }) else { continue }
             sections[index].options.append(MenuBarFieldCatalog.option(for: discovered))
+        }
+        for index in sections.indices {
+            sections[index].options.removeAll { !visibility.showsBucket(tool: $0.tool, id: $0.bucketId) }
         }
         return sections.filter { !$0.options.isEmpty }
     }

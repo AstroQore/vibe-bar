@@ -45,7 +45,7 @@ enum ResetHistoryLanes {
                 // Not `guard let`: an account with no cached quota can still
                 // have recorded cycles, and dropping it here is exactly how a
                 // renamed bucket used to vanish.
-                let quota = environment.quotaService.cachedQuota(for: account.id)
+                let quota = environment.displayedQuota(accountID: account.id)
                 let accountLabel = accounts.count > 1 ? account.displayLabel : nil
                 var liveBucketIds: Set<String> = []
                 for bucket in quota?.buckets ?? [] {
@@ -116,7 +116,9 @@ enum ResetHistoryLanes {
                 registry: registry
             )
         )
-        return out
+        // Last, so a recorded or signed-out lane is dropped by the same rule.
+        let visibility = environment.settingsStore.displayVisibility
+        return out.filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) }
     }
 
     /// Lanes for accounts `AccountStore` no longer lists.

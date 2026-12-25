@@ -101,6 +101,7 @@ struct PopoverRoot: View {
                 // a tab that is not in the strip leaves nothing selected.
                 let pages = OverviewPage.visiblePages(
                     settings: settingsStore.settings,
+                    visibility: settingsStore.displayVisibility,
                     hasDevices: remoteProbeService.hasConfiguration || environment.deviceSync.presentation.isMember
                 )
                 overviewPage = pages.contains(initialPage) ? initialPage : .overview
@@ -229,7 +230,7 @@ struct PopoverRoot: View {
         }
         switch overviewPage {
         case .overview:
-            return settingsStore.settings.visibleCoreProviderList
+            return settingsStore.settings.visibleCoreProviderList.filter(settingsStore.displayVisibility.showsQuotaCard)
         case .openAI: return [.codex]
         case .claude: return [.claude]
         case .googleAI: return ToolType.googleAIPair
@@ -343,10 +344,11 @@ enum OverviewPage: String, CaseIterable, Identifiable {
     /// provider the user actually has.
     static func visiblePages(
         settings: AppSettings,
+        visibility: DisplayVisibility,
         hasDevices: Bool
     ) -> [OverviewPage] {
         [.overview]
-            + settings.visibleCoreProviderList.compactMap(OverviewPage.page(for:))
+            + settings.visibleCoreProviderList.filter(visibility.showsPage).compactMap(OverviewPage.page(for:))
             + (hasDevices ? [.machines] : [])
             + [.misc]
     }
@@ -424,6 +426,7 @@ private struct OverviewPageSwitch: View {
     private var visiblePages: [OverviewPage] {
         OverviewPage.visiblePages(
             settings: settingsStore.settings,
+            visibility: settingsStore.displayVisibility,
             hasDevices: remoteProbeService.hasConfiguration || isInSyncGroup
         )
     }
@@ -444,7 +447,7 @@ private struct OverviewPageSwitch: View {
                 strip(Self.arrangement(pages: pages, selection: selection, folded: folded))
             }
         }
-        .onChange(of: settingsStore.settings.visibleCoreProviders) { _, _ in
+        .onChange(of: settingsStore.displayVisibility) { _, _ in
             fallBackIfSelectionVanished()
         }
         // Disconnecting a workspace removes a tab while the user is standing
@@ -676,10 +679,10 @@ private struct OverviewWaterfall: View {
             // Product-family snapshots are requested only when their matching
             // Overview modules are visible; the aggregation cache makes these
             // reads share the rollup's already-computed inputs.
-            googleAISnapshot: settings.isCoreProviderVisible(.gemini)
+            googleAISnapshot: ToolType.googleAIPair.contains(where: settingsStore.displayVisibility.showsUsage)
                 ? PageModuleCatalog.googleAICostSnapshot(environment: environment)
                 : .empty(tool: .antigravity),
-            grokSnapshot: settings.isCoreProviderVisible(.grok)
+            grokSnapshot: settingsStore.displayVisibility.showsUsage(.grok)
                 ? PageModuleCatalog.grokCostSnapshot(environment: environment)
                 : .empty(tool: .grok)
         )
@@ -808,7 +811,9 @@ private struct OverviewWaterfall: View {
             } else if tool == .grok {
                 GrokCombinedCard(density: density)
             } else {
-                ProviderQuotaCard(tool: tool, density: density, compact: false)
+                // Meta AI's card is Muse Code's, or Muse's when Muse Code is off.
+                let shown = tool.coreProviderMembers.first(where: settingsStore.displayVisibility.showsQuota) ?? tool
+                ProviderQuotaCard(tool: shown, density: density, compact: false)
             }
         case .overviewQuotaHistoryAll:
             // Sits with the quota cards, not with the analytics: it is the
@@ -848,7 +853,7 @@ private struct OverviewWaterfall: View {
                     density: density,
                     snapshotOverride: context.grokSnapshot,
                     titleOverride: L10n.Cost.SpaceXAI.title,
-                    emptyMessageOverride: L10n.Cost.SpaceXAI.empty,
+                    emptyMessageOverride: SourceSwitchCopy.spaceXAICostEmpty,
                     toolNameOverride: ToolType.grok.vendorName,
                     heatmapTitleOverride: L10n.Usage.WhenYouUse.spaceXAI
                 )
@@ -938,6 +943,7 @@ private struct GeminiCombinedCard: View {
             quotaService.inFlightAccountIds.contains($0.id)
         } ?? false
         let anyInFlight = anyGeminiInFlight || antigravityInFlight
+        let visibility = settingsStore.displayVisibility
         let geminiPlanBadge = planBadge(for: .gemini, accountIds: geminiAccounts.map(\.id))
         let antigravityPlanBadge = planBadge(
             for: .antigravity,
@@ -971,61 +977,65 @@ private struct GeminiCombinedCard: View {
                 }
             }
 
-            HStack(alignment: .center, spacing: 6) {
-                ToolBrandIconView(tool: .gemini, size: 13)
-                    .opacity(0.85)
-                Text("Gemini Web")
-                    .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                if let label = geminiPlanBadge {
-                    PlanBadgeView(text: label, fontSize: max(9, density.subtitleFontSize - 1))
+            if visibility.showsQuota(.gemini) {
+                HStack(alignment: .center, spacing: 6) {
+                    ToolBrandIconView(tool: .gemini, size: 13)
+                        .opacity(0.85)
+                    Text("Gemini Web")
+                        .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let label = geminiPlanBadge {
+                        PlanBadgeView(text: label, fontSize: max(9, density.subtitleFontSize - 1))
+                    }
                 }
-            }
 
-            // Gemini Web buckets follow its SubProvider row. AntiGravity gets
-            // an equivalent row below so the two L2 services and their L3
-            // quota/model groups remain visually distinct.
-            ForEach(geminiAccounts, id: \.id) { account in
-                ProviderQuotaCard(
-                    tool: .gemini,
-                    accountId: account.id,
-                    density: density,
-                    compact: false,
-                    embedded: true
-                )
-            }
-            if geminiAccounts.isEmpty {
-                ProviderQuotaCard(
-                    tool: .gemini,
-                    density: density,
-                    compact: false,
-                    embedded: true
-                )
-            }
-
-            HStack(alignment: .center, spacing: 6) {
-                ToolBrandIconView(tool: .antigravity, size: 13)
-                    .opacity(0.85)
-                Text(ToolType.antigravity.toolName)
-                    .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                if let label = antigravityPlanBadge {
-                    PlanBadgeView(
-                        text: label,
-                        fontSize: max(9, density.subtitleFontSize - 1)
+                // Gemini Web buckets follow its SubProvider row. AntiGravity gets
+                // an equivalent row below so the two L2 services and their L3
+                // quota/model groups remain visually distinct.
+                ForEach(geminiAccounts, id: \.id) { account in
+                    ProviderQuotaCard(
+                        tool: .gemini,
+                        accountId: account.id,
+                        density: density,
+                        compact: false,
+                        embedded: true
+                    )
+                }
+                if geminiAccounts.isEmpty {
+                    ProviderQuotaCard(
+                        tool: .gemini,
+                        density: density,
+                        compact: false,
+                        embedded: true
                     )
                 }
             }
-            .padding(.top, 4)
 
-            ProviderQuotaCard(
-                tool: .antigravity,
-                density: density,
-                compact: false,
-                embedded: true
-            )
+            if visibility.showsQuota(.antigravity) {
+                HStack(alignment: .center, spacing: 6) {
+                    ToolBrandIconView(tool: .antigravity, size: 13)
+                        .opacity(0.85)
+                    Text(ToolType.antigravity.toolName)
+                        .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let label = antigravityPlanBadge {
+                        PlanBadgeView(
+                            text: label,
+                            fontSize: max(9, density.subtitleFontSize - 1)
+                        )
+                    }
+                }
+                .padding(.top, 4)
+
+                ProviderQuotaCard(
+                    tool: .antigravity,
+                    density: density,
+                    compact: false,
+                    embedded: true
+                )
+            }
         }
         .padding(density.cardPadding)
         .background(
@@ -1139,7 +1149,7 @@ private struct GrokCombinedCard: View {
                 Spacer(minLength: 4)
                 BorderlessIconButton(
                     systemImage: "arrow.clockwise",
-                    help: unified ? L10n.Common.refresh : L10n.Popover.refreshSpaceXAI
+                    help: L10n.Common.refresh
                 ) {
                     if unified {
                         environment.refresh(.grok)
@@ -1324,14 +1334,12 @@ private struct GeminiCostEmptyCard: View {
             HStack(alignment: .center, spacing: 8) {
                 ProviderSectionTitle(
                     tool: .gemini,
-                    title: L10n.Cost.Provider.title(provider: ToolType.gemini.productName),
+                    title: L10n.Cost.GoogleAI.title,
                     subtitle: L10n.Cost.noUsageYet,
                     titleFontSize: density.titleFontSize,
                     subtitleFontSize: density.subtitleFontSize,
                     iconSize: 16,
-                    badgeSize: 24,
-                    // Titled with the product, so it keeps the product's mark.
-                    showsCompanyMark: false
+                    badgeSize: 24
                 )
                 Spacer(minLength: 4)
             }
@@ -1387,9 +1395,7 @@ private struct OverviewCostSummaryCard: View {
         // Google AI (Gemini + AntiGravity): AntiGravity usage is now
         // captured offline (`.db`) and via the language-server RPC
         // (`.pb`), so it's reliable enough to roll up here.
-        let visibleCostProviders = ToolType.costAwareProviders.filter {
-            settingsStore.settings.isCoreProviderVisible($0)
-        }
+        let visibleCostProviders = ToolType.costAwareProviders.filter(settingsStore.displayVisibility.showsUsage)
         // Ten reduce passes, a per-provider calendar scan for "yesterday", and
         // two peak scans over the combined daily history — all of it derived
         // once per cost refresh in Core rather than once per render pass here.
@@ -2182,8 +2188,9 @@ private struct ProviderPageModule: View {
     /// cookie-backed ones) says how to connect it, rather than reporting the
     /// empty quota as missing utilization.
     private var awaitingSetupHint: String? {
-        guard environment.account(for: context.pageTool)?.source == .notConfigured else { return nil }
-        return ProviderQuotaCard.loginHint(for: context.pageTool)
+        let awaited = context.groups.first?.tool ?? context.pageTool
+        guard environment.account(for: awaited)?.source == .notConfigured else { return nil }
+        return ProviderQuotaCard.loginHint(for: awaited)
     }
 
     var body: some View {
@@ -2201,6 +2208,7 @@ private struct ProviderPageModule: View {
                         ? PageModuleCatalog.quotaRefreshTools(for: context.pageTool)
                         : [],
                     emptyMessage: group.rows.isEmpty && context.pageTool != .codex
+                        && settingsStore.displayVisibility.showsQuota(group.tool)
                         ? (awaitingSetupHint ?? L10n.Quota.Group.noUtilization)
                         : nil
                 )
@@ -2264,7 +2272,7 @@ private struct ProviderPageModule: View {
                     .padding(.vertical, 24)
                     .frame(maxWidth: .infinity)
             } else if context.pageTool == .grok {
-                Text(L10n.Cost.SpaceXAI.empty)
+                Text(SourceSwitchCopy.spaceXAICostEmpty)
                     .font(.system(size: density.subtitleFontSize))
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 24)
@@ -2545,6 +2553,13 @@ struct ProviderQuotaCard: View {
                 if actionError == nil, let liveError = resolvedLiveError {
                     messageRow(text: L10n.Quota.Update.failed(reason: liveError.userFacingMessage), color: .orange)
                 }
+            } else if !settingsStore.displayVisibility.showsMainQuota(tool) {
+                // The windows are switched off: the credits stand on their own.
+                if showsResetCreditInventory, let quota = resolvedQuota {
+                    PageClock(interval: 30) { now in
+                        SubscriptionCreditRows(quota: quota, density: density, now: now)
+                    }
+                }
             } else if let liveError = resolvedLiveError {
                 messageRow(text: liveError.userFacingMessage, color: .orange)
             } else {
@@ -2581,7 +2596,7 @@ struct ProviderQuotaCard: View {
     }
 
     private var resolvedQuota: AccountQuota? {
-        if let account = resolvedAccount, let cached = quotaService.cachedQuota(for: account.id) {
+        if let account = resolvedAccount, let cached = environment.displayedQuota(accountID: account.id) {
             return cached
         }
         return accountId == nil ? environment.quota(for: tool) : nil
@@ -2639,6 +2654,7 @@ struct ProviderQuotaCard: View {
     /// (`DeviceSyncQuotaOverlay`); the note under the rows names it.
     private var visibleBuckets: [QuotaBucket] {
         DeviceSyncQuotaOverlay.buckets(displayBuckets(from: resolvedQuota), remote: syncedReading)
+            .filter { settingsStore.displayVisibility.showsBucket(tool: tool, id: $0.id) }
     }
 
     private var syncedReading: DeviceSyncQuotaSnapshot? {
