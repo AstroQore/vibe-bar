@@ -281,6 +281,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 let reset = """
                     DROP TABLE IF EXISTS grok_desktop_receipts;
                     DROP TABLE IF EXISTS grok_cli_turns;
+                    DROP TABLE IF EXISTS grok_rebuild_turns;
                     DROP TABLE IF EXISTS usage_events;
                     DROP TABLE IF EXISTS usage_daily_rollups;
                     DROP TABLE IF EXISTS ingested_files;
@@ -300,6 +301,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                 source TEXT PRIMARY KEY, owner TEXT NOT NULL, day TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS grok_cli_owner ON grok_cli_turns(owner);
+            CREATE TABLE IF NOT EXISTS grok_rebuild_turns (
+                owner TEXT NOT NULL, source TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(owner, source)
+            );
+            CREATE INDEX IF NOT EXISTS grok_rebuild_day ON grok_rebuild_turns(day);
             CREATE TABLE IF NOT EXISTS grok_desktop_receipts (
                 source TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, replaced INTEGER DEFAULT 0, loop INTEGER DEFAULT 0
             );
@@ -1489,15 +1494,19 @@ public actor UsageEventLedger: CostUsageEventSink {
             ? try scalarText("SELECT value FROM ledger_meta WHERE key = 'grok_share_floor'", []) ?? floor : nil
         var attributedDays: [String: Set<String>] = [:]
         let unifiedCLI = !metadataOnly && batch.tool == .grok && batch.filePath.hasSuffix("/usage.json")
-        func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String) throws {
+        func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String, staging: Bool = false) throws {
             guard unifiedCLI, event.requestStatus != .failed,
                   let session = event.sessionId, let id = event.messageId else { return }
-            try run("INSERT OR REPLACE INTO grok_cli_turns(source, owner, day) VALUES(?,?,?)",
+            let table = staging ? "grok_rebuild_turns" : "grok_cli_turns"
+            try run("INSERT OR REPLACE INTO \(table)(source, owner, day) VALUES(?,?,?)",
                     [.text(GrokDesktopTurn.source(session, id)), .text(batchSource), .text(day)])
         }
         try execute("BEGIN IMMEDIATE")
         do {
-            if unifiedCLI { try run("DELETE FROM grok_cli_turns WHERE owner=?", [.text(batchSource)]) }
+            if unifiedCLI {
+                try run("DELETE FROM grok_cli_turns WHERE owner=?", [.text(batchSource)])
+                try run("DELETE FROM grok_rebuild_turns WHERE owner=?", [.text(batchSource)])
+            }
             let statement = metadataOnly ? nil : try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
             let metadataUpdate = parserVersion > 1 ? try prepare(Self.updateUsageMetadataSQL) : nil
@@ -1564,7 +1573,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
                         )
-                        if tracksFoldedShare { try acceptCLI(event, day: day) }
+                        try acceptCLI(event, day: day, staging: stagesRollups)
                         staged[key, default: StagedRollup()].add(
                             freshInput: freshInput, output: output, cacheRead: cacheRead,
                             cacheCreation: cacheCreation, costMicros: priced.costMicros
@@ -2320,6 +2329,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 }
                 try run("DELETE FROM ingested_files WHERE tool = ?", [.text(migration.tool.rawValue)])
                 if migration.rebuildsRollups {
+                    if migration.tool == .grok { try execute("DELETE FROM grok_rebuild_turns") }
                     try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [.text(migration.tool.rawValue)])
                     try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [.text(migration.tool.rawValue)])
                     try run("DELETE FROM usage_source_rollups WHERE tool = ?", [.text(migration.tool.rawValue)])
@@ -2765,6 +2775,14 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
             let ambiguous = try ambiguousRebuildDays(tool, ownHarnesses: ownHarnesses)
             for day in candidates.subtracting(ambiguous).sorted() {
+                // A staged identity can supersede a desktop stop only when
+                // its day is actually published by this transaction.
+                if tool == .grok {
+                    try run("""
+                        INSERT OR REPLACE INTO grok_cli_turns(source, owner, day)
+                        SELECT source, owner, day FROM grok_rebuild_turns WHERE day = ?
+                        """, [.text(day)])
+                }
                 try run(
                     "DELETE FROM usage_daily_rollups WHERE tool = ? AND day = ? AND harness IN (?, ?)",
                     [toolBinding, .text(day), .text(ownHarnesses[0]), .text(ownHarnesses[1])]
@@ -2809,6 +2827,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     [toolBinding]
                 )
             }
+            if tool == .grok { try execute("DELETE FROM grok_rebuild_turns") }
             try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [toolBinding])
             try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [toolBinding])
             try run(
@@ -2929,6 +2948,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
             if let retentionDay {
                 try run("DELETE FROM grok_cli_turns WHERE day < ?", [.text(retentionDay)])
+                try run("DELETE FROM grok_rebuild_turns WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM grok_desktop_receipts WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM antigravity_legacy_files WHERE last_day < ?", [.text(retentionDay)])
                 // Every table that holds a day's usage — the per-source
@@ -3020,6 +3040,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM grok_desktop_receipts")
             try execute("DELETE FROM grok_cli_turns")
+            try execute("DELETE FROM grok_rebuild_turns")
             try execute("DELETE FROM antigravity_folded")
             try execute("DELETE FROM antigravity_replay")
             try execute("DELETE FROM antigravity_legacy_files")

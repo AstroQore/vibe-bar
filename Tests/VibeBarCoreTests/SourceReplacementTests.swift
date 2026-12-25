@@ -256,6 +256,31 @@ final class SourceReplacementTests: XCTestCase {
         }
     }
 
+    func testGrokRebuildPublishesOnlyCommittedCLIIdentities() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokTurnRebuild")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let day = afterCursorEra.addingTimeInterval(-60 * 86_400)
+        let path = "/synthetic/desktop/usage.json"
+        try await ledger.ingest(batch(.grok, path: path, size: 1, [
+            event(day, input: 500, model: "grok-build")
+        ]))
+        try await ledger.rollupAndPrune(now: afterCursorEra, detailDays: 30, retentionDays: 365)
+        try execute(directory, "DELETE FROM ledger_meta WHERE key = '\(UsageEventLedger.grokTurnUsageReingestKey)'")
+        let upgraded = try UsageEventLedger(url: directory.appendingPathComponent("usage_events.sqlite3"))
+        try await upgraded.runReingestMigrationsIfNeeded()
+        for (size, id) in ["stale", "turn"].enumerated() {
+            let turn = UsageLedgerFixtures.event(date: day, model: "grok-build", input: 60, output: 0,
+                                                 sessionId: "desktop", messageId: id)
+            try await upgraded.ingest(batch(.grok, path: path, size: Int64(size + 2), sourceKey: "owner", [turn]))
+            await upgraded.scanPassFinished(tool: .grok, complete: false)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM grok_cli_turns"), [["0"]])
+        }
+        await upgraded.scanPassFinished(tool: .grok, complete: true)
+        XCTAssertEqual(try ledgerRows(directory, "SELECT source, owner FROM grok_cli_turns"),
+                       [[GrokDesktopTurn.source("desktop", "turn"), "owner"]])
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM grok_rebuild_turns"), [["0"]])
+    }
+
     /// A pass in which one of the tool's batches failed to ingest does not
     /// finish the rebuild, even when the scanner calls it complete.
     func testFailedIngestKeepsTheRebuildPending() async throws {
