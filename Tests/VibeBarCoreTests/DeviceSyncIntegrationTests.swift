@@ -2728,7 +2728,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             XCTFail("A second engine opened the same identity")
         } catch SyncStoreError.identityInUse {
             let snapshot = await sameIdentity.snapshot
-            XCTAssertEqual(snapshot.local, .identityInUse)
+            XCTAssertEqual(snapshot.local, .incomplete)
         }
 
         let cloned = engine(root, "cloned-source", vault: sourceVault)
@@ -2797,6 +2797,63 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await first.stop()
         await second.stop()
         await rescue.stop()
+    }
+
+    func testLoopbackPolicySurvivesCancellationAtResponseHeaders() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let original = engine(root, "first", vault: DeviceSyncTestVault())
+        let draft = try await original.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await original.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        await original.stop()
+        let client = try SyncRelayClient(origin: relay.origin)
+        let workspace = relay.workspace
+        for status in [401, 403] {
+            if status == 403 { try await relay.setSuspended(true) }
+            let token = status == 401 ? Data(count: 32) : credential.token
+            let request = Task {
+                try await SyncRelayClient.$afterResponseHeaders.withValue({ code in
+                    XCTAssertEqual(code, status)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) {
+                    try await client.changes(workspace, token: token, after: "0", wait: 0)
+                }
+            }
+            do {
+                _ = try await request.value
+                XCTFail("Expected policy response")
+            } catch {
+                XCTAssertTrue(request.isCancelled)
+                XCTAssertEqual(error as? SyncRelayError, status == 401 ? .unauthorized : .workspaceSuspended)
+            }
+        }
+    }
+
+    func testSilentLoopbackLongPollHitsResourceTimeout() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let original = engine(root, "first", vault: DeviceSyncTestVault())
+        let draft = try await original.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await original.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        await original.stop()
+        let client = try SyncRelayClient(origin: relay.origin, transport: SyncRelayClient.liveTransport(resourceTimeout: 1))
+        let page = try await client.changes(relay.workspace, token: credential.token, after: "0", wait: 0)
+        XCTAssertTrue(page.drained)
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            _ = try await client.changes(relay.workspace, token: credential.token, after: page.next)
+            XCTFail("The idle 25-second poll should have timed out")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .unavailable) }
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(500))
+        XCTAssertLessThan(elapsed, .seconds(5))
     }
 
     func testOfflineStartupResumesAgainstRestartedRelay() async throws {
