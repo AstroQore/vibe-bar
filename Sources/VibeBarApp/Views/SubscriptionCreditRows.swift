@@ -7,6 +7,7 @@ struct CreditAmountRow: View {
     let value: String
     let density: Theme.Density
     var isCompact = false
+    var isWarning = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
@@ -15,6 +16,7 @@ struct CreditAmountRow: View {
             Text(value)
                 .fontWeight(.semibold)
                 .monospacedDigit()
+                .foregroundStyle(isWarning ? Color.orange : Color.primary)
         }
         .font(.system(size: density.bucketTitleFontSize - (isCompact ? 2 : 1)))
     }
@@ -28,6 +30,9 @@ struct SubscriptionCreditRows: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
+        if let credits = quota.apiCredits {
+            APICreditRows(credits: credits, density: density)
+        }
         if !settingsStore.settings.costData.privacyModeEnabled,
            let extras = quota.providerExtras, extras.tool == quota.tool {
             switch (quota.tool, extras.subscriptionCredits) {

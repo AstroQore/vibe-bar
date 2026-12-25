@@ -137,6 +137,7 @@ public enum MiscProviderConsole {
         case .kiro:                               return "Open kiro.dev"
         case .ollama:                             return "Open ollama.com"
         case .openRouter:                         return "Open openrouter.ai"
+        case .deepSeek:                           return L10n.Status.Card.openStatusPage(host: "platform.deepseek.com")
         case .warp:                               return "Open app.warp.dev"
         case .chatgptChat, .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return "Open status page"

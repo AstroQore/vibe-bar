@@ -10,7 +10,7 @@ extension ToolType {
     public var isPrimary: Bool {
         switch self {
         case .codex, .claude: return true
-        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -92,7 +92,7 @@ extension ToolType {
     public var supportsStatusPage: Bool {
         switch self {
         case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -147,6 +147,7 @@ extension ToolType {
         case .kiro:             return "CLI Usage"
         case .ollama:           return "Cloud"
         case .openRouter:       return "Credits"
+        case .deepSeek:         return L10n.Quota.Misc.creditBalance
         case .warp:             return "Warp AI Credits"
         }
     }
@@ -178,6 +179,7 @@ extension ToolType {
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
         case .openRouter:       return "OpenRouter"
+        case .deepSeek:         return hierarchy.vendor
         case .warp:             return "Warp"
         }
     }
@@ -207,6 +209,7 @@ extension ToolType {
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
         case .openRouter:       return "OpenRouter"
+        case .deepSeek:         return hierarchy.vendor
         case .warp:             return "Warp"
         }
     }
@@ -249,6 +252,7 @@ extension ToolType {
         case .kiro:        return URL(string: "https://kiro.dev/")!
         case .ollama:      return URL(string: "https://ollama.com/")!
         case .openRouter:  return URL(string: "https://openrouter.ai/")!
+        case .deepSeek:    return URL(string: "https://platform.deepseek.com/api_keys")!
         case .warp:        return URL(string: "https://app.warp.dev/")!
         // Not a provider; nothing links here, the value only fills the switch.
         case .noQuotaHarness: return URL(string: "https://vibebar.invalid/")!

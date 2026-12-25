@@ -102,7 +102,7 @@ extension Harness {
         case .chatgptChat, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine,
              .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro,
-             .ollama, .openRouter, .warp, .noQuotaHarness:
+             .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
             // `.noQuotaHarness` rows always carry their harness; there is no
             // single one to assume.
             nil

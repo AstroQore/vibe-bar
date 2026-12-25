@@ -35,6 +35,7 @@ extension ToolType {
         case .kiro:             return ProviderHierarchyCatalog.kiro
         case .ollama:           return ProviderHierarchyCatalog.ollama
         case .openRouter:       return ProviderHierarchyCatalog.openRouter
+        case .deepSeek:         return ProviderHierarchyCatalog.deepSeek
         case .warp:             return ProviderHierarchyCatalog.warp
         case .noQuotaHarness:   return ProviderHierarchyCatalog.noQuotaHarness
         }
@@ -68,6 +69,7 @@ extension ToolType {
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
         case .openRouter:       return "OpenRouter"
+        case .deepSeek:         return hierarchy.tool
         case .warp:             return "Warp"
         }
     }
