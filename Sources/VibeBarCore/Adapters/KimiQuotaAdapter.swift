@@ -581,10 +581,20 @@ enum KimiResponseParser {
         let response = try decodeMembership(data: data)
         var buckets: [QuotaBucket] = []
 
-        // A zero ratio and timestamp alone can be a retired-window placeholder.
+        let fiveHour = makeRateBucket(
+            id: "kimi.rate",
+            title: "5 Hours",
+            shortLabel: "5h",
+            from: response.ratelimitCode5h,
+            windowSeconds: 5 * 3600
+        )
+
+        // The coding windows share usage. Positive five-hour usage makes a
+        // zero weekly ratio suspect even when a limit and reset are present.
         if let limit = response.ratelimitCode7d,
            let ratio = limit.ratio, ratio >= 0,
            limit.limit.map({ $0 > 0 }) ?? (ratio > 0),
+           ratio > 0 || (fiveHour?.usedPercent ?? 0) == 0,
            let weekly = makeRateBucket(
                id: "kimi.weekly",
                title: "Weekly",
@@ -594,13 +604,7 @@ enum KimiResponseParser {
            ), let resetAt = weekly.resetAt, resetAt.timeIntervalSince1970 > 0 {
             buckets.append(weekly)
         }
-        if let fiveHour = makeRateBucket(
-            id: "kimi.rate",
-            title: "5 Hours",
-            shortLabel: "5h",
-            from: response.ratelimitCode5h,
-            windowSeconds: 5 * 3600
-        ) {
+        if let fiveHour {
             buckets.append(fiveHour)
         }
         if let monthly = makeMonthlyBucket(from: response.subscriptionBalance) {

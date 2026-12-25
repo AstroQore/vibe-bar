@@ -229,6 +229,34 @@ final class KimiParserTests: XCTestCase {
         XCTAssertEqual(snapshot.buckets.first?.usedPercent, 0)
     }
 
+    func testMembershipDropsZeroWeeklyWithPositiveFiveHourUsage() throws {
+        let data = Data("""
+        {
+          "ratelimitCode7d": {"enabled":true,"limit":100,"ratio":0,"resetTime":"2026-08-25T01:47:00Z"},
+          "ratelimitCode5h": {"enabled":true,"ratio":0.34,"resetTime":"2026-08-24T01:47:00Z"},
+          "subscriptionBalance": {"feature":"FEATURE_OMNI","type":"SUBSCRIPTION","amountUsedRatio":0.43}
+        }
+        """.utf8)
+
+        let snapshot = try KimiResponseParser.parseMembership(data: data)
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.rate", "kimi.monthly"])
+        XCTAssertEqual(snapshot.buckets.map(\.usedPercent), [34, 43])
+    }
+
+    func testMembershipKeepsZeroWeeklyWhenFiveHourIsAlsoZero() throws {
+        let data = Data("""
+        {
+          "ratelimitCode7d": {"enabled":true,"limit":100,"ratio":0,"resetTime":"2026-08-31T01:47:00Z"},
+          "ratelimitCode5h": {"enabled":true,"ratio":0,"resetTime":"2026-08-24T06:47:00Z"},
+          "subscriptionBalance": {"feature":"FEATURE_OMNI","type":"SUBSCRIPTION","amountUsedRatio":0.43}
+        }
+        """.utf8)
+
+        let snapshot = try KimiResponseParser.parseMembership(data: data)
+        XCTAssertEqual(snapshot.buckets.map(\.id), ["kimi.weekly", "kimi.rate", "kimi.monthly"])
+        XCTAssertEqual(snapshot.buckets.first?.usedPercent, 0)
+    }
+
     func testMembershipWithOnlyWeeklyPlaceholderStillBlocksLegacyWeekly() async throws {
         let membership = Data(#"{"ratelimitCode7d":{"ratio":0}}"#.utf8)
         let recorder = KimiRequestRecorder(responses: [
