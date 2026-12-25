@@ -191,7 +191,7 @@ struct PopoverRoot: View {
         case .openAI: return "OpenAI"
         case .claude: return "Anthropic"
         case .googleAI: return "Google AI"
-        case .grok: return "SpaceXAI"
+        case .grok: return ToolType.grok.vendorName
         case .metaAI: return "Meta AI"
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
@@ -377,7 +377,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
         case .openAI:   return "OpenAI"
         case .claude:   return "Anthropic"
         case .googleAI: return "Google AI"
-        case .grok:     return "SpaceXAI"
+        case .grok:     return ToolType.grok.vendorName
         case .metaAI:   return "Meta AI"
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
@@ -849,7 +849,7 @@ private struct OverviewWaterfall: View {
                     snapshotOverride: context.grokSnapshot,
                     titleOverride: L10n.Cost.SpaceXAI.title,
                     emptyMessageOverride: L10n.Cost.SpaceXAI.empty,
-                    toolNameOverride: "SpaceXAI",
+                    toolNameOverride: ToolType.grok.vendorName,
                     heatmapTitleOverride: L10n.Usage.WhenYouUse.spaceXAI
                 )
             } else {
@@ -2923,16 +2923,16 @@ struct ProviderBucketRow: View {
                let capacity = QuotaCapacityCaption.text(
                    environment: environment,
                    accountId: accountId ?? environment.account(for: tool)?.id,
-                   bucketId: bucket.id
+                   bucket: bucket
                ) {
-                Text(capacity)
+                Text(capacity.text)
                     .font(.system(size: max(8, density.resetCountdownFontSize - 1)))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .minimumScaleFactor(0.85)
                     .padding(.top, -2)
-                    .help(L10n.Quota.Capacity.help)
+                    .help(capacity.help)
             }
         }
     }

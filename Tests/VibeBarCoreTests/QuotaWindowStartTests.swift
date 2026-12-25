@@ -158,7 +158,7 @@ final class QuotaWindowStartTests: XCTestCase {
         )
         XCTAssertEqual(dto.notStarted, true)
         XCTAssertEqual(dto.capacityEstimate?.unreliableReason, "notStarted")
-        XCTAssertEqual(dto.capacityEstimate?.basis, "localLedgerLowerBound")
+        XCTAssertEqual(dto.capacityEstimate?.basis, "device")
         XCTAssertTrue(try keys(dto).isSuperset(of: ["notStarted", "capacityEstimate"]))
     }
 
