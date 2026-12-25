@@ -731,3 +731,27 @@ extension ResetDerivationTests {
         XCTAssertEqual(recovered.first?.lastUsedPercent, 40)
     }
 }
+
+extension ResetDerivationTests {
+    func testPendingObservationGapAcrossCheckpoint() async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        var store = SubscriptionHistoryStore(fileURL: file)
+        let values: [Observation] = [(0,60,600000),(300,0,18000),(20000,65,650000),
+                                     (300000,70,650000),(650300,1,1255100)]
+        let rows = values.map { row($0, window: week, tool: .codex) }
+        for r in rows {
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            await store.flushPendingWrites()
+            if r.at == at(300000) {
+                await store.closeReadingJournal()
+                store = SubscriptionHistoryStore(fileURL: file)
+            }
+        }
+        let batch = SubscriptionHistoryStore.derive(seed: nil, readings: rows, receipts: [])
+        let actual = await store.allSamples()
+        XCTAssertEqual(batch.first?.hasObservationGap, true)
+        XCTAssertEqual(actual.first?.hasObservationGap, true)
+        XCTAssertFalse(try XCTUnwrap(actual.first).isStableCycle)
+        XCTAssertEqual(actual, batch)
+    }
+}

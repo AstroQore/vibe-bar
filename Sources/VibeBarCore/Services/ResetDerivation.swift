@@ -42,6 +42,12 @@ extension SubscriptionHistoryStore {
     /// including the losing side of an alternating run, is local to this call.
     static func derive(seed: SubscriptionWindowSample?, readings: [ResetReading],
                        receipts: [ResetCreditEvent], previous: Date? = nil) -> [SubscriptionWindowSample] {
+        projection(seed: seed, readings: readings, receipts: receipts, previous: previous).cycles
+    }
+
+    static func projection(seed: SubscriptionWindowSample?, readings: [ResetReading],
+                           receipts: [ResetCreditEvent], previous: Date?)
+        -> (cycles: [SubscriptionWindowSample], pendingGap: Bool) {
         var current = seed
         var result: [SubscriptionWindowSample] = []
         var credits = receipts.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
@@ -166,7 +172,7 @@ extension SubscriptionHistoryStore {
             current = old
         }
         if let current { result.append(current) }
-        return result
+        return (result, missedCandidate)
     }
 
     private struct Evidence {

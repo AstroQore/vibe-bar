@@ -243,13 +243,16 @@ public actor SubscriptionHistoryStore {
             }
             if tail[0].at < cut && cut.timeIntervalSince(checkpoint.through) >= 3600 {
                 let prefix = tail.prefix { $0.at <= cut }
-                let head = Self.derive(seed: checkpoint.open, readings: Array(prefix),
-                                       receipts: events, previous: previous)
+                let projection = Self.projection(seed: checkpoint.open, readings: Array(prefix),
+                                                 receipts: events, previous: previous)
+                let head = projection.cycles
                 if let last = prefix.last, head.isEmpty, checkpoint.open == nil {
                     // No deadline yet. This prefix produced no state to carry forward.
                     checkpoint.through = last.at
-                } else if let last = prefix.last, let summary = head.last, summary.lastSeenAt == last.at,
-                   cycles.starts(with: head.dropLast()) {
+                } else if !projection.pendingGap, let last = prefix.last, let summary = head.last,
+                          summary.lastSeenAt == last.at, cycles.starts(with: head.dropLast()) {
+                    // Equal cycles alone cannot prove that the next boundary
+                    // will agree. Retain any gap still waiting for that boundary.
                     let spent = Set(head.compactMap(\.creditResetID))
                     let rest = Self.derive(seed: summary, readings: Array(tail.dropFirst(prefix.count)),
                                            receipts: events.filter { !spent.contains($0.id) },
