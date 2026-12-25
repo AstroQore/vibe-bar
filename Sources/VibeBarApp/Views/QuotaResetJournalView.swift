@@ -141,11 +141,11 @@ struct QuotaResetJournalView: View {
             let visibility = input.visibility
             let timeline = ResetJournalTimeline.items(
                 cycles: quotaService.historyByAccountBucket.values.flatMap { $0 }
-                    .filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+                    .filter { visibility.showsCompany(of: $0.tool) && visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
                 featureResets: quotaService.featureResetHistory
-                    .filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
-                redemptions: quotaService.resetRedemptions.filter { visibility.showsMainQuota($0.resolvedTool) },
-                grants: quotaService.resetCreditGrants.filter { visibility.showsMainQuota($0.resolvedTool) },
+                    .filter { visibility.showsCompany(of: $0.tool) && visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+                redemptions: quotaService.resetRedemptions.filter { visibility.showsCompany(of: $0.resolvedTool) && visibility.showsMainQuota($0.resolvedTool) },
+                grants: quotaService.resetCreditGrants.filter { visibility.showsCompany(of: $0.resolvedTool) && visibility.showsMainQuota($0.resolvedTool) },
                 tools: input.tools,
                 accountId: input.accountId,
                 bucketId: input.bucketId

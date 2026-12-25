@@ -1893,7 +1893,8 @@ extension AppEnvironment {
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
             // A source that is switched off says nothing, here either.
-            guard let quota = quotaService.localCachedQuota(for: account.id).map(settingsStore.displayVisibility.project)
+            guard settingsStore.displayVisibility.showsCompany(of: account.tool),
+                  let quota = quotaService.localCachedQuota(for: account.id).map(settingsStore.displayVisibility.project)
             else { return nil }
             let label: String? = (countsByTool[account.tool] ?? 0) > 1
                 ? account.email.map(EmailMasker.mask)

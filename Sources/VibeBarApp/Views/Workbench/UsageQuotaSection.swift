@@ -82,7 +82,7 @@ struct UsageQuotaSection: View {
     /// Accounts with at least one window, in the popover's provider order.
     private var accounts: [UsageQuotaTable.Account] {
         var out: [UsageQuotaTable.Account] = []
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in ToolType.dedicatedCardProviders where settingsStore.displayVisibility.showsCompany(of: tool) {
             let list = environment.accountStore.accounts(for: tool)
             for account in list {
                 guard let quota = environment.displayedQuota(accountID: account.id), !quota.buckets.isEmpty else { continue }

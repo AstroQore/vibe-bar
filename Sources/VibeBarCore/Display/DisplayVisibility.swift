@@ -125,6 +125,12 @@ public struct DisplayVisibility: Equatable, Sendable {
             && (showsQuotaCard(company) || company.coreProviderMembers.contains(where: showsUsage))
     }
 
+    /// Whether pages, records and alerts cover the tool's company. A company
+    /// only a saved layout still draws is not on any of them.
+    public func showsCompany(of tool: ToolType) -> Bool {
+        tool.coreProviderRepresentative.map(companies.contains) ?? true
+    }
+
     // MARK: Projection
 
     /// The part of a reading that is switched on. The one place buckets and

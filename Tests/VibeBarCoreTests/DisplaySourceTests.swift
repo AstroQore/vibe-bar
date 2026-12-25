@@ -168,12 +168,30 @@ final class DisplaySourceTests: XCTestCase {
         XCTAssertEqual(after.companiesInSavedLayouts, [.codex])
         XCTAssertFalse(visibility.companies.contains(.codex))
         XCTAssertFalse(visibility.showsPage(.codex))
+        XCTAssertFalse(visibility.showsCompany(of: .codex), "records and alerts leave it out")
+        XCTAssertTrue(visibility.showsCompany(of: .claude))
+        XCTAssertTrue(visibility.showsCompany(of: .kimi))
         XCTAssertEqual(visibility.project(strip)?.selectedFieldIds, ["codex.weekly", "claude.weekly"])
 
         after.setCoreProviderVisible(false, for: .codex)
         visibility = DisplayVisibility(settings: after)
         XCTAssertEqual(visibility.project(strip)?.selectedFieldIds, ["claude.weekly"])
         XCTAssertEqual(SettingsStore.migrated(after), after, "the migration runs once")
+    }
+
+    /// A strip that draws only a company's mark names no field of it.
+    func testALogoAloneCountsAsASavedLayout() {
+        var before = settings([.claude])
+        before.displayItems = nil
+        var strip = before.menuBarItem(.compact)
+        strip.isVisible = true
+        strip.composition = MenuBarComposition(isEnabled: true, tokens: [
+            .newLogo(.codex), MenuBarToken(kind: .brandLogo(.company(.gemini))), .newQuota(fieldId: "claude.weekly")
+        ])
+        before.setMenuBarItem(strip)
+        let after = SettingsStore.migrated(before)
+        XCTAssertTrue(after.companiesInSavedLayouts.isSuperset(of: [.codex, .gemini]))
+        XCTAssertEqual(DisplayVisibility(settings: after).project(strip)?.composition, strip.composition)
     }
 
     /// The stock mini window lists every field, which is nobody's choice.

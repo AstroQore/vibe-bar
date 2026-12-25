@@ -2921,7 +2921,8 @@ switch and one connection block, and off means drawn nowhere.
 - Hiding a company reached only the pages before `displayItems` existed. The
   one-time migration records companies a saved layout still drew
   (`company-<tool>/saved-layouts`) so an update removes nothing; using the
-  company's switch clears the record.
+  company's switch clears the record. Pages, reset records and alerts leave
+  such a company out: they ask `showsCompany(of:)`.
 - A new source needs a catalogue entry, a name, a `SourceControls` case, and
   its own way through `project(_:)` if it is not a bucket.
 

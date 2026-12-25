@@ -120,7 +120,7 @@ struct ResetsPage: View {
 
     private func subProviderCycles(now: Date) -> [SubProviderCycle] {
         var out: [SubProviderCycle] = []
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in ToolType.dedicatedCardProviders where settingsStore.displayVisibility.showsCompany(of: tool) {
             let accounts = environment.accountStore.accounts(for: tool)
             for account in accounts {
                 guard let quota = environment.displayedQuota(accountID: account.id),
@@ -422,7 +422,8 @@ struct ResetsPage: View {
         // a raw bucket id into copy.
         let visibility = environment.settingsStore.displayVisibility
         for (key, samples) in pastCycles {
-            guard let tool = samples.first?.tool, visibility.showsBucket(tool: tool, id: key.bucketId) else { continue }
+            guard let tool = samples.first?.tool, visibility.showsCompany(of: tool),
+                  visibility.showsBucket(tool: tool, id: key.bucketId) else { continue }
             let quota = environment.displayedQuota(accountID: key.accountId)
             for sample in samples {
                 guard let at = sample.completedAt, at >= monthStart, at < monthEnd, at <= now else { continue }
@@ -447,7 +448,7 @@ struct ResetsPage: View {
         // Future: scheduled resets from the live quotas. Sub-daily windows
         // (the five-hour lanes) reset several times per cell — they live on
         // the 24-hour timeline above the grid, not in day cells.
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in ToolType.dedicatedCardProviders where settingsStore.displayVisibility.showsCompany(of: tool) {
             for account in environment.accountStore.accounts(for: tool) {
                 guard let quota = environment.displayedQuota(accountID: account.id) else { continue }
                 for bucket in quota.buckets {

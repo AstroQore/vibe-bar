@@ -57,11 +57,22 @@ extension AppSettings {
         var items: [String: Bool] = [:]
         let named = Set(savedLayoutFieldIDs.compactMap {
             EInkDataAssembler.selector(fieldID: $0)?.tool.coreProviderRepresentative
-        })
+        } + savedLogoTools.compactMap(\.coreProviderRepresentative))
         for company in named.subtracting(visibleCoreProviderList) {
             items[DisplayItemID.savedLayouts(of: company).rawValue] = true
         }
         displayItems = items
+    }
+
+    /// Tools whose mark a visible strip draws, with or without a quota.
+    private var savedLogoTools: [ToolType] {
+        menuBarItems.filter(\.isVisible).compactMap(\.composition).filter(\.isEnabled).flatMap(\.tokens).compactMap {
+            switch $0.kind {
+            case let .logo(tool): tool
+            case let .brandLogo(logo): logo.tool
+            default: nil
+            }
+        }
     }
 
     /// Field ids of the layouts a person arranged or has on screen. The stock
