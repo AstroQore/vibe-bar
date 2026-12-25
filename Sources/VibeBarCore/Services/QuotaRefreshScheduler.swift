@@ -300,12 +300,16 @@ public final class QuotaRefreshScheduler {
     }
 
     private func installSystemObservers() {
+        // Dropped in the callback itself: a refresh already queued on the main
+        // actor must not run on an answer from before the change.
+        let exitRegionGuard = service.exitRegionGuard
         #if canImport(AppKit)
         let wake = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            exitRegionGuard.invalidate()
             Task { @MainActor in self?.triggerRefresh() }
         }
         observers.append(wake)
@@ -313,6 +317,7 @@ public final class QuotaRefreshScheduler {
 
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
+            exitRegionGuard.invalidate()
             Task { @MainActor in
                 guard let self else { return }
                 let was = self.lastNetworkStatus

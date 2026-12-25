@@ -198,6 +198,7 @@ public final class QuotaService: ObservableObject {
     private var forecastStore: UsageForecastTimelineStore { isolatedPersistence?.forecast ?? .shared }
 
     private let adapters: [ToolType: any QuotaAdapter]
+    let exitRegionGuard: ExitRegionGuard
     private let mockProvider: () -> Bool
     private let pollInterval: () -> Int
     private let retentionProvider: () -> Int
@@ -218,13 +219,14 @@ public final class QuotaService: ObservableObject {
         initialSubjectAccountIDs: [String]? = nil,
         refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds,
         homeDirectory: String? = nil,
-        persistQuotaSubjects: @escaping () -> Bool = { false }
+        persistQuotaSubjects: @escaping () -> Bool = { false },
+        exitRegionGuard: ExitRegionGuard = .shared
     ) {
         self.init(adapters: adapters, mockProvider: mockProvider, pollInterval: pollInterval, retentionProvider: retentionProvider,
                   initialAccountIds: initialAccountIds, initialSubjectAccountIDs: initialSubjectAccountIDs,
                   refreshTimeoutSeconds: refreshTimeoutSeconds,
                   homeDirectory: homeDirectory, subjectStore: homeDirectory == nil ? .vault : nil,
-                  persistQuotaSubjects: persistQuotaSubjects)
+                  persistQuotaSubjects: persistQuotaSubjects, exitRegionGuard: exitRegionGuard)
     }
 
     init(
@@ -240,6 +242,7 @@ public final class QuotaService: ObservableObject {
         persistQuotaSubjects: @escaping () -> Bool = { false },
         subjectLoadTimeout: Double = 10,
         subjectWriteUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        exitRegionGuard: ExitRegionGuard = .shared,
         writeReadingState: @escaping @Sendable (QuotaAccountReadingStore.States, URL, URL) throws -> Void = {
             try VibeBarLocalStore.writeJSON($0, to: $1, base: $2)
         }
@@ -249,6 +252,7 @@ public final class QuotaService: ObservableObject {
         self.subjectLoadTimeout = subjectLoadTimeout
         self.subjectWriteUptime = subjectWriteUptime
         self.adapters = adapters
+        self.exitRegionGuard = exitRegionGuard
         self.mockProvider = mockProvider
         self.pollInterval = pollInterval
         self.retentionProvider = retentionProvider
@@ -405,6 +409,18 @@ public final class QuotaService: ObservableObject {
             let err = QuotaError.notImplemented
             store(error: err, for: account)
             return cachedOrEmpty(for: account, error: err)
+        }
+
+        // Before the adapter, and outside its time budget: a refused account
+        // must not reach the provider at all, sign-in refresh included.
+        let decision = await exitRegionGuard.evaluate(.tool(account.tool))
+        if clearedDuringFetch.contains(account.id) {
+            return cachedOrEmpty(for: account, error: .noCredential)
+        }
+        if let error = decision.quotaError {
+            SafeLog.net("\(account.tool.rawValue) refresh refused: \(error.logSafeMessage)")
+            store(error: error, for: account)
+            return cachedOrEmpty(for: account, error: error)
         }
 
         let completion = QuotaFetchCompletion()

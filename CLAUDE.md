@@ -140,6 +140,10 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    (and beside it an unfinished creation's request id) in the vault behind
    `ControlPlaneCredentialStore` and only
    `deviceSync.controlPlane` added to `settings.json`
+   (`AGENTS.md` § 7). The exit region guard also writes no file: only
+   `ExitRegionGuard` asks a provider's own host for its country, without a
+   credential, before an account request, and never keeps the exit IP; a new
+   path that contacts a provider with an account must ask it first
    (`AGENTS.md` § 7). Separately, an OAuth refresh may write the renewed tokens
    back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through

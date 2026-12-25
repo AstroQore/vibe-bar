@@ -23,6 +23,10 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// explicit account-events probe. Quota can still use Cursor browser
     /// cookies or the shared pool through Grok on The X Subscription.
     case cursorSessionEncrypted
+    /// `ExitRegionGuard` sent the provider nothing: its hosts are reached
+    /// from `country`, or could not say from where (nil), and the person
+    /// allows only `allowed`.
+    case exitRegionBlocked(country: String?, allowed: [String])
     case parseFailure(String)
     case notImplemented
     case unknown(String)
@@ -40,7 +44,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
             return m.isEmpty
                 ? L10n.Error.network
                 : L10n.Error.networkWithReason(reason: m)
-        case let .accessProtection(status), let .httpStatus(status):
+        case .accessProtection: return L10n.Error.consoleAccessProtection
+        case let .httpStatus(status):
             return L10n.Settings.Models.Error.http(status: status)
         case .rateLimited:     return L10n.Error.rateLimited
         case .openCodeGoSubscriptionRequired: return L10n.Error.openCodeGoSubscriptionRequired
@@ -49,6 +54,10 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
         // or use the X Subscription pool."): the existing settings line says
         // the actionable half.
         case .cursorSessionEncrypted: return L10n.Settings.cursorNoSession
+        case let .exitRegionBlocked(country, allowed):
+            let allowed = allowed.joined(separator: ", ")
+            return country.map { L10n.Error.ExitRegion.blocked(country: $0, allowed: allowed) }
+                ?? L10n.Error.ExitRegion.unknown(allowed: allowed)
         // The adapter's own diagnosis is the whole point of the payload:
         // "no Coding Plan subscription on this account" is actionable in a
         // way "Response format changed" never was. Only a genuinely empty
@@ -76,7 +85,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// first. The pair is deliberately aggressive here — it also eats
     /// dotted hostnames, which a log line can afford to lose.
     public var logSafeMessage: String {
-        SafeLog.sanitize(ProviderDiagnosticRedactor.maskEmails(in: userFacingMessage))
+        if case .exitRegionBlocked = self { return Self.exitRegionSummary }
+        return SafeLog.sanitize(ProviderDiagnosticRedactor.maskEmails(in: userFacingMessage))
     }
 
     /// The projection for the MCP surface, where the reader is an agent
@@ -89,8 +99,13 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// hostnames, and caps the length so a provider stack trace cannot
     /// flood the agent's context.
     public var agentFacingMessage: String {
-        ProviderDiagnosticRedactor.redact(userFacingMessage)
+        if case .exitRegionBlocked = self { return Self.exitRegionSummary }
+        return ProviderDiagnosticRedactor.redact(userFacingMessage)
     }
+
+    /// Where this Mac's traffic comes out stays on its own screen: logs and
+    /// agents hear that the check refused, not which country it saw.
+    private static let exitRegionSummary = "Not refreshed: the exit region check did not pass."
 
     /// True when the failure is about *which credential we hold* rather
     /// than about the response. Drives the cached-quota grace period in
@@ -100,7 +115,7 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
         switch self {
         case .noCredential, .needsLogin, .credentialRejected, .cursorSessionEncrypted:
             return true
-        case .network, .accessProtection, .httpStatus, .rateLimited, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
+        case .network, .accessProtection, .httpStatus, .rateLimited, .exitRegionBlocked, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
             return false
         }
     }
