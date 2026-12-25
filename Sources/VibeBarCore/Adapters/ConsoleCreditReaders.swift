@@ -84,7 +84,7 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
                 .appending(path: "prepaid/credits")
             do {
                 let wallet = try await http.get(url, provider: .anthropic, headers: headers) { data throws(APICreditReadFailure) in
-                    try Self.parseWallet(data, observedAt: observedAt)
+                    try Self.parseWallet(data, observedAt: observedAt, namespace: "anthropic-console:" + organization.uuidString)
                 }
                 wallets.append(wallet)
                 walletNumbers.append(index + 1)
@@ -123,7 +123,9 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
         return organizations
     }
 
-    static func parseWallet(_ data: Data, observedAt: Date) throws(APICreditReadFailure) -> APICreditWallet {
+    static func parseWallet(
+        _ data: Data, observedAt: Date, namespace: String = "anthropic-console"
+    ) throws(APICreditReadFailure) -> APICreditWallet {
         let object = try CreditJSON.decodeCreditObject(data)
         let balance = object["balance"] as? CreditJSON
         let money = balance?["money"] as? CreditJSON
@@ -133,8 +135,8 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
 
         let exponent = credits?.nonNull("exponent") ?? money?.nonNull("exponent")
         let total = minorAmount(object.amount("amount") ?? money?.amount("amount_minor"), exponent: exponent)
-        let grants = tranches(in: object, key: "promo_tranches", kind: .promotional, exponent: exponent, at: observedAt)
-            + tranches(in: object, key: "tranches", kind: .purchased, exponent: exponent, at: observedAt)
+        let grants = tranches(in: object, key: "promo_tranches", kind: .promotional, namespace: namespace, exponent: exponent, at: observedAt)
+            + tranches(in: object, key: "tranches", kind: .purchased, namespace: namespace, exponent: exponent, at: observedAt)
         guard total != nil || !grants.isEmpty else { throw .decodingFailed }
         return APICreditWallet(
             unit: "USD", observedAt: observedAt, total: total, grants: grants,
@@ -143,7 +145,7 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
     }
 
     private static func tranches(
-        in object: CreditJSON, key: String, kind: APICreditGrant.Kind, exponent: Any?, at observedAt: Date
+        in object: CreditJSON, key: String, kind: APICreditGrant.Kind, namespace: String, exponent: Any?, at observedAt: Date
     ) -> [APICreditGrant] {
         object.creditObjects(key).enumerated().compactMap { index, tranche in
             let remainingMoney = (tranche["remaining"] as? CreditJSON)?["money"] as? CreditJSON
@@ -162,7 +164,7 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
                 )
                 : nil
             return tranche.grant(
-                namespace: "anthropic-console", fallbackID: "\(key):\(index)", kind: kind,
+                namespace: namespace, fallbackID: "\(key):\(index)", kind: kind,
                 remaining: remaining, limit: limit, expiresAt: tranche.creditDate("expires_at"),
                 observedAt: observedAt, issuedAt: tranche.creditDate("granted_at")
             )
@@ -191,33 +193,39 @@ public struct TypeSafeConsoleCreditReader: APICreditReader {
     init(http: ConsoleCreditHTTP) { self.http = http }
 
     public func readCredits(using credential: String) async -> Result<APICredits, APICreditReadFailure> {
+        await readCredits(using: credential, namespace: "typesafe-console")
+    }
+
+    func readCredits(using credential: String, namespace: String) async -> Result<APICredits, APICreditReadFailure> {
         guard let header = TypeSafeQuotaAdapter.cookieSpec.minimizedHeader(from: credential) else {
             return .failure(.noCredential)
         }
         do throws(APICreditReadFailure) {
-            return .success(try await readOverview(cookie: header))
+            return .success(try await readOverview(cookie: header, namespace: namespace))
         } catch {
             return .failure(error)
         }
     }
 
-    private func readOverview(cookie: String) async throws(APICreditReadFailure) -> APICredits {
+    private func readOverview(cookie: String, namespace: String) async throws(APICreditReadFailure) -> APICredits {
         try await http.get(
             Self.endpoint, provider: .typeSafe, headers: ["Cookie": cookie, "Origin": "https://console.typesafe.ai"],
             referer: "https://console.typesafe.ai/billing"
         ) { data throws(APICreditReadFailure) in
-            try Self.parse(data, observedAt: Date())
+            try Self.parse(data, observedAt: Date(), namespace: namespace)
         }
     }
 
-    static func parse(_ data: Data, observedAt: Date) throws(APICreditReadFailure) -> APICredits {
+    static func parse(
+        _ data: Data, observedAt: Date, namespace: String = "typesafe-console"
+    ) throws(APICreditReadFailure) -> APICredits {
         let object = try CreditJSON.decodeCreditObject(data)
         guard let billing = object["billing"] as? CreditJSON else { throw .decodingFailed }
         let total = billing.amount("balance")
         let grants = billing.creditObjects("credits").enumerated().compactMap { index, credit -> APICreditGrant? in
             guard let remaining = credit.amount("remaining") else { return nil }
             return credit.grant(
-                namespace: "typesafe-console", fallbackID: String(index), kind: credit.grantKind, remaining: remaining,
+                namespace: namespace, fallbackID: String(index), kind: credit.typeSafeGrantKind, remaining: remaining,
                 limit: credit.amount("amount"), expiresAt: credit.creditDate("expiresAt"), observedAt: observedAt,
                 issuedAt: credit.creditDate("createdAt")
             )
@@ -345,6 +353,21 @@ private extension CreditJSON {
         (self["kind"] as? String).flatMap(APICreditGrant.Kind.init(rawValue:)) ?? .other
     }
 
+    var typeSafeGrantKind: APICreditGrant.Kind {
+        if grantKind != .other { return grantKind }
+        let reason = (self["reason"] as? String)?.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch reason {
+        case "promotional", "promo", "signup_bonus", "welcome_bonus": return .promotional
+        case "subscription", "subscription_grant", "plan_credit": return .subscriptionGrant
+        case "purchased", "purchase", "top_up", "topup": return .purchased
+        case "monthly", "monthly_credit": return .monthly
+        default: return .other
+        }
+    }
+
     func grant(
         namespace: String, fallbackID: String, kind: APICreditGrant.Kind, remaining: Decimal,
         limit: Decimal?, expiresAt: Date?, observedAt: Date, issuedAt: Date? = nil, startsAt: Date? = nil
@@ -354,9 +377,16 @@ private extension CreditJSON {
         else if remaining <= 0 { state = .usedUp }
         else if let startsAt, startsAt > observedAt { state = .pending }
         else { state = .available }
+        let suppliedID = (self["id"] as? String).flatMap { $0.isEmpty ? nil : "id:" + $0 }
+        // Some ledgers omit an ID but give both ends of the grant. A
+        // timestamp pair scoped to this wallet survives array reordering.
+        let datedID = if let issued = issuedAt ?? startsAt, let expiresAt {
+            "dated:\(kind.rawValue):\(issued.timeIntervalSince1970):\(expiresAt.timeIntervalSince1970)"
+        } else { nil as String? }
+        let stableID = suppliedID ?? datedID
         return APICreditGrant(
-            namespace: namespace, providerID: (self["id"] as? String).map { "id:" + $0 } ?? "row:" + fallbackID,
-            kind: kind, state: state, remaining: remaining, limit: limit,
+            namespace: namespace, providerID: stableID ?? "row:" + fallbackID,
+            kind: kind, state: state, hasStableID: stableID != nil, remaining: remaining, limit: limit,
             issuedAt: issuedAt, startsAt: startsAt, expiresAt: expiresAt
         )
     }

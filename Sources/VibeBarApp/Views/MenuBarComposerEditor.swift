@@ -1231,7 +1231,7 @@ struct MenuBarComposerEditor: View {
         liveFieldIds = MenuBarStripResolver.liveFieldIds(environment: environment)
 
         var sections: [PaletteQuotaSection] = []
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in MenuBarFieldCatalog.fieldProviderTools {
             let options = merged.filter { $0.tool == tool }
             guard !options.isEmpty else { continue }
             // One entry per L2 SubProvider, so Grok Bot is not filed under

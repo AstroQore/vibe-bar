@@ -282,6 +282,9 @@ last three columns are other names the code gives the same provider (`ToolType.d
 | DeepSeek | DeepSeek | `deepseek` | *not applicable* | `deepSeek` | DeepSeek | `deepseek` | DeepSeek | DeepSeek | DeepSeek |
 | TypeSafe | TypeSafe | `typesafe` | *not applicable* | `typeSafe` | TypeSafe | `typesafe` | TypeSafe | TypeSafe | TypeSafe |
 
+Kimi accounts can report a rolling five-hour window and a shared monthly credit pool.
+The `kimi.weekly` bucket is optional and appears only when the account reports a usable weekly window.
+
 ## Harnesses with no tracked quota
 
 Ledger tool `noQuotaHarness`, no SubProvider: each request is priced from its model label

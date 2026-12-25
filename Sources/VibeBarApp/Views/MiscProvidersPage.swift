@@ -396,7 +396,7 @@ private struct MiscQuotaBody: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                if let apiCredits, !hidesMoney {
+                if let apiCredits {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     APICreditRows(credits: apiCredits, density: density, isCompact: isCompact)
                         .quotaReading(reading)

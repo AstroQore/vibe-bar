@@ -176,6 +176,15 @@ public enum QuotaAlertEvaluator {
                 && now.timeIntervalSince(snapshot.queriedAt) <= maxReadingAge
                 && snapshot.queriedAt.timeIntervalSince(now) <= sameCycleTolerance
             guard fresh else { continue }
+            // A fresh Kimi reading without Weekly can mean the plan retired it.
+            if snapshot.tool == .kimi, !snapshot.buckets.contains(where: { $0.id == "kimi.weekly" }) {
+                let windowKey = "|\(snapshot.accountId)|kimi.weekly"
+                let thresholdPrefix = QuotaAlert.Kind.usageThreshold.rawValue + windowKey + "|"
+                let reminderKey = QuotaAlert.Kind.unusedBeforeReset.rawValue + windowKey
+                next.marks = next.marks.filter { key, _ in
+                    !key.hasPrefix(thresholdPrefix) && key != reminderKey
+                }
+            }
             let muted = settings.isMuted(snapshot.tool)
             for kind in QuotaAlert.Kind.allCases where isEnabled(kind, settings) {
                 let baselineKey = kind.rawValue + "|" + snapshot.accountId

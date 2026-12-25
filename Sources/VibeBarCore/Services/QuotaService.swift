@@ -178,6 +178,7 @@ public final class QuotaService: ObservableObject {
         let cache: QuotaCacheWriter
         let fill: UsageFillTimelineStore
         let history: SubscriptionHistoryStore
+        let apiCreditHistory: APICreditForecastStore
         let forecast: UsageForecastTimelineStore
 
         init(paths: VibeBarLocalStore.QuotaPaths) {
@@ -188,6 +189,7 @@ public final class QuotaService: ObservableObject {
             )
             fill = UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL, legacyJSONURL: paths.fillTimelineURL)
             history = SubscriptionHistoryStore(fileURL: paths.subscriptionHistoryURL)
+            apiCreditHistory = APICreditForecastStore(base: paths.base)
             forecast = UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL,
                                                   legacyJSONURL: paths.forecastTimelineURL)
         }
@@ -502,6 +504,13 @@ public final class QuotaService: ObservableObject {
                     previous: lastSuccessByAccount[account.id]?.buckets,
                     now: Date()
                 )
+            }
+            if let credits = quota.apiCredits, credits.wallets.contains(where: { !$0.grants.isEmpty }) {
+                let store = isolatedPersistence?.apiCreditHistory ?? APICreditForecastStore.shared
+                await store.observe(credits)
+                if clearedDuringFetch.contains(account.id) {
+                    return cachedOrEmpty(for: account, error: .noCredential)
+                }
             }
             return storeReading(quota, identity: account)
         case let .completed(.failure(qe)):

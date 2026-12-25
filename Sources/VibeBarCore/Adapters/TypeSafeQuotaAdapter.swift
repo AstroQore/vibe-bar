@@ -22,13 +22,14 @@ public struct TypeSafeQuotaAdapter: QuotaAdapter {
             spec: Self.cookieSpec, account: account, resolutions: resolutions,
             retryFailure: { $0.isCredentialState }
         ) { resolution in
-            try await fetch(cookie: resolution.header, for: account)
+            try await fetch(cookie: resolution.header, for: account, slotID: resolution.slotID)
         }
         return MiscQuotaAggregator.aggregate(tool: tool, account: account, results: results, queriedAt: Date())
     }
 
-    func fetch(cookie: String, for account: AccountIdentity) async throws -> AccountQuota {
-        switch await reader.readCredits(using: cookie) {
+    func fetch(cookie: String, for account: AccountIdentity, slotID: UUID? = nil) async throws -> AccountQuota {
+        let namespace = "typesafe-console:" + account.id + ":" + (slotID?.uuidString ?? "default")
+        switch await reader.readCredits(using: cookie, namespace: namespace) {
         case let .success(credits):
             guard let observedAt = credits.wallets.first?.observedAt else { throw QuotaError.parseFailure("") }
             return AccountQuota(

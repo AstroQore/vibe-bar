@@ -67,6 +67,26 @@ final class QuotaAlertEvaluatorTests: XCTestCase {
         XCTAssertFalse(result.stateChanged)
     }
 
+    func testFreshKimiReadingClearsOnlyItsMissingWeeklyMarks() {
+        let old = snapshot([
+            bucket("kimi.weekly", used: 96),
+            bucket("kimi.monthly", used: 96)
+        ], tool: .kimi)
+        let other = snapshot([bucket("kimi.weekly", used: 96)], account: "acct-2", tool: .kimi)
+        var state = baselined([old, other])
+        let reminder = "unusedBeforeReset|acct-1|kimi.weekly"
+        state.marks[reminder] = .init(at: now, cycle: now.addingTimeInterval(3 * 86_400))
+
+        let monthly = [bucket("kimi.monthly", used: 96)]
+        let retained = run([snapshot(monthly, tool: .kimi, retained: true), other], state: state)
+        XCTAssertEqual(retained.state.marks, state.marks)
+
+        let refreshed = run([snapshot(monthly, tool: .kimi), other], state: state)
+        XCTAssertTrue(refreshed.alerts.isEmpty)
+        let expected = state.marks.filter { !$0.key.contains("|acct-1|kimi.weekly") }
+        XCTAssertEqual(refreshed.state.marks, expected)
+    }
+
     // MARK: - Thresholds
 
     func testCrossingAThresholdAlertsOnceWithTheHighest() {

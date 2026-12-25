@@ -148,17 +148,9 @@ struct ConsoleCreditResultRows: View {
                 consoleCreditCaption(L10n.Error.credentialRejected + " · " + AppLocale.number(coverage.denied))
             }
         }
-        ForEach(credits.wallets.indices, id: \.self) { index in
-            let wallet = credits.wallets[index]
-            if index > 0 { Divider().opacity(0.25) }
-            if let coverage = credits.organizations, coverage.total > 1 {
-                consoleCreditCaption(
-                    L10n.Workbench.Usage.Quota.Column.account + " " + AppLocale.number(coverage.walletNumbers[index])
-                )
-            }
-            APICreditRows(credits: APICredits(wallets: [wallet], source: credits.source), density: density)
-                .id(wallet)
-            let updated = L10n.Workbench.Status.updated(time: AppLocale.string(wallet.observedAt, template: "yMMMdjm"))
+        if let updatedAt = credits.wallets.first?.observedAt {
+            APICreditRows(credits: credits, density: density)
+            let updated = L10n.Workbench.Status.updated(time: AppLocale.string(updatedAt, template: "yMMMdjm"))
             consoleCreditCaption(stale ? L10n.Popover.Machines.Freshness.stale + " · " + updated : updated)
         }
     }

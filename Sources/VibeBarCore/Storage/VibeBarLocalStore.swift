@@ -61,6 +61,7 @@ public enum VibeBarLocalStore {
             self.base = base
         }
 
+        var apiCreditHistoryURL: URL { base.appendingPathComponent("api_credit_history.json") }
         var quotaDirectory: URL { base.appendingPathComponent("quotas", isDirectory: true) }
         var quotaAccountReadingStateURL: URL { base.appendingPathComponent("quota_account_readings.json") }
         var subscriptionHistoryURL: URL { base.appendingPathComponent("subscription_history.json") }
