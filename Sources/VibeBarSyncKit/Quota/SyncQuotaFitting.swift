@@ -40,31 +40,39 @@ public enum SyncQuotaFitting {
         guard let accounts = snapshot["accounts"]?.items else {
             return Result(snapshot: nil, stages: ["invalid_snapshot"], presentationRemoved: [])
         }
-        let presentation: (value: SyncJSON, removed: [SyncJSON])
+        // Only a publisher that knows device_local adds its marker.
+        // Size fitting must preserve absent and malformed presentation values.
+        let presentation: (value: SyncJSON, removed: [SyncJSON])?
         do {
-            presentation = try fitPresentation(.object(snapshot["presentation"]?.dictionary ?? [:]))
+            presentation = try snapshot["presentation"].flatMap {
+                guard $0.dictionary != nil else { return nil }
+                return try fitPresentation($0)
+            }
         } catch let failure as SyncProtocolError where failure.code == "presentation_size" {
             return Result(snapshot: nil, stages: ["delete"], presentationRemoved: [])
         }
+        let removed = presentation?.removed ?? []
         guard !accounts.isEmpty else {
-            return Result(snapshot: nil, stages: ["empty"], presentationRemoved: presentation.removed)
+            return Result(snapshot: nil, stages: ["empty"], presentationRemoved: removed)
         }
-        let full = snapshot.setting("presentation", presentation.value)
+        let full = presentation.map { snapshot.setting("presentation", $0.value) } ?? snapshot
         if try full.encoded().count <= limit {
-            return Result(snapshot: full, stages: [], presentationRemoved: presentation.removed)
+            return Result(snapshot: full, stages: [], presentationRemoved: removed)
         }
         let unshared = removing(from: full, bucketFields: ["shares", "window_estimate"])
         let firstStage = ["shares_and_estimates"]
         if try unshared.encoded().count <= limit {
-            return Result(snapshot: unshared, stages: firstStage, presentationRemoved: presentation.removed)
+            return Result(snapshot: unshared, stages: firstStage, presentationRemoved: removed)
         }
-        let stripped = stripAmounts(unshared).setting("presentation",
-            presentation.value.without(["hidden_buckets", "hidden_amounts"]))
+        let amountsRemoved = stripAmounts(unshared)
+        let stripped = presentation.map {
+            amountsRemoved.setting("presentation", $0.value.without(["hidden_buckets", "hidden_amounts"]))
+        } ?? amountsRemoved
         let secondStage = firstStage + ["amounts_and_hiding"]
         if try stripped.encoded().count <= limit {
-            return Result(snapshot: stripped, stages: secondStage, presentationRemoved: presentation.removed)
+            return Result(snapshot: stripped, stages: secondStage, presentationRemoved: removed)
         }
-        return Result(snapshot: nil, stages: secondStage + ["delete"], presentationRemoved: presentation.removed)
+        return Result(snapshot: nil, stages: secondStage + ["delete"], presentationRemoved: removed)
     }
 
     /// Strip the complete candidate, then fit that result independently of
