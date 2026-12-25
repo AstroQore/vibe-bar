@@ -88,7 +88,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             MenuBarFieldCatalog.migratedFieldIds(["cursor.grok_bot_weekly"]),
             ["cursor.grok_bot_weekly"]
         )
-        let sliced = MenuBarFieldCatalog.chatGPTChatFields + MenuBarFieldCatalog.codexFields + MenuBarFieldCatalog.claudeFields
+        let sliced = MenuBarFieldCatalog.codexFields + MenuBarFieldCatalog.claudeFields
             + MenuBarFieldCatalog.geminiFields + MenuBarFieldCatalog.antigravityFields
             + MenuBarFieldCatalog.grokFields + MenuBarFieldCatalog.cursorFields
             + MenuBarFieldCatalog.grokBotFields + MenuBarFieldCatalog.museFields
@@ -110,11 +110,11 @@ final class MenuBarFieldCatalogTests: XCTestCase {
     /// rides Cursor's adapter but must not sit inside Cursor's section.
     func testSubProviderGroupsFollowTheQuotaHierarchy() {
         let groups = allSelectedGroups()
-        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXAI", "Meta AI", "Cognition", "Mistral AI"])
+        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXSI", "Meta AI", "Cognition", "Mistral AI"])
         XCTAssertEqual(
             groups.map { $0.subProviders.map(\.name) },
             [
-                ["ChatGPT Chat", "ChatGPT Agentic"],
+                ["ChatGPT Agentic"],
                 ["Claude"],
                 ["Gemini Web", "AntiGravity"],
                 ["Grok", "Cursor", "Grok Bot"],
@@ -172,7 +172,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             for: ToolType.dedicatedCardProviders,
             selectedFieldIds: selected
         )
-        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXAI"])
+        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXSI"])
         XCTAssertEqual(
             groups.map { $0.subProviders.map(\.name) },
             [["ChatGPT Agentic"], ["Claude"], ["AntiGravity"], ["Grok Bot"]]
@@ -193,7 +193,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             for: ToolType.dedicatedCardProviders,
             selectedFieldIds: ["cursor.models"]
         )
-        XCTAssertEqual(onlyCursor.map(\.company), ["SpaceXAI"])
+        XCTAssertEqual(onlyCursor.map(\.company), ["SpaceXSI"])
         XCTAssertEqual(onlyCursor.first?.accentTool, .cursor)
         XCTAssertEqual(onlyCursor.flatMap { $0.subProviders.map(\.name) }, ["Cursor"])
     }

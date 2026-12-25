@@ -166,6 +166,10 @@ cp "$ROOT/THIRD_PARTY_NOTICES.md" \
     "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp -R "$ROOT/Resources/ThirdPartyLicenses" \
     "$APP_DIR/Contents/Resources/ThirdPartyLicenses"
+# The sync kernel is linked into the binary and carries its own licence
+# (Apache-2.0), so its text ships with the app too.
+cp "$ROOT/Sources/VibeBarSyncKit/LICENSE" \
+    "$APP_DIR/Contents/Resources/VibeBarSyncKit-LICENSE.txt"
 
 # The app icon. `Resources/AppIcon.icon` is the Icon Composer package — the
 # layered Liquid Glass source macOS 26 renders in every appearance (default,
@@ -290,6 +294,10 @@ for license_name in CodexBar SweetCookieKit Sparkle LobeIcons SimpleIcons Zstand
 done
 if [[ ! -f "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md" ]]; then
     echo "Packaged third-party notices are incomplete." >&2
+    exit 1
+fi
+if [[ ! -f "$APP_DIR/Contents/Resources/VibeBarSyncKit-LICENSE.txt" ]]; then
+    echo "Packaged sync kernel licence is missing." >&2
     exit 1
 fi
 

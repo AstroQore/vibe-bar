@@ -5,6 +5,7 @@ extension DeviceSyncEngine {
         let subjects: [String: UsageSummaryInput.SubjectRevision]
         let chains: [String: [UsageSummaryInput.SubjectRevision]]
         let paused: Set<String>
+        let grants: [String: SyncUsageSummary.Grant]
         let handoffs: [String: Int64]
     }
 
@@ -33,24 +34,37 @@ extension DeviceSyncEngine {
             try syncRequire((head?.base ?? 0) == binding.reset && (head?.number ?? 0) == expectedHead, "legacy_scope")
             // Flush only replays an already-signed envelope. Everything
             // below this point would create a new signature.
-            try await self.authorizeLegacyUsage(changes, current: current, complete: complete, shareEpoch: shareEpoch)
-            let pending = try await self.makeCommit("usage", work: Self.plaintext(changes, reset: false, complete: complete))
+            let state = try await self.authorizeLegacyUsage(changes, current: current, complete: complete, shareEpoch: shareEpoch)
+            let authorization = UsageAuthorityAuthorization.legacyConsent { isolatedStore, sign in
+                let mark = try isolatedStore.usageSummaryReadMark(includeDevice: true)
+                let accepted = try isolatedStore.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest
+                let closed = try isolatedStore.closedUsageGrants(workspace: current.workspace)
+                try syncRequire(mark == state.mark && accepted == state.accepted &&
+                    closed == state.input.closedGrants,
+                                "legacy_sharing_changed")
+                return try sign()
+            }
+            let pending = try await self.makeCommit("usage", work: Self.plaintext(changes, reset: false, complete: complete),
+                                                    authorizeUsageAuthority: authorization)
             try await self.store.save(pending)
             try await self.send(pending)
         }
     }
 
     private func authorizeLegacyUsage(_ changes: [SyncMutation], current: Context, complete: Bool,
-                                      shareEpoch: String?) async throws {
-        let controls = try await legacyForwardingControls(now: timing.wallSeconds())
+                                      shareEpoch: String?) async throws -> UsageDecisionState {
+        let state = try await usageDecisionState(current, now: timing.wallSeconds())
+        let selected = state.resolved
+        let controls = LegacyForwardingControls(subjects: selected.subjects.selected, chains: selected.subjects.chains,
+                                                paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: selected.vias.compactMapValues(\.bound))
         let journal = try await store.legacyUsageJournal()
         let planned = journal?["coverage"]
         let cleanupPlan = planned.flatMap(UsageSummaryInput.coverage)
         var withdrawalChanges: [String: SyncJSON] = [:]
         if let cleanupPlan, cleanupPlan.state == "withdrawn", cleanupPlan.factCount == 0 {
-            let coverageID = "v1cov/\(cleanupPlan.via)"
+            let coverageID = "v1cov/\(cleanupPlan.subject)"
             for row in journal?["chunks"]?.items?.flatMap({ $0.items ?? [] }) ?? [] {
-                guard let id = row["id"]?.text, Self.legacyUsageVia(id) == cleanupPlan.via,
+                guard let id = row["id"]?.text, Self.legacyUsageSubject(id) == cleanupPlan.subject,
                       withdrawalChanges[id] == nil else { throw SyncProtocolError("legacy_sharing_changed") }
                 let allowed = id == coverageID
                     ? row["deleted"] == .bool(false) && row["payload"] == planned
@@ -59,14 +73,14 @@ extension DeviceSyncEngine {
                 withdrawalChanges[id] = row
             }
         }
-        var closingVia: String?
+        var closingSubject: String?
         for change in changes {
-            guard let via = Self.legacyUsageVia(change.identifier) else { throw SyncProtocolError("legacy_scope") }
-            let coverageID = "v1cov/\(via)"
+            guard let subject = Self.legacyUsageSubject(change.identifier) else { throw SyncProtocolError("legacy_scope") }
+            let coverageID = "v1cov/\(subject)"
             if let payload = change.payload {
                 let kind = change.identifier == coverageID ? "usage_legacy_coverage" : "usage_legacy_hour"
                 try syncRequire(payload["id"] == .string(change.identifier) && payload["kind"] == .string(kind)
-                                && payload["via"] == .string(via) && payload["subject"]?.text != nil,
+                                && payload["subject"] == .string(subject),
                                 "legacy_scope")
             }
             let archived: SyncJSON?
@@ -80,16 +94,12 @@ extension DeviceSyncEngine {
             } else {
                 archived = nil
             }
-            let candidates = controls.subjects.values.filter { $0.importer == current.device && $0.legacyProducer == via }
-            let uniqueSubject = candidates.count == 1 ? candidates.first?.subject : nil
-            guard let subject = change.payload?["subject"]?.text ?? archived?["subject"]?.text
-                    ?? (cleanupPlan?.via == via ? cleanupPlan?.subject : nil) ?? uniqueSubject,
-                  ((change.payload ?? archived)?["via"]?.text ?? via) == via else {
+            let selected = controls.subjects[subject]
+            guard let via = selected?.legacyProducer ?? (cleanupPlan?.subject == subject ? cleanupPlan?.via : nil),
+                  (change.payload ?? archived).map({ $0["subject"] == .string(subject) && $0["via"] == .string(via) }) ?? true else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            let selected = controls.subjects[subject]
-            let chain = controls.chains[subject]
-            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            let epoch = controls.grants[subject]?.generation
             if selected?.importer == current.device, selected?.legacyProducer == via, selected?.sharing == true,
                !controls.paused.contains(subject), shareEpoch == nil || epoch == shareEpoch { continue }
 
@@ -104,13 +114,13 @@ extension DeviceSyncEngine {
                   !complete || changes.contains(where: { $0.identifier == coverageID && $0.payload == planned }) else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            closingVia = via
+            closingSubject = subject
         }
-        if complete, let via = closingVia {
+        if complete, let subject = closingSubject {
             let deleting = Set(changes.filter { $0.payload == nil }.map(\.identifier))
             let receipts = try await store.publishedUsage(now: timing.wallSeconds())
             let remaining = receipts.contains { id, receipt in
-                id.hasPrefix("v1/\(via)/") && !receipt.digest.isEmpty && !deleting.contains(id)
+                id.hasPrefix("v1/\(subject)/") && !receipt.digest.isEmpty && !deleting.contains(id)
             }
             try syncRequire(!remaining, "legacy_sharing_changed")
         }
@@ -122,15 +132,15 @@ extension DeviceSyncEngine {
                   selected.sharing, !controls.paused.contains(selected.subject) else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            let chain = controls.chains[selected.subject]
-            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            let epoch = controls.grants[selected.subject]?.generation
             try syncRequire(shareEpoch == nil || epoch == shareEpoch, "legacy_sharing_changed")
         }
+        return state
     }
 
     private func legacyForwardingMember(writing: Bool = true) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && allowLoopback &&
+        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused && allowLoopback &&
             current.configuration.origin.url.host == "127.0.0.1", "legacy_forwarding_disabled")
         try Self.requireFull(current)
         return current
@@ -138,51 +148,20 @@ extension DeviceSyncEngine {
 
     func legacyForwardingControls(now: Int64) async throws -> LegacyForwardingControls {
         let current = try await legacyForwardingMember(writing: false)
-        let pin = current.pin!
-        let roster = pin.latest!
-        let full = roster.devices.values.filter { $0.kind == .full }
-        let heads = try await store.visibleHeads(collection: SyncCollection.usageSummary)
-        var owners: Set<String> = []
-        var unavailable: Set<String> = []
-        for owner in full {
-            let head = try heads[owner.id].map { try SyncHead(SyncJSON.parse($0)) }
-            if SyncUsageSummary.unavailable(owner, collection: SyncCollection.usageSummary, verified: head) {
-                unavailable.insert(owner.id)
-            } else if owner.active || (head != nil && head?.checkpoint == owner.last?[SyncCollection.usageSummary]) {
-                owners.insert(owner.id)
+        let selected = try await usageDecisionState(current, now: now).resolved
+        var handoffs: [String: Int64] = [:]
+        let byProducer = Dictionary(grouping: selected.subjects.selected.values.filter { $0.legacyProducer != nil },
+                                    by: \.legacyProducer)
+        for (via, state) in selected.vias {
+            guard let bound = state.bound else { continue }
+            if let subject = state.evidence?.subject {
+                handoffs[subject] = bound
+            } else if let candidates = byProducer[via], candidates.count == 1, let subject = candidates.first {
+                handoffs[subject.subject] = bound
             }
         }
-        let index = try await store.legacyUsageIndex(usageOwners: [], summaryOwners: owners, readHistory: false)
-        var claims: [SyncUsageSummary.Claim] = []
-        var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
-        var manifests: [SyncUsageSummary.Manifest] = []
-        for owner in owners {
-            let rows = try await store.visible(owner: owner, collection: SyncCollection.usageSummary,
-                                               maximumPayloadBytes: SyncCollection.usageDayPayloadLimit)
-            for row in rows {
-                switch row["kind"]?.text {
-                case "usage_summary_authority":
-                    if let claim = try? SyncUsageSummary.Claim(row, owner: owner) { claims.append(claim) }
-                case "usage_summary_checkpoint":
-                    if let checkpoint = try? SyncUsageSummary.Checkpoint(row) { checkpoints[owner, default: []].append(checkpoint) }
-                case "usage_summary_manifest":
-                    if let manifest = try? SyncUsageSummary.Manifest(row) { manifests.append(manifest) }
-                default: break
-                }
-            }
-        }
-        let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
-                                                    roster: pin, unavailableOwners: unavailable, omittableInputs: [])
-        let devices = try await legacyForwardingDevices(roster)
-        let observed = try await store.legacyObservedWithdrawals(workspace: current.workspace, owner: current.device)
-        let accepted = try await store.acceptedUsageSummary(workspace: current.workspace)
-        let states = accepted?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []
-        let input = UsageSummaryInput(now: now, pricing: .init(revision: "", digest: ""),
-            devices: devices, subjects: index.subjects, handoffs: index.handoffs, validClaims: authority.validClaims,
-            reference: .init(states: states), unavailableSummaryOwners: unavailable, observedWithdrawals: observed)
-        let selected = SyncUsageSummary.resolve(input)
         return .init(subjects: selected.subjects.selected, chains: selected.subjects.chains,
-                     paused: selected.subjects.paused, handoffs: selected.vias.compactMapValues(\.bound))
+                     paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: handoffs)
     }
 
 #if DEBUG
@@ -192,6 +171,7 @@ extension DeviceSyncEngine {
                         "legacy_forwarding_requires_loopback")
         try Self.requireFull(current)
         legacyUsageDebugScope = (current.workspace, current.device)
+        usageAuthorityReadsPaused = false
         do { try await ensureCurrentCollections() }
         catch {
             legacyUsageDebugScope = nil
@@ -200,47 +180,26 @@ extension DeviceSyncEngine {
     }
 
     func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
-                                 enabled: Bool, now: Int64) async throws {
-        let current = try await legacyForwardingMember()
+                                 enabled: Bool, now: Int64, restoring withdrawal: String? = nil) async throws {
+        _ = try await legacyForwardingMember()
         try await pull()
-        let controls = try await legacyForwardingControls(now: now)
-        let ws = workspace.uuidString.lowercased()
-        let via = producer.uuidString.lowercased()
-        let subject = UsageSummaryInput.subjectID(workspace: ws, producer: via)
-        let previous = controls.subjects[subject]
-        if previous?.sharing == enabled || (previous == nil && !enabled) { return }
-        if enabled, let previous {
-            try syncRequire(previous.importer == current.device && !controls.paused.contains(subject), "legacy_sharing_paused")
+        let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(), producer: producer.uuidString.lowercased())
+        let selected = try await legacyForwardingControls(now: now).subjects[subject]
+        if selected?.sharing == enabled || (selected == nil && !enabled) { return }
+        let operation: UsageDecisionOperation
+        if let selected {
+            if enabled {
+                guard let withdrawal else { throw SyncProtocolError("usage_decision_withdrawal") }
+                operation = .restore(subject: subject, withdrawal: withdrawal)
+            } else {
+                operation = .withdraw(subject: subject)
+            }
+        } else {
+            operation = .legacyRoot(workspace: workspace, producer: producer, name: name, timeZone: timeZone)
         }
-        try syncRequire(previous != nil || !controls.paused.contains(subject), "legacy_sharing_paused")
-        let revision = (previous?.revision ?? 0) + 1
-        let id = "subject/\(subject)/\(revision)"
-        let wire: SyncJSON = .object([
-            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string(id),
-            "subject": .string(subject), "revision": .int(revision), "previous": previous.map { .string($0.digest) } ?? .null,
-            "origin": .string("legacy"), "legacy": .object(["workspace": .string(ws), "producer": .string(via)]),
-            "importer": .string(previous?.importer ?? current.device), "writer": .null,
-            "name": .string(previous?.name ?? name), "time_zone": .string(previous?.timeZone ?? timeZone),
-            "sharing": .bool(enabled), "created_at": .int(now)
-        ])
-        try syncRequire(UsageSummaryInput.subjectRevision(wire, owner: current.device) != nil, "legacy_subject")
-        try await submit(collection: SyncCollection.usageSummary, changes: [.init(identifier: id, payload: wire)])
-        try await pull()
+        let plan = try await debugPrepareUsageDecision(operation, now: now)
+        _ = try await debugCommitUsageDecision(plan)
     }
 #endif
 
-    private func legacyForwardingDevices(_ roster: SyncRoster) async throws -> [UsageSummaryInput.Device] {
-        var result: [UsageSummaryInput.Device] = []
-        for device in roster.devices.values where device.kind == .full || device.isWriter {
-            let payload = try await store.visible(owner: device.id, collection: "device", limit: 1).first
-            let marker = payload?["replaces"].flatMap { value -> UsageSummaryInput.Marker? in
-                guard let via = value["via"]?.text, let hour = value["hour"]?.text.flatMap(UsageSummaryInput.hourValue) else { return nil }
-                return .init(via: via, hour: hour)
-            }
-            result.append(.init(id: device.id, kind: device.kind == .full ? .full : .writer,
-                                revoked: !device.active, deviceHeadVerified: payload != nil,
-                                marker: marker, timeZone: payload?["time_zone"]?.text, name: payload?["name"]?.text))
-        }
-        return result
-    }
 }

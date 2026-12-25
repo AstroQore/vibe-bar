@@ -255,31 +255,41 @@ enum CursorResponseParser {
         let autoPct = clampPercent(plan?.autoPercentUsed)
         let apiPct = clampPercent(plan?.apiPercentUsed)
 
-        let totalPct: Double = {
+        // Dollar pools arrive in cents. An amount is attached only when it is
+        // what the percentage was computed from: the provided and per-pool
+        // percentages include allowances these figures leave out.
+        func share(_ used: Int, of limit: Int, money: Bool) -> (percent: Double, amount: QuotaAmount?) {
+            let scale = money ? 100.0 : 1
+            return (
+                clampPercent(Double(used) / Double(limit) * 100),
+                QuotaAmount(used: Double(used) / scale, limit: Double(limit) / scale, currencyCode: money ? "USD" : nil)
+            )
+        }
+        let total: (percent: Double, amount: QuotaAmount?) = {
             if let provided = plan?.totalPercentUsed {
-                return clampPercent(provided)
+                return (clampPercent(provided), nil)
             }
             if let auto = autoPct, let api = apiPct {
-                return clampPercent((auto + api) / 2)
+                return (clampPercent((auto + api) / 2), nil)
             }
-            if let api = apiPct { return api }
-            if let auto = autoPct { return auto }
+            if let api = apiPct { return (api, nil) }
+            if let auto = autoPct { return (auto, nil) }
             if let limit = plan?.limit, limit > 0, let used = plan?.used {
-                return clampPercent(Double(used) / Double(limit) * 100)
+                return share(used, of: limit, money: true)
             }
             if let used = overall?.used, let limit = overall?.limit, limit > 0 {
-                return clampPercent(Double(used) / Double(limit) * 100)
+                return share(used, of: limit, money: true)
             }
             if let used = pooled?.used, let limit = pooled?.limit, limit > 0 {
-                return clampPercent(Double(used) / Double(limit) * 100)
+                return share(used, of: limit, money: true)
             }
             // Legacy request plan: usage / max if present.
             if let req = requestUsage?.gpt4,
                let max = req.maxRequestUsage, max > 0 {
                 let used = req.numRequestsTotal ?? req.numRequests ?? 0
-                return clampPercent(Double(used) / Double(max) * 100)
+                return share(used, of: max, money: false)
             }
-            return 0
+            return (0, nil)
         }()
 
         let billingCycleStart = parseBillingCycleEnd(summary.billingCycleStart)
@@ -332,10 +342,11 @@ enum CursorResponseParser {
                 id: "models",
                 title: "Monthly",
                 shortLabel: "Cursor",
-                usedPercent: totalPct,
+                usedPercent: total.percent,
                 resetAt: billingCycleEnd,
                 rawWindowSeconds: billingWindow,
-                groupTitle: "Cursor Models"
+                groupTitle: "Cursor Models",
+                amount: total.amount
             ))
         }
 

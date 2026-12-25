@@ -69,6 +69,18 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
     /// field was malformed. Draw it with `QuotaShareBreakdown(shares:)`.
     public let shares: [QuotaBucketShare]?
 
+    public private(set) var windowEstimates: [SyncQuotaWindowEstimateSource] = []
+
+    public var chosenWindowEstimate: SyncQuotaWindowEstimateSource? {
+        windowEstimates.filter(\.isCurrent).min(by: SyncQuotaWindowEstimateSource.preferred)
+    }
+
+    func with(windowEstimates: [SyncQuotaWindowEstimateSource]) -> Self {
+        var copy = self
+        copy.windowEstimates = windowEstimates
+        return copy
+    }
+
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
                 resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false,
                 shares: [QuotaBucketShare]? = nil) {
@@ -370,6 +382,8 @@ public enum SyncViewerPayloads {
     /// ties. A snapshot without a valid `presentation` does not compete.
     public static func quotaSnapshot(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuota {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        var estimatesByAccount: [String: [QuotaEstimateCandidate]] = [:]
+        var portableDevices = Set<String>()
         var readingDevices: [String: Set<String>] = [:]
         var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
         var annotating: Set<String> = []
@@ -380,10 +394,21 @@ public enum SyncViewerPayloads {
                   payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
                   let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
                   let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
+            let marked = payload["presentation"] != nil
+            if marked { portableDevices.insert(device) }
             var newest = Date.distantPast
             var carried: [String: Set<String>] = [:]
             for wire in accounts {
-                guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                guard let account = quotaAccount(wire, device: device, now: now, marked: marked),
+                      account.fetchedAt <= wall else { continue }
+                for bucket in account.buckets {
+                    guard let estimate = bucket.windowEstimates.first,
+                          let reset = bucket.resetAt.flatMap(SyncQuotaWire.seconds),
+                          let duration = bucket.windowSeconds else { continue }
+                    estimatesByAccount[account.id, default: []].append(.init(
+                        id: bucket.id, reset: reset, duration: Int64(duration),
+                        portable: marked && !account.isDeviceLocal, source: estimate))
+                }
                 readingDevices[account.id, default: []].insert(device)
                 carried[account.id, default: []].formUnion(account.buckets.map(\.id))
                 newest = max(newest, account.fetchedAt)
@@ -406,13 +431,39 @@ public enum SyncViewerPayloads {
         let rankedPools = pools.enumerated().sorted { left, right in
             left.element.rank != right.element.rank ? left.element.rank > right.element.rank : left.offset < right.offset
         }.map(\.element.pool)
-        return SyncViewQuota(accounts: selected.values.sorted { $0.id < $1.id },
+        let accounts = selected.values.sorted { $0.id < $1.id }.map { account in
+            guard let candidates = estimatesByAccount[account.id] else { return account }
+            let portable = portableDevices.contains(account.device) && !account.isDeviceLocal
+            return account.with(buckets: account.buckets.map { bucket in
+                guard let reset = bucket.resetAt.flatMap(SyncQuotaWire.seconds),
+                      let duration = bucket.windowSeconds else { return bucket }
+                let matched = candidates.filter {
+                    $0.id == bucket.id && $0.duration == Int64(duration) && abs($0.reset - reset) <= 60
+                        && ($0.source.device == account.device || (portable && $0.portable))
+                }
+                // Repeated accounts can carry at most one estimate per device.
+                var seen = Set<String>()
+                return bucket.with(windowEstimates: matched.compactMap {
+                    seen.insert($0.source.device).inserted ? $0.source : nil
+                })
+            })
+        }
+        return SyncViewQuota(accounts: accounts,
                              presentation: arrangement?.presentation, presentationDevice: arrangement?.device,
                              annotatingDevices: annotating, sharedPools: rankedPools, readingDevicesByAccountID: readingDevices)
     }
 
-    private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {
+    private struct QuotaEstimateCandidate {
+        let id: String
+        let reset: Int64
+        let duration: Int64
+        let portable: Bool
+        let source: SyncQuotaWindowEstimateSource
+    }
+
+    private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64, marked: Bool) -> SyncViewQuotaAccount? {
         guard let tool = wire["provider"]?.text.flatMap(ToolType.init(rawValue:)),
+              !RetiredQuotaProviders.contains(tool),
               let hash = wire["account"]?.text, hash.utf8.count == 43,
               (try? SyncCrypto.binary(wire["account"], 32)) != nil,
               let fetched = wire["fetched_at"]?.number, (1...max(1, now + 300)).contains(fetched),
@@ -425,7 +476,13 @@ public enum SyncViewerPayloads {
             fetchedAt: Date(timeIntervalSince1970: Double(fetched)),
             buckets: buckets.compactMap {
                 guard let bucket = quotaBucket($0), seen.insert(bucket.id).inserted else { return nil }
-                return bucket
+                guard let reset = $0["reset_at"]?.number, reset > now,
+                      let estimate = SyncQuotaWindowEstimate($0["window_estimate"], ppm: $0["used_ppm"]?.number,
+                          reset: reset, duration: $0["window_seconds"]?.number,
+                          portable: marked && !extras.deviceLocal, now: now) else { return bucket }
+                return bucket.with(windowEstimates: [
+                    .init(device: device, value: estimate, isCurrent: estimate.observedAt >= now - 86_400)
+                ])
             }, device: device, planLabel: extras.planLabel, state: extras.state,
             lastAttemptAt: extras.lastAttemptAt, isDeviceLocal: extras.deviceLocal)
     }

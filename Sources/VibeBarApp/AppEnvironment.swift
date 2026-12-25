@@ -57,6 +57,12 @@ final class AppEnvironment: ObservableObject {
                     self.quotaService.localQuotaForSync($0, settings: settings)
                 }, settings: settings)
             },
+            quotaIdentityReady: { [weak self] in self?.quotaService.quotaAccountSubjectsReady ?? false },
+            resolveQuotaSubjects: { [weak self] quota in
+                await self?.quotaService.resolveQuotaSubjectContinuity { tool, email in
+                    await quota.hasPublishedForecastLane(tool: tool, email: email)
+                }
+            },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
@@ -68,6 +74,7 @@ final class AppEnvironment: ObservableObject {
             forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
     }()
     private let deviceSyncDemo: DeviceSyncPresentation?
+    private let quotaSubjectPersistence: CurrentValueSubject<Bool, Never>
 
     /// Local MCP server. Built here so its lifetime matches the app's; the
     /// socket itself exists only while `AppSettings.mcpServer.enabled` is on.
@@ -108,7 +115,6 @@ final class AppEnvironment: ObservableObject {
     /// The ledger answers the estimates were computed from, keyed by account
     /// and bucket and stamped with the window start and ledger revision.
     private var capacityAccounts: [AccountIdentity] = []
-    private var capacityCaptions: [SubscriptionHistoryKey: QuotaCapacityCaption.Caption] = [:]
     private var capacityLedgerTask: Task<Void, Never>?
     private var capacityUsageCache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
     /// What this Mac logged, in the current window, for each product of a
@@ -131,10 +137,10 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var isImportingClaudeBrowserCookies = false
     @Published private(set) var isImportingGeminiBrowserCookies = false
     @Published private(set) var isImportingGrokBrowserCookies = false
-    @Published private(set) var openAIBrowserCookieImportStatus: String?
-    @Published private(set) var claudeBrowserCookieImportStatus: String?
-    @Published private(set) var geminiBrowserCookieImportStatus: String?
-    @Published private(set) var grokBrowserCookieImportStatus: String?
+    @Published private(set) var openAIBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var claudeBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var geminiBrowserCookieImportStatus: BrowserCookieImportStatus?
+    @Published private(set) var grokBrowserCookieImportStatus: BrowserCookieImportStatus?
     @Published private(set) var routeHealth: [PrimaryProviderRoute: PrimaryProviderRouteHealth]
     @Published private(set) var pricingRefreshStatus = MultiSourcePricingRefresher.loadStatus()
     @Published private(set) var isRefreshingPricing = false
@@ -184,6 +190,8 @@ final class AppEnvironment: ObservableObject {
     init(deviceSyncDemo: DeviceSyncPresentation? = nil) {
         self.deviceSyncDemo = deviceSyncDemo
         let settings = SettingsStore()
+        let quotaSubjectPersistence = CurrentValueSubject<Bool, Never>(false)
+        self.quotaSubjectPersistence = quotaSubjectPersistence
         let isDemo = DemoMode.isEnabled
         self.updateController = AppUpdateController(
             updateChannel: settings.settings.updateChannel,
@@ -207,15 +215,16 @@ final class AppEnvironment: ObservableObject {
                 }
                 return account.id
             },
-            chatGPTChatWebFallback: { account, settings, cookie in
-                try await ChatGPTChatWebFetcher.fetch(account: account, settings: settings, cookieHeader: cookie)
-            },
+            initialSubjectAccountIDs: accounts.accounts.filter {
+                ($0.accountId ?? "").isEmpty && $0.tool != .gemini
+            }.map(\.id),
             geminiWebFallback: { account, cookieHeader in
                 try await GeminiWebQuotaCalibrator.shared.fetch(
                     account: account,
                     cookieHeader: cookieHeader
                 )
-            }
+            },
+            persistQuotaSubjects: { quotaSubjectPersistence.value }
         )
 
         self.settingsStore = settings
@@ -365,7 +374,6 @@ final class AppEnvironment: ObservableObject {
             .removeDuplicates {
                 $0.refreshIntervalSeconds == $1.refreshIntervalSeconds
                     && $0.mockEnabled == $1.mockEnabled
-                    && $0.chatGPTChat == $1.chatGPTChat
                     && $0.codexUsageMode == $1.codexUsageMode
                     && $0.claudeUsageMode == $1.claudeUsageMode
                     && $0.geminiUsageMode == $1.geminiUsageMode
@@ -595,6 +603,23 @@ final class AppEnvironment: ObservableObject {
                 deviceSync.requestRefresh()
             }
             .store(in: &cancellables)
+        deviceSync.$presentation.map(\.status)
+            .removeDuplicates()
+            .combineLatest(settings.$settings.map(\.deviceSync.syncQuota).removeDuplicates())
+            .sink { [weak self] status, enabled in
+                guard let self else { return }
+                if !enabled || !status.details.contains(where: \.isLocal) || status.local == .revoked {
+                    updateQuotaSubjectPersistence(false)
+                } else {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let member = await deviceSync.hasQuotaWorkspaceMembership()
+                        guard deviceSync.presentation.status == status else { return }
+                        updateQuotaSubjectPersistence(member && settingsStore.settings.deviceSync.syncQuota)
+                    }
+                }
+            }
+            .store(in: &cancellables)
         deviceSync.$presentation.map(\.quota)
             .removeDuplicates()
             .sink { [weak self, weak service] selection in
@@ -754,14 +779,9 @@ final class AppEnvironment: ObservableObject {
         isRefreshingPricing = true
         defer { isRefreshingPricing = false }
 
-        // The published quota-limit table rides the same cadence: one small
-        // file, fetched beside the catalogs and adopted in memory for the
-        // next quota read. Never on the quota path itself.
-        async let quotaLimits = QuotaLimitsCatalog.refresh()
         let result = await MultiSourcePricingRefresher.refreshAll(
             overrides: settingsStore.settings.modelPricingOverrides
         )
-        _ = await quotaLimits
         pricingRefreshStatus = result.status
         if result.changed {
             _ = PricingResolver.reloadIfChanged()
@@ -993,6 +1013,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func refresh(tools: [ToolType]) {
+        let tools = tools.filter { !RetiredQuotaProviders.contains($0) }
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
         refreshWebCookiePresence()
         for tool in tools {
@@ -1344,13 +1365,21 @@ final class AppEnvironment: ObservableObject {
         browserGrokCookieImportInFlight = true
         if userInitiated {
             isImportingGrokBrowserCookies = true
-            grokBrowserCookieImportStatus = "Importing from browser..."
+            grokBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? GrokBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> GrokBrowserCookieImporter.Result? in
+            do {
+                return try GrokBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1362,13 +1391,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(GrokWebCookieStore.hasCookieHeader(), to: \.hasGrokWebCookies)
             self.recheckPrimaryRouteHealth(provider: .grok)
             guard let result else {
-                if userInitiated {
-                    self.grokBrowserCookieImportStatus = "No Grok cookies found in readable browser stores."
+                if let report {
+                    self.grokBrowserCookieImportStatus = .failure(site: "grok.com", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.grokBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.grokBrowserCookieImportStatus = .imported(site: "grok.com", sourceLabel: result.sourceLabel)
             }
             self.reloadAccounts { [weak self] in
                 self?.scheduler.triggerRefresh()
@@ -1387,13 +1416,21 @@ final class AppEnvironment: ObservableObject {
         browserGeminiCookieImportInFlight = true
         if userInitiated {
             isImportingGeminiBrowserCookies = true
-            geminiBrowserCookieImportStatus = "Importing from browser..."
+            geminiBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? await GeminiBrowserCookieImporter.importValidatedAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> GeminiBrowserCookieImporter.Result? in
+            do {
+                return try await GeminiBrowserCookieImporter.importValidatedAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1405,16 +1442,20 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(GeminiWebCookieStore.hasCookieHeader(), to: \.hasGeminiWebCookies)
             self.recheckPrimaryRouteHealth(provider: .gemini)
             guard let result else {
-                if userInitiated {
-                    self.geminiBrowserCookieImportStatus = "No Gemini cookies found in readable browser stores."
+                if let report {
+                    self.geminiBrowserCookieImportStatus = .failure(site: "gemini.google.com", report: report)
                 }
                 return
             }
             if userInitiated {
                 if let error = result.validationError {
-                    self.geminiBrowserCookieImportStatus = "Cookies saved from \(result.sourceLabel). \(error.userFacingMessage)"
+                    self.geminiBrowserCookieImportStatus = .importedUnverified(
+                        site: "gemini.google.com",
+                        sourceLabel: result.sourceLabel,
+                        reason: error
+                    )
                 } else {
-                    self.geminiBrowserCookieImportStatus = "Quota verified with cookies from \(result.sourceLabel)."
+                    self.geminiBrowserCookieImportStatus = .imported(site: "gemini.google.com", sourceLabel: result.sourceLabel)
                 }
             }
             self.reloadAccounts { [weak self] in
@@ -1451,13 +1492,21 @@ final class AppEnvironment: ObservableObject {
         browserClaudeCookieImportInFlight = true
         if userInitiated {
             isImportingClaudeBrowserCookies = true
-            claudeBrowserCookieImportStatus = "Importing from browser..."
+            claudeBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? ClaudeBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> ClaudeBrowserCookieImporter.Result? in
+            do {
+                return try ClaudeBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1469,13 +1518,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(ClaudeWebCookieStore.hasCookieHeader(), to: \.hasClaudeWebCookies)
             self.recheckPrimaryRouteHealth(provider: .claude)
             guard let result else {
-                if userInitiated {
-                    self.claudeBrowserCookieImportStatus = "No Claude sessionKey found in readable browser cookies."
+                if let report {
+                    self.claudeBrowserCookieImportStatus = .failure(site: "claude.ai", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.claudeBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.claudeBrowserCookieImportStatus = .imported(site: "claude.ai", sourceLabel: result.sourceLabel)
             }
             self.lastRoutineBudgetAttemptByAccount.removeAll()
             self.reloadAccounts { [weak self] in
@@ -1511,13 +1560,21 @@ final class AppEnvironment: ObservableObject {
         browserOpenAICookieImportInFlight = true
         if userInitiated {
             isImportingOpenAIBrowserCookies = true
-            openAIBrowserCookieImportStatus = "Importing from browser..."
+            openAIBrowserCookieImportStatus = .importing
         }
 
-        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) {
-            try? OpenAIBrowserCookieImporter.importAndStoreFromBrowsers(
-                allowKeychainPrompt: allowKeychainPrompt
-            )
+        let report = userInitiated ? BrowserCookieImportReport() : nil
+        let importTask = Task.detached(priority: userInitiated ? .userInitiated : .utility) { () -> OpenAIBrowserCookieImporter.Result? in
+            do {
+                return try OpenAIBrowserCookieImporter.importAndStoreFromBrowsers(
+                    allowKeychainPrompt: allowKeychainPrompt,
+                    report: report
+                )
+            } catch {
+                // Reads report their own failures; only the save throws.
+                report?.record(.saveFailed)
+                return nil
+            }
         }
         Task { @MainActor [weak self] in
             let result = await importTask.value
@@ -1529,13 +1586,13 @@ final class AppEnvironment: ObservableObject {
             self.publishIfChanged(OpenAIWebCookieStore.hasCookieHeader(), to: \.hasOpenAIWebCookies)
             self.recheckPrimaryRouteHealth(provider: .codex)
             guard let result else {
-                if userInitiated {
-                    self.openAIBrowserCookieImportStatus = "No ChatGPT session cookies found in readable browser cookies."
+                if let report {
+                    self.openAIBrowserCookieImportStatus = .failure(site: "chatgpt.com", report: report)
                 }
                 return
             }
             if userInitiated {
-                self.openAIBrowserCookieImportStatus = "Imported from \(result.sourceLabel)."
+                self.openAIBrowserCookieImportStatus = .imported(site: "chatgpt.com", sourceLabel: result.sourceLabel)
             }
             self.reloadAccounts { [weak self] in
                 self?.scheduler.triggerRefresh()
@@ -1660,6 +1717,15 @@ final class AppEnvironment: ObservableObject {
         isPopoverVisible = isVisible
     }
 
+    private func updateQuotaSubjectPersistence(_ enabled: Bool) {
+        guard quotaSubjectPersistence.value != enabled else { return }
+        quotaSubjectPersistence.value = enabled
+        quotaService.quotaSubjectPersistenceChanged(
+            enabled: enabled,
+            accountIDs: accountStore.accounts.filter { ($0.accountId ?? "").isEmpty && $0.tool != .gemini }.map(\.id)
+        )
+    }
+
     private func scheduleClaudeRoutineBudgetPatchIfNeeded(for quota: AccountQuota) {
         guard quota.tool == .claude, !settingsStore.mockEnabled else { return }
         guard let routine = quota.bucket(id: "daily_routines") else { return }
@@ -1678,14 +1744,17 @@ final class AppEnvironment: ObservableObject {
         lastRoutineBudgetAttemptByAccount[quota.accountId] = now
 
         let deferBy = isPopoverVisible ? Self.routineBudgetVisiblePopoverDelay : 0
+        let readingID = quota.readingID
         Task { @MainActor [weak self, accountId = quota.accountId] in
             guard let self else { return }
             defer { self.routineBudgetInFlightAccountIds.remove(accountId) }
             if deferBy > 0 {
                 try? await Task.sleep(for: .seconds(deferBy))
             }
-            guard let result = await ClaudeRoutineBudgetWebViewFetcher.fetch() else { return }
-            self.quotaService.replaceBucket(self.routinesBucket(from: result), for: accountId)
+            guard self.quotaService.readingID(for: accountId) == readingID,
+                  let result = await ClaudeRoutineBudgetWebViewFetcher.fetch(),
+                  self.quotaService.replaceBucket(self.routinesBucket(from: result), for: accountId,
+                                                  readingID: readingID) else { return }
             // Success: clear the cooldown so a future cookie rotation can
             // reach the WebView immediately if the bucket regresses.
             self.lastRoutineBudgetAttemptByAccount.removeValue(forKey: accountId)
@@ -1737,7 +1806,7 @@ struct CapacityUsageEntry: Equatable {
     let windowStart: Date
     let cutoff: Date
     let revision: UInt64
-    var devices: UsageDeviceSelection = .local
+    var sources: QuotaCapacitySources? = nil
     let usage: QuotaWindowLedgerUsage?
 }
 
@@ -1813,7 +1882,6 @@ extension AppEnvironment {
         let evidenceRevision = quotaService.capacityEvidenceRevision
         let accounts = accountStore.accounts
         let history = Dictionary(grouping: quotaService.observationsByAccountBucket.values.flatMap { $0 }, by: \.tool)
-        let configuredCounts = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         var readyTools: [ToolType: Bool] = [:]
         var next: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
@@ -1897,20 +1965,10 @@ extension AppEnvironment {
                         next[key] = .unreliable(.ledgerUnavailable, usedPercent: bucket.usedPercent, windowStart: windowStart)
                         continue
                     }
-                    let multipleReadings = QuotaCapacityEstimator.hasOtherAccountReading(
-                        accountId: quota.accountId, tool: quota.tool, from: windowStart, to: cutoff,
-                        observations: history[quota.tool] ?? []
-                    )
-                    let localCount = quota.tool == .antigravity || multipleReadings
-                        ? 0 : configuredCounts[quota.tool, default: 0]
-                    let scope = selection.capacityUsageDevices(
-                        accountId: quota.accountId, localAccountCount: localCount,
-                        from: countFrom, to: cutoff
-                    )
-                    let devices = scope.selection
+                    let sources = selection.capacitySources(for: quota)
                     var entry = capacityUsageCache[key]
                     if let ledger, await !ledger.quotaCapacityScanIsComplete(for: attribution.ledgerTool) {
-                        if let cached = entry, cached.windowStart == countFrom, cached.devices == devices,
+                        if let cached = entry, cached.windowStart == countFrom, cached.sources == sources,
                            capacityAccounts == accounts, let previous = currentCapacityEstimate(for: key, bucket: bucket) {
                             cache[key] = cached
                             next[key] = previous
@@ -1918,8 +1976,9 @@ extension AppEnvironment {
                         continue
                     }
                     let canReuse = entry.map { cached in
-                        cached.windowStart == countFrom && cached.revision == revision && cached.devices == devices
-                            && cutoff >= cached.cutoff && cutoff <= (cached.usage?.nextEventAt ?? .distantPast)
+                        cached.windowStart == countFrom && cached.revision == revision && cached.sources == sources
+                            && (cutoff == cached.cutoff || (sources == nil && cutoff >= cached.cutoff
+                                && cutoff <= (cached.usage?.nextEventAt ?? .distantPast)))
                     } ?? false
                     if !canReuse {
                         let usage = try? await ledger?.quotaWindowUsage(
@@ -1928,10 +1987,10 @@ extension AppEnvironment {
                             modelSubstrings: attribution.modelSubstrings,
                             from: countFrom,
                             to: cutoff,
-                            devices: devices
+                            capacitySources: sources, windowStart: windowStart
                         )
                         entry = CapacityUsageEntry(windowStart: countFrom, cutoff: cutoff, revision: revision,
-                                                   devices: devices, usage: usage)
+                                                   sources: sources, usage: usage)
                     }
                     cache[key] = entry
                     var estimate = QuotaCapacityEstimator.estimate(
@@ -1939,9 +1998,6 @@ extension AppEnvironment {
                         sharedWithOtherAccount: shared, countingStart: counting
                     )
                     estimate.readingAt = quota.queriedAt
-                    if let usage = entry?.usage {
-                        estimate.includesUnverifiedWriterUsage = !usage.contributingDevices.isDisjoint(with: scope.writerIDs)
-                    }
                     next[key] = estimate
                 }
             }
@@ -1963,7 +2019,6 @@ extension AppEnvironment {
             }
         }
         capacityAccounts = accounts
-        capacityCaptions = next.compactMapValues { QuotaCapacityCaption.format($0) }
         if next != capacityEstimates { capacityEstimates = next }
         if nextProducts != productLocalUsage { productLocalUsage = nextProducts }
     }
@@ -1977,31 +2032,14 @@ extension AppEnvironment {
         if let readingAt {
             guard value.matchesReading(bucket, at: readingAt) else { return nil }
         }
-        if let cached = capacityUsageCache[key],
-           let tool = capacityAccounts.first(where: { $0.id == key.accountId })?.tool {
-            let windowStart = value.windowStart ?? cached.windowStart
-            let otherReading = quotaService.observationsByAccountBucket.contains { lane in
-                lane.key.accountId != key.accountId && lane.value.first?.tool == tool
-                    && QuotaCapacityEstimator.hasOtherAccountReading(accountId: key.accountId, tool: tool,
-                        from: windowStart, to: cached.cutoff, observations: lane.value)
-            }
-            let count = tool == .antigravity || otherReading ? 0 : capacityAccounts.count(where: { $0.tool == tool })
-            let current = deviceSync.presentation.quota.capacityUsageDevices(
-                accountId: key.accountId, localAccountCount: count,
-                from: cached.windowStart, to: cached.cutoff
-            )
-            guard current.selection == cached.devices else { return nil }
-            if let usage = cached.usage {
-                guard value.includesUnverifiedWriterUsage == !usage.contributingDevices.isDisjoint(with: current.writerIDs)
-                else { return nil }
-            }
+        if let cached = capacityUsageCache[key] {
+            guard let reset = bucket.resetAt, reset > Date(),
+                  let quota = quotaService.localCachedQuota(for: key.accountId),
+                  value.matchesReading(bucket, at: quota.queriedAt),
+                  deviceSync.presentation.quota.capacitySources(for: quota) == cached.sources
+            else { return nil }
         }
         return value
-    }
-
-    func currentCapacityCaption(for key: SubscriptionHistoryKey, bucket: QuotaBucket) -> QuotaCapacityCaption.Caption? {
-        guard currentCapacityEstimate(for: key, bucket: bucket) != nil else { return nil }
-        return capacityCaptions[key]
     }
 
     /// One bucket's per-product local figures: the window is counted exactly

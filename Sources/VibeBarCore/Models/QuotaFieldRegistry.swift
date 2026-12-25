@@ -96,6 +96,7 @@ public struct QuotaFieldRegistry: Codable, Equatable, Sendable {
     /// refresh loop doesn't rewrite the file every tick.
     @discardableResult
     public mutating func record(tool: ToolType, buckets: [QuotaBucket], now: Date = Date()) -> Bool {
+        guard !RetiredQuotaProviders.contains(tool) else { return false }
         var changed = false
         for bucket in buckets {
             let fieldId = MenuBarFieldCatalog.fieldId(tool: tool, bucketId: bucket.id)
@@ -200,7 +201,8 @@ public extension MenuBarFieldCatalog {
     static func mergedFields(registry: QuotaFieldRegistry) -> [MenuBarFieldOption] {
         var ids = Set(allFields.map(\.id))
         var merged = allFields
-        for discovered in registry.fields where ids.insert(discovered.id).inserted {
+        for discovered in registry.fields
+        where !RetiredQuotaProviders.contains(discovered.tool) && ids.insert(discovered.id).inserted {
             merged.append(option(for: discovered))
         }
         return merged
@@ -208,7 +210,8 @@ public extension MenuBarFieldCatalog {
 
     static func field(id: String, registry: QuotaFieldRegistry) -> MenuBarFieldOption? {
         if let statically = field(id: id) { return statically }
-        guard let discovered = registry.field(id: id) else { return nil }
+        guard let discovered = registry.field(id: id),
+              !RetiredQuotaProviders.contains(discovered.tool) else { return nil }
         return option(for: discovered)
     }
 

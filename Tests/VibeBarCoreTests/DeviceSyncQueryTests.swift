@@ -93,6 +93,47 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(total.costMicros, 500_000)
     }
 
+    func testQuotaWindowFallsBackWhenAnyProviderContributorIsUnattributed() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("QuotaAttribution")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let unknown = "00000000-0000-4000-8000-000000000012"
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        let timestamp = Int64(start.timeIntervalSince1970) + 120
+        let event = UsageLedgerFixtures.event(date: start.addingTimeInterval(120), model: "gpt-5",
+                                               input: 40, output: 0, harness: .codex)
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: [UsageLedgerFixtures.priced(event)]))
+
+        try await ledger.attachSyncedUsage(.init(url: url, localDevice: local, devices: [peer, unknown], published: true))
+        let reading = AccountQuota(accountId: "synthetic", tool: .codex, buckets: [], queriedAt: start)
+        let sources = QuotaCapacitySources(reading: .init(reading), provider: "codex", tag: "portable",
+            fullDevices: [], receipts: [:], writerDevices: [peer], writersMatchCurrentAccounts: true)
+        func insert(_ owner: String, _ model: String) throws {
+            try db.run("""
+                INSERT INTO usage_remote_events (
+                    device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,day,model,
+                    fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+                ) VALUES (?,X'A1','fixture',0,1,0,?,'codex','codex',?,'2026-01-01',?,60,0,0,0,0,50,1)
+                """, [.text(owner), .text(owner), .int(timestamp), .text(model)])
+        }
+        try insert(peer, "gpt-5")
+        let end = start.addingTimeInterval(300)
+        let synced = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: ["gpt"],
+            from: start, to: end, capacitySources: sources, windowStart: start)
+        XCTAssertEqual(synced.tokens, 100)
+        XCTAssertEqual(synced.syncedRequests, 1)
+        XCTAssertTrue(synced.includesUnverifiedWriterUsage)
+
+        try insert(unknown, "different-model")
+        let fallback = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: ["gpt"],
+            from: start, to: end, capacitySources: sources, windowStart: start)
+        XCTAssertEqual(fallback.tokens, 40)
+        XCTAssertEqual(fallback.syncedRequests, 0)
+        XCTAssertFalse(fallback.includesUnverifiedWriterUsage)
+    }
+
     func testQuotaUsageMetadataOnlyBackfillInvalidatesRevision() async throws {
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("CapacityIdentity")
         defer { try? FileManager.default.removeItem(at: root) }

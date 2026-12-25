@@ -124,7 +124,7 @@ final class UsageProjectionPullReviewTests: UsageProjectionTestCase {
     private func coverageJSON(gaps: [SyncJSON] = [], pending: [SyncJSON] = [], firstT: SyncJSON = .null,
                               lastT: SyncJSON = .null) -> SyncJSON {
         .object([
-            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(UPF.producer)"),
+            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(UPF.subject)"),
             "subject": .string(UPF.subject), "via": .string(UPF.producer), "state": .string("gap"),
             "first_sequence": .int(1), "snapshot_sequence": .int(1), "imported_through": .int(1),
             "forwarded_through": .string("2026-12-23T04:00:00Z"), "pending": .array(pending), "first_t": firstT,

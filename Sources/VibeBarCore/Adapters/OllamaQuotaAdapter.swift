@@ -203,7 +203,8 @@ enum OllamaResponseParser {
                 shortLabel: "Monthly",
                 usedPercent: monthly.percent,
                 resetAt: monthly.resetAt,
-                rawWindowSeconds: 30 * 86_400
+                rawWindowSeconds: 30 * 86_400,
+                amount: monthly.amount
             ))
         } else {
             if let fiveHour = parseWindow(["Session usage", "Hourly usage"], in: page) {
@@ -245,12 +246,13 @@ enum OllamaResponseParser {
         _ labels: [String],
         in page: String,
         supportsDollarRatio: Bool = false
-    ) -> (percent: Double, resetAt: Date?, blockedByWeek: Bool)? {
+    ) -> (percent: Double, resetAt: Date?, blockedByWeek: Bool, amount: QuotaAmount?)? {
         let nextLabel = #">\s*(?:\#(usageLabels)|Monthly credits used)\s*<"#
         for label in labels {
             guard let chunk = content(after: #">\s*\#(label)\s*<"#, in: page, stoppingAt: nextLabel) else { continue }
+            let amount = supportsDollarRatio ? dollarUsage(in: chunk) : nil
             let percent = capture(#"([0-9]+(?:\.[0-9]+)?)\s*%\s*used\b"#, in: chunk).flatMap(Double.init)
-                ?? (supportsDollarRatio ? dollarUsagePercent(in: chunk) : nil)
+                ?? amount.map { min(100, $0.used / $0.limit * 100) }
                 ?? capture(#"(?<![-\w])width\s*:\s*([0-9]+(?:\.[0-9]+)?)%"#, in: chunk).flatMap(Double.init)
                 ?? capture(#"aria-valuenow\s*=\s*["']([0-9]+(?:\.[0-9]+)?)["']"#, in: chunk).flatMap(Double.init)
             guard let percent, percent.isFinite else { continue }
@@ -259,18 +261,18 @@ enum OllamaResponseParser {
                 #"<time\b[^>]*\#(timestamp)|<[a-z][^>]*\#(timestamp)[^>]*>\s*(?:Resets?|Sessions?\s+resumes?)\b"#, in: chunk
             ).flatMap(parseDate)
             let blocked = chunk.range(of: "Weekly limit reached", options: .caseInsensitive) != nil
-            return (percent, reset, blocked)
+            return (percent, reset, blocked, amount)
         }
         return nil
     }
 
-    private static func dollarUsagePercent(in chunk: String) -> Double? {
+    private static func dollarUsage(in chunk: String) -> QuotaAmount? {
         let amounts = captures(#"\$(\#(dollarNumber))\s+of\s+\$(\#(dollarNumber))\s+used\b"#, in: chunk)
         guard amounts.count == 2,
-              let used = usd(amounts[0]), let limit = usd(amounts[1]), limit > 0
+              let used = usd(amounts[0]), let limit = usd(amounts[1]), limit > 0,
+              (used / limit).isFinite
         else { return nil }
-        let percent = used / limit * 100
-        return percent.isFinite ? percent : nil
+        return QuotaAmount(used: used, limit: limit, currencyCode: "USD")
     }
 
     private static func parseWallet(_ page: String) -> (plan: String?, credits: OllamaCreditUsage?) {

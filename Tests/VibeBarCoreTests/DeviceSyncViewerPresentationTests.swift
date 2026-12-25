@@ -244,6 +244,27 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(SyncViewerPayloads.quota([mac: [minimal]], now: now).first?.buckets.map(\.id), ["weekly_sonnet"])
     }
 
+    func testNewerQuotaMarkerDoesNotOutrankAnotherMacsFullPresentation() {
+        let reading = bucket("weekly", "Weekly", short: "wk")
+        let older = snapshot([account("codex", tag: 1, fetched: now - 60, buckets: [reading])],
+                             presentation: .object([
+                                "core_order": .array([.string("claude"), .string("codex")]),
+                                "visible_core": .array([.string("codex")]),
+                                "display_mode": .string("used")
+                             ]), published: now - 30)
+        let marker = SyncQuota.Record(publishedAt: now, entries: [],
+            presentation: SyncQuotaPresentation(hiddenProviders: [.chatgptChat]))
+            .wire(additions: .marker)
+        let newer = marker.setting("accounts", .array([account("codex", tag: 1, fetched: now, buckets: [reading])]))
+        let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
+        XCTAssertEqual(quota.accounts.first?.device, server)
+        XCTAssertTrue(quota.annotatingDevices.contains(server))
+        XCTAssertEqual(quota.presentationDevice, mac)
+        XCTAssertEqual(quota.presentation?.coreOrder, [.claude, .codex])
+        XCTAssertEqual(quota.presentation?.visibleCore, [.codex])
+        XCTAssertEqual(quota.presentation?.displayMode, .used)
+    }
+
     func testThePresentationOfTheMostRecentlyFetchedSnapshotWins() {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
         let older = snapshot([account("codex", tag: 1, fetched: now - 600, buckets: buckets)],
@@ -258,6 +279,21 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                              presentation: .object(["core_order": .array([.string("devin")])]))
         let guarded = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [ahead]], now: now)
         XCTAssertEqual(guarded.presentation?.coreOrder, [.gemini])
+    }
+
+    func testOlderMacsChatSnapshotCannotReenterThePhoneQuotaLayout() {
+        let ids = ["image_gen", "deep_research", "gpt6_pro_weekly", "sol_pro_daily", "pro_daily", "pro_weekly"]
+        let oldMac = snapshot([account("chatgptChat", tag: 1, fetched: now, buckets: ids.map { bucket($0, $0, short: $0) }),
+                               account("codex", tag: 2, fetched: now - 100, buckets: [bucket("weekly", "Weekly", short: "wk")])],
+                              presentation: .object(["core_order": .array([.string("gemini")])]))
+        let other = snapshot([account("codex", tag: 2, fetched: now - 5, buckets: [bucket("weekly", "Weekly", short: "wk")])],
+                             presentation: .object(["core_order": .array([.string("codex")])]))
+        let quota = SyncViewerPayloads.quotaSnapshot([mac: [oldMac], server: [other]], now: now)
+        XCTAssertEqual(quota.accounts.map(\.tool), [.codex])
+        XCTAssertEqual(quota.accounts.first?.buckets.map(\.id), ["weekly"])
+        XCTAssertEqual(quota.presentationDevice, server)
+        let layout = SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now)))
+        XCTAssertEqual(layout.primary.flatMap(\.members).map { $0.account.tool }, [.codex])
     }
 
     // MARK: B2 — the layout a phone draws
@@ -314,7 +350,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let layout = SyncQuotaLayout.make(accounts: accounts, presentation: presentation, presentationDevice: mac,
                                           now: clock)
 
-        XCTAssertEqual(layout.primary.map(\.name), ["Anthropic", "OpenAI", "Google AI", "SpaceXAI"])
+        XCTAssertEqual(layout.primary.map(\.name), ["Anthropic", "OpenAI", "Google AI", "SpaceXSI"])
         XCTAssertEqual(layout.displayMode, .used)
 
         let claude = try XCTUnwrap(layout.primary.first?.members.first)
@@ -334,12 +370,11 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(sonnet.displayPercent(.remaining), 80)
 
         let openAI = layout.primary[1].members
-        XCTAssertEqual(openAI.map(\.account.tool), [.codex, .chatgptChat])
-        XCTAssertEqual(openAI.map(\.subProvider), ["ChatGPT", "ChatGPT"])
-        XCTAssertEqual(openAI.map(\.sourceLabel), ["Codex", "chatgpt.com"])
-        // Both sources on one plan: one badge for the card, none per source.
+        XCTAssertEqual(openAI.map(\.account.tool), [.codex])
+        XCTAssertEqual(openAI.map(\.subProvider), ["ChatGPT"])
+        XCTAssertEqual(openAI.map(\.sourceLabel), [nil])
         XCTAssertEqual(layout.primary[1].plan, "ChatGPT Pro 200")
-        XCTAssertEqual(openAI.map(\.plan), [nil, nil])
+        XCTAssertEqual(openAI.map(\.plan), [nil])
         XCTAssertNil(layout.primary.first?.plan, "only the OpenAI card promotes a badge")
         XCTAssertEqual(openAI.first?.freshness, .needsSignIn)
         let spark = try XCTUnwrap(openAI.first?.groups.first?.rows.first)
@@ -756,8 +791,8 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(SyncQuotaPresentation.defaultStaleAfterSeconds, AppSettings.default.quotaStaleAfterSeconds)
 
         var settings = AppSettings.default
-        XCTAssertEqual(settings.deviceSyncQuotaPresentation.hiddenProviders, [])
-        settings.chatGPTChat.enabled = false
+        XCTAssertEqual(settings.deviceSyncQuotaPresentation.hiddenProviders, [.chatgptChat])
+        settings.chatGPTChat.enabled = true
         let presentation = settings.deviceSyncQuotaPresentation
         XCTAssertEqual(presentation.hiddenProviders, [.chatgptChat])
         let decoded = try XCTUnwrap(SyncQuotaPresentation(wire: presentation.wire))
@@ -778,12 +813,12 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let layout = SyncQuotaLayout.make(accounts: accounts, presentation: SyncQuotaPresentation(
             visibleCore: [.codex], hiddenProviders: decoded.hiddenProviders), now: clock)
         XCTAssertEqual(layout.primary.first?.members.map(\.account.tool), [.codex])
-        XCTAssertEqual(layout.notVisibleOnMac.first?.members.map(\.account.tool), [.chatgptChat])
+        XCTAssertTrue(layout.notVisibleOnMac.isEmpty)
 
-        // Two sources on different plans: each keeps its own badge.
-        let both = SyncQuotaLayout.make(accounts: accounts, presentation: nil, now: clock)
-        XCTAssertNil(both.primary.first?.plan)
-        XCTAssertEqual(both.primary.first?.members.compactMap(\.plan).count, 2)
+        let folded = SyncQuotaLayout.folded(accounts)
+        let olderMac = SyncQuotaLayout.make(foldedAccounts: folded, presentation: nil, now: clock)
+        XCTAssertEqual(olderMac.primary.first?.members.map(\.account.tool), [.codex])
+        XCTAssertEqual(olderMac.primary.first?.plan, "ChatGPT Pro 200")
     }
 
     // MARK: Review — the Mac's shared pool, drawn once
@@ -1085,7 +1120,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
             return try XCTUnwrap(rows.first)
         }
         func at(_ seconds: Int64) -> Date { Date(timeIntervalSince1970: Double(seconds)) }
-        let presentation = SyncQuotaPresentation(displayMode: .used)
+        let presentation = SyncQuotaPresentation(displayMode: .used, hiddenProviders: [.chatgptChat])
 
         // last_attempt_at alone is not a change.
         let identity = AccountIdentity(id: "local", tool: .claude, accountId: "stable-example", source: .oauthCLI)
@@ -1094,10 +1129,18 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                 .init(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: used)
             ], plan: "max", queriedAt: at(now - 600)), planLabel: "Claude Max", state: .refreshFailed, lastAttemptAt: at(attempt))
         }
+        let chatIdentity = AccountIdentity(id: "legacy-chat", tool: .chatgptChat, source: .webCookie)
+        let retired = DeviceSyncLocalQuota(identity: chatIdentity, snapshot: .init(
+            accountId: chatIdentity.id, tool: .chatgptChat,
+            buckets: ["image_gen", "deep_research", "gpt6_pro_weekly", "sol_pro_daily", "pro_daily", "pro_weekly"].map {
+                QuotaBucket(id: $0, title: $0, shortLabel: $0, usedPercent: 20)
+            }, queriedAt: at(now - 1)))
         let service = DeviceSyncQuotaService(engine: engine)
-        try await service.publish(local: [failing(used: 10, attempt: now - 5)], enabled: true, presentation: presentation,
-                                  now: at(now))
+        try await service.publish(local: [failing(used: 10, attempt: now - 5), retired], enabled: true,
+                                  presentation: presentation, now: at(now))
         let first = try await published()
+        XCTAssertEqual(first["accounts"]?.items?.compactMap { $0["provider"]?.text }, ["claude"])
+        XCTAssertEqual(first["presentation"]?["hidden_providers"], .array([.string("chatgptChat")]))
         XCTAssertEqual(first["accounts"]?.items?.first?["last_attempt_at"], .int(now - 5))
         try await service.publish(local: [failing(used: 10, attempt: now + 115)], enabled: true, presentation: presentation,
                                   now: at(now + 120))
@@ -1182,10 +1225,10 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         try await phone.completeJoin()
         let membership = await first.membership()
         let macID = try XCTUnwrap(membership?.device)
-        func heartbeat(_ name: String) async throws {
+        func heartbeat(_ name: String, at: Int64 = Int64(Date().timeIntervalSince1970)) async throws {
             try await first.sendHeartbeat(.object([
                 "name": .string(name), "platform": .string("macos"), "app_version": .string("1"),
-                "time_zone": .string("UTC"), "sleep": .bool(false), "sources": .object([:])
+                "time_zone": .string("UTC"), "sleep": .bool(false), "sources": .object([:]), "at": .int(at)
             ]))
         }
         try await heartbeat("Mac")
@@ -1193,7 +1236,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         await phone.stop()
 
         // A backlog published while the phone was offline.
-        try await heartbeat("Mac again")
+        try await heartbeat("Mac again", at: 1)
 
         // The same disk, twice: one launch reads it before starting, the
         // other only starts.
@@ -1203,7 +1246,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let restored = phoneEngine(phoneDirectory)
         _ = try await restored.restoreFromDisk()
         let offline = await restored.devices().first { $0.id == macID }?.state
-        XCTAssertEqual(offline, .unknown, "nothing read from disk counts as observed")
+        XCTAssertEqual(offline, .unknown, "the cached heartbeat has not been observed online")
         _ = try await restored.start(automaticPull: false)
         let afterRestore = await restored.devices().first { $0.id == macID }
         await restored.stop()
@@ -1216,6 +1259,6 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
 
         XCTAssertEqual(afterRestore?.name, "Mac again", "the backlog arrived")
         XCTAssertEqual(afterRestore?.state, afterStart?.state)
-        XCTAssertNotEqual(afterRestore?.state, .current, "a backlog is not a live device")
+        XCTAssertEqual(afterRestore?.state, .stale, "the newly fetched heartbeat is already old")
     }
 }

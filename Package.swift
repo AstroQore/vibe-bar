@@ -41,7 +41,7 @@ let package = Package(
         // `bump-vibe-bar-i18n.yml` opens the pull request that moves the pin.
         // `Package.resolved` is not committed, so the exact pin is what makes
         // two machines build the same strings.
-        .package(url: "https://github.com/AstroQore/vibe-bar-i18n.git", exact: "0.36.0"),
+        .package(url: "https://github.com/AstroQore/vibe-bar-i18n.git", exact: "0.37.0"),
         // Sparkle is the standard update framework for independently
         // distributed macOS applications. Pin the exact reviewed release:
         // update verification and installation are security-sensitive.
@@ -75,6 +75,9 @@ let package = Package(
             dependencies: [
                 .product(name: "VibeBarLocalization", package: "vibe-bar-i18n")
             ],
+            // This directory carries its own licence (Apache-2.0); the file
+            // is not a build input.
+            exclude: ["LICENSE"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

@@ -4397,7 +4397,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         modelSubstrings: [String]?,
         from: Date,
         to: Date,
-        devices: UsageDeviceSelection = .local
+        devices: UsageDeviceSelection = .local,
+        capacitySources: QuotaCapacitySources? = nil,
+        windowStart: Date? = nil
     ) throws -> QuotaWindowLedgerUsage {
         var clauses = ["tool = ?", "ts >= ?", "ts < ?"]
         var bindings: [Binding] = [
@@ -4423,7 +4425,14 @@ public actor UsageEventLedger: CostUsageEventSink {
             detailFloorDay: try detailFloorDay(for: tool), windowStartDay: dayString(for: from)
         )
         let scope = syncAttachment
-        let peers = selectedPeers(devices).filter { $0 != scope?.localDevice && scope?.excludedDevices.contains($0) != true }
+        let attribution: (devices: UsageDeviceSelection, writers: Set<String>)
+        if let capacitySources, let windowStart {
+            let first = try firstPeerQuotaUsage(tool: tool, windowStart: windowStart, countedFrom: from, to: to)
+            attribution = capacitySources.selection(for: first, countedFrom: from)
+        } else {
+            attribution = (devices, [])
+        }
+        let peers = selectedPeers(attribution.devices).filter { $0 != scope?.localDevice && scope?.excludedDevices.contains($0) != true }
         var indexedDevices = peers
         if let scope, scope.published, !peers.isEmpty { indexedDevices.append(scope.localDevice) }
         let endSecond = Int64(to.timeIntervalSince1970.rounded(.down))
@@ -4506,7 +4515,35 @@ public actor UsageEventLedger: CostUsageEventSink {
             add(sqlite3_column_int64(local, 2), cost(local, 3))
         }
         if scope?.published != true { try readIndexed() }
+        usage.includesUnverifiedWriterUsage = !usage.contributingDevices.isDisjoint(with: attribution.writers)
         return usage
+    }
+
+    /// §7.4 is provider-wide and applies even to a peer whose rows lost
+    /// deduplication or whose model does not draw on the selected quota bucket.
+    private func firstPeerQuotaUsage(tool: ToolType, windowStart: Date, countedFrom: Date, to: Date)
+        throws -> [String: Int64] {
+        guard let scope = syncAttachment else { return [:] }
+        let peers = selectedPeers(.all).filter { $0 != scope.localDevice }
+        guard !peers.isEmpty else { return [:] }
+        let statement = try prepare("""
+            SELECT device, MIN(ts)
+              FROM device_usage.usage_remote_events
+             WHERE tool=? AND ts>=? AND ts<? AND device IN (\(placeholders(peers.count)))
+             GROUP BY device HAVING MAX(ts)>=?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bindAll([.text(tool.rawValue), .integer(Int64(windowStart.timeIntervalSince1970.rounded(.down))),
+                 .integer(Int64(to.timeIntervalSince1970.rounded(.down)))]
+                + peers.map(Binding.text) + [.integer(Int64(countedFrom.timeIntervalSince1970.rounded(.down)))],
+                to: statement)
+        var first: [String: Int64] = [:]
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { return first }
+            guard step == SQLITE_ROW, let owner = columnText(statement, 0) else { throw UsageLedgerError.statement }
+            first[owner] = sqlite3_column_int64(statement, 1)
+        }
     }
 
     public func earliestUsageDate(

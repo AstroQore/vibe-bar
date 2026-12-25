@@ -91,7 +91,7 @@ To share context across agents, bind an Obsidian vault in **Workbench → Memory
 
 | Surface | Quota and status | Cost and activity |
 | --- | --- | --- |
-| ChatGPT | Codex subscription windows, Spark, Image Generation, Deep Research and estimated Chat-model counts in one card; OpenAI status; [setup](docs/chatgpt-chat.md) | `~/.codex/sessions/**/*.jsonl`; saved cloud Chat history for message counts (Work excluded) |
+| ChatGPT Agentic (Codex) | Codex subscription windows, Spark, credits and reset credits, plus OpenAI status | `~/.codex/sessions/**/*.jsonl` |
 | Claude Code / Cowork | 5 Hours, Weekly, per-model weekly, Anthropic status | `~/.claude/projects/**/*.jsonl`, Claude.app's Cowork transcripts |
 | Gemini + AntiGravity | Gemini Web quotas, local AntiGravity language-server quotas | Local Gemini / AntiGravity usage records |
 | Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXAI + Cursor status | Local Grok records, Cursor account usage events; Cursor sessions from `~/.cursor/chats` and the agent transcripts under `~/.cursor/projects/*/agent-transcripts`; Grok Bot sessions are read-only |
@@ -106,7 +106,8 @@ Overview and provider pages show Codex credit balances separately from limit
 resets. Claude can report promotional Cloud and Duet credits, including the
 24-hour limit within Duet's weekly allowance, and monthly extra usage. With
 Claude Web, Vibe Bar also reads the same organization's USD balance from
-`/prepaid/credits`. Privacy mode hides these figures.
+`/prepaid/credits`: an empty balance shows as 0, and when it cannot be read the
+last balance stays with its age and the reason. Privacy mode hides these figures.
 
 Provider contracts change without notice. Vibe Bar keeps refresh errors
 visible, keeps the last known good snapshot, and never presents stale data as
@@ -341,10 +342,7 @@ coding-agent community:
   model-pricing catalogs Vibe Bar refreshes and merges for cost attribution.
   [AstroQore VibeBar Model Pricing](https://github.com/AstroQore/vibebar-model-pricing)
   carries the small Vibe Bar-specific supplement layer, plus the few
-  corrections that outrank a wrong public price, and
-  [AstroQore VibeBar Quota Limits](https://github.com/AstroQore/vibebar-quota-limits)
-  the published per-plan allowances no provider reports itself (ChatGPT's
-  Pro-model limits), refreshed on the same schedule.
+  corrections that outrank a wrong public price.
 
 Vibe Bar also directly uses
 [SweetCookieKit](https://github.com/steipete/SweetCookieKit) for local browser
@@ -359,6 +357,12 @@ Bar; acknowledgement does not imply affiliation or endorsement.
 
 Vibe Bar is licensed under the
 [GNU Affero General Public License v3.0 only](LICENSE).
+
+The sync kernel in [`Sources/VibeBarSyncKit`](Sources/VibeBarSyncKit) is the
+one exception: that directory is licensed under the
+[Apache License 2.0](Sources/VibeBarSyncKit/LICENSE), so other clients can
+share the protocol layer. A contribution to that directory is made under
+Apache-2.0; a contribution anywhere else is made under AGPL-3.0.
 
 ## Star History
 

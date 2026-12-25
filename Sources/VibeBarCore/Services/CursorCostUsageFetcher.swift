@@ -24,17 +24,20 @@ struct CursorCostUsageFetcher: Sendable {
     private let baseURL: URL
     private let pageSize: Int
     private let maxPages: Int
+    private let diagnosticPageByteLimit: Int
 
     init(
         session: URLSession = .shared,
         baseURL: URL = URL(string: "https://cursor.com")!,
         pageSize: Int = 1_000,
-        maxPages: Int = 200
+        maxPages: Int = 200,
+        diagnosticPageByteLimit: Int = 4 * 1024 * 1024
     ) {
         self.session = session
         self.baseURL = baseURL
         self.pageSize = pageSize
         self.maxPages = maxPages
+        self.diagnosticPageByteLimit = diagnosticPageByteLimit
     }
 
     static func fetch(
@@ -154,10 +157,11 @@ struct CursorCostUsageFetcher: Sendable {
         sourceID: String,
         includeEventBatch: Bool
     ) async throws -> PreparedSnapshot {
+        var unusedResponse: CursorDiagnosticBody?
+        var pagesRemaining = maxPages
         let events = try await fetchAllEvents(
-            cookieHeader: cookieHeader,
-            since: since,
-            until: until
+            cookieHeader: cookieHeader, since: since, until: until,
+            diagnostic: false, responseBody: &unusedResponse, pagesRemaining: &pagesRemaining
         )
         var accumulator = CostUsageScanner.CostAggregator(tool: .cursor, now: now)
         var includedEvents = 0
@@ -246,11 +250,15 @@ struct CursorCostUsageFetcher: Sendable {
         )
     }
 
-    private static func accountFingerprint(_ header: String) -> String? {
+    private static func sessionCookie(in header: String) -> String? {
         let name = "WorkosCursorSessionToken="
-        let token = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { $0.hasPrefix(name) }?.dropFirst(name.count)
-        guard let decoded = token.flatMap({ String($0).removingPercentEncoding }),
+        let cookie = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix(name) }
+        return cookie.map { String($0.dropFirst(name.count)) }
+    }
+
+    private static func accountFingerprint(_ header: String) -> String? {
+        guard let decoded = sessionCookie(in: header)?.removingPercentEncoding,
               let jwt = decoded.components(separatedBy: "::").last,
               let identity = try? CursorAppAuthIdentity(jwt: jwt) else { return nil }
         return PrivacyPreservingHash.fileComponent(prefix: "cursor-account-v1", rawValue: identity.userID)
@@ -284,26 +292,92 @@ struct CursorCostUsageFetcher: Sendable {
         return value == UsageEventFileBatch.staleFallbackSize ? -2 : value
     }
 
+    func diagnose(cookieHeader: String, since: Date, until: Date) async -> CursorAccountEventsDiagnostic {
+        var pagesRemaining = maxPages
+        var legacy = await diagnoseLegacy(cookieHeader: cookieHeader, since: since, until: until,
+                                          pagesRemaining: &pagesRemaining)
+        if legacy.state == .legacyEndpointEmpty || legacy.state == .empty || legacy.state == .decodeError {
+            legacy.billingItems = await diagnoseBillingItems(
+                cookieHeader: cookieHeader, since: since, until: until, pagesRemaining: pagesRemaining
+            )
+        }
+        return legacy
+    }
+
+    private func diagnoseLegacy(
+        cookieHeader: String, since: Date, until: Date, pagesRemaining: inout Int
+    ) async -> CursorAccountEventsDiagnostic {
+        var responseBody: CursorDiagnosticBody?
+        do {
+            let events = try await fetchAllEvents(
+                cookieHeader: cookieHeader, since: since, until: until,
+                diagnostic: true, responseBody: &responseBody, pagesRemaining: &pagesRemaining
+            )
+            typealias Coverage = CursorAccountEventsDiagnostic.SourceCoverage
+            var bySource: [Coverage.Source: Coverage] = [:]
+            for event in events {
+                let source = event.diagnosticSource
+                var row = bySource[source, default: Coverage(source: source)]
+                row.eventCount += 1
+                for field in event.diagnosticFields ?? [] {
+                    row.fields[field, default: 0] += 1
+                }
+                bySource[source] = row
+            }
+            let coverage = Coverage.Source.allCases.compactMap { bySource[$0] }
+            if events.isEmpty {
+                return responseBody?.diagnostic(.empty, coverage: coverage) ?? .init(.empty, coverage: coverage)
+            }
+            return .init(.events, coverage: coverage)
+        } catch let error as CursorDiagnosticHTTPError {
+            return .init(.httpError, httpStatus: error.status)
+        } catch let error as CursorAccountEventsDiagnostic.State {
+            if let responseBody, error == .truncated || error == .legacyEndpointEmpty {
+                return responseBody.diagnostic(error)
+            }
+            return .init(error)
+        } catch let error as DecodingError {
+            return responseBody?.diagnostic(.decodeError, decodingError: error) ?? .init(.decodeError)
+        } catch let error as URLError where error.code == .timedOut {
+            return .init(.timedOut)
+        } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+            return .init(.truncated)
+        } catch {
+            return .init(.transportError)
+        }
+    }
+
     private func fetchAllEvents(
         cookieHeader: String,
         since: Date?,
-        until: Date?
+        until: Date?,
+        diagnostic: Bool,
+        responseBody: inout CursorDiagnosticBody?,
+        pagesRemaining: inout Int
     ) async throws -> [CursorUsageEvent] {
+        func incomplete(_ message: String) -> any Error {
+            if diagnostic { return CursorAccountEventsDiagnostic.State.truncated }
+            return QuotaError.parseFailure(message)
+        }
+
         var pages: [[CursorUsageEvent]] = []
         var expectedTotal: Int?
         var completed = false
 
         for page in 1...maxPages {
+            pagesRemaining -= 1
             let response = try await fetchPage(
                 cookieHeader: cookieHeader,
                 page: page,
                 since: since,
-                until: until
+                until: until,
+                diagnostic: diagnostic,
+                responseBody: &responseBody
             )
             if let total = response.totalUsageEventsCount {
                 guard total >= 0 else { throw QuotaError.parseFailure("Cursor event count is negative") }
                 if let expectedTotal, expectedTotal != total {
-                    throw QuotaError.parseFailure("Cursor event count changed during pagination")
+                    throw incomplete("Cursor event count changed during pagination")
                 }
                 expectedTotal = total
             }
@@ -321,11 +395,11 @@ struct CursorCostUsageFetcher: Sendable {
 
         let rawEvents = pages.flatMap(\.self)
         guard completed else {
-            throw QuotaError.parseFailure("Cursor usage pagination reached its safety cap")
+            throw incomplete("Cursor usage pagination reached its safety cap")
         }
         guard let expectedTotal else { return rawEvents }
         guard rawEvents.count >= expectedTotal else {
-            throw QuotaError.parseFailure("Cursor usage pagination returned a partial result")
+            throw incomplete("Cursor usage pagination returned a partial result")
         }
         guard rawEvents.count > expectedTotal else { return rawEvents }
 
@@ -344,7 +418,7 @@ struct CursorCostUsageFetcher: Sendable {
             removalsRemaining -= removalCount
         }
         guard removalsRemaining == 0, reconciled.count == expectedTotal else {
-            throw QuotaError.parseFailure("Cursor usage pagination could not reconcile duplicate rows")
+            throw incomplete("Cursor usage pagination could not reconcile duplicate rows")
         }
         return reconciled
     }
@@ -353,7 +427,9 @@ struct CursorCostUsageFetcher: Sendable {
         cookieHeader: String,
         page: Int,
         since: Date?,
-        until: Date?
+        until: Date?,
+        diagnostic: Bool,
+        responseBody: inout CursorDiagnosticBody?
     ) async throws -> CursorUsageEventsPage {
         var request = URLRequest(
             url: baseURL.appendingPathComponent("/api/dashboard/get-filtered-usage-events")
@@ -371,7 +447,17 @@ struct CursorCostUsageFetcher: Sendable {
             endDate: Self.millisString(until)
         ))
 
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        if diagnostic {
+            responseBody = nil
+            (data, response) = try await boundedDiagnosticPage(request, responseBody: &responseBody)
+            if page == 1, responseBody?.isOmittedLegacyPage == true {
+                throw CursorAccountEventsDiagnostic.State.legacyEndpointEmpty
+            }
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw QuotaError.network("Cursor usage returned an invalid response")
         }
@@ -380,10 +466,167 @@ struct CursorCostUsageFetcher: Sendable {
             throw QuotaError.network("Cursor usage returned HTTP \(http.statusCode)")
         }
         do {
-            return try JSONDecoder().decode(CursorUsageEventsPage.self, from: data)
+            let decoder = JSONDecoder()
+            if diagnostic { decoder.userInfo[.cursorFieldCoverage] = true }
+            return try decoder.decode(CursorUsageEventsPage.self, from: data)
         } catch {
+            if diagnostic { throw error }
             throw QuotaError.parseFailure("Cursor usage events are not parseable: \(error.localizedDescription)")
         }
+    }
+
+    private func boundedDiagnosticPage(
+        _ request: URLRequest,
+        responseBody: inout CursorDiagnosticBody?,
+        includeHTTPErrorBody: Bool = false
+    ) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else {
+            throw CursorAccountEventsDiagnostic.State.transportError
+        }
+        guard includeHTTPErrorBody || http.statusCode == 200 || http.statusCode == 206 else {
+            throw CursorDiagnosticHTTPError(status: http.statusCode)
+        }
+        var data = Data()
+        guard http.expectedContentLength <= Int64(diagnosticPageByteLimit) else {
+            responseBody = .init(http: http, data: data, complete: false)
+            throw CursorAccountEventsDiagnostic.State.truncated
+        }
+        do {
+            for try await byte in bytes {
+                guard data.count < diagnosticPageByteLimit else {
+                    responseBody = .init(http: http, data: data, complete: false, observedBytes: data.count + 1)
+                    throw CursorAccountEventsDiagnostic.State.truncated
+                }
+                data.append(byte)
+            }
+        } catch let error as URLError where error.code == .dataLengthExceedsMaximum
+                || (error.code == .networkConnectionLost && !data.isEmpty) {
+            responseBody = .init(http: http, data: data, complete: false)
+            throw CursorAccountEventsDiagnostic.State.truncated
+        }
+        let length = http.expectedContentLength
+        let complete = http.value(forHTTPHeaderField: "Content-Encoding") != nil || length < 0 || data.count >= length
+        responseBody = .init(http: http, data: data, complete: complete)
+        if !complete || http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
+        guard http.statusCode == 200 else { throw CursorDiagnosticHTTPError(status: http.statusCode) }
+        return (data, response)
+    }
+
+    private func diagnoseBillingItems(
+        cookieHeader: String, since: Date, until: Date, pagesRemaining: Int
+    ) async -> CursorAccountEventsDiagnostic.BillingItems {
+        typealias Coverage = CursorAccountEventsDiagnostic.SourceCoverage
+        // Keep only the current bounded page and aggregate field counts.
+        var latest: CursorDiagnosticBody?
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var populatedShape: CursorResponseShape?
+        var bySource: [Coverage.Source: Coverage] = [:]
+        var statistics = CursorBillingStatisticsAccumulator()
+        do {
+            for _ in 0..<pagesRemaining {
+                try Task.checkCancellation()
+                let request = try billingItemsRequest(cookieHeader: cookieHeader, since: since, until: until, cursor: cursor)
+                latest = nil
+                let (data, _) = try await boundedDiagnosticPage(
+                    request, responseBody: &latest, includeHTTPErrorBody: true
+                )
+                let page = try JSONDecoder().decode(CursorBillingItemsPage.self, from: data)
+                if populatedShape == nil, !page.data.isEmpty {
+                    populatedShape = latest?.diagnostic(.events, billingItems: true).responseShape
+                }
+                for item in page.data {
+                    let source = item.source
+                    statistics.add(item, source: source)
+                    var counts = bySource[source, default: Coverage(source: source)]
+                    counts.eventCount += 1
+                    for name in item.coveredFields { counts.fields[name, default: 0] += 1 }
+                    bySource[source] = counts
+                }
+                guard page.pagination?.hasMore == true else {
+                    let coverage = Coverage.Source.allCases.compactMap { bySource[$0] }
+                    let state: CursorAccountEventsDiagnostic.State = coverage.isEmpty ? .empty : .events
+                    let diagnostic = CursorAccountEventsDiagnostic(
+                        state, httpStatus: latest?.http.statusCode, coverage: coverage,
+                        responseShape: populatedShape ?? latest?.diagnostic(.empty, billingItems: true).responseShape
+                    )
+                    return .init(diagnostic, statistics: statistics.snapshot())
+                }
+                guard let next = page.pagination?.nextCursor, Self.isSafePageCursor(next, cookieHeader: cookieHeader),
+                      seenCursors.insert(next).inserted else {
+                    throw DecodingError.dataCorrupted(.init(
+                        codingPath: [BillingPaginationKey.pagination, BillingPaginationKey.nextCursor],
+                        debugDescription: "Invalid Cursor billing continuation"
+                    ))
+                }
+                cursor = next
+            }
+            return .init(latest?.diagnostic(.truncated, billingItems: true) ?? .init(.truncated))
+        } catch let error as DecodingError {
+            return .init(latest?.diagnostic(.decodeError, decodingError: error, billingItems: true) ?? .init(.decodeError))
+        } catch let error as CursorDiagnosticHTTPError {
+            return .init(latest?.diagnostic(.httpError, billingItems: true) ?? .init(.httpError, httpStatus: error.status))
+        } catch let error as CursorAccountEventsDiagnostic.State {
+            return .init(latest?.diagnostic(error, billingItems: true) ?? .init(error))
+        } catch let error as URLError where error.code == .timedOut {
+            return .init(latest?.diagnostic(.timedOut, billingItems: true) ?? .init(.timedOut))
+        } catch {
+            return .init(latest?.diagnostic(.transportError, billingItems: true) ?? .init(.transportError))
+        }
+    }
+
+    private enum BillingPaginationKey: String, CodingKey {
+        case pagination, nextCursor
+    }
+
+    private func billingItemsRequest(
+        cookieHeader: String, since: Date, until: Date, cursor: String?
+    ) throws -> URLRequest {
+        let endpoint = baseURL.appendingPathComponent("/api/dashboard/v2/query-billing-items")
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw CursorAccountEventsDiagnostic.State.transportError
+        }
+        let dates = ISO8601DateFormatter()
+        components.queryItems = [
+            URLQueryItem(name: "scope", value: "user"),
+            URLQueryItem(name: "startTime", value: dates.string(from: since)),
+            URLQueryItem(name: "endTime", value: dates.string(from: until)),
+            URLQueryItem(name: "pageSize", value: String(min(pageSize, 500)))
+        ]
+        if let cursor { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
+        // RFC 3986 permits literal plus in queries, but form decoders turn it into space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else { throw CursorAccountEventsDiagnostic.State.transportError }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return request
+    }
+
+    private static func isSafePageCursor(_ cursor: String, cookieHeader: String) -> Bool {
+        // Opaque continuation: 1–4096 ASCII bytes from the Base64 and Base64URL alphabets.
+        let bytes = cursor.utf8
+        guard !bytes.isEmpty, bytes.count <= 4096, bytes.allSatisfy({ byte in
+            (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
+                || byte == 45 || byte == 95 || byte == 43 || byte == 47 || byte == 61
+        }), let cookie = sessionCookie(in: cookieHeader),
+            let decoded = cookie.removingPercentEncoding,
+            let token = decoded.components(separatedBy: "::").last, !token.isEmpty else { return false }
+
+        // A reflected credential must never become part of the request URL.
+        for secret in Set([cookie, decoded, token]) {
+            let base64 = Data(secret.utf8).base64EncodedString()
+            let unpadded = base64.replacingOccurrences(of: "=", with: "")
+            let base64URL = unpadded.replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+            if cursor.contains(secret) || cursor.contains(unpadded) || cursor.contains(base64URL) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func millisString(_ date: Date?) -> String? {
@@ -404,6 +647,14 @@ struct CursorCostUsageFetcher: Sendable {
     }
 }
 
+private struct CursorDiagnosticHTTPError: Error {
+    let status: Int
+}
+
+private extension CodingUserInfoKey {
+    static let cursorFieldCoverage = CodingUserInfoKey(rawValue: "cursorFieldCoverage")!
+}
+
 private struct CursorFilteredUsageRequest: Encodable {
     let page: Int
     let pageSize: Int
@@ -422,8 +673,19 @@ private struct CursorUsageEventsPage: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawCount = try? container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount)
-        self.totalUsageEventsCount = rawCount?.nonnegativeInt
+        if decoder.userInfo[.cursorFieldCoverage] as? Bool == true {
+            let count = container.contains(.totalUsageEventsCount)
+                ? try container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount)
+                : nil
+            totalUsageEventsCount = count?.validNonnegativeInt
+            if count != nil, totalUsageEventsCount == nil {
+                throw DecodingError.dataCorruptedError(forKey: .totalUsageEventsCount, in: container,
+                                                       debugDescription: "Invalid Cursor event count")
+            }
+        } else {
+            totalUsageEventsCount = (try? container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount))?
+                .nonnegativeInt
+        }
         self.usageEventsDisplay = try container.decode(
             [CursorUsageEvent].self,
             forKey: .usageEventsDisplay
@@ -438,6 +700,60 @@ private struct CursorUsageEvent: Decodable, Hashable {
     let kind: String?
     let isHeadless: Bool?
     let clientType: String?
+    let diagnosticFields: Set<String>?
+
+    private enum CodingKeys: String, CodingKey {
+        case timestamp, model, tokenUsage, kind, isHeadless, clientType
+        case id, eventId, usageEventId, requestId, deviceId, machineId, clientId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        timestamp = try container.decodeIfPresent(CursorFlexibleNumber.self, forKey: .timestamp)
+        model = try container.decodeIfPresent(String.self, forKey: .model)
+        tokenUsage = try container.decodeIfPresent(CursorEventTokenUsage.self, forKey: .tokenUsage)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        isHeadless = try container.decodeIfPresent(Bool.self, forKey: .isHeadless)
+        clientType = try container.decodeIfPresent(String.self, forKey: .clientType)
+
+        guard decoder.userInfo[.cursorFieldCoverage] as? Bool == true else {
+            diagnosticFields = nil
+            return
+        }
+
+        let identifiers: [CodingKeys] = [.id, .eventId, .usageEventId, .requestId, .deviceId, .machineId, .clientId]
+        var fields = Set<String>()
+        for key in identifiers {
+            if let value = try? container.decode(String.self, forKey: key),
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fields.insert(key.stringValue)
+            } else if (try? container.decode(Int.self, forKey: key)) != nil {
+                fields.insert(key.stringValue)
+            }
+        }
+        if model?.isEmpty == false { fields.insert("model") }
+        if clientType?.isEmpty == false { fields.insert("clientType") }
+        if let milliseconds = timestamp?.doubleValue, milliseconds.isFinite, milliseconds > 0 {
+            fields.insert("timestamp")
+        }
+        if let tokenUsage {
+            if tokenUsage.inputTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.inputTokens") }
+            if tokenUsage.outputTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.outputTokens") }
+            if tokenUsage.cacheReadTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.cacheReadTokens") }
+            if tokenUsage.cacheWriteTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.cacheWriteTokens") }
+        }
+        diagnosticFields = fields
+    }
+
+    var diagnosticSource: CursorAccountEventsDiagnostic.SourceCoverage.Source {
+        if CursorCostUsageFetcher.isGrokBot(clientType: clientType, model: model ?? "") { return .botOrCloud }
+        switch clientType?.lowercased() {
+        case "cli", "cursor-cli", "grok-cli": return .cli
+        case "desktop", "cursor", "cursor-desktop", "grok-desktop", "editor": return .desktop
+        case "cloud", "cloud-agent", "background-agent", "bot": return .botOrCloud
+        default: return .unknown
+        }
+    }
 
     var date: Date? {
         guard let milliseconds = timestamp?.doubleValue,
@@ -519,14 +835,16 @@ private enum CursorFlexibleNumber: Decodable, Hashable {
         }
     }
 
-    var nonnegativeInt: Int {
+    var nonnegativeInt: Int { validNonnegativeInt ?? 0 }
+
+    var validNonnegativeInt: Int? {
         switch self {
         case .integer(let value):
-            guard value >= 0 else { return 0 }
-            return Int(exactly: value) ?? 0
+            guard value >= 0 else { return nil }
+            return Int(exactly: value)
         case .decimal(let value):
-            guard value >= 0 else { return 0 }
-            return Int(exactly: value) ?? 0
+            guard value >= 0 else { return nil }
+            return Int(exactly: value)
         }
     }
 

@@ -100,7 +100,8 @@ public extension SyncViewerPayloads {
             var duplicates: Set<String> = []
             if rows.count <= SyncQuotaForecast.maximumLanes {
                 for row in rows {
-                    guard let lane = SyncQuotaForecast.Lane(row, now: now) else { continue }
+                    guard let lane = SyncQuotaForecast.Lane(row, now: now),
+                          !RetiredQuotaProviders.contains(lane.tool) else { continue }
                     if lanes.updateValue(lane, forKey: lane.id) != nil { duplicates.insert(lane.id) }
                 }
             }

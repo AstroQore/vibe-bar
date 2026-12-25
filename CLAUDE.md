@@ -31,7 +31,8 @@ default to.
   Core; UI glue in App.
 - **Build output.** `.build/Vibe Bar.app` (literal space in the name).
   Optional install location: `/Applications/Vibe Bar.app`.
-- **License.** AGPL-3.0-only. Bundle ID `com.astroqore.VibeBar`.
+- **License.** AGPL-3.0-only; the sync kernel `Sources/VibeBarSyncKit/` is
+  Apache-2.0 (its own `LICENSE`). Bundle ID `com.astroqore.VibeBar`.
 - **Persistence.** Real user home: `~/.vibebar/`. Keychain holds Claude
   session cookies and the resolved Claude organization ID.
 - **Toolchain.** macOS 26 (Tahoe) or newer, Xcode 26 / Swift 6.2.
@@ -73,7 +74,14 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    sandbox back, that is a feature-level coordination, not a
    one-line entitlement edit. The flip side: unsandboxed *is not* a
    license for casual filesystem access — read only the credential /
-   cookie / config files you actually need, never write outside
+   cookie / config files you actually need. Alongside "Chrome Safe Storage"
+   for browser cookies, the explicit Cursor account-events probe can read
+   "Cursor Safe Storage" only when SpaceXAI and agent refresh tools
+   are enabled, Cost Privacy Mode is off, and Cursor's database holds
+   a recognized encrypted token. The app reads the file and Keychain
+   item. macOS updates the item's access control if the person chooses
+   Always Allow. The password and decrypted token stay in memory.
+   Never write outside
    `~/.vibebar/`, never log raw secrets. There are exactly seven
    documented exceptions: whole-session removal — to the Trash through
    `SessionTrasher`, or for good through `SessionDeleter` only when the

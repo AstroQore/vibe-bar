@@ -37,7 +37,7 @@ enum SettingsSectionID: String {
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
         case .googleAI: "Google AI"
-        case .xAI: "SpaceXAI"
+        case .xAI: ToolType.grok.vendorName
         case .metaAI: "Meta AI"
         case .cognition: "Cognition"
         case .mistralAI: "Mistral AI"
@@ -113,7 +113,7 @@ enum SettingsDestination: Hashable {
             case .codex: return "OpenAI"
             case .claude: return "Anthropic"
             case .gemini: return "Google AI"
-            case .grok: return "SpaceXAI"
+            case .grok: return ToolType.grok.vendorName
             case .muse: return "Meta AI"
             case .devin: return "Cognition"
             case .mistralVibe: return "Mistral AI"
@@ -328,7 +328,7 @@ struct SettingsView: View {
                             representative: .codex,
                             healthProviders: [.codex]
                         )
-                        coreProviderPlanBadgeRows(for: settingsStore.settings.chatGPTChat.enabled ? ToolType.codex.coreProviderMembers : [.codex])
+                        coreProviderPlanBadgeRows(for: [.codex])
                         Divider()
                             .padding(.vertical, 2)
                         Picker(L10n.Settings.usageSource, selection: $settingsStore.settings.codexUsageMode) {
@@ -364,9 +364,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.openAIBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if openAICookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteCookies)
@@ -374,8 +372,6 @@ struct SettingsView: View {
                         }
                         Divider()
                             .padding(.vertical, 2)
-                        ChatGPTChatSettingsSection()
-                        Divider()
                         connectionHealthRows(provider: .codex)
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .codex)
@@ -427,9 +423,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.claudeBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if claudeCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteCookies)
@@ -483,9 +477,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.geminiBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if geminiCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteGeminiCookies)
@@ -533,7 +525,7 @@ struct SettingsView: View {
                     }
 
                     if selectedSection == .xAI {
-                    settingsSection("SpaceXAI") {
+                    settingsSection(ToolType.grok.vendorName) {
                         coreProviderSummary(
                             representative: .grok,
                             healthProviders: [.grok]
@@ -587,9 +579,7 @@ struct SettingsView: View {
                                 .font(.caption2).foregroundStyle(.green)
                         }
                         if let status = environment.grokBrowserCookieImportStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(status.hasPrefix("Imported") ? .green : .secondary)
+                            BrowserCookieImportStatusText(status: status)
                         }
                         if grokCookieDeleteFailed {
                             Text(L10n.Settings.couldNotDeleteGrokCookies)
@@ -626,10 +616,10 @@ struct SettingsView: View {
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .grok)
                         } label: {
-                            Label(L10n.Settings.checkConnections(company: "SpaceXAI"), systemImage: "checkmark.circle")
+                            Label(L10n.Settings.checkConnections(company: ToolType.grok.vendorName), systemImage: "checkmark.circle")
                         }
 
-                        Link(L10n.Settings.openStatusPage(company: "SpaceXAI"),
+                        Link(L10n.Settings.openStatusPage(company: ToolType.grok.vendorName),
                              destination: ToolType.grok.statusPageURL)
                             .font(.caption2)
                     }

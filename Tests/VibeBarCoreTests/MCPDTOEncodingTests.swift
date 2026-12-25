@@ -86,7 +86,7 @@ final class MCPDTOEncodingTests: XCTestCase {
             )),
             [
                 "accountId", "tool", "company", "subProvider", "plan", "email",
-                "buckets", "queriedAt", "lastUpdated", "lastAttempted", "inFlight"
+                "buckets", "queriedAt", "lastUpdated", "lastAttempted", "inFlight", "prepaidCredits"
             ]
         )
     }

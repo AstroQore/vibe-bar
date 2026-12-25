@@ -68,6 +68,7 @@ public enum QuotaCapacityAttributionTable {
 public struct QuotaWindowLedgerUsage: Sendable, Equatable {
     public var requests: Int
     public var syncedRequests: Int = 0
+    public var includesUnverifiedWriterUsage = false
     public var contributingDevices: Set<String> = []
     /// A cached sum at a fixed ledger revision stays valid up to this instant.
     public var nextEventAt: Date = .distantFuture
@@ -139,11 +140,10 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
         case ledgerUnavailable
     }
 
-    /// Local and synchronized requests can both be incomplete. Use on other
-    /// surfaces and events still waiting to sync keep the estimate a lower bound.
-    public static let basis = "localLedgerLowerBound"
+    /// Usage may be incomplete or duplicated and the share is rounded.
+    public static let basis = "device"
     public var usageBasis: String {
-        includesSyncedUsage ? "syncedLedgerLowerBound" : Self.basis
+        includesSyncedUsage ? "synced" : Self.basis
     }
 
     public var tokens: Int64?
@@ -286,7 +286,7 @@ public enum QuotaCapacityEstimator {
     /// The latest refill inside the window wins. When its time is bracketed
     /// within `refillTimeTolerance`, counting starts at the bracket's end (the
     /// first read after it) — usage between the refill and that read is left
-    /// out, which keeps the figure a lower bound. A wider bracket, or reads
+    /// out of the approximation. A wider bracket, or reads
     /// further apart than `maximumObservationGap` after the counting start,
     /// is `.refillTimeUnknown`.
     public static func countingStart(
@@ -443,16 +443,16 @@ public enum QuotaCapacityEstimator {
         guard (0..<100).contains(baseline), increase >= minimumUsedPercent else {
             return .unreliable(.lowUsage, usedPercent: used, windowStart: windowStart)
         }
-        // An integer reading can represent almost one extra percentage
-        // point. Keep the existing five-point signal floor, then divide by
-        // the largest plausible increment (capped at the whole allowance).
-        let scale = 100 / min(100, increase + 1)
+        // The provider rounds its reading. Divide by the measured increase
+        // and let the signal floor above limit the resulting noise.
+        let scale = 100 / increase
         let tokens = Int64((Double(usage.tokens) * scale).rounded(.down))
         let cost: Double? = usage.unpricedRequests == 0
             ? Double(usage.costMicros) / 1_000_000 * scale
             : nil
         return QuotaCapacityEstimate(tokens: tokens, costUSD: cost, usedPercent: used,
                                      windowStart: windowStart, unreliableReason: nil,
-                                     includesSyncedUsage: usage.syncedRequests > 0)
+                                     includesSyncedUsage: usage.syncedRequests > 0,
+                                     includesUnverifiedWriterUsage: usage.includesUnverifiedWriterUsage)
     }
 }

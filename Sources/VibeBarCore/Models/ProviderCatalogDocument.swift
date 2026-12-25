@@ -32,7 +32,7 @@ public enum ProviderCatalogDocument {
     /// against by the contract file's SHA-256 or the source revision it was
     /// generated from — there is deliberately no hand-maintained revision
     /// counter.
-    public static let schemaVersion = "1.0.0"
+    public static let schemaVersion = "1.1.0"
 
     /// The evolution rules above, as the contract's note and the document
     /// state them.
@@ -65,6 +65,7 @@ public enum ProviderCatalogDocument {
         let companies: [CompanyRow]
         let products: [ProductRow]
         let subProviders: [SubProviderRow]
+        let retiredQuotaProviders: [String]
         let harnesses: [HarnessRow]
         let priceFamilies: [PriceFamilyRow]
         let unpricedModelProviders: [String]
@@ -99,6 +100,8 @@ public enum ProviderCatalogDocument {
                 tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the \
                 whole-tool source. `grouping` is `byNamingRules` (each bucket goes through \
                 quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). \
+                `retiredQuotaProviders` lists ToolType raw values retained for decoding and naming; \
+                clients omit those accounts and buckets from live quota surfaces. \
                 `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one \
                 ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for \
                 noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool \
@@ -115,6 +118,7 @@ public enum ProviderCatalogDocument {
                 companies: ProviderCatalog.companies.map(CompanyRow.init),
                 products: ProviderCatalog.products.map(ProductRow.init),
                 subProviders: ProviderCatalog.subProviders.map(SubProviderRow.init),
+                retiredQuotaProviders: RetiredQuotaProviders.tools.map(\.rawValue).sorted(),
                 harnesses: ProviderCatalog.harnesses.map(HarnessRow.init),
                 priceFamilies: ProviderCatalog.priceFamilies.map(PriceFamilyRow.init),
                 unpricedModelProviders: ProviderCatalog.unpricedModelProviders,
@@ -334,6 +338,10 @@ public enum ProviderCatalogDocument {
         line("- **Marks** are named by a stable id; the asset file (`Resources/ProviderIcons/<resource>.svg`) is")
         line("  an attribute of it, and the contract lists each file's SHA-256. Draw scale, SF Symbol fallbacks")
         line("  and accent borrowing are Apple-client presentation and live only in the Swift API.")
+        line()
+        let retired = RetiredQuotaProviders.tools.map(\.rawValue).sorted()
+        line("Retired quota providers: " + retired.map { "`\($0)`" }.joined(separator: ", ") + ".")
+        line("Their catalogue entries remain available to decode and name historical readings.")
         line()
         line("Every cell states a fact or says which of four it is:")
         line()
@@ -576,7 +584,7 @@ public enum ProviderCatalogDocument {
         if let product = subProvider.productID.flatMap(ProviderCatalog.product) {
             return "\(product.name) (`\(product.id.rawValue)`)"
         }
-        // The X Subscription spans SpaceXAI's SubProviders; whether it is a
+        // The X Subscription spans SpaceXSI's SubProviders; whether it is a
         // product over them is open. Elsewhere the code states no product.
         return subProvider.companyID == .spaceXAI ? missing(.unknown, question: 7) : missing(.notApplicable)
     }
@@ -718,7 +726,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Company spellings.",
             status: .conflicting,
-            state: "The quota axis says SpaceXAI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXAI for Cursor, OpenCode for OpenCode), which the code does state.",
+            state: "The quota axis says SpaceXSI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXSI for Cursor, OpenCode for OpenCode), which the code does state.",
             candidates: [
                 "Use the quota-axis spelling everywhere and change the kit's doc table and the price-table labels.",
                 "Add a legal-entity field beside the display name.",
@@ -728,7 +736,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Cursor and Bugbot.",
             status: .conflicting,
-            state: "Cursor is its own SpaceXAI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
+            state: "Cursor is its own SpaceXSI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
             candidates: [
                 "Bugbot's parent SubProvider: Cursor, or Grok.",
                 "Bugbot's mark: Cursor's, Grok's, or a new one.",
@@ -747,7 +755,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "What is the X Subscription?",
             status: .unknown,
-            state: "The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXAI shows. Which accounts form the pool stays the publishing Mac's runtime decision.",
+            state: "The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXSI shows. Which accounts form the pool stays the publishing Mac's runtime decision.",
             candidates: [
                 "(a) A product or SubProvider whose members are Grok, Cursor, Grok Bot and Bugbot.",
                 "(b) A plan or bundle that stays a pool definition outside the product levels (today).",
@@ -856,7 +864,7 @@ public enum ProviderCatalogDocument {
             candidates: ["Leave it out.", "Add it, marked for replacement."]
         ),
         OpenQuestion(
-            title: "The SpaceXAI mark's provenance.",
+            title: "The SpaceXSI mark's provenance.",
             status: .conflicting,
             state: "`ProviderIcon-spacexai.svg` says it carries the official mark's paths, while the brand-icon handover asks for an original drawing.",
             candidates: ["Keep the official paths and the note.", "Replace it with an original mark."]

@@ -133,8 +133,8 @@ final class QuotaCapacityRefillTests: XCTestCase {
                                            detailFloorDay: nil, windowStartDay: "2023-11-15")
         let result = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
                                                      privacyMode: false, countingStart: start(observations: reads))
-        XCTAssertEqual(result.tokens, 909_090)
-        XCTAssertEqual(result.costUSD ?? 0, 1000.0 / 11, accuracy: 1e-9)
+        XCTAssertEqual(result.tokens, 1_000_000)
+        XCTAssertEqual(result.costUSD ?? 0, 100.0, accuracy: 1e-9)
     }
 
     func testAnotherAccountReadingCannotMoveCountingStart() {
@@ -246,7 +246,7 @@ final class QuotaCapacityRefillTests: XCTestCase {
         let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
                                                        privacyMode: false, countingStart: counting)
         XCTAssertTrue(estimate.isReliable)
-        XCTAssertEqual(estimate.tokens, 909_090)
+        XCTAssertEqual(estimate.tokens, 1_000_000)
         XCTAssertEqual(estimate.windowStart, windowStart)
     }
     /// The review's example: a retained 10% reading, then as much again in
@@ -273,7 +273,7 @@ final class QuotaCapacityRefillTests: XCTestCase {
                                                       modelSubstrings: nil, from: windowStart, to: end)
         let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
                                                        privacyMode: false, countingStart: .from(windowStart))
-        XCTAssertEqual(estimate.tokens, 909_090, "Only the usage the 10% reading saw")
+        XCTAssertEqual(estimate.tokens, 1_000_000, "Only the usage the 10% reading saw")
 
         // A reading past the reset still stops at the reset, and never
         // before the counting start.
