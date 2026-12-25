@@ -40,6 +40,8 @@ package struct ConsoleCreditReading: Sendable {
             consecutiveFailures = 0
         case let .failure(error):
             failure = error
+            // The console was never asked, so there is nothing to back off from.
+            if case .exitRegionBlocked = error { break }
             consecutiveFailures = min(3, consecutiveFailures + 1)
         }
     }
@@ -55,4 +57,10 @@ package struct ConsoleCreditObservation: Sendable {
 
     package let result: Result<APICredits, APICreditReadFailure>
     let session: Session
+
+    /// The read `ExitRegionGuard` refused, or nil when it may go ahead.
+    package static func refusal(_ decision: ExitRegionDecision) -> Self? {
+        guard case let .blocked(country, allowed) = decision else { return nil }
+        return Self(result: .failure(.exitRegionBlocked(country: country, allowed: allowed)), session: .unknown)
+    }
 }

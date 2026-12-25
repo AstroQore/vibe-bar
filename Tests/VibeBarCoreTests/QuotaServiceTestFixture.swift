@@ -15,13 +15,14 @@ extension XCTestCase {
         mockProvider: @escaping () -> Bool,
         initialAccountIds: [String] = [],
         refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds,
-        homeDirectory: URL? = nil
+        homeDirectory: URL? = nil,
+        exitRegionGuard: ExitRegionGuard = ExitRegionGuard()
     ) throws -> QuotaService {
         let home = try homeDirectory ?? makeTemporaryVibeBarHome()
         let service = QuotaService(
             adapters: adapters, mockProvider: mockProvider,
             initialAccountIds: initialAccountIds, refreshTimeoutSeconds: refreshTimeoutSeconds,
-            homeDirectory: home.path
+            homeDirectory: home.path, exitRegionGuard: exitRegionGuard
         )
         addTeardownBlock { await service.finishPersistence() }
         return service

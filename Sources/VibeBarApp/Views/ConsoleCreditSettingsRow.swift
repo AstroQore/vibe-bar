@@ -185,6 +185,7 @@ private func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> Str
     case .decodingFailed: L10n.Error.parseFailure
     case .temporarilyUnavailable: L10n.Error.network
     case .rateLimited: L10n.Error.rateLimited
+    case let .exitRegionBlocked(country, allowed): ExitRegionCopy.blocked(country: country, allowed: allowed)
     }
 }
 

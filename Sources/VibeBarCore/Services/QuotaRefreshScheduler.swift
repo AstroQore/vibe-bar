@@ -306,7 +306,10 @@ public final class QuotaRefreshScheduler {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.triggerRefresh() }
+            Task { @MainActor in
+                self?.service.exitRegionGuard.invalidate()
+                self?.triggerRefresh()
+            }
         }
         observers.append(wake)
         #endif
@@ -315,6 +318,7 @@ public final class QuotaRefreshScheduler {
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
                 guard let self else { return }
+                self.service.exitRegionGuard.invalidate()
                 let was = self.lastNetworkStatus
                 self.lastNetworkStatus = path.status
                 if was != .satisfied && path.status == .satisfied {

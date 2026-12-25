@@ -2,6 +2,8 @@ import Foundation
 
 public enum APICreditReadFailure: Error, Equatable, Sendable {
     case noCredential, requiresConsoleSession, vaultUnavailable, browserUnavailable, sessionExpired, denied, decodingFailed, temporarilyUnavailable, rateLimited
+    /// `ExitRegionGuard` refused the read; the console was sent nothing.
+    case exitRegionBlocked(country: String?, allowed: [String])
 }
 
 /// Reads one billing account using a provider-specific credential reference.

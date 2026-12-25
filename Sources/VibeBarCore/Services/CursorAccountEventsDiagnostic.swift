@@ -127,6 +127,9 @@ public actor CursorAccountEventsProbe {
 
     func run(sourceEnabled: Bool, now: Date = Date()) async -> CursorAccountEventsDiagnostic {
         guard sourceEnabled else { return .init(.disabled) }
+        guard await ExitRegionGuard.shared.evaluate(.tool(.cursor)).allowsRequest else {
+            return .init(.transportError)
+        }
         let token: String?
         do { token = try readToken() }
         catch { return .init(.credentialReadFailed) }

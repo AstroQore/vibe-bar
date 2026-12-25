@@ -279,6 +279,11 @@ audit metadata only. Derived state stays under:
   provider, the window and the numbers — never an email, an account id or a
   token — and leave dollar amounts out in Privacy Mode.
   `quota_alert_state.json` records which alerts were already sent.
+- If you list allowed exit regions for a provider, Vibe Bar first asks that
+  provider's own site which country it sees, with no credential in the request,
+  and refreshes only if the country is on your list. It keeps the country in
+  memory and never the IP address. Providers that offer no such answer, Google
+  among them, cannot be verified and refresh as usual. Off by default.
 - Privacy Mode clears derived cost data and keeps cost history off disk while
   enabled. Retention is configurable, and Cost Data can be cleared manually.
 

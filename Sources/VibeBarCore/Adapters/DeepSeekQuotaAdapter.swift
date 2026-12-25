@@ -30,6 +30,8 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
             throw QuotaError.network("")
         case .failure(.rateLimited):
             throw QuotaError.rateLimited
+        case let .failure(.exitRegionBlocked(country, allowed)):
+            throw QuotaError.exitRegionBlocked(country: country, allowed: allowed)
         }
     }
 }

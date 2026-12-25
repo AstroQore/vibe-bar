@@ -24,10 +24,15 @@ extension AppEnvironment {
         let startedAt = Date()
         consoleCreditTasks[provider] = Task.detached(priority: .utility) { [weak self] in
             let access = ConsoleBrowserCreditAccess(allowKeychainPrompt: allowKeychainPrompt)
-            let observation = switch provider {
-            case .anthropic: await AnthropicConsoleCreditReader().readObservation(using: access)
-            case .typeSafe: await TypeSafeConsoleCreditReader().readObservation(using: access)
-            case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
+            let decision = await ExitRegionGuard.shared.evaluate(.console(provider))
+            let observation = if let refusal = ConsoleCreditObservation.refusal(decision) {
+                refusal
+            } else {
+                switch provider {
+                case .anthropic: await AnthropicConsoleCreditReader().readObservation(using: access)
+                case .typeSafe: await TypeSafeConsoleCreditReader().readObservation(using: access)
+                case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
+                }
             }
             await self?.finishConsoleCreditRefresh(provider, observation: observation, startedAt: startedAt)
         }
