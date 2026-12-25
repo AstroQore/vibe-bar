@@ -42,7 +42,7 @@ public enum CostUsageScanner {
         if snapshot == nil, tool == .codex || tool == .claude {
             SafeLog.warn("Usage scan could not complete cross-file deduplication for \(tool.rawValue)")
         }
-        if snapshot != nil || tool == .codex || tool == .claude {
+        if snapshot != nil || tool == .codex || tool == .claude || tool == .gemini {
             let coverage = snapshot?.scanCoverage
             let complete = coverage?.isComplete == true && !Task.isCancelled
             if let ledger = eventSink as? UsageEventLedger {
@@ -195,14 +195,20 @@ public enum CostUsageScanner {
             // Codex renames a week-idle rollout to `.jsonl.zst`, and a scan
             // that keyed on the raw path would lose the tiers it had assigned
             // to that rollout's requests and reprice them at today's config.
-            let cacheKey = CodexRolloutFile.canonicalPath(file.path)
-            let sourceKey = CostUsageScanCache.entryKey(for: cacheKey)
-            if let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection),
-               !shouldReparseRollouts || entry.rolloutVersion == codexParserVersion {
+            let canonicalPath = CodexRolloutFile.canonicalPath(file.path)
+            let cacheKey = codexScanCacheKey(file)
+            // Keep the ledger and guardian tie-break keys compatible with
+            // previous builds. Only the cache adopts the rollout identity.
+            let sourceKey = CostUsageScanCache.entryKey(for: canonicalPath)
+            let cached = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection)
+            let previous = cached == nil && cacheKey != canonicalPath
+                ? cache.reusableEntry(for: canonicalPath, mtime: mtime, size: size, projection: projection) : nil
+            if let entry = cached ?? previous, !shouldReparseRollouts || entry.rolloutVersion == codexParserVersion {
                 let priced: [PricedUsageEvent] = autoreleasepool {
                     let retained = retainedEvents(entry.events, cutoff: cutoff)
-                    if retained.count != entry.events.count {
-                        cache.store(retained, for: cacheKey, mtime: mtime, size: size, rolloutVersion: codexParserVersion)
+                    if previous != nil || retained.count != entry.events.count {
+                        cache.store(retained, for: cacheKey, mtime: mtime, size: size,
+                                    usageParserVersion: entry.usageParserVersion, rolloutVersion: codexParserVersion)
                     }
                     var priced: [PricedUsageEvent] = []
                     priced.reserveCapacity(eventSink == nil ? 0 : retained.count)
@@ -296,7 +302,8 @@ public enum CostUsageScanner {
                 // would let the next pass replay it as current.
                 allRolloutsRead = false
                 if !shouldReparseRollouts,
-                   let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size) {
+                   let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size)
+                    ?? cache.reusableEntry(for: canonicalPath, mtime: mtime, size: size) {
                     // The same rules as a replay: one copy per request.
                     autoreleasepool {
                         for event in entry.events where isRetained(event.date, cutoff: cutoff) {
@@ -310,7 +317,9 @@ public enum CostUsageScanner {
         // A partial listing is no evidence that the rollouts it missed are
         // gone; their cache entries stay.
         if discovery.isComplete {
-            cache.prune(known: Set(discovered.map { CodexRolloutFile.canonicalPath($0.path) }), cutoff: cutoff)
+            var known = Set(discovered.map(codexScanCacheKey))
+            if !allRolloutsRead { known.formUnion(discovered.map { CodexRolloutFile.canonicalPath($0.path) }) }
+            cache.prune(known: known, cutoff: cutoff)
         }
         if !shouldReparseRollouts || allRolloutsRead {
             cache.codexParserVersion = codexParserVersion
@@ -1328,7 +1337,7 @@ public enum CostUsageScanner {
         retentionDays: Int?,
         pricing: CostPricingContext,
         eventSink: (any CostUsageEventSink)? = nil
-    ) async -> CostSnapshot {
+    ) async -> CostSnapshot? {
         let telemetryCandidates = geminiTelemetryFileCandidates(homeDirectory: homeDirectory)
         var discovery = DiscoveryOutcome()
         let chatCandidates = geminiChatFileCandidates(homeDirectory: homeDirectory, discovery: &discovery)
@@ -1344,14 +1353,16 @@ public enum CostUsageScanner {
         var cache = CostUsageScanCache.load(
             homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays, now: now
         )
+        // The ledger retains chat rows after the source file is deleted.
+        // An unknown coverage set makes even max-merging unsafe.
+        guard cache.hasTrustedGeminiCoverage else { return nil }
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
         // Every session a chat file has ever held, kept in the scan cache.
         // A session a chat file covered stays covered after the file is
         // gone: its chat rows stay in the ledger (a source that is gone
         // keeps its rows), so letting the telemetry log count it again
         // would count it twice. The set only grows.
-        let previouslyCovered = Set(cache.coveredSessions ?? [])
-        var chatSessions = previouslyCovered
+        var chatSessions = Set(cache.coveredSessions ?? [])
         // The same completeness record as the other corrected scanners: the
         // recent-day correction for Gemini waits on it. A chat directory
         // that exists but cannot be listed hides sessions, so it counts.
@@ -1361,9 +1372,7 @@ public enum CostUsageScanner {
         for file in allFiles {
             if Task.isCancelled {
                 cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
-                var partial = aggregator.snapshot(jsonlFilesFound: allFiles.count)
-                partial.scanCoverage = coverage.coverage(isComplete: false)
-                return partial
+                return nil
             }
             let isChatFile = file.path.contains("/chats/")
             let (mtime, size) = fileFingerprint(file)
@@ -1402,6 +1411,13 @@ public enum CostUsageScanner {
             var batchSize = size
             if isChatFile {
                 chatSessions.formUnion(events.compactMap(\.sessionId))
+                if chatSessions.count != cache.coveredSessions?.count {
+                    // Commit the suppression evidence before the chat batch
+                    // can enter the ledger, including on an interrupted pass.
+                    cache.coveredSessions = chatSessions.sorted()
+                    cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
+                    guard cache.hasTrustedGeminiCoverage else { return nil }
+                }
                 counted = events
             } else {
                 counted = events.filter { event in
@@ -1426,10 +1442,9 @@ public enum CostUsageScanner {
                        retainedSince: cutoff)
         }
         if discovery.isComplete { cache.prune(known: Set(allFiles.map(\.path)), cutoff: cutoff) }
-        if chatSessions != previouslyCovered {
-            cache.coveredSessions = chatSessions.sorted()
-        }
+        if cache.coveredSessions == nil, !allFiles.isEmpty { cache.coveredSessions = [] }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
+        guard cache.hasTrustedGeminiCoverage else { return nil }
         var snapshot = aggregator.snapshot(jsonlFilesFound: allFiles.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && cache.canCompleteScan,
                                                   allowsHistoryReplacement: cache.allowsHistoryReplacement)
@@ -4682,6 +4697,14 @@ public enum CostUsageScanner {
                 updatedAt: now
             )
         }
+    }
+
+    private static func codexScanCacheKey(_ file: URL) -> String {
+        let stem = CodexRolloutFile.stem(of: file)
+        if CodexRolloutFile.isRollout(file), let id = UUID(uuidString: String(stem.suffix(36))) {
+            return "codex-rollout:\(id.uuidString)"
+        }
+        return CodexRolloutFile.canonicalPath(file.path)
     }
 
     // MARK: - Helpers

@@ -510,6 +510,83 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(summary.realTotalTokens, 1_100)
     }
 
+    func testGeminiDeferredMigrationDoesNotRecountDeletedChat() async throws {
+        try await assertGeminiKeepsDeletedChatAccounting(deferMigration: true)
+    }
+
+    func testGeminiUnreadableHeaderDoesNotRecountDeletedChat() async throws {
+        try await assertGeminiKeepsDeletedChatAccounting(deferMigration: false)
+    }
+
+    func testGeminiHeaderRepairRecoversCoverageFromCheckpoint() async throws {
+        try await assertGeminiKeepsDeletedChatAccounting(deferMigration: false, keepCoverageCopy: true)
+    }
+
+    private func assertGeminiKeepsDeletedChatAccounting(
+        deferMigration: Bool, keepCoverageCopy: Bool = false
+    ) async throws {
+        let telemetry = #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"covered","model":"gemini-2.5-flash","input_token_count":2000,"output_token_count":100,"prompt_id":"p"}}"#
+        _ = try write([telemetry], to: ".gemini/telemetry.log")
+        let chat = try write([
+            #"{"sessionId":"covered","projectHash":"h"}"#,
+            #"{"id":"m1","type":"gemini","timestamp":"\#(stamp)","model":"gemini-2.5-flash","tokens":{"input":1000,"output":100}}"#
+        ], to: ".gemini/tmp/h/chats/session-1.jsonl")
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GeminiCoverageRecovery")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let initial = try await scan(.gemini, sink: ledger)
+        XCTAssertEqual(initial.allTimeTokens, 1_100)
+        try FileManager.default.removeItem(at: chat)
+
+        let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .gemini)
+        let sqlite = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .gemini)
+        let legacyData = try JSONEncoder().encode(CostUsageScanCache.load(homeDirectory: home.path, tool: .gemini))
+        if deferMigration {
+            try FileManager.default.removeItem(at: sqlite)
+            let witness = sqlite.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("scan-cache-gemini.seen")
+            try FileManager.default.removeItem(at: witness)
+            try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: false)
+        } else {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(sqlite.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, "UPDATE scan_header SET payload = X'FF'", nil, nil, nil), SQLITE_OK)
+            if !keepCoverageCopy {
+                XCTAssertEqual(sqlite3_exec(db, "DELETE FROM scan_gemini_coverage", nil, nil, nil), SQLITE_OK)
+            }
+        }
+
+        let withheld = await CostUsageScanner.scan(tool: .gemini, homeDirectory: home.path, now: now, eventSink: ledger)
+        if keepCoverageCopy {
+            XCTAssertEqual(withheld?.allTimeTokens, 0)
+            XCTAssertEqual(withheld?.scanCoverage?.isComplete, false)
+        } else {
+            XCTAssertNil(withheld?.allTimeTokens, "returning a snapshot would let telemetry inflate the max-merge")
+            let complete = await ledger.quotaCapacityScanIsComplete(for: .gemini)
+            XCTAssertFalse(complete)
+        }
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_100)
+
+        if deferMigration {
+            try FileManager.default.removeItem(at: legacy)
+            try legacyData.write(to: legacy)
+        } else if !keepCoverageCopy {
+            let reopened = await CostUsageScanner.scan(tool: .gemini, homeDirectory: home.path, now: now, eventSink: ledger)
+            XCTAssertNil(reopened?.allTimeTokens, "a repaired header cannot turn unknown coverage into empty coverage")
+            // Restoring the independent checkpoint is enough to resume.
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(sqlite.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db,
+                #"INSERT INTO scan_gemini_coverage VALUES (1, '["covered"]')"#,
+                nil, nil, nil), SQLITE_OK)
+        }
+        let recovered = try await scan(.gemini, sink: ledger)
+        XCTAssertEqual(recovered.allTimeTokens, 0)
+    }
+
     // MARK: - Upgrade order and retention (#484)
 
     /// A pre-harness (schema 3) ledger upgrades in one open: the harness

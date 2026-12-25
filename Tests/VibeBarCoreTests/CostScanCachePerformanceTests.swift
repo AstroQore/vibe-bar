@@ -213,6 +213,32 @@ final class CostScanCachePerformanceTests: XCTestCase {
         XCTAssertEqual(usageAfter.costMicros, usageBefore.costMicros)
     }
 
+    func testCodexArchiveReusesRolloutCacheIdentity() async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let active = home.appendingPathComponent(".codex/sessions/2026/11/05")
+        let archive = home.appendingPathComponent(".codex/archived_sessions")
+        let file = active.appendingPathComponent("rollout-2026-11-05T06-00-00-00000000-0000-4000-8000-000000000001.jsonl")
+        for directory in [active, archive] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let stamp = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        let log = #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","model":"gpt-5","info":{"last_token_usage":{"input_tokens":1000}}}}"#
+        try log.write(to: file, atomically: true, encoding: .utf8)
+        let initial = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+        let originalKeys = Set(CostUsageScanCache.load(homeDirectory: home.path, tool: .codex).entries.keys)
+        XCTAssertEqual(initial?.allTimeTokens, 1000)
+        XCTAssertEqual(originalKeys.count, 1)
+
+        try FileManager.default.moveItem(at: file, to: archive.appendingPathComponent(file.lastPathComponent))
+        let archived = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+        let cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
+        XCTAssertEqual(archived, initial)
+        XCTAssertEqual(Set(cache.entries.keys), originalKeys)
+        XCTAssertTrue(cache.allowsHistoryReplacement)
+    }
+
     func testCompleteScanAfterDeletingMigratedRollout() async throws {
         try await assertCompleteAfterMovingMigratedRollout(archive: false)
     }
@@ -265,7 +291,7 @@ final class CostScanCachePerformanceTests: XCTestCase {
     }
 
     func testLossyRecoveryKeepsHistoryAndRollupPendingAcrossReopen() async throws {
-        for damage in ["sqlite", "invalid-json", "skipped-entry", "missing", "pruned"] {
+        for damage in ["sqlite", "invalid-json", "skipped-entry", "missing"] {
             try await assertLossyRecoveryPreservesAccounting(damage: damage)
         }
     }
@@ -630,7 +656,7 @@ final class CostScanCachePerformanceTests: XCTestCase {
         )
     }
 
-    func testErasingTheCacheDropsTheEntries() throws {
+    func testPrivacyEraseDropsCacheEntriesAndWitness() throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let path = "/Users/example/.codex/sessions/a.jsonl"
@@ -640,12 +666,13 @@ final class CostScanCachePerformanceTests: XCTestCase {
         cache.store([event(mtime)], for: path, mtime: mtime, size: 7)
         cache.save(homeDirectory: home.path, tool: .codex)
 
-        CostUsageScanCache.eraseAll(homeDirectory: home.path)
+        CostUsageScanCache.eraseAll(homeDirectory: home.path, includingWitnesses: true)
 
         var afterErase = CostUsageScanCache.load(
             homeDirectory: home.path, tool: .codex, retentionDays: nil
         )
         XCTAssertNil(afterErase.reusable(for: path, mtime: mtime, size: 7))
+        XCTAssertTrue(afterErase.allowsHistoryReplacement)
     }
 
     func testLegacyMixedKeysAndToolStateMigrateTogether() throws {

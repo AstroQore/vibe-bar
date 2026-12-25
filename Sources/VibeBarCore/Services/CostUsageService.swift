@@ -664,8 +664,12 @@ public final class CostUsageService: ObservableObject {
         GrokDesktopHook.erase(home: homeDirectory)
         await CostHistoryStore.shared.eraseAll()
         await CostSnapshotCache.shared.eraseAll()
-        CostUsageScanCache.eraseAll(homeDirectory: homeDirectory)
-        try? await usageLedger?.eraseAll()
+        do {
+            try await usageLedger?.eraseAll()
+            CostUsageScanCache.eraseAll(homeDirectory: homeDirectory, includingWitnesses: true)
+        } catch {
+            CostUsageScanCache.eraseAll(homeDirectory: homeDirectory)
+        }
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []

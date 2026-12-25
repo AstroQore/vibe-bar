@@ -210,6 +210,8 @@ public struct CostUsageScanCache: Codable {
         var parserVersion: Int?
         // Gemini telemetry stays suppressed even after the chat file vanishes.
         var coveredSessions: [String]?
+        // A repaired or missing generation cannot establish an empty set.
+        var geminiCoverageLost: Bool?
         var importedLegacy: LegacyScanCacheJSON.Generation?
         // Coverage of today's sources cannot prove which older events damage hid.
         var historyEvidenceLost: Bool?
@@ -225,17 +227,19 @@ public struct CostUsageScanCache: Codable {
     private var database: CostUsageScanCacheDatabase?
     private var recoveredDamage = false
     private var recordedCacheWitness = true
-    private var preserveLegacyEntries = false
-    private var hasUnseenLegacyEntries = false
     var canCompleteScan: Bool {
         guard let database else { return false }
         return !recoveredDamage && !database.recoveredDamage
             && database.isUsable && !database.checkpointFailed
     }
 
+    var hasTrustedGeminiCoverage: Bool {
+        guard recordedCacheWitness, let database else { return false }
+        return database.isUsable && !database.checkpointFailed && header.geminiCoverageLost != true
+    }
+
     var allowsHistoryReplacement: Bool {
-        guard recordedCacheWitness, header.historyEvidenceLost != true,
-              !hasUnseenLegacyEntries, let database else { return false }
+        guard recordedCacheWitness, header.historyEvidenceLost != true, let database else { return false }
         return !database.hasHistoricalLoss() && database.isUsable
     }
 
@@ -393,21 +397,15 @@ public struct CostUsageScanCache: Codable {
 
     mutating func prune(known: Set<String>, cutoff: Date?) {
         let knownKeys = Set(known.map(Self.entryKey(for:)))
-        let protectLegacy = preserveLegacyEntries || header.historyEvidenceLost == true
+        let protectLegacy = header.historyEvidenceLost == true
         let keys = detachedEntries.map { Array($0.keys) }
             ?? (protectLegacy ? database?.discardableKeys() : database?.keys()) ?? []
         for key in keys where !knownKeys.contains(key) {
-            if let entry = database?.entry(key),
-               entry.events.contains(where: { event in cutoff.map { event.date >= $0 } ?? true }) {
-                // This row was the last witness for a source absent from the scan.
-                header.historyEvidenceLost = true
-            }
             setEntry(nil, forKey: key)
         }
         guard protectLegacy, let database else { return }
         let unseen = database.legacyKeys().filter { !knownKeys.contains($0) }
         if database.expireLegacyEntries(unseen, before: cutoff) { dirty = true }
-        hasUnseenLegacyEntries = database.legacyKeys().contains { !knownKeys.contains($0) }
     }
 
     public static func entryKey(for path: String) -> String {
@@ -496,11 +494,9 @@ public struct CostUsageScanCache: Codable {
         let cacheWasSeen = FileManager.default.fileExists(atPath: witness.path)
         guard let database = CostUsageScanCacheDatabase(url: url) else { return cache }
         cache.database = database
-        // Hashed legacy keys predate source-kind metadata. An AntiGravity
-        // entry may be a .pb whose bytes cannot reproduce its RPC usage.
-        cache.preserveLegacyEntries = tool == .antigravity
         let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
         var header = database.readHeader()
+        if tool == .gemini { cache.header.geminiCoverageLost = true }
         if database.invalidHeader || (header == nil && database.hasCommittedCheckpoint()) {
             guard database.recoverHeader(to: cache.header, quarantiningLegacy: legacy) else {
                 cache.database = nil
@@ -519,6 +515,9 @@ public struct CostUsageScanCache: Codable {
                 || !LastGoodStateFile(url: legacy, maxBytes: .max).quarantinedNames().isEmpty {
                 cache.header.historyEvidenceLost = true
             }
+            if tool == .gemini, cache.header.historyEvidenceLost != true {
+                cache.header.geminiCoverageLost = nil
+            }
             switch database.migrate(from: legacy, expected: cache.header, cutoff: cutoff) {
             case .absent:
                 if cache.header.historyEvidenceLost == true { database.commit(cache.header) }
@@ -526,6 +525,7 @@ public struct CostUsageScanCache: Codable {
                 header = migrated
                 cache.recoveredDamage = cache.recoveredDamage || preservedDamage
             case .quarantined:
+                if tool == .gemini { cache.header.geminiCoverageLost = true }
                 cache.recoveredDamage = true
                 cache.header.historyEvidenceLost = true
                 database.commit(cache.header)
@@ -535,11 +535,17 @@ public struct CostUsageScanCache: Codable {
                 cache.database = nil
             }
         }
-        if let header {
+        if var header {
             if header.schemaVersion > currentSchemaVersion {
                 // A downgrade may scan its inputs, but must not rewrite the newer cache.
                 cache.database = nil
                 return cache
+            }
+            if tool == .gemini, header.geminiCoverageLost == true,
+               let recovered = database.readGeminiCoverage() {
+                header.coveredSessions = recovered
+                header.geminiCoverageLost = nil
+                database.commit(header)
             }
             if let imported = header.importedLegacy, imported.matches(legacy) {
                 // A previous commit may have succeeded while removal failed.
@@ -550,6 +556,8 @@ public struct CostUsageScanCache: Codable {
             } else {
                 cache.header.importedLegacy = header.importedLegacy
                 cache.header.historyEvidenceLost = header.historyEvidenceLost
+                cache.header.coveredSessions = header.coveredSessions
+                cache.header.geminiCoverageLost = header.geminiCoverageLost
                 database.reset(to: cache.header, cutoff: cutoff)
             }
         }
@@ -584,7 +592,15 @@ public struct CostUsageScanCache: Codable {
         dirty = false
     }
 
-    public static func eraseAll(homeDirectory: String) {
-        try? FileManager.default.removeItem(at: cacheDirectory(homeDirectory: homeDirectory))
+    /// Clear witnesses only when the accounting state that depended on the
+    /// cache is also erased.
+    public static func eraseAll(homeDirectory: String, includingWitnesses: Bool = false) {
+        let directory = cacheDirectory(homeDirectory: homeDirectory)
+        try? FileManager.default.removeItem(at: directory)
+        guard includingWitnesses else { return }
+        for tool in ToolType.allCases {
+            let database = fileURL(homeDirectory: homeDirectory, tool: tool)
+            try? FileManager.default.removeItem(at: cacheWitnessURL(database))
+        }
     }
 }

@@ -18,6 +18,11 @@ final class CostUsageScanCacheDatabase {
 
     private struct RestartMigration: Error {}
 
+    private struct GeminiCoverage: Decodable {
+        let coveredSessions: [String]?
+        let geminiCoverageLost: Bool?
+    }
+
     // A single valid legacy entry can exceed SQLite's maximum row length.
     // Keep normal rows inline and segment large payloads under the same transaction.
     private static let eventChunkBytes = 64 * 1024 * 1024
@@ -74,6 +79,9 @@ final class CostUsageScanCacheDatabase {
                );
                CREATE TABLE IF NOT EXISTS scan_checkpoint (
                    id INTEGER PRIMARY KEY CHECK (id = 1), history_evidence_lost INTEGER NOT NULL
+               );
+               CREATE TABLE IF NOT EXISTS scan_gemini_coverage (
+                   id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL
                );
                CREATE TABLE IF NOT EXISTS scan_entries (
                    key TEXT PRIMARY KEY, mtime REAL NOT NULL, size INTEGER NOT NULL,
@@ -156,6 +164,16 @@ final class CostUsageScanCacheDatabase {
             """) else { return false }
         var repaired = expected
         repaired.historyEvidenceLost = true
+        if expected.geminiCoverageLost == true {
+            // Older databases have only the header. Recover an explicit
+            // list if a different header field failed to decode.
+            let oldCoverage = query("SELECT payload FROM scan_header WHERE id = 1") {
+                decode(GeminiCoverage.self, $0, 0)
+            }
+            repaired.coveredSessions = readGeminiCoverage()
+                ?? (oldCoverage?.geminiCoverageLost == true ? nil : oldCoverage?.coveredSessions)
+            if repaired.coveredSessions != nil { repaired.geminiCoverageLost = nil }
+        }
         invalidHeader = false
         guard commit(repaired) else {
             invalidHeader = true
@@ -167,6 +185,10 @@ final class CostUsageScanCacheDatabase {
         }
         recoveredDamage = true
         return true
+    }
+
+    func readGeminiCoverage() -> [String]? {
+        query("SELECT payload FROM scan_gemini_coverage WHERE id = 1") { decode([String].self, $0, 0) }
     }
 
     func hasCommittedCheckpoint() -> Bool {
@@ -354,6 +376,16 @@ final class CostUsageScanCacheDatabase {
         mutate("INSERT OR REPLACE INTO scan_checkpoint VALUES (1, ?)") {
             sqlite3_bind_int($0, 1, header.historyEvidenceLost == true ? 1 : 0)
         }
+        if let sessions = header.coveredSessions {
+            // Keep an independently decodable copy in the same transaction.
+            let covered = Set(sessions).union(readGeminiCoverage() ?? []).sorted()
+            header.coveredSessions = covered
+            if let payload = try? encoder.encode(covered) {
+                mutate("INSERT OR REPLACE INTO scan_gemini_coverage VALUES (1, ?)") { bind(payload, $0, 1) }
+            } else {
+                failed = true
+            }
+        }
         if let payload = try? encoder.encode(header) {
             mutate("INSERT OR REPLACE INTO scan_header VALUES (1, ?)") { bind(payload, $0, 1) }
         } else {
@@ -416,7 +448,11 @@ final class CostUsageScanCacheDatabase {
             guard header.schemaVersion <= expected.schemaVersion else { return .deferred }
             if header.schemaVersion != expected.schemaVersion {
                 // Older projections can still be kept for rotated sources.
-                header = expected
+                var replacement = expected
+                replacement.coveredSessions = header.coveredSessions
+                replacement.geminiCoverageLost = header.geminiCoverageLost
+                replacement.historyEvidenceLost = header.historyEvidenceLost
+                header = replacement
                 invalidateLegacyFingerprints()
             }
             if header.retentionDays != expected.retentionDays {
@@ -432,6 +468,10 @@ final class CostUsageScanCacheDatabase {
             if skippedEntry { try quarantine.copyToQuarantine(now: Date()) }
             if skippedEntry || expected.historyEvidenceLost == true {
                 header.historyEvidenceLost = true
+            }
+            if expected.geminiCoverageLost == true {
+                header.coveredSessions = nil
+                header.geminiCoverageLost = true
             }
             header.importedLegacy = reader.generation
             guard commit(header) else { return .deferred }
