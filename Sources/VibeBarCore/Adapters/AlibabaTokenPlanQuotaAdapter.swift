@@ -655,7 +655,8 @@ enum AlibabaTokenPlanResponseParser {
         }
 
         let total = parseDouble(credit?["TotalValue"] ?? credit?["totalValue"]) ?? 0
-        let surplus = parseDouble(credit?["SurplusValue"] ?? credit?["surplusValue"]) ?? 0
+        let reportedSurplus = parseDouble(credit?["SurplusValue"] ?? credit?["surplusValue"])
+        let surplus = reportedSurplus ?? 0
         guard total > 0 else { return nil }
         let used = max(0, total - surplus)
         let percent = max(0, min(100, used / total * 100))
@@ -671,13 +672,15 @@ enum AlibabaTokenPlanResponseParser {
             usedPercent: percent,
             resetAt: nextFlush,
             rawWindowSeconds: 30 * 86_400,
-            groupTitle: groupLabel
+            groupTitle: groupLabel,
+            amount: QuotaAmount(remaining: reportedSurplus, limit: total)
         )
     }
 
     private static func bucketForFlatSummary(_ summary: [String: Any], productCode: String) -> QuotaBucket? {
         let total = parseDouble(summary["TotalValue"] ?? summary["totalValue"]) ?? 0
-        let surplus = parseDouble(summary["TotalSurplusValue"] ?? summary["totalSurplusValue"]) ?? 0
+        let reportedSurplus = parseDouble(summary["TotalSurplusValue"] ?? summary["totalSurplusValue"])
+        let surplus = reportedSurplus ?? 0
         guard total > 0 else { return nil }
         let used = max(0, total - surplus)
         let percent = max(0, min(100, used / total * 100))
@@ -689,7 +692,8 @@ enum AlibabaTokenPlanResponseParser {
             usedPercent: percent,
             resetAt: reset,
             rawWindowSeconds: 30 * 86_400,
-            groupTitle: productCode.contains("teams") ? "Team" : "Token Plan"
+            groupTitle: productCode.contains("teams") ? "Team" : "Token Plan",
+            amount: QuotaAmount(remaining: reportedSurplus, limit: total)
         )
     }
 

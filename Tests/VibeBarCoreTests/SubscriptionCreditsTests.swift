@@ -266,7 +266,7 @@ final class SubscriptionCreditsTests: XCTestCase {
                 adapters: [.claude: WalletSequenceAdapter([quota(prepaid, at: read)])],
                 mockProvider: { false }, homeDirectory: home)
             _ = await service.refresh(account)
-            service.replaceBucket(routines, for: account.id)
+            service.replaceBucket(routines, for: account.id, readingID: service.readingID(for: account.id))
             await service.finishPersistence()
 
             let missed = quota(.unread(.timedOut), at: read.addingTimeInterval(900))

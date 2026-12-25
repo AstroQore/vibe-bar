@@ -1422,6 +1422,184 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
+    func testQuotaRetagKeepsItsEntryDuringThrottleAndSwitchWithdrawsOldLane() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic-antigravity", tool: .antigravity, source: .localProbe)
+            let other = AccountIdentity(id: "synthetic-other", tool: .claude, accountId: "other", source: .oauthCLI)
+            let bucket = QuotaBucket(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)
+            let a = "user@example.com"
+            let b = "other@example.com"
+            func point(_ time: Date, _ percent: Double) -> FillTimelinePoint {
+                .init(accountId: identity.id, tool: identity.tool, bucketId: bucket.id, slotStart: time,
+                      usedPercent: percent, sampledAt: time, rawWindowSeconds: 18_000)
+            }
+            func reading(_ email: String?, at time: Date, knownEmail: String? = nil) -> DeviceSyncLocalQuota {
+                .init(identity: identity, snapshot: .init(accountId: identity.id, tool: identity.tool,
+                    buckets: [bucket], queriedAt: time),
+                    evidence: [bucket.id: .init(observations: [point(start.addingTimeInterval(-300), 99), point(time, 20)])],
+                    portableEmail: email, trustedIntervals: email == nil ? [] : [time...time],
+                    lastTrustedEmail: knownEmail ?? email)
+            }
+            let scalarValue = await writer.collectionKey(SyncQuota.collection)
+            let scalar = try XCTUnwrap(scalarValue)
+            func tag(_ account: DeviceSyncLocalQuota) -> String {
+                SyncQuota.accountHash(account, scalar: scalar, device: writerID)
+            }
+
+            let first = reading(a, at: start)
+            let unrelated = DeviceSyncLocalQuota(identity: other, snapshot: .init(accountId: other.id, tool: other.tool,
+                buckets: [bucket], queriedAt: start))
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [first, unrelated], enabled: true, now: start)
+            try await service.publishForecast(local: [first], enabled: true, now: start)
+            let cliTime = start.addingTimeInterval(1)
+            let cli = reading(nil, at: cliTime, knownEmail: a)
+            try await service.publish(local: [cli], enabled: true, now: cliTime)
+            try await service.publishForecast(local: [cli], enabled: true, now: cliTime)
+            try await reader.pull()
+            let retained = try await self.reviewQuotaRecord(reader, writerID, cliTime)
+            XCTAssertEqual(retained.entries.map(\.accountHash), [tag(first)])
+            let withoutLane = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertTrue(withoutLane.isEmpty)
+
+            let restarted = DeviceSyncQuotaService(engine: writer)
+            let throttleElapsed = cliTime.addingTimeInterval(60)
+            try await restarted.publish(local: [cli], enabled: true, now: throttleElapsed)
+            try await reader.pull()
+            let deviceLocal = try await self.reviewQuotaRecord(reader, writerID, throttleElapsed)
+            XCTAssertEqual(deviceLocal.entries.map(\.accountHash), [tag(cli)])
+
+            let restoreTime = throttleElapsed.addingTimeInterval(60)
+            let restored = reading(a, at: restoreTime)
+            try await restarted.publish(local: [restored], enabled: true, now: restoreTime)
+            try await restarted.publishForecast(local: [restored], enabled: true, now: restoreTime)
+
+            let switchTime = restoreTime.addingTimeInterval(1)
+            let switched = reading(b, at: switchTime)
+            let afterRestart = DeviceSyncQuotaService(engine: writer)
+            try await afterRestart.publish(local: [switched], enabled: true, now: switchTime)
+            try await afterRestart.publishForecast(local: [switched], enabled: true, now: switchTime)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, switchTime)
+            XCTAssertEqual(record.entries.map(\.accountHash), [tag(switched)])
+            let lanes = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertEqual(lanes.map { $0["account"]?.text }, [tag(switched)])
+            let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [switched], enabled: true, now: switchTime)
+            let key = SubscriptionHistoryKey(accountId: identity.id, bucketId: bucket.id)
+            XCTAssertEqual(selection.forecastEvidence[key]?.observations.map(\.usedPercent), [20])
+        }
+    }
+
+    func testLegacyQuotaRetagAndForecastContinuityUseAcknowledgedWriterRows() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic-antigravity", tool: .antigravity, source: .localProbe)
+            let bucket = QuotaBucket(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)
+            let reading = AccountQuota(accountId: identity.id, tool: identity.tool, buckets: [bucket], queriedAt: now)
+            let legacy = DeviceSyncLocalQuota(identity: identity, snapshot: reading, portableEmail: "user@example.com")
+            let quotaKey = await writer.collectionKey(SyncQuota.collection)
+            let scalar = try XCTUnwrap(quotaKey)
+            let time = Int64(now.timeIntervalSince1970)
+            let record = try XCTUnwrap(SyncQuota.entry(legacy, scalar: scalar, device: writerID, now: time))
+            try await writer.submit(collection: SyncQuota.collection, changes: [
+                .init(identifier: SyncQuota.identifier, payload: SyncQuota.Record(publishedAt: time, entries: [record]).wire)
+            ])
+            let point = FillTimelinePoint(accountId: identity.id, tool: identity.tool, bucketId: bucket.id,
+                slotStart: now, usedPercent: 20, sampledAt: now, rawWindowSeconds: 18_000)
+            let lane = SyncQuotaForecast.Lane(tool: identity.tool, account: record.accountHash, bucket: bucket.id,
+                                             evidence: .init(observations: [point]), now: time)
+            try await writer.submit(collection: SyncQuotaForecast.collection, changes: [.init(identifier: lane.id, payload: lane.wire)])
+
+            let writerService = DeviceSyncQuotaService(engine: writer)
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: reading)
+            let next = now.addingTimeInterval(1)
+            try await writerService.publish(local: [local], enabled: true, now: next)
+            try await writerService.publishForecast(local: [local], enabled: true, now: next)
+            try await reader.pull()
+            let retained = try await self.reviewQuotaRecord(reader, writerID, next)
+            XCTAssertEqual(retained.entries.map(\.accountHash), [record.accountHash])
+            let restarted = DeviceSyncQuotaService(engine: writer)
+            let known = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "user@example.com")
+            let other = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "other@example.com")
+            XCTAssertEqual(known, true)
+            XCTAssertEqual(other, false)
+        }
+    }
+
+    func testQuotaSubjectPersistenceRequiresVerifiedWorkspaceMembership() async throws {
+        let root = try temporaryRoot()
+        let unconfigured = engine(root, "unconfigured", vault: DeviceSyncTestVault())
+        let initial = await unconfigured.hasQuotaWorkspaceMembership
+        XCTAssertFalse(initial)
+        let unknown = await DeviceSyncQuotaService(engine: unconfigured)
+            .hasPublishedForecastLane(tool: .antigravity, email: "user@example.com")
+        XCTAssertNil(unknown)
+
+        try await withQuotaPeers { writer, _, _ in
+            let member = await writer.hasQuotaWorkspaceMembership
+            XCTAssertTrue(member)
+        }
+    }
+
+    @MainActor
+    func testQuotaPublicationWaitsForSubjectLoadThenFallsBackOnVaultFailure() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let identity = AccountIdentity(id: "synthetic-antigravity", tool: .antigravity, source: .localProbe)
+        let now = Date()
+        var reading = AccountQuota(accountId: identity.id, tool: identity.tool,
+            buckets: [.init(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)], queriedAt: now)
+        reading.readingID = UUID()
+        try QuotaCacheStore.save(reading, base: VibeBarLocalStore.baseDirectory(homeDirectory: home.path))
+        let seededVault = QuotaSubjectTestVault()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        let subject = QuotaAccountSubject(email: "user@example.com", subjectID: UUID())
+        _ = await seededVault.store().save(subject, for: identity.id)
+        let state = QuotaAccountReadingState(subjectID: subject.subjectID, boundReadingID: reading.readingID,
+                                            latestReadingID: reading.readingID)
+        try VibeBarLocalStore.writeJSON([QuotaAccountReadingStore.key(identity.id): state],
+                                       to: paths.quotaAccountReadingStateURL, base: base)
+        let unblock = DispatchSemaphore(value: 0)
+        let vault = seededVault.store(beforeRead: {
+            unblock.wait()
+            throw KeychainStore.KeychainError.interactionNotAllowed
+        })
+
+        try await withQuotaPeers { writer, reader, writerID in
+            let quota = QuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
+                                     homeDirectory: home.path, subjectStore: vault, persistQuotaSubjects: { true })
+            addTeardownBlock { await quota.finishPersistence() }
+            let service = DeviceSyncQuotaService(engine: writer)
+            let ready = quota.quotaAccountSubjectsReady
+            unblock.signal()
+            XCTAssertFalse(ready)
+            // Even an otherwise publishable lane must wait for readiness.
+            let point = FillTimelinePoint(accountId: identity.id, tool: identity.tool, bucketId: "five_hour",
+                slotStart: now, usedPercent: 20, sampledAt: now, rawWindowSeconds: 18_000)
+            let portable = DeviceSyncLocalQuota(identity: identity, snapshot: reading,
+                evidence: ["five_hour": .init(observations: [point])], portableEmail: "user@example.com")
+            try await service.publish(local: [portable], enabled: true, identityReady: ready, now: now)
+            try await service.publishForecast(local: [portable], enabled: true, identityReady: ready, now: now)
+            let emptyQuota = try await writer.publishedRecords(collection: SyncQuota.collection)
+            let emptyLanes = try await writer.publishedRecords(collection: SyncQuotaForecast.collection)
+            XCTAssertTrue(emptyQuota.isEmpty)
+            XCTAssertTrue(emptyLanes.isEmpty)
+
+            await quota.finishPersistence()
+            XCTAssertTrue(quota.quotaAccountSubjectsReady)
+            let local = quota.localQuotaForSync(identity)
+            XCTAssertNil(local.portableEmail)
+            try await service.publish(local: [local], enabled: true, identityReady: quota.quotaAccountSubjectsReady, now: now)
+            try await service.publishForecast(local: [local], enabled: true, identityReady: quota.quotaAccountSubjectsReady, now: now)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, now)
+            XCTAssertEqual(record.entries.map { $0.extras.deviceLocal }, [true])
+            let lanes = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertTrue(lanes.isEmpty)
+        }
+    }
+
     private func reviewQuotaRecord(_ engine: DeviceSyncEngine, _ owner: String, _ now: Date) async throws -> SyncQuota.Record {
         let rows = try await engine.visibleRecords(owner: owner, collection: SyncQuota.collection)
         return try XCTUnwrap(SyncQuota.Record(try XCTUnwrap(rows.first), now: Int64(now.timeIntervalSince1970)))

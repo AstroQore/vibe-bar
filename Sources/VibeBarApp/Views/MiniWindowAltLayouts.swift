@@ -160,6 +160,16 @@ private func remainingPercent(_ entry: MiniEntry) -> Double {
     max(0, 100 - entry.bucket.usedPercent)
 }
 
+/// The absolute figures for a layout with no room to print them; its rows
+/// carry them in the tooltip.
+@MainActor
+private func entryAmount(_ entry: MiniEntry, _ store: SettingsStore) -> String? {
+    QuotaAmountText.caption(
+        for: entry.bucket, mode: store.displayMode,
+        hidesMoney: store.settings.costData.privacyModeEnabled
+    )
+}
+
 private struct MiniEmptyHint: View {
     var body: some View {
         Text(L10n.Quota.Mini.noLiveData)
@@ -331,7 +341,9 @@ struct MiniLedgerLayout: View {
         }
         .padding(.leading, MiniLedgerMetrics.rowIndent)
         .frame(height: MiniLedgerMetrics.rowHeight)
-        .miniQuotaReading(tool: entry.tool, help: miniEntryHelp(entry), now: now)
+        .miniQuotaReading(
+            tool: entry.tool, help: miniEntryHelp(entry), detail: entryAmount(entry, settingsStore), now: now
+        )
         .surfaceItem(entry.id)
     }
 }
@@ -673,7 +685,9 @@ struct MiniTileLayout: View {
             .padding(.leading, 4)
         }
         .frame(width: MiniTileMetrics.tileWidth, height: MiniTileMetrics.tileHeight)
-        .miniQuotaReading(tool: entry.tool, help: miniTileHelp(entry), now: now)
+        .miniQuotaReading(
+            tool: entry.tool, help: miniTileHelp(entry), detail: entryAmount(entry, settingsStore), now: now
+        )
         .surfaceItem(entry.id)
     }
 }
@@ -758,8 +772,12 @@ struct MiniFocusLayout: View {
                 }
                 .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
                 .padding(.top, 2)
-                otherBucketsLine(page: page, headline: headline, mode: mode)
-                    .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
+                VStack(spacing: 4) {
+                    QuotaAmountCaption(bucket: headline.bucket, mode: mode, fontSize: 9)
+                        .frame(maxWidth: 224)
+                    otherBucketsLine(page: page, headline: headline, mode: mode)
+                }
+                .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline), now: now)
                 Text(forecast.map { miniForecastLine($0, now: now) } ?? resetLine(headline, now: now))
                     .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(miniForecastColor(forecast))
