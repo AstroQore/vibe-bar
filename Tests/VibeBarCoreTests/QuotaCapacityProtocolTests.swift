@@ -31,9 +31,11 @@ final class QuotaCapacityProtocolTests: XCTestCase {
         XCTAssertEqual(cases.count, 12)
         for (name, vector) in cases {
             let records = try XCTUnwrap(vector["records"]?.dictionary)
+            let now = try XCTUnwrap(vector["now"]?.number)
+            let clock = Date(timeIntervalSince1970: TimeInterval(now))
             let quota = SyncViewerPayloads.quotaSnapshot(
                 Dictionary(uniqueKeysWithValues: records.map { ($0.key.text, [$0.value]) }),
-                now: try XCTUnwrap(vector["now"]?.number)
+                now: now
             )
             let read = try XCTUnwrap(quota.accounts.first?.buckets.first, name.text)
             let expected = try XCTUnwrap(vector["expected"]?["rows"]?.items?.first?["buckets"]?.items?.first)
@@ -42,10 +44,10 @@ final class QuotaCapacityProtocolTests: XCTestCase {
             for (actual, expected) in zip(read.windowEstimates, estimates) {
                 XCTAssertEqual(actual.device, expected["owner"]?.text, name.text)
                 XCTAssertEqual(actual.value.wire, expected["value"], name.text)
-                XCTAssertEqual(actual.isCurrent, expected["current"]?.boolean, name.text)
+                XCTAssertEqual(actual.isCurrent(at: clock), expected["current"]?.boolean, name.text)
             }
-            XCTAssertEqual(read.chosenWindowEstimate?.device, expected["chosen_estimate"]?["owner"]?.text, name.text)
-            XCTAssertEqual(read.chosenWindowEstimate?.value.wire, expected["chosen_estimate"]?["value"], name.text)
+            XCTAssertEqual(read.chosenWindowEstimate(at: clock)?.device, expected["chosen_estimate"]?["owner"]?.text, name.text)
+            XCTAssertEqual(read.chosenWindowEstimate(at: clock)?.value.wire, expected["chosen_estimate"]?["value"], name.text)
         }
     }
 

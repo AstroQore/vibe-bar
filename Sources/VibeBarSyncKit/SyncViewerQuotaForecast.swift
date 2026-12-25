@@ -113,7 +113,7 @@ public extension SyncViewerPayloads {
 
     /// The forecast for one bucket of a synced account, by the rule a Mac
     /// applies to an account another device last read: the estimator runs at
-    /// the snapshot's fetch time in the UTC calendar, on the merged lanes,
+    /// the earlier of the snapshot's fetch time and the viewer's clock, in UTC on the merged lanes,
     /// and a window the viewer's clock has already seen end shows none.
     ///
     /// `activity` weights the forecast by when the person tends to work. A
@@ -128,9 +128,8 @@ public extension SyncViewerPayloads {
         let modeled = bucket.quotaBucket
         let wall = SyncQuotaWire.seconds(now) ?? 0
         let evidence = lanes.evidence(tool: account.tool, account: account.account, bucketID: bucket.id, now: wall)
-        // A Mac never selects a snapshot dated after its own clock; a reading
-        // from a device whose clock runs ahead gets no forecast here either.
-        let expired = account.fetchedAt > now || modeled.resetAt.map {
+        let evaluation = min(account.fetchedAt, now)
+        let expired = account.fetchedAt.timeIntervalSince(now) > 300 || modeled.resetAt.map {
             QuotaWindowEvaluation.date(resetAt: $0, now: now, allowsPostResetGrace: allowsPostResetGrace) == nil
         } ?? false
         let forecast = expired ? nil : QuotaPaceForecast.compute(
@@ -139,11 +138,11 @@ public extension SyncViewerPayloads {
             cycles: evidence.cycles,
             activityHeatmap: activity.heatmap,
             dailyActivity: activity.dailyActivity,
-            now: account.fetchedAt,
+            now: evaluation,
             calendar: QuotaActivityContext.synchronizedCalendar,
             allowsPostResetGrace: allowsPostResetGrace
         )
         return SyncViewQuotaForecast(tool: account.tool, account: account.account, bucket: modeled, evidence: evidence,
-                                     evaluatedAt: account.fetchedAt, forecast: forecast)
+                                     evaluatedAt: evaluation, forecast: forecast)
     }
 }

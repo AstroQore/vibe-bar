@@ -22,21 +22,35 @@ public struct SyncQuotaWallet: Sendable, Equatable {
         public let startsAt: Int64?
         public let expiresAt: Int64?
 
+        public init?(kind: Kind, state: State, remainingMicros: Int64, limitMicros: Int64? = nil,
+                     startsAt: Int64? = nil, expiresAt: Int64? = nil) {
+            guard (0...maximum).contains(remainingMicros),
+                  limitMicros.map({ (max(1, remainingMicros)...maximum).contains($0) }) ?? true,
+                  startsAt.map(scheduled.contains) ?? true,
+                  expiresAt.map(scheduled.contains) ?? true,
+                  (startsAt ?? 0) <= (expiresAt ?? scheduled.upperBound) else { return nil }
+            self.kind = kind
+            self.state = state
+            self.remainingMicros = remainingMicros
+            self.limitMicros = limitMicros
+            self.startsAt = startsAt
+            self.expiresAt = expiresAt
+        }
+
+        public func state(at now: Int64) -> State {
+            expiresAt.map { $0 <= now } == true ? .expired : state
+        }
+
         public init?(wire: SyncJSON) {
             guard let kind = wire["kind"]?.text, (1...32).contains(kind.utf8.count),
                   kind.utf8.allSatisfy({ $0 == 95 || (97...122).contains($0) }),
                   let state = wire["state"]?.text.flatMap(State.init(rawValue:)),
                   let remaining = amount(wire["remaining_micros"]),
-                  let limit = optional(wire["limit_micros"], in: max(1, remaining)...maximum),
+                  let limit = optional(wire["limit_micros"], in: 1...maximum),
                   let start = optional(wire["starts_at"], in: scheduled),
-                  let expiry = optional(wire["expires_at"], in: scheduled),
-                  (start ?? 0) <= (expiry ?? scheduled.upperBound) else { return nil }
-            self.kind = Kind(rawValue: kind) ?? .other
-            self.state = state
-            remainingMicros = remaining
-            limitMicros = limit
-            startsAt = start
-            expiresAt = expiry
+                  let expiry = optional(wire["expires_at"], in: scheduled) else { return nil }
+            self.init(kind: Kind(rawValue: kind) ?? .other, state: state, remainingMicros: remaining,
+                      limitMicros: limit, startsAt: start, expiresAt: expiry)
         }
 
         public var wire: SyncJSON {
@@ -54,16 +68,23 @@ public struct SyncQuotaWallet: Sendable, Equatable {
         public let limitMicros: Int64?
         public let observedAt: Int64
 
+        public init?(periodStart: Int64, usedMicros: Int64, limitMicros: Int64? = nil, observedAt: Int64) {
+            guard scheduled.contains(periodStart), (periodStart...SyncJSON.limit).contains(observedAt),
+                  (0...maximum).contains(usedMicros),
+                  limitMicros.map({ (1...maximum).contains($0) }) ?? true else { return nil }
+            self.periodStart = periodStart
+            self.usedMicros = usedMicros
+            self.limitMicros = limitMicros
+            self.observedAt = observedAt
+        }
+
         public init?(wire: SyncJSON, now: Int64) {
             guard wire["period"]?.text == "month",
-                  let start = wire["period_start"]?.number, scheduled.contains(start),
-                  let observed = SyncQuotaWire.observed(wire["observed_at"], now: now), start <= observed,
+                  let start = wire["period_start"]?.number,
+                  let observed = SyncQuotaWire.observed(wire["observed_at"], now: now),
                   let used = amount(wire["used_micros"]),
                   let limit = optional(wire["limit_micros"], in: 1...maximum) else { return nil }
-            periodStart = start
-            usedMicros = used
-            limitMicros = limit
-            observedAt = observed
+            self.init(periodStart: start, usedMicros: used, limitMicros: limit, observedAt: observed)
         }
 
         public var wire: SyncJSON {
