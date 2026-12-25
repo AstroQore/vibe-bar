@@ -313,7 +313,10 @@ final class DeviceSyncQuotaSharesTests: XCTestCase {
         let record = SyncQuota.Record(publishedAt: time, entries: entries)
         XCTAssertGreaterThan(try record.wire.encoded().count, SyncQuota.limit, "precondition: too big with shares")
         let wire = try XCTUnwrap(record.fittedWire())
-        XCTAssertEqual(wire, record.withoutShares.wire)
+        let unshared = record.wire["accounts"]?.items?.map { account in
+            account.setting("buckets", account["buckets"]?.items.map { .array($0.map { $0.setting("shares", nil) }) })
+        }
+        XCTAssertEqual(wire, record.wire.setting("accounts", unshared.map(SyncJSON.array)))
         XCTAssertLessThanOrEqual(try wire.encoded().count, SyncQuota.limit)
         let decoded = try XCTUnwrap(SyncQuota.Record(wire, now: time))
         XCTAssertEqual(decoded.entries.count, 5)

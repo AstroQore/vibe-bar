@@ -77,7 +77,7 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].id`, `title`, `short_label`, `group_title` | Bucket ID and labels, at most 160 bytes except short label (80) |
 | `buckets[].used_ppm` | Used fraction in parts per million, 0–1,000,000, or null |
 | `buckets[].reset_at`, `window_seconds` | Reported reset time and duration, or null |
-| `buckets[].grant_expires_at` | Optional final Duet grant expiry in Unix seconds, independent of the next reset. No balance is sent. |
+| `buckets[].grant_expires_at` | Optional final Duet grant expiry in Unix seconds, independent of the next reset. |
 | `buckets[].not_started` | Boolean |
 | `buckets[].rolling_reset` | Optional boolean, defaults to false |
 | `buckets[].shares` | Optional product split of the used part, omitted when there is none or `used_ppm` is null; see below |
@@ -85,8 +85,24 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `accounts[].state` | Optional refresh state: `ok`, `stale`, `refresh_failed` or `needs_sign_in` |
 | `accounts[].last_attempt_at` | Optional time of the writer's last refresh attempt, successful or not |
 | `accounts[].device_local` | Optional `true` when the account HMAC is `device-local` (see below); omitted otherwise |
+| `accounts[].reset_credits` | Optional reset-credit inventory with its own observation time |
+| `buckets[].money` | Optional monetary or credit-denominated limit and remaining balance for this reading |
 | `presentation` | Optional record-level object: how the writer arranges its quota surfaces; see below |
 | `shared_pool` | Optional record-level object: which of the record's rows the writer draws as one shared pool; see below |
+
+`reset_credits` carries `observed_at`, `available` (0–1,000), and an optional
+`credits` array of at most 32 entries and no more than `available`. Each
+entry carries a scheduled `expires_at`, sorted ascending, and may name up to
+128 distinct bucket IDs in `clears`. Unknown bucket IDs are removed from
+`clears` and an emptied `clears` is omitted. A malformed inventory time or
+count drops the object. A malformed list drops only the expiry detail.
+
+`money` carries `unit` (`credits` or three uppercase ASCII letters),
+`observed_at`, `limit_micros` (1–10¹³) and `remaining_micros` (0 through
+the limit). Amounts are integer millionths. Both observation times must be
+in 1…now + 300. A bucket's final wire `used_ppm` must satisfy
+`abs((limit_micros - remaining_micros) * 1_000_000 - used_ppm * limit_micros) <= 5_000 * limit_micros`.
+A null percentage or a failed check drops only `money`.
 
 `shares` is an array of at most 16 objects `{"label": String, "used_ppm":
 Int}`, from the same observation as the bucket's percentage. Each
@@ -123,8 +139,7 @@ the protocol's JSON does not allow anywhere, such as a fractional number or
 an integer out of range, fails the whole record when it is opened, as it
 does in any other field.
 (`grant_expires_at`, by contrast, invalidates its bucket.) Older readers
-ignore the key. When a record would exceed 400 KiB, the publisher drops
-every bucket's `shares` before refusing the record. A Mac drawing another
+ignore the key. A Mac drawing another
 device's percentage draws that observation's shares, or none; when it keeps
 its own measurement of the same cycle because the observation carried no
 percentage, it keeps its own split and never attaches the peer's.
@@ -155,8 +170,9 @@ a newer writer's companies do not void the order. A reader maps a core ID
 to its company representative, drops duplicates, and completes an order
 with the companies or providers it does not name, in the default order.
 The object is ignored when it is not an object, exceeds 8 KiB, or leaves
-no usable field. When several devices publish one, a viewer uses the
-presentation of the snapshot whose newest `fetched_at` (never after now)
+no usable field. An explicit empty `visible_core` or `visible_misc` list
+is usable and hides every provider in that section. When several devices
+publish a presentation, a viewer uses the one whose newest `fetched_at` (never after now)
 is the most recent; a later `published_at`, then the lower device UUID,
 break ties. Without a presentation a viewer uses the Mac's defaults: the
 default company and Misc orders, everything visible, remaining shown, and
@@ -180,12 +196,32 @@ only as `true`. `stale` means the last refresh did not fail but the
 reading was older than the writer's stale bound when published; a reader
 also treats a reading older than `stale_after_seconds` as stale.
 
-A record with additions that would exceed 400 KiB drops shares first,
-then the additions, before it is refused. The reduced form keeps only an
-empty `presentation` object and each account's `device_local` flag, so a
-viewer still knows which accounts are per device. A writer rebuilds the
-snapshot from its current automatically polled accounts. This
-includes core accounts hidden on the Overview. An account missing from the
+`presentation.hidden_buckets` optionally lists up to 64
+`{"provider", "bucket"}` or `{"provider", "group"}` objects. It sorts by
+provider, bucket before group, then label. `presentation.hidden_amounts`
+optionally lists up to 32 `{"provider", "class"}` objects, sorted by provider
+and class. Classes are `subscription_credits`, `api_credits`, `reset_credits`
+and `extra_usage`. Both orders use UTF-8 bytes, with no duplicates. Empty
+configurations omit the list keys and keep the presentation object. A malformed,
+oversized, unsorted or repeated list is removed as a unit. An unknown provider
+or amount class is skipped after the list has passed validation.
+
+Fit a `presentation` object to 8 KiB first. Fitting preserves an absent or
+non-object value. Process `hidden_buckets`, `hidden_amounts`, `hidden_providers`,
+`visible_misc`, `misc_order`, `visible_core`, then `core_order`. Remove hiding
+and order entries from the end one at a time, checking the size after each
+removal. Remove a visibility allowlist as a whole, which restores default
+visibility for that section. If the full record then exceeds 400 KiB, remove all bucket
+`shares` and `window_estimate`. If it still exceeds 400 KiB, remove all
+account `credits` and `reset_credits`, bucket `money`, and both hidden lists.
+The presentation object and `device_local` flags survive both reductions.
+If the record still exceeds 400 KiB, delete the previous record.
+
+A writer rebuilds the snapshot from its current automatically polled accounts,
+including core accounts hidden on the Overview. When there are more than 256
+eligible accounts, the Mac keeps the newest by `fetched_at`, breaking ties by
+ascending provider then account tag. It resolves shared-pool references
+against those selected accounts. An account missing from the
 current probe is withdrawn, including when its credentials are temporarily
 unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
 from their fetched_at.

@@ -433,7 +433,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         var roles: [String: PoolRole] = [:]
         // The rows drawn for a pool: stand-in account id → its bucket and the
         // device whose decision drew it.
-        var drawn: [String: (bucket: String, publisher: String?)] = [:]
+        var drawn: [String: (bucket: SyncJSONKey, publisher: String?)] = [:]
 
         func isOwn(_ accountID: String, _ pool: SyncQuotaSharedPool) -> Bool {
             guard let publisher = pool.publisher, let account = original[accountID] else { return true }
@@ -442,8 +442,8 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         func hideMembers(_ members: [SyncQuotaSharedPool.Row]) {
             for member in members {
                 guard let account = byID[resolve(member.accountID)] else { continue }
-                guard let id = member.bucket else { removed.insert(account.id); continue }
-                let rest = account.buckets.filter { $0.id != id }
+                guard let id = member.bucketKey else { removed.insert(account.id); continue }
+                let rest = account.buckets.filter { SyncJSONKey($0.id) != id }
                 if rest.isEmpty { removed.insert(account.id) } else { byID[account.id] = account.with(buckets: rest) }
             }
         }
@@ -455,8 +455,8 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             let id = resolve(member.accountID)
             guard !isOwn(id, pool), let device = original[id]?.device else { return false }
             return pools.contains { other in
-                other.publisher == device && resolve(other.row.accountID) == rowID && other.row.bucket == pool.row.bucket
-                    && other.members.contains { resolve($0.accountID) == id && $0.bucket == member.bucket }
+                other.publisher == device && resolve(other.row.accountID) == rowID && other.row.bucketKey == pool.row.bucketKey
+                    && other.members.contains { resolve($0.accountID) == id && $0.bucketKey == member.bucketKey }
             }
         }
 
@@ -473,25 +473,25 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             guard isOwn(rowID, pool) else { membersOnly.append(pool); continue }
             let named = others.union([rowID])
             guard claimed.isDisjoint(with: named), let stand = byID[rowID],
-                  var bucket = stand.buckets.first(where: { $0.id == pool.row.bucket }) else { continue }
+                  var bucket = stand.buckets.first(where: { SyncJSONKey($0.id) == pool.row.bucketKey }) else { continue }
             claimed.formUnion(named)
             var fallback: String?
             if let from = pool.percentFrom, let source = byID[resolve(from.accountID)] {
                 fallback = source.displayPlan
-                if let finer = source.buckets.first(where: { $0.id == from.bucket }), let used = finer.usedPercent {
+                if let finer = source.buckets.first(where: { SyncJSONKey($0.id) == from.bucketKey }), let used = finer.usedPercent {
                     bucket = bucket.with(usedPercent: used)
                 }
             }
             hideMembers(ownMembers)
             byID[stand.id] = stand.with(buckets: [bucket])
             roles[stand.id] = PoolRole(name: pool.name, planFallback: fallback, decision: pool)
-            drawn[stand.id] = (bucket.id, pool.publisher)
+            drawn[stand.id] = (SyncJSONKey(bucket.id), pool.publisher)
         }
         // Decisions whose row another device's reading stands for: each hides
         // its own members once that device's decision drew the same row.
         for pool in membersOnly {
             guard let stand = original[resolve(pool.row.accountID)], let row = drawn[stand.id],
-                  row.bucket == pool.row.bucket, row.publisher == stand.device else { continue }
+                  row.bucket == pool.row.bucketKey, row.publisher == stand.device else { continue }
             let members = Set(pool.members.map { resolve($0.accountID) })
             guard claimed.isDisjoint(with: members) else { continue }
             claimed.formUnion(members)

@@ -154,6 +154,72 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                          "accounts": .array(accounts)]).setting("presentation", presentation)
     }
 
+    func testQuotaCapKeepsNewestAccountsAndDeterministicTies() throws {
+        let reading = DeviceSyncQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: 20)
+        let recent = (0..<255).map { index in
+            SyncQuota.Entry(tool: .claude, accountHash: SyncCrypto.b64(Data(repeating: UInt8(index), count: 32)),
+                            fetchedAt: now, plan: nil, buckets: [reading])
+        }
+        let lowTag = SyncCrypto.b64(Data(repeating: 0, count: 32))
+        let highTag = SyncCrypto.b64(Data(repeating: 1, count: 32))
+        let firstTie = SyncQuota.Entry(tool: .claude, accountHash: lowTag, fetchedAt: now - 1, plan: nil, buckets: [reading])
+        let ties = [
+            firstTie,
+            SyncQuota.Entry(tool: .claude, accountHash: highTag, fetchedAt: now - 1, plan: nil, buckets: [reading]),
+            SyncQuota.Entry(tool: .codex, accountHash: lowTag, fetchedAt: now - 1, plan: nil, buckets: [reading])
+        ]
+        // Give the recent accounts a different namespace from the ties.
+        let unique = recent.map { SyncQuota.Entry(tool: .gemini, accountHash: $0.accountHash,
+                                                   fetchedAt: $0.fetchedAt, plan: nil, buckets: $0.buckets) } + ties
+        let all = Dictionary(uniqueKeysWithValues: unique.reversed().map { ($0.key, $0) })
+        let kept = SyncQuota.cappedPublicationEntries(all)
+        XCTAssertEqual(kept.count, 256)
+        XCTAssertEqual(kept[firstTie.key], firstTie)
+        XCTAssertNil(kept[ties[1].key])
+        XCTAssertNil(kept[ties[2].key])
+        let fitted = try XCTUnwrap(SyncQuota.Record(publishedAt: now, entries: Array(kept.values)).fittedWire())
+        XCTAssertEqual(fitted["accounts"]?.items?.count, 256)
+    }
+
+    func testSharedPoolValidatesAndDrawsExactUTF8BucketIDs() throws {
+        let first = "caf\u{00e9}", second = "cafe\u{0301}"
+        let tag: UInt8 = 1
+        let hash = SyncCrypto.b64(Data(repeating: tag, count: 32))
+        let decision = try XCTUnwrap(SyncQuotaSharedPool(name: nil,
+            row: .init(tool: .claude, account: hash, bucket: second), members: []))
+        let left = bucket(first, "First", short: "A")
+        let right = bucket(second, "Second", short: "B")
+        func wire(_ buckets: [SyncJSON]) -> SyncJSON {
+            snapshot([account("claude", tag: tag, fetched: now, buckets: buckets)])
+                .setting("shared_pool", decision.wire)
+        }
+        let missing = wire([left])
+        XCTAssertNil(SyncQuota.Record(missing, now: now)?.sharedPool)
+        XCTAssertTrue(SyncViewerPayloads.quotaSnapshot([mac: [missing]], now: now).sharedPools.isEmpty)
+        let both = wire([left, right])
+        XCTAssertNotNil(SyncQuota.Record(both, now: now)?.sharedPool)
+        let viewed = SyncViewerPayloads.quotaSnapshot([mac: [both]], now: now)
+        XCTAssertEqual(viewed.accounts.first?.buckets.map { SyncJSONKey($0.id) }, [SyncJSONKey(first), SyncJSONKey(second)])
+        let layout = SyncQuotaLayout.make(viewed, now: Date(timeIntervalSince1970: Double(now)))
+        XCTAssertEqual(layout.primary.first?.members.first?.rows.first?.bucket.title, "Second")
+    }
+
+    func testQuotaOverlayRetainsDistinctUTF8BucketIdentities() throws {
+        let first = "caf\u{00e9}", second = "cafe\u{0301}"
+        let left = bucket(first, "Remote first", short: "A", ppm: nil).setting("reset_at", .null)
+        let right = bucket(second, "Remote second", short: "B", ppm: nil).setting("reset_at", .null)
+        let record = try XCTUnwrap(SyncQuota.Record(snapshot([account("claude", tag: 1, fetched: now,
+                                                                     buckets: [left, right])]), now: now))
+        let entry = try XCTUnwrap(record.entries.first)
+        let local = AccountQuota(accountId: "fixture", tool: .claude, buckets: [
+            .init(id: first, title: "Local first", shortLabel: "A", usedPercent: 12),
+            .init(id: second, title: "Local second", shortLabel: "B", usedPercent: 34)
+        ])
+        let result = entry.snapshot(source: .init(deviceID: mac, isRemote: true)).overlay(on: local, accountID: "fixture")
+        XCTAssertEqual(result.buckets.map { SyncJSONKey($0.id) }, [SyncJSONKey(first), SyncJSONKey(second)])
+        XCTAssertEqual(result.buckets.map(\.usedPercent), [12, 34])
+    }
+
     func testMalformedAdditionsDropAloneAndKeepTheRecord() throws {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h", group: nil)]
         let record = snapshot([
@@ -238,7 +304,9 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(viewed.presentation, presentation)
 
         // The documented shape alone stays readable by an older decoder.
-        let minimal = record.wire(includingAdditions: false)
+        let minimal = record.wire.setting("presentation", nil).setting("accounts", .array(
+            (record.wire["accounts"]?.items ?? []).map { $0.without(["plan_label", "state", "last_attempt_at", "device_local"]) }
+        ))
         XCTAssertNil(minimal["presentation"])
         XCTAssertNil(minimal["accounts"]?.items?.first?["plan_label"])
         XCTAssertEqual(SyncViewerPayloads.quota([mac: [minimal]], now: now).first?.buckets.map(\.id), ["weekly_sonnet"])
@@ -252,9 +320,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                                 "visible_core": .array([.string("codex")]),
                                 "display_mode": .string("used")
                              ]), published: now - 30)
-        let marker = SyncQuota.Record(publishedAt: now, entries: [],
-            presentation: SyncQuotaPresentation(hiddenProviders: [.chatgptChat]))
-            .wire(additions: .marker)
+        let marker = SyncQuota.Record(publishedAt: now, entries: []).wire
         let newer = marker.setting("accounts", .array([account("codex", tag: 1, fetched: now, buckets: [reading])]))
         let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
         XCTAssertEqual(quota.accounts.first?.device, server)
@@ -263,6 +329,32 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(quota.presentation?.coreOrder, [.claude, .codex])
         XCTAssertEqual(quota.presentation?.visibleCore, [.codex])
         XCTAssertEqual(quota.presentation?.displayMode, .used)
+    }
+
+    func testExplicitEmptyVisibilityWinsAndHidesOnlyItsSection() {
+        let reading = bucket("weekly", "Weekly", short: "wk")
+        let older = snapshot([account("codex", tag: 1, fetched: now - 60, buckets: [reading])],
+                             presentation: .object(["display_mode": .string("used")]), published: now - 60)
+        let fresh = [
+            account("codex", tag: 1, fetched: now, buckets: [reading]),
+            account("zai", tag: 2, fetched: now, buckets: [reading])
+        ]
+        let cases: [(String, ToolType, ToolType)] = [
+            ("visible_core", .codex, .zai), ("visible_misc", .zai, .codex)
+        ]
+        for (field, hidden, shown) in cases {
+            let presentation = SyncJSON.object([SyncJSONKey(field): .array([])])
+            let newer = snapshot(fresh, presentation: presentation)
+            let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
+            XCTAssertEqual(quota.presentationDevice, server, field)
+            XCTAssertEqual(quota.presentation?.wire, presentation, field)
+            let layout = SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now)))
+            XCTAssertEqual(layout.notVisibleOnMac.flatMap(\.members).map { $0.account.tool }, [hidden], field)
+            XCTAssertEqual((layout.primary + layout.misc).flatMap(\.members).map { $0.account.tool }, [shown], field)
+        }
+        let noChoices = SyncJSON.object(["core_order": .array([]), "hidden_providers": .array([])])
+        XCTAssertNil(SyncQuotaPresentation(wire: noChoices))
+        XCTAssertNil(SyncQuotaPresentation(wire: .object([:])))
     }
 
     func testThePresentationOfTheMostRecentlyFetchedSnapshotWins() {
@@ -714,9 +806,9 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertNil(off)
     }
 
-    // MARK: Review — fittedWire's three steps and the capability marker
+    // MARK: Quota wire fitting
 
-    func testFittedWireShedsSharesThenAdditionsAndKeepsTheMarker() throws {
+    func testFittedWireShedsSharesAndPreservesAdditionsOrDeletes() throws {
         let identity = AccountIdentity(id: "local-claude", tool: .claude, accountId: nil, source: .oauthCLI)
         let quota = AccountQuota(accountId: "local-claude", tool: .claude, buckets: [
             .init(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: 40,
@@ -732,49 +824,16 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let record = SyncQuota.Record(publishedAt: now, entries: [entry],
                                       presentation: SyncQuotaPresentation(displayMode: .used), sharedPool: pool)
         let full = try record.wire.encoded().count
-        let unshared = try record.withoutShares.wire.encoded().count
-        let marker = try record.withoutShares.wire(additions: .marker).encoded().count
-        XCTAssertLessThan(unshared, full)
-        XCTAssertLessThan(marker, unshared)
-
-        // 1. Everything fits.
         let whole = try XCTUnwrap(record.fittedWire(limit: full))
         XCTAssertNotNil(whole["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
-        XCTAssertEqual(whole["presentation"]?["display_mode"], .string("used"))
-        XCTAssertNotNil(whole["shared_pool"])
-        // 2. Shares go first; the additions stay.
+
         let bare = try XCTUnwrap(record.fittedWire(limit: full - 1))
         XCTAssertNil(bare["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
         XCTAssertEqual(bare["accounts"]?.items?.first?["plan_label"], .string("Claude Max"))
+        XCTAssertEqual(bare["accounts"]?.items?.first?["device_local"], .bool(true))
         XCTAssertEqual(bare["presentation"]?["display_mode"], .string("used"))
         XCTAssertNotNil(bare["shared_pool"])
-        // 3. Then the additions, keeping the marker and the flags.
-        let minimal = try XCTUnwrap(record.fittedWire(limit: unshared - 1))
-        XCTAssertEqual(minimal["presentation"], .object([:]))
-        XCTAssertNil(minimal["shared_pool"])
-        let shed = try XCTUnwrap(minimal["accounts"]?.items?.first)
-        XCTAssertNil(shed["plan_label"])
-        XCTAssertNil(shed["state"])
-        XCTAssertNil(shed["last_attempt_at"])
-        XCTAssertEqual(shed["device_local"], .bool(true))
-        let viewed = SyncViewerPayloads.quotaSnapshot([mac: [minimal]], now: now)
-        XCTAssertEqual(viewed.annotatingDevices, [mac], "the writer still reads as one that flags")
-        XCTAssertEqual(viewed.accounts.first?.isDeviceLocal, true)
-        XCTAssertNil(viewed.presentation)
-        XCTAssertEqual(SyncQuota.Record(minimal, now: now)?.entries.first?.extras.deviceLocal, true)
-        // 4. Then the documented shape alone, rather than nothing.
-        let plainSize = try record.withoutShares.wire(additions: .none).encoded().count
-        XCTAssertLessThan(plainSize, marker)
-        let plain = try XCTUnwrap(record.fittedWire(limit: marker - 1), "the base form fits, so it is published")
-        XCTAssertNil(plain["presentation"])
-        XCTAssertNil(plain["shared_pool"])
-        XCTAssertNil(plain["accounts"]?.items?.first?["device_local"])
-        let plainView = SyncViewerPayloads.quotaSnapshot([mac: [plain]], now: now)
-        XCTAssertEqual(plainView.accounts.count, 1, "every reading still reaches a viewer")
-        XCTAssertEqual(plainView.accounts.first?.isDeviceLocal, false, "the legacy writer did not flag this reading")
-        XCTAssertEqual(plainView.annotatingDevices, [])
-        // Past that, refused.
-        XCTAssertNil(try record.fittedWire(limit: plainSize - 1))
+        XCTAssertNil(try record.fittedWire(limit: bare.encoded().count - 1))
 
         // Only an object marks a writer.
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
@@ -1120,7 +1179,9 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
             return try XCTUnwrap(rows.first)
         }
         func at(_ seconds: Int64) -> Date { Date(timeIntervalSince1970: Double(seconds)) }
-        let presentation = SyncQuotaPresentation(displayMode: .used, hiddenProviders: [.chatgptChat])
+        let presentation = SyncQuotaPresentation(displayMode: .used, hiddenProviders: [.chatgptChat],
+            hiddenBuckets: [.init(provider: "claude", target: .bucket("weekly"))],
+            hiddenAmounts: [.init(provider: "claude", amountClass: .resetCredits)])
 
         // last_attempt_at alone is not a change.
         let identity = AccountIdentity(id: "local", tool: .claude, accountId: "stable-example", source: .oauthCLI)
@@ -1141,6 +1202,8 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let first = try await published()
         XCTAssertEqual(first["accounts"]?.items?.compactMap { $0["provider"]?.text }, ["claude"])
         XCTAssertEqual(first["presentation"]?["hidden_providers"], .array([.string("chatgptChat")]))
+        XCTAssertNil(first["presentation"]?["hidden_buckets"])
+        XCTAssertNil(first["presentation"]?["hidden_amounts"])
         XCTAssertEqual(first["accounts"]?.items?.first?["last_attempt_at"], .int(now - 5))
         try await service.publish(local: [failing(used: 10, attempt: now + 115)], enabled: true, presentation: presentation,
                                   now: at(now + 120))
@@ -1153,49 +1216,65 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(third["published_at"], .int(now + 240))
         XCTAssertEqual(third["accounts"]?.items?.first?["last_attempt_at"], .int(now + 235), "written beside a real change")
 
-        // A record that had to shed its additions is not republished after a
-        // restart only because it reads back without them.
-        let label = "Claude Team Max " + String(repeating: "Plan ", count: 14)
-        func accounts(_ count: Int) -> [DeviceSyncLocalQuota] {
+        // Shares are the only available reduction on this publishing path.
+        // Their absence in the acknowledged record is the baseline both
+        // within this process and after a restart.
+        func accounts(_ count: Int, shares: Bool) -> [DeviceSyncLocalQuota] {
             (0..<count).map { index in
                 let id = "local-\(index)"
-                let buckets = (0..<10).map { slot in
-                    QuotaBucket(id: "bucket_\(slot)", title: "Weekly \(slot)", shortLabel: "wk\(slot)", usedPercent: Double(slot),
-                                resetAt: at(now + 3_600 + Int64(slot)), groupTitle: "Group \(slot)")
+                let buckets = (0..<20).map { slot in
+                    QuotaBucket(id: "bucket_\(slot)", title: "Weekly \(slot)", shortLabel: "wk\(slot)", usedPercent: 20,
+                                shares: shares ? [.init(label: "Claude Code", usedPercent: 20)] : nil)
                 }
-                return .init(identity: AccountIdentity(id: id, tool: .claude, accountId: index.isMultiple(of: 2) ? nil : "example-\(index)",
-                                                       source: .oauthCLI),
+                return .init(identity: AccountIdentity(id: id, tool: .claude, accountId: "example-\(index)", source: .oauthCLI),
                              snapshot: AccountQuota(accountId: id, tool: .claude, buckets: buckets, plan: "max", queriedAt: at(now)),
-                             planLabel: label, state: .ok, lastAttemptAt: at(now))
+                             planLabel: "Claude Max", state: .ok, lastAttemptAt: at(now))
             }
         }
-        var count = 0
-        for candidate in 1...SyncQuota.maximumAccounts {
-            let entries = accounts(candidate).compactMap {
-                SyncQuota.entry($0, scalar: Data(repeating: 1, count: 32), device: mac, now: now + 360)
-            }
-            let record = SyncQuota.Record(publishedAt: now + 360, entries: entries, presentation: presentation)
-            if try record.wire.encoded().count > SyncQuota.limit,
-               try record.wire(additions: .marker).encoded().count <= SyncQuota.limit {
-                count = candidate
-                break
-            }
-        }
-        XCTAssertGreaterThan(count, 0, "a record that fits only without its additions")
-        let big = accounts(count)
+        let big = accounts(90, shares: true)
         try await service.publish(local: big, enabled: true, presentation: presentation, now: at(now + 360))
         let shed = try await published()
         XCTAssertEqual(shed["published_at"], .int(now + 360))
-        XCTAssertEqual(shed["presentation"], .object([:]))
-        XCTAssertNil(shed["accounts"]?.items?.first?["plan_label"])
-        XCTAssertTrue(shed["accounts"]?.items?.contains { $0["device_local"] == .bool(true) } == true)
+        XCTAssertEqual(shed["presentation"]?["display_mode"], .string("used"))
+        XCTAssertEqual(shed["accounts"]?.items?.first?["plan_label"], .string("Claude Max"))
+        XCTAssertNil(shed["accounts"]?.items?.first?["buckets"]?.items?.first?["shares"])
         try await service.publish(local: big, enabled: true, presentation: presentation, now: at(now + 480))
         let sameProcess = try await published()
-        XCTAssertEqual(sameProcess["published_at"], .int(now + 360))
+        XCTAssertEqual(sameProcess, shed)
         let restarted = DeviceSyncQuotaService(engine: engine)
         try await restarted.publish(local: big, enabled: true, presentation: presentation, now: at(now + 600))
         let afterRestart = try await published()
-        XCTAssertEqual(afterRestart["published_at"], .int(now + 360), "a restart does not republish the same bytes")
+        XCTAssertEqual(afterRestart, shed)
+
+        let oversized = accounts(160, shares: false)
+        try await restarted.publish(local: oversized, enabled: true, presentation: presentation, now: at(now + 720))
+        let membership = await engine.membership()
+        let owner = try XCTUnwrap(membership?.device)
+        let records = try await engine.store.writerRecords(collection: "quota", owner: owner)
+        let tombstone = try XCTUnwrap(records.first)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertTrue(tombstone.deleted, "a candidate still over the limit withdraws the acknowledged record")
+
+        let afterDeletion = DeviceSyncQuotaService(engine: engine)
+        try await afterDeletion.publish(local: oversized, enabled: true, presentation: presentation, now: at(now + 840))
+        let unchanged = try await engine.store.writerRecords(collection: "quota", owner: owner)
+        XCTAssertEqual(unchanged.first?.number, tombstone.number, "a restart must not replace the same tombstone")
+        let oldAccount = try XCTUnwrap(first["accounts"]?.items?.first)
+        let oldBucket = try XCTUnwrap(oldAccount["buckets"]?.items?.first)
+        let extended = first.setting("future_record", .int(1))
+            .setting("accounts", .array([oldAccount.setting("future_account_amount", .int(2))
+                .setting("buckets", .array([oldBucket.setting("future_bucket_amount", .int(3))]))]))
+        try await engine.submit(collection: "quota", changes: [.init(identifier: "quota", payload: extended)])
+        let rebuilding = DeviceSyncQuotaService(engine: engine)
+        try await rebuilding.publish(local: [failing(used: 45, attempt: now + 955)], enabled: true,
+                                     presentation: presentation, now: at(now + 960))
+        let rebuilt = try await published()
+        let rebuiltAccount = try XCTUnwrap(rebuilt["accounts"]?.items?.first)
+        XCTAssertEqual(rebuiltAccount["account"], oldAccount["account"])
+        XCTAssertEqual(rebuiltAccount["buckets"]?.items?.first?["id"], oldBucket["id"])
+        XCTAssertNil(rebuilt["future_record"])
+        XCTAssertNil(rebuiltAccount["future_account_amount"])
+        XCTAssertNil(rebuiltAccount["buckets"]?.items?.first?["future_bucket_amount"])
         await engine.stop()
     }
 

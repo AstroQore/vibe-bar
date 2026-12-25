@@ -13,10 +13,32 @@ package enum SyncQuotaWire {
 
     private static let uuid = try! NSRegularExpression(pattern: #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#)
 
+    package static func isProvider(_ value: String) -> Bool {
+        (1...64).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
+    package static func observed(_ wire: SyncJSON?, now: Int64) -> Int64? {
+        let upper = min(now, SyncJSON.limit - 300) + 300
+        guard let value = wire?.number, value >= 1, value <= upper else { return nil }
+        return value
+    }
+
+    /// The protocol reader's label rule. Preserve the exact UTF-8 spelling.
+    package static func label(_ raw: String?, limit: Int) -> String? {
+        guard let raw, !raw.isEmpty, raw.utf8.count <= limit, !raw.utf8.contains(0x40),
+              !raw.unicodeScalars.contains(where: {
+                  [.control, .format].contains($0.properties.generalCategory)
+              }),
+              uuid.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) == nil else { return nil }
+        return raw
+    }
+
     /// A label safe to publish: bounded, no control or format characters, no
     /// `@`, no UUID and nothing credential-shaped.
     package static func safeLabel(_ raw: String?, limit: Int) -> String? {
-        guard let raw, raw.utf8.count <= limit, !raw.contains("@"),
+        guard let raw, raw.utf8.count <= limit, !raw.utf8.contains(0x40),
               !raw.unicodeScalars.contains(where: {
                   CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
               }),

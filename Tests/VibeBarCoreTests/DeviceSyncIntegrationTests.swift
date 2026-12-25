@@ -1125,6 +1125,52 @@ final class DeviceSyncIntegrationTests: XCTestCase {
     }
 
 
+    func testQuotaOverflowPublishesLatestAccountsAndDropsExcludedPool() async throws {
+        try await withQuotaPeers { writer, _, _ in
+            let now: Int64 = 1_800_000_000
+            let local = (0...256).map { index -> DeviceSyncLocalQuota in
+                let id = "fixture-\(index)"
+                return .init(identity: .init(id: id, tool: .claude, accountId: id, source: .oauthCLI),
+                             snapshot: .init(accountId: id, tool: .claude, buckets: [
+                                .init(id: "weekly", title: "Weekly", shortLabel: "W", usedPercent: 20)
+                             ], queriedAt: Date(timeIntervalSince1970: Double(now - Int64(index)))))
+            }
+            let pool = DeviceSyncQuotaSharedPool(name: nil, row: .init(accountID: "fixture-256", bucket: "weekly"),
+                                                 members: [.init(accountID: "fixture-0")])
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [local[0], local[256]], enabled: true, sharedPool: pool,
+                                      now: Date(timeIntervalSince1970: Double(now)))
+            let first = try await writer.publishedRecords(collection: "quota")
+            XCTAssertNotNil(first.first?["shared_pool"])
+            try await service.publish(local: Array(local.reversed()), enabled: true, sharedPool: pool,
+                                      now: Date(timeIntervalSince1970: Double(now + 61)))
+            let records = try await writer.publishedRecords(collection: "quota")
+            let snapshot = try XCTUnwrap(records.first)
+            let entries = try XCTUnwrap(snapshot["accounts"]?.items)
+            XCTAssertEqual(entries.compactMap { $0["fetched_at"]?.number }.sorted(), Array((now - 255)...now))
+            XCTAssertNil(snapshot["shared_pool"])
+        }
+    }
+
+    func testQuotaMoneyBecomesAdmissibleOnUnchangedHead() async throws {
+        try await withQuotaPeers { writer, reader, _ in
+            let now: Int64 = 1_800_000_000
+            let money = try XCTUnwrap(SyncQuotaMoney(unit: "USD", limitMicros: 100, remainingMicros: 80, observedAt: now + 305))
+            let bucket = DeviceSyncQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "W", usedPercent: 20, money: money)
+            let entry = SyncQuota.Entry(tool: .claude, accountHash: String(repeating: "A", count: 43),
+                                        fetchedAt: now, plan: nil, buckets: [bucket])
+            let payload = SyncQuota.Record(publishedAt: now + 5, entries: [entry]).wire
+            try await writer.submit(collection: "quota", changes: [.init(identifier: "quota", payload: payload)])
+            try await reader.pull()
+            let service = DeviceSyncQuotaService(engine: reader)
+            for (offset, expected) in [(0.0, nil), (4.0, nil), (5.0, money), (0.0, nil)] {
+                let result = try await service.read(local: [], enabled: true, now: Date(timeIntervalSince1970: Double(now) + offset))
+                XCTAssertEqual(result.remoteOnly.count, 1)
+                XCTAssertEqual(result.remoteOnly.first?.buckets.first?.money, expected)
+            }
+        }
+    }
+
     func testQuotaReadExpiresWithinSameDayAndStillMatchesHiddenLocalIdentity() async throws {
         try await withQuotaPeers { writer, reader, _ in
             let now = Date(timeIntervalSince1970: 1_800_000_000)
