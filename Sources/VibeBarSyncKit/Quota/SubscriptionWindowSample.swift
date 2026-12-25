@@ -71,10 +71,39 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
     /// A receipt may clear several buckets, but only one cycle per bucket.
     public var creditResetID: String?
 
-    public var hasEarlyResetMarker: Bool {
-        isCompleted && refilledEarly && creditRedemptionDate == nil
-            && resetConfirmedAt != nil
+    /// The evidence-backed classification shared by the history surfaces.
+    public enum ResetPresentation: Hashable, Sendable {
+        case scheduled, earlyRestarted, earlyUnchanged, earlyUnclear, redeemed, unconfirmed
+
+        public init(kind: ResetKind?, hasCredit: Bool, isConfirmed: Bool, isCompleted: Bool) {
+            guard isCompleted else { self = .unconfirmed; return }
+            if hasCredit { self = .redeemed; return }
+            if kind == .onSchedule { self = .scheduled; return }
+            guard isConfirmed else { self = .unconfirmed; return }
+            self = switch kind {
+            case .earlyClockRestarted: .earlyRestarted
+            case .earlyClockUnchanged: .earlyUnchanged
+            case .earlyUnclear: .earlyUnclear
+            default: .unconfirmed
+            }
+        }
+
+        public var isConfirmedEarly: Bool {
+            switch self {
+            case .earlyRestarted, .earlyUnchanged, .earlyUnclear: true
+            default: false
+            }
+        }
+
+        public var showsMarker: Bool { isConfirmedEarly || self == .redeemed }
     }
+
+    public var resetPresentation: ResetPresentation {
+        ResetPresentation(kind: resetKind, hasCredit: creditRedemptionDate != nil,
+                          isConfirmed: resetConfirmedAt != nil, isCompleted: isCompleted)
+    }
+
+    public var hasEarlyResetMarker: Bool { resetPresentation.isConfirmedEarly }
 
     public var isCompleted: Bool { completedAt != nil }
 

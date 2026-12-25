@@ -671,7 +671,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
 
         let samples = await store.allSamples()
         XCTAssertEqual(samples.count, 1)
-        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.windowEnd, reset.addingTimeInterval(2 * 3_600))
         XCTAssertEqual(samples.first?.isCompleted, false)
     }
 
@@ -703,7 +703,7 @@ final class SubscriptionHistoryStoreTests: XCTestCase {
 
         let samples = await store.allSamples()
         XCTAssertEqual(samples.count, 1)
-        XCTAssertEqual(samples.first?.windowEnd, reset)
+        XCTAssertEqual(samples.first?.windowEnd, reset.addingTimeInterval(3 * 86_400))
         XCTAssertEqual(samples.first?.isCompleted, false)
     }
 

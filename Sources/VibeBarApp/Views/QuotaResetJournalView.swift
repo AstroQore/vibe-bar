@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import VibeBarCore
 
@@ -6,7 +5,7 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
     case normal, earlyRestarted, earlyUnchanged, earlyUnclear, credit, creditGranted, unknown
     var id: String { rawValue }
     init(_ sample: SubscriptionWindowSample) {
-        self.init(resetKind: sample.resetKind, creditRedeemedAt: sample.creditRedemptionDate)
+        self.init(sample.resetPresentation)
     }
     /// A refill keeps its own kind; a standalone credit line is a credit
     /// used (no refill matched) or a credit received.
@@ -16,14 +15,14 @@ enum ResetJournalKind: String, CaseIterable, Identifiable {
         case let .credit(credit): self = credit.entry.kind == .used ? .credit : .creditGranted
         }
     }
-    init(resetKind: SubscriptionWindowSample.ResetKind?, creditRedeemedAt: Date?) {
-        if creditRedeemedAt != nil { self = .credit; return }
-        switch resetKind {
-        case .onSchedule: self = .normal
-        case .earlyClockRestarted: self = .earlyRestarted
-        case .earlyClockUnchanged: self = .earlyUnchanged
-        case .earlyUnclear: self = .earlyUnclear
-        default: self = .unknown
+    init(_ presentation: SubscriptionWindowSample.ResetPresentation) {
+        self = switch presentation {
+        case .scheduled: .normal
+        case .earlyRestarted: .earlyRestarted
+        case .earlyUnchanged: .earlyUnchanged
+        case .earlyUnclear: .earlyUnclear
+        case .redeemed: .credit
+        case .unconfirmed: .unknown
         }
     }
     var title: String {
@@ -136,24 +135,27 @@ struct QuotaResetJournalView: View {
                 }
             }
         }
-        .onReceive(Publishers.CombineLatest4(
-            quotaService.$historyByAccountBucket.removeDuplicates(),
-            quotaService.$featureResetHistory.removeDuplicates(),
-            quotaService.$resetRedemptions.removeDuplicates(),
-            quotaService.$resetCreditGrants.removeDuplicates()
-        )) { history, features, redemptions, grants in
+        .onChange(of: JournalInput(revision: quotaService.resetJournalRevision, tools: tools,
+                                   accountId: accountId, bucketId: bucketId), initial: true) { _, input in
             let timeline = ResetJournalTimeline.items(
-                cycles: history.values.flatMap { $0 },
-                featureResets: features,
-                redemptions: redemptions,
-                grants: grants,
-                tools: tools,
-                accountId: accountId,
-                bucketId: bucketId
+                cycles: quotaService.historyByAccountBucket.values.flatMap { $0 },
+                featureResets: quotaService.featureResetHistory,
+                redemptions: quotaService.resetRedemptions,
+                grants: quotaService.resetCreditGrants,
+                tools: input.tools,
+                accountId: input.accountId,
+                bucketId: input.bucketId
             )
             items = timeline
             itemsByKind = Dictionary(grouping: timeline, by: ResetJournalKind.init)
         }
+    }
+
+    private struct JournalInput: Equatable {
+        let revision: Int
+        let tools: [ToolType]?
+        let accountId: String?
+        let bucketId: String?
     }
 
     /// A credit line: received (+1), or spent (−1) with no refill matched to
@@ -192,7 +194,7 @@ struct QuotaResetJournalView: View {
             Button { expandedID = expanded ? nil : sample.journalID } label: {
                 HStack(alignment: .top, spacing: 8) {
                     Group {
-                        if sample.hasEarlyResetMarker || sample.creditRedemptionDate != nil {
+                        if sample.resetPresentation.showsMarker {
                             Image(systemName: kind.symbol).foregroundStyle(kind.color)
                         } else { Color.clear }
                     }.frame(width: 16, height: 16)
@@ -220,7 +222,7 @@ struct QuotaResetJournalView: View {
                         field(L10n.ResetJournal.observationRange, date(details.observedAfter) + " → " + date(details.observedBefore))
                         if let redeemed = sample.creditRedemptionDate {
                             creditFields(sample, redeemed: redeemed)
-                        } else if sample.refilledEarly {
+                        } else if sample.resetPresentation.isConfirmedEarly {
                             Text(L10n.ResetJournal.sourceUnknown).font(.caption).foregroundStyle(.secondary)
                         }
                         if let plan = ProviderPlanDisplay.displayName(for: sample.tool, rawPlan: details.plan, format: settingsStore.settings.subscriptionNameFormat) {

@@ -20,8 +20,12 @@ public final class QuotaService: ObservableObject {
     /// `SubscriptionHistoryStore`. Hydrated asynchronously on init and
     /// kept in sync as each `refresh` succeeds; views read this
     /// dictionary directly via the `@Published` projection.
-    @Published public private(set) var historyByAccountBucket: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:]
-    @Published public private(set) var resetRedemptions: [QuotaResetRedemption] = []
+    @Published public private(set) var historyByAccountBucket: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:] {
+        didSet { resetJournalRevision &+= 1 }
+    }
+    @Published public private(set) var resetRedemptions: [QuotaResetRedemption] = [] {
+        didSet { resetJournalRevision &+= 1 }
+    }
     /// Newest-first credit record (spent and received) per account id,
     /// derived whenever the store's credit lists change.
     @Published public private(set) var resetCreditLedger: [String: [ResetCreditLedgerEntry]] = [:]
@@ -30,8 +34,12 @@ public final class QuotaService: ObservableObject {
     @Published public private(set) var resetCreditSummary: [String: ResetCreditLedgerSummary] = [:]
     /// Credits received, as stored. The reset journal lists them with their
     /// tool, which the per-account ledger does not carry.
-    @Published public private(set) var resetCreditGrants: [QuotaResetRedemption] = []
-    @Published public private(set) var featureResetHistory: [SubscriptionWindowSample] = []
+    @Published public private(set) var resetCreditGrants: [QuotaResetRedemption] = [] {
+        didSet { resetJournalRevision &+= 1 }
+    }
+    @Published public private(set) var featureResetHistory: [SubscriptionWindowSample] = [] {
+        didSet { if oldValue != featureResetHistory { resetJournalRevision &+= 1 } }
+    }
     /// Adaptive point samples for every independently resettable quota. These
     /// power personal pace forecasts; completed-cycle summaries remain in
     /// `historyByAccountBucket` for Fill History and reset outcomes.
@@ -43,6 +51,9 @@ public final class QuotaService: ObservableObject {
     /// so a refill that only the new evidence shows is never missed.
     @Published public private(set) var capacityEvidenceRevision: UInt64 = 0
     private var settledCapacityReadings: [String: QuotaCapacityReading] = [:]
+
+    /// Changes only when an input to the journal projection is published.
+    public private(set) var resetJournalRevision = 0
 
     public func capacityEvidenceIsSettled(for quota: AccountQuota) -> Bool {
         settledCapacityReadings[quota.accountId] == QuotaCapacityReading(quota)
@@ -57,17 +68,8 @@ public final class QuotaService: ObservableObject {
                   let cycles = historyByAccountBucket[key],
                   let open = cycles.first(where: { !$0.isCompleted }) else { return bucket }
             var settled = bucket
-            if let boundary = cycles.first(where: \.isCompleted),
-               let confirmedAt = boundary.resetConfirmedAt, let details = boundary.resetDetails,
-               quota.queriedAt.timeIntervalSince(confirmedAt) < SubscriptionHistoryStore.rollbackGrace {
-                // Once sent, an alert cannot follow a later rollback. Use
-                // the old epoch until this confirmed boundary is final.
-                settled.resetAt = details.previousResetAt
-                settled.usedPercent = details.previousUsedPercent
-            } else {
-                settled.resetAt = open.windowEnd
-                settled.usedPercent = open.lastUsedPercent
-            }
+            settled.resetAt = open.windowEnd
+            settled.usedPercent = open.lastUsedPercent
             return settled
         }
     }
@@ -77,7 +79,7 @@ public final class QuotaService: ObservableObject {
         let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
         if let open = historyByAccountBucket[key]?.first(where: { !$0.isCompleted }),
            let deadline = bucket.resetAt,
-           abs(deadline.timeIntervalSince(open.windowEnd)) >= 120 || open.lastUsedPercent != bucket.usedPercent {
+           abs(deadline.timeIntervalSince(open.windowEnd)) > 120 || open.lastUsedPercent != bucket.usedPercent {
             // A raw deadline can already imply a new window to preflight
             // while the store still has its predecessor open. Withhold the
             // query until the numerator and denominator belong to one window.

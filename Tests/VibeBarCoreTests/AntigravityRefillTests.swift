@@ -126,7 +126,7 @@ final class AntigravityRefillTests: XCTestCase {
         let liveSamples = await live.allSamples()
         let replaySamples = await replay.allSamples()
         XCTAssertEqual(liveSamples.count, 1)
-        XCTAssertEqual(liveSamples.first?.windowEnd, reset)
+        XCTAssertEqual(liveSamples.first?.windowEnd, at(window + 300))
         XCTAssertEqual(liveSamples.first?.isCompleted, false)
         XCTAssertTrue(replaySamples.isEmpty)
     }
@@ -158,7 +158,11 @@ final class AntigravityRefillTests: XCTestCase {
         XCTAssertEqual(current.firstSeenAt, at(0))
         XCTAssertEqual(current.windowStart, start)
         XCTAssertEqual(current.windowEnd, reset)
-        XCTAssertEqual(current.observationCount, 2)
+        XCTAssertEqual(current.observationCount, 1, "a single conflicting snapshot remains tentative")
+        await observe(store, point(600, 7))
+        let settled = await store.allSamples()
+        XCTAssertEqual(settled.count, 1)
+        XCTAssertEqual(settled.first?.observationCount, 3)
     }
 
     func testAntigravityDeadlineAdvanceClosesOnlyAfterCrossing() async throws {
@@ -177,16 +181,16 @@ final class AntigravityRefillTests: XCTestCase {
                 XCTAssertEqual(samples.last?.windowEnd, newReset)
             } else {
                 XCTAssertEqual(samples.count, 1)
-                XCTAssertEqual(samples.first?.windowEnd, reset)
+                XCTAssertEqual(samples.first?.windowEnd, newReset)
             }
             XCTAssertEqual(samples.last?.isCompleted, false)
         }
     }
 
-    func testAntigravityRequiresReceiptForSameClockEarlyReset() async throws {
+    func testAntigravityRequiresReceiptForWeakSameClockDrop() async throws {
         let directory = try makeTemporaryVibeBarHome()
         let store = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("history.json"))
-        await observe(store, point(0, 15))
+        await observe(store, point(0, 4.8))
         await observe(store, point(300, 0.3))
         await observe(store, point(600, 4.39))
         let receipt = ResetCreditEvent(id: "synthetic", occurredAt: at(750), clears: [bucketID])
@@ -225,7 +229,9 @@ final class AntigravityRefillTests: XCTestCase {
         let samples = all.filter { $0.accountId == account }.sorted { $0.firstSeenAt < $1.firstSeenAt }
         XCTAssertEqual(samples.count, 3)
         XCTAssertEqual(samples.filter(\.refilledEarly).count, 2)
-        XCTAssertEqual(samples.first, real)
+        var corroborated = real
+        corroborated.resetConfirmedAt = redeemed.lastSeenAt
+        XCTAssertEqual(samples.first, corroborated)
         let merged = try XCTUnwrap(samples.first { $0.creditRedemptionDate != nil })
         XCTAssertEqual(merged.firstSeenAt, at(600))
         XCTAssertEqual(merged.lastSeenAt, redeemed.lastSeenAt)
@@ -271,6 +277,7 @@ final class AntigravityRefillTests: XCTestCase {
 
             let samples = await SubscriptionHistoryStore(fileURL: url).allSamples()
             if kind == .onSchedule || kind == .earlyClockRestarted {
+                if kind == .earlyClockRestarted { jitter.resetConfirmedAt = successor.lastSeenAt }
                 XCTAssertEqual(samples, [jitter, successor], "reset kind: \(String(describing: kind))")
             } else {
                 XCTAssertEqual(samples.count, 1, "reset kind: \(String(describing: kind))")
@@ -301,7 +308,9 @@ final class AntigravityRefillTests: XCTestCase {
         let store = SubscriptionHistoryStore(fileURL: url)
         await store.importLegacyTimeline([], retentionDays: 3_650)
         let actual = await store.allSamples()
-        XCTAssertEqual(actual, samples)
+        ambiguous.resetConfirmedAt = large.lastSeenAt
+        large.resetConfirmedAt = differentWindow.lastSeenAt
+        XCTAssertEqual(actual, [ambiguous, large, differentWindow, following])
     }
 
     func testAntigravityHiddenBoundariesAreSkippedInRepairedAndLiveIntervals() async throws {
@@ -344,9 +353,11 @@ final class AntigravityRefillTests: XCTestCase {
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: home)
         await service.finishPersistence()
         let key = SubscriptionHistoryKey(accountId: account, bucketId: bucketID)
-        XCTAssertEqual(service.historyByAccountBucket[key], [real])
+        var corroborated = real
+        corroborated.resetConfirmedAt = orphan.lastSeenAt
+        XCTAssertEqual(service.historyByAccountBucket[key], [corroborated])
         let stored = await SubscriptionHistoryStore(fileURL: historyURL).allSamples()
-        XCTAssertEqual(stored, [real, orphan], "keep the observations when there is no neighbour to merge into")
+        XCTAssertEqual(stored, [corroborated, orphan], "keep the observations when there is no neighbour to merge into")
     }
 
     func testAntigravityCapacityIgnoresJitterInRawReadsAndInOldCycles() {

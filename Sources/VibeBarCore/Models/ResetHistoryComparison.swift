@@ -317,27 +317,14 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         /// cycle the same arithmetic reads as "remaining right now".
         public var wastedPercent: Double { max(0, 100 - usedPercent) }
 
-        /// Did this window refill before it said it would? Same question, and
-        /// the same answer, as `SubscriptionWindowSample.refilledEarly`.
-        public var refilledEarly: Bool {
-            switch resetKind {
-            case .earlyClockRestarted, .earlyClockUnchanged, .earlyUnclear: true
-            case .onSchedule, .unobserved, nil: false
-            }
+        public var resetPresentation: SubscriptionWindowSample.ResetPresentation {
+            .init(kind: resetKind, hasCredit: creditRedeemedAt != nil,
+                  isConfirmed: hasEarlyResetMarker, isCompleted: isCompleted)
         }
 
-        /// What the provider did to the clock, when it did anything unusual.
-        /// Empty for an ordinary on-schedule reset — the two early shapes mean
-        /// opposite things, so the copy says which (see `AGENTS.md` § 11).
-        public var resetDescription: String {
-            if creditRedeemedAt != nil { return L10n.ResetJournal.credit }
-            return switch resetKind {
-            case .earlyClockRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
-            case .earlyClockUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
-            case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
-            case .onSchedule, .unobserved, nil: ""
-            }
-        }
+        public var refilledEarly: Bool { resetPresentation.showsMarker }
+
+        public var resetDescription: String { resetPresentation.descriptionText ?? "" }
 
         public init(
             id: String,
@@ -968,5 +955,18 @@ public struct ResetHistoryComparison: Equatable, Sendable {
         return L10n.ResetHistory.Verdict.clean(
             percent: Lane.percentText(totals.usedPercent)
         )
+    }
+}
+
+
+extension SubscriptionWindowSample.ResetPresentation {
+    public var descriptionText: String? {
+        switch self {
+        case .earlyRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
+        case .earlyUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
+        case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
+        case .redeemed: L10n.ResetJournal.credit
+        case .scheduled, .unconfirmed: nil
+        }
     }
 }

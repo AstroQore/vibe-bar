@@ -1208,8 +1208,8 @@ private struct ResetHistoryLanesCanvas: View, Equatable {
         // Above the bar rather than inside it: a cycle that expired untouched
         // fills its track to the top, where a marker would be the same colour
         // as the fill under it.
-        if cycle.isCompleted && (cycle.hasEarlyResetMarker || cycle.creditRedeemedAt != nil) {
-            let kind = ResetJournalKind(resetKind: cycle.resetKind, creditRedeemedAt: cycle.creditRedeemedAt)
+        if cycle.resetPresentation.showsMarker {
+            let kind = ResetJournalKind(cycle.resetPresentation)
             let diameter = min(12, rect.width)
             let marker = CGRect(x: rect.midX - diameter / 2, y: layout.laneTop(laneIndex) + 1, width: diameter, height: diameter)
             kind.drawMarker(&context, in: marker)

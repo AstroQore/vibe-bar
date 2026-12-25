@@ -128,7 +128,7 @@ struct FillTimelineChart: View {
         cycleCache.samples = samples
         cycleCache.limit = limit
         cycleCache.visible = visible
-        cycleCache.earlyCount = visible.count { $0.hasEarlyResetMarker || ($0.refilledEarly && $0.creditRedemptionDate != nil) }
+        cycleCache.earlyCount = visible.count { $0.resetPresentation.showsMarker }
         return visible
     }
 
@@ -199,7 +199,7 @@ struct FillTimelineChart: View {
                     // its quota fills its track to the top, where a marker
                     // would be the same colour as the fill under it. Shrinks
                     // with the bar so it never overlaps its neighbour.
-                    if cycle.isCompleted && (cycle.hasEarlyResetMarker || cycle.creditRedemptionDate != nil) {
+                    if cycle.resetPresentation.showsMarker {
                         let kind = ResetJournalKind(cycle)
                         let diameter = min(12, barWidth)
                         let bounds = CGRect(x: rect.midX - diameter / 2, y: 0, width: diameter, height: diameter)
@@ -264,18 +264,6 @@ struct FillTimelineChart: View {
         }
     }
 
-    /// What the provider did to the clock, when it did anything unusual. The
-    /// two early shapes mean opposite things, so the caption says which.
-    private func resetDescription(_ cycle: SubscriptionWindowSample) -> String? {
-        if cycle.creditRedemptionDate != nil { return L10n.ResetJournal.credit }
-        return switch cycle.resetKind {
-        case .earlyClockRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
-        case .earlyClockUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
-        case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
-        case .onSchedule, .unobserved, nil: nil
-        }
-    }
-
     private func caption(_ cycles: [SubscriptionWindowSample]) -> String {
         guard !cycles.isEmpty else {
             return L10n.Quota.cycleRecordedOnRefill
@@ -296,7 +284,7 @@ struct FillTimelineChart: View {
                 left: left
             )
         ]
-        if let note = resetDescription(cycle) { parts.append(note) }
+        if let note = cycle.resetPresentation.descriptionText { parts.append(note) }
         let samplingGap = completedAt.timeIntervalSince(cycle.lastSeenAt)
         if samplingGap >= 60,
            let duration = ResetCountdownFormatter.string(from: completedAt, now: cycle.lastSeenAt) {
