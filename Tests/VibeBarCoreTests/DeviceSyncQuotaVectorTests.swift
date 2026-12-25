@@ -210,7 +210,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
             try compare(try XCTUnwrap(publication.after.snapshot), expected, name: "after withdrawal")
             for payload in [fitted.snapshot, reduced.snapshot, publication.after.snapshot] {
                 let viewed = SyncViewerPayloads.quotaSnapshot(["writer": [try XCTUnwrap(payload)]], now: now)
-                XCTAssertEqual(viewed.annotatingDevices, marker == .object([:]) ? ["writer"] : [])
+                XCTAssertEqual(viewed.annotatingDevices, marker == nil ? [] : ["writer"])
             }
         }
     }

@@ -211,14 +211,13 @@ The object is ignored when it is not an object, exceeds 8 KiB, or leaves
 no usable field. An explicit empty `visible_core` or `visible_misc` list
 is usable and hides every provider in that section. When several devices
 publish a presentation, a viewer ranks choices by the newest `published_at`,
-then the lower device UUID. Without a presentation a viewer uses the Mac's defaults: the
-default company and Misc orders, everything visible, remaining shown, and
-a stale bound of 1,200 seconds (twice the default 600-second refresh).
+then the lower device UUID. Without a presentation a viewer uses the Mac's
+defaults: the default company and Misc orders, everything visible, remaining
+shown, and a stale bound of 1,200 seconds (twice the default 600-second refresh).
 
-An empty `presentation` object is valid and carries no arrangement. Its
-presence — any object, empty or not — marks a writer that flags its
-`device-local` accounts; a `presentation` that is not an object marks
-nothing.
+An empty `presentation` object carries no arrangement. The presence of the
+key marks a writer that flags its `device_local` accounts, even when the
+value supplies no usable display choices.
 
 The account additions carry no error text: `state` is a closed
 vocabulary, and the reason behind `refresh_failed` or `needs_sign_in`
@@ -263,6 +262,38 @@ current probe is withdrawn, including when its credentials are temporarily
 unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
 from their fetched_at.
 
+### Viewer amount selection
+
+The viewer keeps the first 256 account entries and the first 128 bucket
+entries per account. The first structurally valid occurrence of an ID wins
+within its list. Readings up to five minutes ahead are admitted, and
+readings older than 30 days are discarded. A missing or invalid
+`published_at` ranks oldest for account selection and excludes the
+presentation choices.
+
+Within a portable provider and account tag, the newest `fetched_at` wins,
+then the newest `published_at`, then the lower device ID. Unmarked and
+device-local readings compete only within their device. The public
+snapshot keeps one row per provider and tag when scopes collide and
+carries amounts only from the chosen scope. Bucket money belongs to the
+winning reading. Each wallet class and unit selects its balance and spend
+separately by observation time, and the newest reset inventory replaces
+the whole older inventory, including when the newer count is zero. Amount
+ties go to the lower device ID. Matching estimates retain their source
+device and each source bucket's own reset. Invalid estimate cost is
+discarded independently of the token estimate.
+
+The layout applies the current presentation's hidden buckets and amount
+classes. A reset credit's reach uses the bucket labels from the reading
+that carried it. Expired reset credits reduce the displayed count, and
+expired grants leave the provider's total intact. Amounts expire after 30
+days, at their bucket reset, or, for spend, at the period start plus 31 days,
+whichever applies first. The current-age bound is 24 hours inclusive.
+Money in a row and its chosen estimate are current. Usable older balances,
+spend and inventories carry their observation time for display. A fold
+retains account amounts per reading, and an account can appear with
+amounts alone.
+
 ### Display folding
 
 `SyncQuotaLayout.folded` first compares readings with the same provider,
@@ -283,7 +314,7 @@ Each connected component folds only if every pair corroborates and
 each account's reader devices are disjoint from the others, including
 devices whose readings lost snapshot selection. A component can contain
 at most one portable tag, recognized by an unflagged reading from a device
-that sends a `presentation` object and has reader-device provenance.
+that sends a `presentation` key and has reader-device provenance.
 Use `SyncViewQuota.with(accounts:)` when filtering the snapshot to preserve
 that provenance. Without it, the portable reading stays separate. Local
 readings are flagged `device_local: true`. An outside reading also blocks

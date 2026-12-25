@@ -371,6 +371,8 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                              presentation: .object(["core_order": .array([.string("devin")])]), published: now + 1)
         let guarded = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [ahead]], now: now)
         XCTAssertEqual(guarded.presentation?.coreOrder, [.devin])
+        XCTAssertEqual(guarded.accounts.first { $0.tool == .claude }?.fetchedAt,
+                       Date(timeIntervalSince1970: TimeInterval(now + 200)))
     }
 
     func testOlderMacsChatSnapshotCannotReenterThePhoneQuotaLayout() {
@@ -835,11 +837,13 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertNotNil(bare["shared_pool"])
         XCTAssertNil(try record.fittedWire(limit: bare.encoded().count - 1))
 
-        // Only an object marks a writer.
+        // Any presentation key marks a writer, independently of usable choices.
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
         for value in [SyncJSON.null, .string("presentation"), .array([])] {
             let other = snapshot([account("codex", tag: 2, fetched: now - 30, buckets: buckets)], presentation: value)
-            XCTAssertEqual(SyncViewerPayloads.quotaSnapshot([mac: [other]], now: now).annotatingDevices, [], "\(value)")
+            let quota = SyncViewerPayloads.quotaSnapshot([mac: [other]], now: now)
+            XCTAssertEqual(quota.annotatingDevices, [mac], "\(value)")
+            XCTAssertNil(quota.presentation, "\(value)")
         }
     }
 
