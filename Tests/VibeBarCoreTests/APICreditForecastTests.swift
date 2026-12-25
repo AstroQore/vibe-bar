@@ -48,12 +48,47 @@ final class APICreditForecastTests: XCTestCase {
         let exact = try XCTUnwrap(project(current, [point(-day, 40)]))
         XCTAssertEqual(exact.remainingAtExpiry, 10)
         XCTAssertFalse(exact.runsOutBeforeExpiry)
+        XCTAssertNil(exact.runsOutAt)
         let exhausted = try XCTUnwrap(project(current, [point(-day, 50)]))
         XCTAssertEqual(exhausted.remainingAtExpiry, 0)
         XCTAssertEqual(exhausted.usedPercentAtExpiry, 100)
         XCTAssertTrue(exhausted.runsOutBeforeExpiry)
+        XCTAssertEqual(exhausted.runsOutAt, now.addingTimeInterval(1.5 * day))
         XCTAssertNil(project(grant(remaining: 30, expiry: now), [point(-day, 40)]))
         XCTAssertNil(project(grant(remaining: 30, limit: nil), [point(-day, 40)]))
+    }
+
+    @MainActor
+    func testWalletGroupsCurrencyPrecisionAndExpiryWarning() throws {
+        let nearingExpiry = grant("first", remaining: 54.45, limit: 200,
+                                  expiry: now.addingTimeInterval(7 * day))
+        let laterExpiry = grant("second", remaining: 20, limit: 50,
+                                expiry: now.addingTimeInterval(7 * day + 1))
+        let credits = APICredits(wallets: [
+            .init(unit: "USD", observedAt: now, total: 114.45, grants: [laterExpiry]),
+            .init(unit: "USD", observedAt: now, total: 54.45, grants: [nearingExpiry]),
+        ], source: .consoleSession, organizations: .init(total: 3, walletNumbers: [1, 3], denied: 1, failed: 0))
+        let forecast = APICreditForecast(remainingAtExpiry: 43.9, usedPercentAtExpiry: 78.05,
+                                         runsOutBeforeExpiry: false, runsOutAt: nil)
+        let cache = APICreditDisplayCache()
+        let locale = Locale(identifier: "en_US")
+        let reading = cache.reading(for: credits, locale: locale, now: now,
+                                    forecasts: [nearingExpiry.id: forecast])
+        let wallets = reading.displayed(hidesMoney: false).wallets(expanded: false)
+        let later = try XCTUnwrap(wallets.first?.rows.last)
+        let near = try XCTUnwrap(wallets.last?.rows.last)
+
+        XCTAssertEqual(wallets.map { $0.rows.map(\.model.walletNumber) }, [[1, 1], [3, 3]])
+        XCTAssertEqual(wallets.first?.rows.first?.amount, "114.45 USD")
+        XCTAssertEqual(later.amount, "20.00 USD")
+        XCTAssertFalse(later.model.expiresSoon)
+        XCTAssertEqual(near.total, "200.00 USD")
+        XCTAssertEqual(near.forecast?.remaining, "43.90 USD")
+        XCTAssertTrue(near.model.expiresSoon)
+        XCTAssertEqual(reading.nextChangeAt, now.addingTimeInterval(1))
+        let updated = cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(1))
+        XCTAssertTrue(updated.rows.first { $0.grant?.id == laterExpiry.id }?.expiresSoon == true)
+        XCTAssertEqual(reading.displayed(hidesMoney: true).wallets(expanded: false).map { $0.rows.count }, [1, 1])
     }
 
     func testForecastAfterTopUpUsesOnlyNewBaseline() throws {

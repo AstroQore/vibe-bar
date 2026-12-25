@@ -4,6 +4,7 @@ import Foundation
 public struct APICreditCardProjection: Sendable {
     public struct Row: Identifiable, Equatable, Sendable {
         public let id: String
+        let walletID: String
         public let unit: String
         public let walletNumber: Int?
         public let amount: Decimal
@@ -27,6 +28,8 @@ public struct APICreditCardProjection: Sendable {
     }
 
     package static let collapsedGrantLimit = 3
+    // Only active grants within the next seven elapsed days get an expiry warning.
+    private static let expiryWarningInterval: TimeInterval = 7 * 24 * 60 * 60
 
     public let rows: [Row]
     /// The next event that can change these rows without a new reading.
@@ -49,7 +52,7 @@ public struct APICreditCardProjection: Sendable {
             let breakdown: WalletBreakdown? = if let paid = entry.wallet.toppedUp, let granted = entry.wallet.granted {
                 WalletBreakdown(paid: paid, granted: granted)
             } else { nil }
-            return Row(id: entry.id, unit: entry.wallet.unit, walletNumber: entry.number, amount: total, grant: nil, breakdown: breakdown,
+            return Row(id: entry.id, walletID: entry.id, unit: entry.wallet.unit, walletNumber: entry.number, amount: total, grant: nil, breakdown: breakdown,
                        isPending: false, expiresSoon: false)
         }.sorted {
             let leftPositive = $0.amount > 0
@@ -58,7 +61,6 @@ public struct APICreditCardProjection: Sendable {
             return $0.unit < $1.unit
         }
 
-        let warningInterval: TimeInterval = 7 * 24 * 60 * 60
         var grantRows: [Row] = []
         var changes: [Date] = []
         for entry in wallets {
@@ -69,10 +71,10 @@ public struct APICreditCardProjection: Sendable {
                 occurrences[grant.id] = occurrence + 1
                 let id = entry.id + ":" + grant.id + (occurrence == 0 ? "" : ":\(occurrence)")
                 let state = grant.state(at: now)
-                let warningDate = grant.expiresAt?.addingTimeInterval(-warningInterval)
+                let warningDate = grant.expiresAt?.addingTimeInterval(-Self.expiryWarningInterval)
                 let expiresSoon = state == .available && warningDate.map { $0 <= now } == true
                 grantRows.append(Row(
-                    id: id, unit: entry.wallet.unit, walletNumber: entry.number,
+                    id: id, walletID: entry.id, unit: entry.wallet.unit, walletNumber: entry.number,
                     amount: grant.remaining, grant: grant, breakdown: nil,
                     isPending: state == .pending, expiresSoon: expiresSoon
                 ))

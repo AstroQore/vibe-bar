@@ -10,6 +10,7 @@ package final class APICreditDisplayCache {
         package let amount: String
         package let total: String?
         package let expiry: String?
+        package let compactExpiry: String?
         package let walletNumber: String?
         package let paid: String?
         package let granted: String?
@@ -31,6 +32,7 @@ package final class APICreditDisplayCache {
         package let remaining: String
         package let remainingPercent: Int
         package let runsOutBeforeExpiry: Bool
+        package let runsOutDate: String?
         let used: QuotaForecastBarProjection
         let left: QuotaForecastBarProjection
 
@@ -51,19 +53,29 @@ package final class APICreditDisplayCache {
 
         fileprivate init(
             projection: APICreditCardProjection, forecasts: [String: APICreditForecast],
-            locale: Locale, nextChangeAt: Date?
+            locale: Locale, now: Date, nextChangeAt: Date?
         ) {
             rows = projection.rows
             self.nextChangeAt = nextChangeAt
             let style = Decimal.FormatStyle.number.precision(.fractionLength(0...9)).locale(locale)
             let estimateStyle = style.precision(.fractionLength(0...2))
+            let units = Set(rows.map(\.unit)).subtracting(["credits"])
+            let currencyStyles = Dictionary(uniqueKeysWithValues: units.map { unit in
+                let formatter = NumberFormatter()
+                formatter.locale = locale
+                formatter.numberStyle = .currency
+                formatter.currencyCode = unit
+                return (unit, style.precision(.fractionLength(formatter.maximumFractionDigits)))
+            })
             let dateStyle = Date.FormatStyle(locale: locale).year().month(.abbreviated).day()
+            let compactDateStyle = Date.FormatStyle(locale: locale).month(.abbreviated).day()
             let numberStyle = IntegerFormatStyle<Int>.number.locale(locale)
             let formatted = rows.map { model in
                 func amount(_ value: Decimal, style: Decimal.FormatStyle) -> String {
-                    let number = value.formatted(style)
-                    return model.unit == "credits" ? number : number + " " + model.unit
+                    guard let currencyStyle = currencyStyles[model.unit] else { return value.formatted(style) }
+                    return value.formatted(currencyStyle) + " " + model.unit
                 }
+                let expiry = model.grant?.expiresAt
                 let limit = model.limit
                 let remainingPercent = limit.map { limit in
                     let balance = NSDecimalNumber(decimal: min(limit, max(0, model.amount))).doubleValue
@@ -81,11 +93,16 @@ package final class APICreditDisplayCache {
                         remaining: amount(forecast.remainingAtExpiry, style: estimateStyle),
                         remainingPercent: Int((100 - projected).rounded()),
                         runsOutBeforeExpiry: forecast.runsOutBeforeExpiry,
+                        runsOutDate: forecast.runsOutAt?.formatted(dateStyle),
                         used: bar(.used), left: bar(.remaining)
                     )
                 }
                 return Row(model: model, amount: amount(model.amount, style: style), total: limit.map { amount($0, style: style) },
-                           expiry: model.grant?.expiresAt?.formatted(dateStyle),
+                           expiry: expiry?.formatted(dateStyle),
+                           compactExpiry: expiry.map {
+                               let sameYear = dateStyle.calendar.isDate($0, equalTo: now, toGranularity: .year)
+                               return $0.formatted(sameYear ? compactDateStyle : dateStyle)
+                           },
                            walletNumber: model.walletNumber?.formatted(numberStyle),
                            paid: model.breakdown.map { amount($0.paid, style: style) },
                            granted: model.breakdown.map { amount($0.granted, style: style) },
@@ -99,9 +116,25 @@ package final class APICreditDisplayCache {
         }
     }
 
+    package struct WalletRows: Identifiable {
+        package let id: String
+        package let rows: [Row]
+    }
+
     package struct Rows {
         package let initial: [Row]
         package let more: [Row]
+
+        package func wallets(expanded: Bool) -> [WalletRows] {
+            let visible = expanded ? initial + more : initial
+            let grouped = Dictionary(grouping: visible, by: \.model.walletID)
+            var seen = Set<String>()
+            return visible.compactMap { row in
+                let id = row.model.walletID
+                guard seen.insert(id).inserted, let rows = grouped[id] else { return nil }
+                return WalletRows(id: id, rows: rows)
+            }
+        }
 
         fileprivate init(_ rows: [Row]) {
             let wallets = rows.filter { $0.model.grant == nil }
@@ -140,7 +173,7 @@ package final class APICreditDisplayCache {
         if let cached = cachedReading(for: key, now: now) { return cached }
         let projection = APICreditCardProjection(credits: credits, now: now)
         let expiry = [projection.nextChangeAt, forecastEnds].compactMap { $0 }.min()
-        let result = Reading(projection: projection, forecasts: forecasts, locale: locale, nextChangeAt: expiry)
+        let result = Reading(projection: projection, forecasts: forecasts, locale: locale, now: now, nextChangeAt: expiry)
         if readings[key] == nil, readings.count >= 64 { readings.removeAll(keepingCapacity: true) }
         readings[key] = result
         return result

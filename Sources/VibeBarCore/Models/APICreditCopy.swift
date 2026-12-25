@@ -12,10 +12,30 @@ package enum APICreditCopy {
     }
 
     package static func forecast(_ forecast: APICreditDisplayCache.Forecast, hidesMoney: Bool) -> String {
-        // Switch to Quota.Grant.Forecast.remaining and .runsOut after the
-        // credit-grant catalog ships. The 0.40 fallback avoids reset dates.
-        let remaining = hidesMoney ? L10n.Quota.remainingPercent(percent: forecast.remainingPercent) : forecast.remaining
-        let estimate = L10n.Quota.Forecast.Legend.item(label: L10n.MenuBar.Composer.Colour.forecast, value: remaining)
-        return forecast.runsOutBeforeExpiry ? estimate + " · " + L10n.Quota.Forecast.Verdict.atRisk : estimate
+        if forecast.runsOutBeforeExpiry {
+            return forecast.runsOutDate.map { runsOutOn(date: $0) } ?? runsOut
+        }
+        let balance = hidesMoney ? L10n.Quota.remainingPercent(percent: forecast.remainingPercent) : forecast.remaining
+        return remaining(remaining: balance)
     }
+
+    // These four fallbacks mirror PR #56. Use L10n.Quota.Grant.Forecast
+    // accessors here once the app pins the released catalog.
+    package static var collecting: String {
+        isChinese ? "正在收集读数，稍后给出预测" : "Collecting readings for a forecast"
+    }
+
+    private static var runsOut: String {
+        isChinese ? "预计会在到期前用完" : "Projected to run out before expiry"
+    }
+
+    private static func runsOutOn(date: String) -> String {
+        isChinese ? "预计在 \(date) 前后用完" : "Projected to run out around \(date)"
+    }
+
+    private static func remaining(remaining: String) -> String {
+        isChinese ? "预计到期时剩余 \(remaining)" : "Projected to have \(remaining) at expiry"
+    }
+
+    private static var isChinese: Bool { AppLocalization.resolvedLanguageCode == "zh-Hans" }
 }

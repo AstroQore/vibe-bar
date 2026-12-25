@@ -4,6 +4,7 @@ package struct APICreditForecast: Equatable, Sendable {
     let remainingAtExpiry: Decimal
     let usedPercentAtExpiry: Double
     let runsOutBeforeExpiry: Bool
+    let runsOutAt: Date?
 
     static let day: TimeInterval = 86_400
     static let lookback = 7 * day
@@ -32,16 +33,23 @@ package struct APICreditForecast: Equatable, Sendable {
         guard span >= day else { return nil }
 
         let secondsToExpiry = expiry.timeIntervalSince(current.at)
-        let consumption = (baseline.remaining - current.remaining) * Decimal(secondsToExpiry / span)
+        let spent = baseline.remaining - current.remaining
+        let consumption = spent * Decimal(secondsToExpiry / span)
         let projected = current.remaining - consumption
         guard !projected.isNaN else { return nil }
         let remaining = max(0, projected)
         let share = NSDecimalNumber(decimal: min(limit, remaining)).doubleValue
             / NSDecimalNumber(decimal: limit).doubleValue
+        let runsOutAt: Date? = if projected < 0, spent > 0 {
+            current.at.addingTimeInterval(span * NSDecimalNumber(decimal: current.remaining / spent).doubleValue)
+        } else {
+            nil
+        }
         return Self(
             remainingAtExpiry: remaining,
             usedPercentAtExpiry: (1 - share) * 100,
-            runsOutBeforeExpiry: projected < 0
+            runsOutBeforeExpiry: projected < 0,
+            runsOutAt: runsOutAt
         )
     }
 }

@@ -24,12 +24,13 @@ struct APICreditRows: View {
                 if !hidesMoney, reading.rows.isEmpty, credits.source == .consoleSession {
                     caption(L10n.Common.noData)
                 }
-                ForEach(rows.initial) { row in
-                    creditRow(row, hidesMoney: hidesMoney)
-                }
-                if expanded {
-                    ForEach(rows.more) { row in
-                        creditRow(row, hidesMoney: hidesMoney)
+                let wallets = rows.wallets(expanded: expanded)
+                ForEach(wallets) { wallet in
+                    if wallet.id != wallets.first?.id { Divider().opacity(0.4) }
+                    VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - 2)) {
+                        ForEach(wallet.rows) { row in
+                            creditRow(row, hidesMoney: hidesMoney)
+                        }
                     }
                 }
                 if !rows.more.isEmpty {
@@ -56,7 +57,8 @@ struct APICreditRows: View {
                     caption(L10n.Quota.Wallet.parts(paid: paid, granted: granted))
                 }
                 if let expiry = row.expiry {
-                    caption(L10n.Quota.ResetCredits.expiresAt(when: expiry))
+                    caption(L10n.Quota.ResetCredits.expiresAt(when: expiry),
+                            color: row.model.expiresSoon ? .orange : .secondary)
                 }
                 if row.model.isPending { caption(L10n.Quota.Window.notStartedShort) }
             }
@@ -65,9 +67,13 @@ struct APICreditRows: View {
 
     private func grantBar(_ row: APICreditDisplayCache.Row, percent: Double, hidesMoney: Bool) -> some View {
         let mode = settingsStore.displayMode
+        let wholePercent = row.wholePercent(for: mode)
+        let percentLabel = mode == .remaining
+            ? L10n.Quota.remainingPercent(percent: wholePercent)
+            : L10n.Quota.usedPercent(percent: wholePercent)
         return VStack(alignment: .leading, spacing: 3) {
             CreditAmountRow(
-                label: title(for: row), value: L10n.Common.percent(value: row.wholePercent(for: mode)),
+                label: title(for: row), value: percentLabel,
                 density: density, isCompact: isCompact
             )
             if let forecast = row.forecast {
@@ -80,33 +86,39 @@ struct APICreditRows: View {
             } else {
                 QuotaBarShape(percent: percent, mode: mode, height: density.bucketBarHeight)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { grantDetails(row, hidesMoney: hidesMoney) }
-                    .fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 2) { grantDetails(row, hidesMoney: hidesMoney) }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if !hidesMoney, let total = row.total {
+                    let amount = L10n.Quota.Amount.remaining(amount: row.amount, total: total)
+                    detailCaption(amount)
+                        .layoutPriority(1)
+                }
+                Spacer(minLength: 0)
+                if let expiry = row.expiry, let compactExpiry = row.compactExpiry {
+                    let full = L10n.Quota.ResetCredits.expiresAt(when: expiry)
+                    detailCaption(L10n.Quota.ResetCredits.expiresAt(when: compactExpiry),
+                                  color: row.model.expiresSoon ? .orange : .secondary)
+                        .help(full)
+                        .accessibilityLabel(Text(full))
+                }
             }
             if let forecast = row.forecast {
-                caption(APICreditCopy.forecast(forecast, hidesMoney: hidesMoney),
+                detailCaption(APICreditCopy.forecast(forecast, hidesMoney: hidesMoney),
                         color: QuotaForecastPalette.color(for: forecast.runsOutBeforeExpiry ? .atRisk : .enough))
             } else if row.model.isPending {
                 caption(L10n.Quota.Window.notStartedShort)
             } else if row.expiry != nil {
-                caption(row.model.canTrackForecast
-                        ? L10n.Quota.Forecast.Confidence.learning
+                detailCaption(row.model.canTrackForecast
+                        ? APICreditCopy.collecting
                         : L10n.Quota.Forecast.Metric.unavailable)
             }
         }
     }
 
-    @ViewBuilder
-    private func grantDetails(_ row: APICreditDisplayCache.Row, hidesMoney: Bool) -> some View {
-        if !hidesMoney, let total = row.total {
-            caption(L10n.Quota.Amount.remaining(amount: row.amount, total: total))
-        }
-        if let expiry = row.expiry {
-            caption(L10n.Quota.ResetCredits.expiresAt(when: expiry),
-                    color: row.model.expiresSoon ? .orange : .secondary)
-        }
+    private func detailCaption(_ value: String, color: Color = .secondary) -> some View {
+        caption(value, color: color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .help(value)
     }
 
     private func caption(_ value: String, color: Color = .secondary) -> Text {
