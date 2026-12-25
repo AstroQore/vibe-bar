@@ -132,6 +132,19 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(fallback.tokens, 40)
         XCTAssertEqual(fallback.syncedRequests, 0)
         XCTAssertFalse(fallback.includesUnverifiedWriterUsage)
+
+        // The roster can revoke a device without discarding its usage history.
+        // Capacity attribution still has to admit the matching active writer.
+        try db.run("UPDATE usage_remote_events SET model=? WHERE device=?", [.text("gpt-5"), .text(unknown)])
+        try await ledger.attachSyncedUsage(.init(url: url, localDevice: local, devices: [peer, unknown],
+                                                published: true, revokedDevices: [unknown]))
+        let reports = await ledger.usageDeviceIDs()
+        XCTAssertTrue(reports.contains(unknown))
+        let afterRevocation = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: ["gpt"],
+            from: start, to: end, capacitySources: sources, windowStart: start)
+        XCTAssertEqual(afterRevocation.tokens, 100)
+        XCTAssertEqual(afterRevocation.contributingDevices, [peer])
+        XCTAssertTrue(afterRevocation.includesUnverifiedWriterUsage)
     }
 
     func testQuotaUsageMetadataOnlyBackfillInvalidatesRevision() async throws {

@@ -203,6 +203,7 @@ final class MCPController: ObservableObject, MCPDataSource {
                 forecastsByBucketID: forecasts,
                 capacityByBucketID: capacity,
                 includeCreditAmounts: !environment.settingsStore.settings.costData.privacyModeEnabled,
+                capacityPrivacyMode: includeForecast && environment.settingsStore.settings.costData.privacyModeEnabled,
                 source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
                     ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
                         ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }

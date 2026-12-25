@@ -47,6 +47,36 @@ public final class QuotaService: ObservableObject {
     public func capacityEvidenceIsSettled(for quota: AccountQuota) -> Bool {
         settledCapacityReadings[quota.accountId] == QuotaCapacityReading(quota)
     }
+
+    public func capacityCountingStart(for quota: AccountQuota, bucket: QuotaBucket,
+                                      windowStart: Date) -> QuotaCapacityEstimator.CountingStart {
+        let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+        let sampled = sampledReadings[quota.accountId]
+        let acceptedAt = sampled.flatMap { $0.id == quota.readingID ? $0.at : nil }
+        let queriedAt = quota.queriedAt
+
+        // This reading's observation and any cycle it closed carry the
+        // acceptance timestamp. Count usage through the adapter's timestamp,
+        // while letting that same reading supply the refill evidence.
+        var observations = (observationsByAccountBucket[key] ?? []).filter {
+            $0.sampledAt != queriedAt && $0.sampledAt != acceptedAt
+        }
+        observations.append(FillTimelinePoint(accountId: quota.accountId, tool: quota.tool, bucketId: bucket.id,
+            slotStart: queriedAt, usedPercent: bucket.usedPercent, sampledAt: queriedAt,
+            resetAt: bucket.resetAt, rawWindowSeconds: bucket.rawWindowSeconds))
+        var cycles = historyByAccountBucket[key] ?? []
+        if let acceptedAt, acceptedAt != queriedAt {
+            for index in cycles.indices where cycles[index].completedAt == acceptedAt {
+                cycles[index].completedAt = queriedAt
+                if cycles[index].resetDetails?.observedBefore == acceptedAt {
+                    cycles[index].resetDetails?.observedBefore = queriedAt
+                }
+            }
+        }
+        return QuotaCapacityEstimator.countingStart(accountId: quota.accountId, bucketId: bucket.id,
+            windowStart: windowStart, now: queriedAt, observations: observations, cycles: cycles,
+            redemptions: resetRedemptions.filter { $0.accountId == quota.accountId }.map(\.credit))
+    }
     /// Invalidates presentation consumers when the synchronized read model
     /// changes, independently of this Mac's refresh and alert publishers.
     @Published public private(set) var deviceSyncQuotaRevision: UInt64 = 0

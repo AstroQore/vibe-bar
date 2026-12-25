@@ -452,6 +452,7 @@ extension MCPQuotaAccountDTO {
         forecastsByBucketID: [String: QuotaPaceForecast] = [:],
         capacityByBucketID: [String: QuotaCapacityEstimate] = [:],
         includeCreditAmounts: Bool = true,
+        capacityPrivacyMode: Bool = false,
         source: MCPQuotaSourceDTO? = nil
     ) {
         self.init(
@@ -461,12 +462,15 @@ extension MCPQuotaAccountDTO {
             subProvider: XSubscriptionPolicy.subProviderName(for: quota),
             plan: quota.plan,
             email: quota.email.map(EmailMasker.mask),
-            buckets: quota.buckets.map {
-                MCPQuotaBucketDTO(
-                    bucket: $0,
-                    forecast: forecastsByBucketID[$0.id],
-                    capacity: capacityByBucketID[$0.id]
-                )
+            buckets: quota.buckets.map { bucket in
+                let capacity: QuotaCapacityEstimate?
+                if capacityPrivacyMode {
+                    let attribution = QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id)
+                    capacity = attribution.map { _ in .unreliable(.privacyMode, usedPercent: bucket.usedPercent) }
+                } else {
+                    capacity = capacityByBucketID[bucket.id]
+                }
+                return MCPQuotaBucketDTO(bucket: bucket, forecast: forecastsByBucketID[bucket.id], capacity: capacity)
             },
             queriedAt: quota.queriedAt,
             lastUpdated: lastUpdated,

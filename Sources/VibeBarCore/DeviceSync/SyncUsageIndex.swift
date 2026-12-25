@@ -15,6 +15,7 @@ struct SyncUsageAttachment: Sendable, Equatable {
     var useLegacyTotals = true
     var excludedLegacyDevices: Set<String> = []
     var excludedDevices: Set<String> = []
+    var revokedDevices: Set<String> = []
 }
 
 extension SyncStore {

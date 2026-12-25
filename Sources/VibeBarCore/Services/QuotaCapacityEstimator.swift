@@ -267,8 +267,8 @@ public enum QuotaCapacityEstimator {
     /// Reads further apart than this could hide a refill and the climb after
     /// it, so the window is not trusted past such a gap.
     public static let maximumObservationGap: TimeInterval = 12 * 60 * 60
-    /// Events this close to the window start are the scheduled reset that
-    /// began the window (or a credit that restarted it), not a mid-window one.
+    /// A prior deadline this close to the nominal start may be the reset
+    /// that opened this window if the observations also show a clock advance.
     public static let boundaryTolerance: TimeInterval = 5 * 60
 
     /// Decide where to start counting, from what was already recorded — no
@@ -305,11 +305,22 @@ public enum QuotaCapacityEstimator {
         }
         var refills: [Refill] = []
 
+        func opensWindow(previousReset: Date?, nextReset: Date?, after: Date, before: Date) -> Bool {
+            guard let previousReset, let nextReset,
+                  abs(previousReset.timeIntervalSince(windowStart)) <= boundaryTolerance,
+                  nextReset.timeIntervalSince(windowStart) > boundaryTolerance
+            else { return false }
+            return after <= previousReset.addingTimeInterval(boundaryTolerance)
+                && before >= previousReset.addingTimeInterval(-boundaryTolerance)
+        }
+
         let points = observations
             .filter { $0.accountId == accountId && $0.bucketId == bucketId && $0.sampledAt <= now }
             .sorted { $0.sampledAt < $1.sampledAt }
         for (previous, next) in zip(points, points.dropFirst())
         where previous.usedPercent - next.usedPercent >= refillDropPoints {
+            guard !opensWindow(previousReset: previous.resetAt, nextReset: next.resetAt,
+                               after: previous.sampledAt, before: next.sampledAt) else { continue }
             refills.append(Refill(lower: previous.sampledAt, upper: next.sampledAt, baseline: next.usedPercent))
         }
         for cycle in cycles where cycle.accountId == accountId && cycle.bucketId == bucketId {
@@ -317,6 +328,8 @@ public enum QuotaCapacityEstimator {
             if let credit = cycle.creditRedemptionDate, !cycle.creditRedemptionInferred {
                 refills.append(Refill(lower: credit, upper: credit, baseline: 0))
             } else if let details = cycle.resetDetails {
+                guard !opensWindow(previousReset: details.previousResetAt, nextReset: details.nextResetAt,
+                                   after: details.observedAfter, before: details.observedBefore) else { continue }
                 refills.append(Refill(lower: details.observedAfter, upper: details.observedBefore, baseline: details.nextUsedPercent))
             } else {
                 // The cycle's last read before it closed brackets the refill.

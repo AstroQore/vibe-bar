@@ -43,8 +43,11 @@ extension DeviceSyncEngine {
                                                       floors: floors, now: now, recordAuthorityRetention: prepareAuthority)
         guard !peers.isEmpty else { return (nil, changed) }
         let published = try await store.usesPublishedUsage(local: current.device)
+        let revoked = Set(latest.devices.values.filter { !$0.active }.map(\.id))
         return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
-                                    devices: peers, published: published, authoritative: try await store.hasCostAuthority(local: current.device)), changed)
+                                    devices: peers, published: published,
+                                    authoritative: try await store.hasCostAuthority(local: current.device),
+                                    revokedDevices: revoked), changed)
     }
 
     func usagePublicationState() async throws -> SyncUsagePublicationState {

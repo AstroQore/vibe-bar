@@ -4524,7 +4524,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     private func firstPeerQuotaUsage(tool: ToolType, windowStart: Date, countedFrom: Date, to: Date)
         throws -> [String: Int64] {
         guard let scope = syncAttachment else { return [:] }
-        let peers = selectedPeers(.all).filter { $0 != scope.localDevice }
+        // Revoked devices can still have retained usage for general reports.
+        // Only active peers participate in account attribution for capacity.
+        let peers = selectedPeers(.all).filter { $0 != scope.localDevice && !scope.revokedDevices.contains($0) }
         guard !peers.isEmpty else { return [:] }
         let statement = try prepare("""
             SELECT device, MIN(ts)

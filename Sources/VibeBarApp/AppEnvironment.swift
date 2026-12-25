@@ -1891,16 +1891,6 @@ extension AppEnvironment {
         for quota in quotas {
             guard privacy || quotaService.capacityEvidenceIsSettled(for: quota) else { continue }
             for bucket in quota.buckets {
-                let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)
-                if !products.isEmpty {
-                    await recomputeProductUsage(
-                        quota: quota, bucket: bucket, products: products, quotas: quotas,
-                        privacy: privacy, revision: revision, into: &nextProducts, cache: &productCache
-                    )
-                }
-                guard QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil
-                else { continue }
-                let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
                 // The ledger has no account dimension: with a second account
                 // of the same provider in use during this window, its usage
                 // would be counted against both.
@@ -1913,6 +1903,16 @@ extension AppEnvironment {
                         )
                     }
                 } ?? false
+                let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)
+                if !products.isEmpty {
+                    await recomputeProductUsage(
+                        quota: quota, bucket: bucket, products: products, shared: shared,
+                        privacy: privacy, revision: revision, into: &nextProducts, cache: &productCache
+                    )
+                }
+                guard QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil
+                else { continue }
+                let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
                 switch QuotaCapacityEstimator.preflight(
                     tool: quota.tool, bucket: bucket, privacyMode: privacy, sharedWithOtherAccount: shared
                 ) {
@@ -1923,21 +1923,7 @@ extension AppEnvironment {
                     // moves where counting starts, from what is already
                     // recorded: the bucket's reads, its cycles, the account's
                     // credit events.
-                    let sample = FillTimelinePoint(accountId: quota.accountId, tool: quota.tool, bucketId: bucket.id,
-                                                   slotStart: quota.queriedAt, usedPercent: bucket.usedPercent,
-                                                   sampledAt: quota.queriedAt)
-                    let observations = quotaService.observationsByAccountBucket[key] ?? []
-                    let counting = QuotaCapacityEstimator.countingStart(
-                        accountId: quota.accountId,
-                        bucketId: bucket.id,
-                        windowStart: windowStart,
-                        now: quota.queriedAt,
-                        observations: observations.filter { $0.sampledAt != sample.sampledAt } + [sample],
-                        cycles: quotaService.historyByAccountBucket[key] ?? [],
-                        redemptions: quotaService.resetRedemptions
-                            .filter { $0.accountId == quota.accountId }
-                            .map(\.credit)
-                    )
+                    let counting = quotaService.capacityCountingStart(for: quota, bucket: bucket, windowStart: windowStart)
                     guard case .from(let countFrom, _) = counting else {
                         next[key] = QuotaCapacityEstimator.estimate(
                             tool: quota.tool, bucket: bucket, usage: nil, privacyMode: privacy,
@@ -2050,36 +2036,20 @@ extension AppEnvironment {
         quota: AccountQuota,
         bucket: QuotaBucket,
         products: [(product: String, harness: Harness)],
-        quotas: [AccountQuota],
+        shared: Bool,
         privacy: Bool,
         revision: UInt64,
         into next: inout [QuotaProductUsageKey: QuotaProductLocalUsage],
         cache: inout [QuotaProductUsageKey: CapacityUsageEntry]
     ) async {
-        guard !privacy, let ledger = usageLedger,
-              let windowStart = QuotaCapacityEstimator.windowStart(for: bucket),
-              let windowEnd = bucket.resetAt
+        guard !privacy, !shared, let ledger = usageLedger,
+              let windowStart = QuotaCapacityEstimator.windowStart(for: bucket)
         else { return }
         if !DemoMode.isEnabled {
             let ready = try? await ledger.quotaCapacityReady(for: quota.tool)
             guard ready == true, await ledger.quotaCapacityScanIsComplete(for: quota.tool) else { return }
         }
-        let shared = QuotaCapacityEstimator.hasOverlappingAccount(
-            accountId: quota.accountId, tool: quota.tool,
-            windowStart: windowStart, windowEnd: windowEnd, accounts: quotas
-        )
-        let historyKey = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-        let counting = QuotaCapacityEstimator.countingStart(
-            accountId: quota.accountId,
-            bucketId: bucket.id,
-            windowStart: windowStart,
-            now: quota.queriedAt,
-            observations: quotaService.observationsByAccountBucket[historyKey] ?? [],
-            cycles: quotaService.historyByAccountBucket[historyKey] ?? [],
-            redemptions: quotaService.resetRedemptions
-                .filter { $0.accountId == quota.accountId }
-                .map(\.credit)
-        )
+        let counting = quotaService.capacityCountingStart(for: quota, bucket: bucket, windowStart: windowStart)
         guard let from = QuotaProductLocalUsage.countingFrom(
             bucket: bucket, privacyMode: privacy, sharedWithOtherAccount: shared, countingStart: counting
         ) else { return }
