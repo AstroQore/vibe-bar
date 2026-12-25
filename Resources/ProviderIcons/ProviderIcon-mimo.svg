@@ -1,1 +1,6 @@
-<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>MiMo</title><path d="M3 21V3L12 12L21 3V21H17V9L12 14L7 9V21H3Z"/></svg>
+<!-- Source: simple-icons@16.35.0/icons/xiaomi.svg (CC0 1.0), retrieved 2026-12-25. Simplified to opaque contours, optically fitted to square. Isolated Mi from its enclosing tile. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000" fill-rule="evenodd">
+  <path d="M20.28 4.45 20.24 19.42 20.5 19.67 23.75 19.67 24 19.42 24 4.58 23.75 4.33 20.5 4.33Z"/>
+  <path d="M-0 19.42 0.25 19.67 3.5 19.67 3.72 19.55 3.79 7.65 4.01 7.53 9.9 7.53 11.13 7.62 12.18 7.9 12.93 8.48 13.28 9.19 13.54 11.04 13.58 19.55 13.8 19.67 17.18 19.64 17.3 19.42 17.23 9.57 16.8 7.23 16.08 5.89 15.54 5.39 14.62 4.91 12.29 4.43 0.13 4.36 -0 4.58Z"/>
+  <path d="M6.73 10.36 6.73 19.55 6.95 19.67 10.49 19.64 10.61 19.42 10.58 10.37 10.36 10.24 6.95 10.24Z"/>
+</svg>
