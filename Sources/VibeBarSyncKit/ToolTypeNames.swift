@@ -36,6 +36,7 @@ extension ToolType {
         case .ollama:           return ProviderHierarchyCatalog.ollama
         case .openRouter:       return ProviderHierarchyCatalog.openRouter
         case .deepSeek:         return ProviderHierarchyCatalog.deepSeek
+        case .typeSafe:         return ProviderHierarchyCatalog.typeSafe
         case .warp:             return ProviderHierarchyCatalog.warp
         case .noQuotaHarness:   return ProviderHierarchyCatalog.noQuotaHarness
         }
@@ -70,6 +71,7 @@ extension ToolType {
         case .ollama:           return "Ollama"
         case .openRouter:       return "OpenRouter"
         case .deepSeek:         return hierarchy.tool
+        case .typeSafe:         return hierarchy.tool
         case .warp:             return "Warp"
         }
     }

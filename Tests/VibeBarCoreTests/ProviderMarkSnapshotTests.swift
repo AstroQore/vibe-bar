@@ -42,6 +42,7 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         "openRouter": ("OpenRouter", "OpenRouter", "OpenRouter"),
         "warp": ("Warp", "Warp", "Warp"),
         "deepSeek": ("DeepSeek", "DeepSeek", "DeepSeek"),
+        "typeSafe": ("TypeSafe", "TypeSafe", "TypeSafe"),
         "noQuotaHarness": ("Other harnesses", "Other harnesses", "Other harnesses"),
     ]
 
@@ -80,6 +81,7 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         "openRouter": ("ProviderIcon-openrouter", 1.0, "point.3.connected.trianglepath.dotted"),
         "warp": ("ProviderIcon-warp", 1.0, "terminal.fill"),
         "deepSeek": ("ProviderIcon-deepseek", 1.0, "fish"),
+        "typeSafe": ("ProviderIcon-typesafe", 1.0, "t.square"),
         "noQuotaHarness": ("", 1.36, "terminal"),
     ]
 

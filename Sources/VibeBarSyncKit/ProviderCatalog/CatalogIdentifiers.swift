@@ -154,6 +154,7 @@ extension CompanyID {
     public static let openRouter = CompanyID(rawValue: "openrouter")
     public static let warp = CompanyID(rawValue: "warp")
     public static let deepSeek = CompanyID(rawValue: "deepseek")
+    public static let typeSafe = CompanyID(rawValue: "typesafe")
 }
 
 extension ProductID {
@@ -190,6 +191,7 @@ extension SubProviderID {
     public static let ollama = SubProviderID(rawValue: "ollama")
     public static let openRouter = SubProviderID(rawValue: "openrouter")
     public static let deepSeek = SubProviderID(rawValue: "deepseek")
+    public static let typeSafe = SubProviderID(rawValue: "typesafe")
     public static let warp = SubProviderID(rawValue: "warp")
 }
 
@@ -307,6 +309,7 @@ extension BrandMarkID {
     public static let ollama = BrandMarkID(rawValue: "ollama")
     public static let openRouter = BrandMarkID(rawValue: "openrouter")
     public static let deepSeek = BrandMarkID(rawValue: "deepseek")
+    public static let typeSafe = BrandMarkID(rawValue: "typesafe")
     public static let warp = BrandMarkID(rawValue: "warp")
 }
 

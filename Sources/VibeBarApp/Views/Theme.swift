@@ -365,6 +365,7 @@ enum Theme {
         case .kiro:        return Color(red: 0.24, green: 0.48, blue: 0.94)  // blue
         case .ollama:      return Color(red: 0.18, green: 0.18, blue: 0.18)  // graphite
         case .openRouter:  return Color(red: 0.98, green: 0.62, blue: 0.16)  // orange
+        case .typeSafe:    return Color(red: 0.33, green: 0.35, blue: 0.76)
         case .deepSeek:    return Color(red: 0.30, green: 0.42, blue: 1.00)  // DeepSeek blue
         case .warp:        return Color(red: 0.58, green: 0.55, blue: 0.71)  // warp violet-grey
         // Not a provider: its rows are drawn with their harness's accent

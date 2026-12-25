@@ -12,9 +12,6 @@ struct ConsoleCreditBrowserSession: Sendable {
     static let anthropic = Self(
         host: "platform.claude.com", parentDomain: "claude.com", name: "sessionKey", requestPath: "/api/organizations"
     )
-    static let typeSafe = Self(
-        host: "console.typesafe.ai", parentDomain: "typesafe.ai", name: "session", requestPath: "/api/billing/overview"
-    )
 
     /// Load one browser at a time so a valid session avoids later imports.
     typealias CandidateBatch = @Sendable () throws -> [String]

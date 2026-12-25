@@ -80,6 +80,19 @@ final class APICreditsTests: XCTestCase {
         XCTAssertEqual(credits.nextExpiry(at: now), near.expiresAt)
     }
 
+    func testCardRowsDistinguishSameCurrencyWalletsAndGrants() {
+        let sharedGrant = grant("shared-fixture-id")
+        let credits = APICredits(wallets: [
+            .init(unit: "USD", observedAt: now, total: 20, grants: [sharedGrant]),
+            .init(unit: "USD", observedAt: now, total: 50, grants: [sharedGrant])
+        ], source: .consoleSession)
+        let rows = APICreditCardProjection(credits: credits, now: now).rows
+
+        XCTAssertEqual(Set(rows.map(\.id)).count, 4)
+        XCTAssertEqual(rows.filter { $0.grant == nil }.map(\.amount), [20, 50])
+        XCTAssertEqual(rows.map(\.walletNumber), [1, 2, 1, 2])
+    }
+
     func testDataPredicateMatchesCardRowsForPartialAndExpiredWallets() {
         let wallets = [
             APICreditWallet(unit: "USD", observedAt: now, toppedUp: 1),

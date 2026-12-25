@@ -333,6 +333,8 @@ struct MiscProviderCredentialRows: View {
                 )
                 EnterpriseHostField(tool: .openRouter, instanceID: instanceID, prompt: L10n.Settings.Misc.Prompt.openRouterHost)
             }
+        case .typeSafe:
+            CookieSourceControls(tool: .typeSafe, instanceID: instanceID, manualPrompt: L10n.Settings.Route.browserCookies)
         case .deepSeek:
             ApiKeyField(
                 tool: .deepSeek,
@@ -449,7 +451,7 @@ extension ToolType {
             return "The key comes from openrouter.ai → Keys and only needs to read credits. Set the API URL when you route OpenRouter through a proxy."
         case .warp:
             return "The key is minted inside Warp itself: Warp → Settings → AI → API Keys."
-        case .deepSeek:
+        case .deepSeek, .typeSafe:
             return nil
         case .chatgptChat, .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return nil
@@ -1073,6 +1075,12 @@ struct CookieSourceControls: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
+            }
+            if tool == .typeSafe,
+               let error = quotaService.lastErrorByAccount[AccountStore.miscAccountId(forInstanceID: instanceID)] {
+                Text(error.userFacingMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if let importStatus {
                 Text(importStatus.message)

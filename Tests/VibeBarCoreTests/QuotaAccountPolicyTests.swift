@@ -46,6 +46,22 @@ final class QuotaAccountPolicyTests: XCTestCase {
                        [grok.id, cursor.id])
     }
 
+    func testTypeSafeIsPolledLocallyAndOmittedFromDeviceSyncInput() {
+        var settings = AppSettings.default
+        settings.setMiscProviderInstanceVisible(true, forID: ToolType.typeSafe.rawValue)
+        let typeSafe = AccountIdentity(id: "misc-typeSafe", tool: .typeSafe, source: .browserCookie)
+        let codex = AccountIdentity(id: "codex", tool: .codex, source: .oauthCLI)
+
+        XCTAssertTrue(QuotaAccountPolicy.candidates([typeSafe], settings: settings).contains(typeSafe))
+        let input = DeviceSyncQuotaInput(
+            accounts: [.init(identity: typeSafe, snapshot: nil), .init(identity: codex, snapshot: nil)],
+            settings: settings
+        )
+        XCTAssertEqual(input.accounts.map(\.identity), [codex])
+        XCTAssertFalse(settings.deviceSyncQuotaPresentation.miscOrder?.contains(.typeSafe) == true)
+        XCTAssertFalse(settings.deviceSyncQuotaPresentation.visibleMisc?.contains(.typeSafe) == true)
+    }
+
     func testWalletOnlyDeepSeekIsExcludedFromQuotaPublication() throws {
         let observedAt = Date(timeIntervalSince1970: Double(now))
         let credits = APICredits(wallets: [.init(unit: "CNY", observedAt: observedAt, total: 0)], source: .officialAPI)

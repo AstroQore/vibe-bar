@@ -80,6 +80,7 @@ public enum ProviderHierarchyCatalog {
     public static let ollama = ProviderCatalog.hierarchy(for: .ollama)
     public static let openRouter = ProviderCatalog.hierarchy(for: .openRouter)
     public static let deepSeek = ProviderCatalog.hierarchy(for: .deepSeek)
+    public static let typeSafe = ProviderCatalog.hierarchy(for: .typeSafe)
     public static let warp = ProviderCatalog.hierarchy(for: .warp)
     /// `ToolType.noQuotaHarness` is not a provider and never titles a quota
     /// or company surface; usage rows show their harness's name instead.

@@ -53,6 +53,8 @@ public enum MiscCookieResolver {
         /// token and organization id): every credential name must be present,
         /// not any one of them, in an import and in a pasted header alike.
         public let requiresEveryCredentialName: Bool
+        /// Scope a whole-jar import to cookies applicable to this HTTPS endpoint.
+        public let requestURL: URL?
 
         public init(
             tool: ToolType,
@@ -63,8 +65,10 @@ public enum MiscCookieResolver {
             browserCredentialSource: BrowserCredentialSource = .cookieJar,
             requiredNamePrefixes: Set<String> = [],
             credentialNamePrefixes: Set<String> = [],
-            requiresEveryCredentialName: Bool = false
+            requiresEveryCredentialName: Bool = false,
+            requestURL: URL? = nil
         ) {
+            self.requestURL = requestURL
             self.requiresEveryCredentialName = requiresEveryCredentialName
             self.tool = tool
             self.domains = domains
@@ -90,6 +94,7 @@ public enum MiscCookieResolver {
         }
 
         public func manualPasteHeader(from raw: String) -> String? {
+            if requestURL != nil { return minimizedHeader(from: raw) }
             if !requiredNamePrefixes.isEmpty || requiresEveryCredentialName {
                 return minimizedHeader(from: raw)
             }
@@ -99,7 +104,9 @@ public enum MiscCookieResolver {
 
         public func minimizedHeader(from raw: String?) -> String? {
             let normalized: String?
-            if requiredNames.isEmpty && requiredNamePrefixes.isEmpty {
+            if requestURL != nil {
+                normalized = Self.safeHeader(CookieHeaderNormalizer.pairs(from: raw ?? ""))
+            } else if requiredNames.isEmpty && requiredNamePrefixes.isEmpty {
                 normalized = CookieHeaderNormalizer.normalize(raw)
             } else {
                 normalized = CookieHeaderNormalizer.filteredHeader(
@@ -112,6 +119,36 @@ public enum MiscCookieResolver {
                 return nil
             }
             return normalized
+        }
+
+        func scopedBrowserHeader(from records: [BrowserCookieRecord], now: Date) -> String? {
+            guard let requestURL, let host = requestURL.host, requestURL.scheme == "https" else { return nil }
+            let path = requestURL.path
+            let eligible = records.filter { record in
+                let domain = String(record.domain.drop(while: { $0 == "." })).lowercased()
+                return domains.contains(domain)
+                    && (domain == host || (record.scope == .domain && host.hasSuffix("." + domain)))
+                    && (record.expires.map { $0 > now } ?? true)
+                    && record.path.hasPrefix("/")
+                    && (path == record.path || path.hasPrefix(record.path.hasSuffix("/") ? record.path : record.path + "/"))
+                    && keepsCookie(named: record.name)
+            }.sorted {
+                if $0.path.count != $1.path.count { return $0.path.count > $1.path.count }
+                return ($0.name, $0.domain) < ($1.name, $1.domain)
+            }
+            return Self.safeHeader(eligible.map { ($0.name, $0.value) })
+        }
+
+        private static func safeHeader(_ pairs: [(name: String, value: String)]) -> String? {
+            let separators = #"()<>@,;:\"/[]?={}"#.utf8
+            let safe = pairs.filter { pair in
+                !pair.name.isEmpty && pair.name.utf8.allSatisfy {
+                    (0x21...0x7e).contains($0) && !separators.contains($0)
+                } && pair.value.utf8.allSatisfy {
+                    (0x21...0x7e).contains($0) && $0 != 0x22 && $0 != 0x2c && $0 != 0x3b && $0 != 0x5c
+                }
+            }
+            return safe.isEmpty ? nil : safe.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         }
 
         /// The cookies that decide whether a browser is signed in: the
@@ -870,7 +907,9 @@ public enum MiscCookieResolver {
         attempt.report?.recordHidden(in: searchOrder, detection: context.detection)
         guard !candidates.isEmpty else { return [] }
 
-        let query = BrowserCookieQuery(domains: spec.domains)
+        let query = spec.requestURL == nil
+            ? BrowserCookieQuery(domains: spec.domains)
+            : BrowserCookieQuery(domains: spec.domains, domainMatch: .exact, referenceDate: now)
 
         var collected: [BrowserImportResult] = []
         for browser in candidates {
@@ -903,6 +942,13 @@ public enum MiscCookieResolver {
             for session in mergedSessions(from: records) {
                 let cookies = session.records
                 guard !cookies.isEmpty else { continue }
+                if spec.requestURL != nil {
+                    guard let header = spec.scopedBrowserHeader(from: cookies, now: now),
+                          spec.hasRequiredCredential(in: header) else { continue }
+                    collected.append(BrowserImportResult(header: header, sourceLabel: session.label))
+                    if let maxSessions, collected.count >= maxSessions { return collected }
+                    continue
+                }
                 let pairs = cookies.compactMap { record -> String? in
                     guard spec.keepsCookie(named: record.name) else { return nil }
                     if spec.tool == .mimo, !MimoQuotaAdapter.acceptsCookie(domain: record.domain, name: record.name) { return nil }

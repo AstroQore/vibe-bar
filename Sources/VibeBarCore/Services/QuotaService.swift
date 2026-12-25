@@ -311,6 +311,7 @@ public final class QuotaService: ObservableObject {
                 .ollama: OllamaQuotaAdapter(),
                 .openRouter: OpenRouterQuotaAdapter(),
                 .deepSeek: DeepSeekQuotaAdapter(),
+                .typeSafe: TypeSafeQuotaAdapter(),
                 .warp: WarpQuotaAdapter()
             ],
             mockProvider: mockProvider,
