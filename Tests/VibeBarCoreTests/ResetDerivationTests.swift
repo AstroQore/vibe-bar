@@ -734,10 +734,20 @@ extension ResetDerivationTests {
 
 extension ResetDerivationTests {
     func testPendingObservationGapAcrossCheckpoint() async throws {
+        try await checkPendingGap([(0,60,600000),(300,0,18000),(20000,65,650000),
+                                   (300000,70,650000),(650300,1,1255100)])
+    }
+
+    func testPendingGapLookaheadStraddlesCut() async throws {
+        // The 30-second follow-up cannot yet confirm the drop. Only
+        // the post-cut observation reveals the crossed deadline.
+        try await checkPendingGap([(0,60,600000),(100,40,600000),(300,0,18000),(330,41,650000),
+                                   (300000,70,650000),(650300,1,1255100)])
+    }
+
+    private func checkPendingGap(_ values: [Observation]) async throws {
         let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
         var store = SubscriptionHistoryStore(fileURL: file)
-        let values: [Observation] = [(0,60,600000),(300,0,18000),(20000,65,650000),
-                                     (300000,70,650000),(650300,1,1255100)]
         let rows = values.map { row($0, window: week, tool: .codex) }
         for r in rows {
             await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)

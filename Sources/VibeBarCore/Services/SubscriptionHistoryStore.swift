@@ -225,7 +225,8 @@ public actor SubscriptionHistoryStore {
             }.max()
             let events = Self.unusedCredits((storage.redemptions ?? []).filter { $0.accountId == key.accountId }
                 .map(\.credit), samples: storage.samples, positions: frozen)
-            let cycles = Self.derive(seed: checkpoint.open, readings: tail, receipts: events, previous: previous)
+            let full = Self.projection(seed: checkpoint.open, readings: tail, receipts: events, previous: previous)
+            let cycles = full.cycles
             additions += cycles
             // Compare the split replay with the unsplit one. A rejected
             // flip can disappear completely from the final boundaries.
@@ -254,10 +255,13 @@ public actor SubscriptionHistoryStore {
                     // Equal cycles alone cannot prove that the next boundary
                     // will agree. Retain any gap still waiting for that boundary.
                     let spent = Set(head.compactMap(\.creditResetID))
-                    let rest = Self.derive(seed: summary, readings: Array(tail.dropFirst(prefix.count)),
-                                           receipts: events.filter { !spent.contains($0.id) },
-                                           previous: head.dropLast().last?.completedAt ?? previous)
-                    if cycles.dropFirst(head.count - 1).elementsEqual(rest) {
+                    let rest = Self.projection(seed: summary, readings: Array(tail.dropFirst(prefix.count)),
+                                               receipts: events.filter { !spent.contains($0.id) },
+                                               previous: head.dropLast().last?.completedAt ?? previous)
+                    // The observation proving a missed boundary can itself
+                    // be after the cut. Compare latent state as well as output.
+                    if full.pendingGap == rest.pendingGap,
+                       cycles.dropFirst(head.count - 1).elementsEqual(rest.cycles) {
                         checkpoint.through = last.at
                         checkpoint.open = summary
                         if checkpoint.ignoredFuture != nil {
