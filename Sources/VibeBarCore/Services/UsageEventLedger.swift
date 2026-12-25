@@ -1087,13 +1087,17 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// `tool`. A complete pass whose every batch was ingested finishes a
     /// pending rollup rebuild; see `finishRollupRebuildIfPending`.
     public func scanPassFinished(tool: ToolType, complete: Bool) async {
+        scanPassFinished(tool: tool, complete: complete, allowsHistoryReplacement: true)
+    }
+
+    func scanPassFinished(tool: ToolType, complete: Bool, allowsHistoryReplacement: Bool) {
         let failed = passIngestFailures.remove(tool) != nil
         guard complete, !failed else {
             incompleteCapacityScans.insert(tool)
             return
         }
         do {
-            try finishRollupRebuildIfPending(tool)
+            if allowsHistoryReplacement { try finishRollupRebuildIfPending(tool) }
             let recovered = incompleteCapacityScans.remove(tool) != nil
             if completedCapacityScans.insert(tool).inserted || recovered { capacityUsageUpdates?.yield(()) }
         } catch {

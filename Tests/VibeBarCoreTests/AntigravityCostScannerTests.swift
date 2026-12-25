@@ -626,6 +626,10 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, cold: true, missing: true)
     }
 
+    func testCacheLossAppliesJournaledMoveButKeepsDayCorrectionPending() async throws {
+        try await checkMigration(includeFolded: false, version: 4, cold: true, restart: true)
+    }
+
     func testTruncatedSourceWithLedgerEvidenceBlocksWholeDayReplacement() async throws {
         try await checkMigration(includeFolded: false, version: 4, cold: true, truncated: true)
     }
@@ -801,10 +805,16 @@ final class AntigravityCostScannerTests: XCTestCase {
             let history = await store.history(for: .antigravity, days: 2, now: now)
             XCTAssertEqual(history.days.map(\.totalTokens), [rotated + remaining, target + destination])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
-            XCTAssertTrue(coverage.isComplete)
+            XCTAssertEqual(coverage.isComplete, !restart && !failWrite)
+            if restart || failWrite { XCTAssertEqual(coverage.liveSourcesComplete, true) }
             if pass == 1 && !delayed && !disappear {
                 XCTAssertTrue(coverage.coveredDays.contains(Calendar.current.startOfDay(for: yesterday)))
             }
+        }
+        if restart && version < 5 {
+            let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: historyURL)) as? [String: Any])
+            XCTAssertTrue((raw["pendingRecentDayReplacements"] as? [String])?.contains("antigravity") == true)
+            XCTAssertNil(raw["pendingStepMoves"])
         }
     }
 
@@ -1166,11 +1176,9 @@ final class AntigravityCostScannerTests: XCTestCase {
                 includingPropertiesForKeys: nil
             ).first
         ).path
-        let cacheData = try Data(contentsOf: CostUsageScanCache.fileURL(
-            homeDirectory: home.path,
-            tool: .antigravity
-        ))
-        let decodedCache = try JSONDecoder().decode(CostUsageScanCache.self, from: cacheData)
+        let decodedCache = CostUsageScanCache.load(
+            homeDirectory: home.path, tool: .antigravity
+        )
         XCTAssertEqual(
             decodedCache.entries.keys.sorted(),
             [CostUsageScanCache.entryKey(for: scannedDBPath)]

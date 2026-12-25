@@ -1,18 +1,8 @@
 import Foundation
 
-/// Per-file event cache for `CostUsageScanner`.
-///
-/// Stores the fully-cooked events parsed out of each Codex / Claude `.jsonl`
-/// session log, keyed by a SHA-256 digest of the file path. Each entry carries a fingerprint
-/// (`mtime` + `size`) so a follow-up scan can skip re-parsing files that
-/// haven't changed — which, in practice, is most of them. Files that have
-/// been appended since last scan still get re-parsed in full (cheap compared
-/// to walking the entire history every refresh) but the long tail of
-/// historical session files is read-once.
-///
-/// The cache is stored at `<homeDirectory>/.vibebar/scan_cache/<tool>.json`,
-/// so tests pointing the scanner at a temp directory get an isolated cache.
-public struct CostUsageScanCache: Codable, Sendable {
+/// Per-source scan projection. Production scans read and write one source
+/// at a time through SQLite. Detached values are used for legacy fixtures.
+public struct CostUsageScanCache: Codable {
     public enum PathRole: String, Codable, Sendable {
         case parent
         case subagent
@@ -212,56 +202,76 @@ public struct CostUsageScanCache: Codable, Sendable {
         var movedUsage: StepDateReceipt? = nil
     }
 
-    public var schemaVersion: Int
-    public var retentionDays: Int?
-    /// Version of the AntiGravity `.db` protobuf projection used to cook
-    /// cached events. This is deliberately separate from `schemaVersion`:
-    /// advancing it reparses only AntiGravity databases while preserving
-    /// opaque `.pb` RPC results and every other provider's warm cache.
-    public var antigravityDBParserVersion: Int? {
-        didSet {
-            if oldValue != antigravityDBParserVersion { dirty = true }
-        }
-    }
-    /// Version of the Codex rollout projection used to cook cached events
-    /// (`CostUsageScanner.codexParserVersion`). Like
-    /// `antigravityDBParserVersion`, advancing it re-reads only Codex
-    /// rollouts; `nil` on caches written before it existed.
-    public var codexParserVersion: Int? {
-        didSet {
-            if oldValue != codexParserVersion { dirty = true }
-        }
-    }
-    /// Version of the parser that cooked this tool's cached events, for
-    /// providers that did not get a dedicated field. The cache file is per
-    /// tool, so one slot is enough: Grok Build stores
-    /// `CostUsageScanner.grokParserVersion` here and Mistral Vibe
-    /// `mistralVibeParserVersion`. Like `codexParserVersion`, advancing it
-    /// re-reads only that tool's sources; `nil` on caches written before it.
-    public var parserVersion: Int? {
-        didSet {
-            if oldValue != parserVersion { dirty = true }
-        }
-    }
-    /// Gemini CLI only: every session a chat file has ever held. Its
-    /// telemetry for those sessions is never counted, even after the chat
-    /// file is gone (see `CostUsageScanner.scanGemini`). Grows only.
-    public var coveredSessions: [String]? {
-        didSet {
-            if oldValue != coveredSessions { dirty = true }
-        }
-    }
-    public var entries: [String: FileEntry]
+    struct Header: Codable, Equatable {
+        var schemaVersion: Int
+        var retentionDays: Int?
+        var antigravityDBParserVersion: Int?
+        var codexParserVersion: Int?
+        var parserVersion: Int?
+        // Gemini telemetry stays suppressed even after the chat file vanishes.
+        var coveredSessions: [String]?
+        // A repaired or missing generation cannot establish an empty set.
+        var geminiCoverageLost: Bool?
+        var importedLegacy: LegacyScanCacheJSON.Generation?
+        // Coverage of today's sources cannot prove which older events damage hid.
+        var historyEvidenceLost: Bool?
 
-    /// Whether this copy has diverged from what is on disk.
-    ///
-    /// A steady-state scan touches no entry at all — every file is
-    /// unchanged and served from the warm cache — and re-encoding plus
-    /// rewriting a multi-tens-of-MB JSON in that case is pure waste.
-    /// Set by `store` / `prune` / the legacy-key migration, cleared by
-    /// `saveIfDirty`. Not persisted: a freshly decoded cache is by
-    /// definition identical to its file.
-    public private(set) var dirty: Bool = false
+        init(schemaVersion: Int, retentionDays: Int?) {
+            self.schemaVersion = schemaVersion
+            self.retentionDays = retentionDays
+        }
+    }
+
+    private var header: Header
+    private var detachedEntries: [String: FileEntry]?
+    private var database: CostUsageScanCacheDatabase?
+    private var recoveredDamage = false
+    private var recordedCacheWitness = true
+    var canCompleteScan: Bool {
+        guard let database else { return false }
+        return !recoveredDamage && !database.recoveredDamage
+            && database.isUsable && !database.checkpointFailed
+    }
+
+    var hasTrustedGeminiCoverage: Bool {
+        guard recordedCacheWitness, let database else { return false }
+        return database.isUsable && !database.checkpointFailed && header.geminiCoverageLost != true
+    }
+
+    var allowsHistoryReplacement: Bool {
+        guard recordedCacheWitness, header.historyEvidenceLost != true, let database else { return false }
+        return !database.hasHistoricalLoss() && database.isUsable
+    }
+
+    public var schemaVersion: Int { header.schemaVersion }
+    public var retentionDays: Int? { header.retentionDays }
+    public var antigravityDBParserVersion: Int? {
+        get { header.antigravityDBParserVersion }
+        set { updateHeader { $0.antigravityDBParserVersion = newValue } }
+    }
+    public var codexParserVersion: Int? {
+        get { header.codexParserVersion }
+        set { updateHeader { $0.codexParserVersion = newValue } }
+    }
+    public var parserVersion: Int? {
+        get { header.parserVersion }
+        set { updateHeader { $0.parserVersion = newValue } }
+    }
+    public var coveredSessions: [String]? {
+        get { header.coveredSessions }
+        set { updateHeader { $0.coveredSessions = newValue } }
+    }
+
+    public private(set) var dirty = false
+
+    // Legacy Codable support and fixture inspection. The scanner uses keyed
+    // lookups exclusively and never materializes this dictionary.
+    var entries: [String: FileEntry] {
+        if let detachedEntries { return detachedEntries }
+        return Dictionary(uniqueKeysWithValues: (database?.keys() ?? []).compactMap { key in
+            entry(forKey: key).map { (key, $0) }
+        })
+    }
 
     public init(
         entries: [String: FileEntry] = [:],
@@ -271,36 +281,54 @@ public struct CostUsageScanCache: Codable, Sendable {
         codexParserVersion: Int? = nil,
         parserVersion: Int? = nil
     ) {
-        self.schemaVersion = schemaVersion
-        self.retentionDays = retentionDays.map(CostDataSettings.normalizedRetentionDays)
-        self.antigravityDBParserVersion = antigravityDBParserVersion
-        self.codexParserVersion = codexParserVersion
-        self.parserVersion = parserVersion
-        self.entries = entries
+        header = Header(
+            schemaVersion: schemaVersion,
+            retentionDays: retentionDays.map(CostDataSettings.normalizedRetentionDays)
+        )
+        header.antigravityDBParserVersion = antigravityDBParserVersion
+        header.codexParserVersion = codexParserVersion
+        header.parserVersion = parserVersion
+        detachedEntries = entries
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, parserVersion
-        case coveredSessions, entries
-    }
+    private enum CodingKeys: String, CodingKey { case schemaVersion, entries }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
-        self.retentionDays = try c.decodeIfPresent(Int.self, forKey: .retentionDays)
-        self.antigravityDBParserVersion = try c.decodeIfPresent(
-            Int.self,
-            forKey: .antigravityDBParserVersion
-        )
-        self.codexParserVersion = try c.decodeIfPresent(Int.self, forKey: .codexParserVersion)
-        self.parserVersion = try c.decodeIfPresent(Int.self, forKey: .parserVersion)
-        self.coveredSessions = try c.decodeIfPresent([String].self, forKey: .coveredSessions)
-        self.entries = try c.decode([String: FileEntry].self, forKey: .entries)
+        if c.contains(.schemaVersion) {
+            header = try Header(from: decoder)
+        } else {
+            header = Header(schemaVersion: 1, retentionDays: nil)
+        }
+        detachedEntries = try c.decode([String: FileEntry].self, forKey: .entries)
     }
 
-    /// Returns cached events if the on-disk fingerprint still matches; nil
-    /// otherwise. The 1-second mtime tolerance absorbs filesystem timestamp
-    /// rounding (some filesystems only have second-resolution mtime).
+    public func encode(to encoder: Encoder) throws {
+        try header.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(entries, forKey: .entries)
+    }
+
+    private mutating func updateHeader(_ update: (inout Header) -> Void) {
+        let previous = header
+        update(&header)
+        dirty = dirty || previous != header
+    }
+
+    private func entry(forKey key: String) -> FileEntry? {
+        if let detachedEntries { return detachedEntries[key] }
+        return database?.entry(key)
+    }
+
+    private mutating func setEntry(_ entry: FileEntry?, forKey key: String) {
+        if detachedEntries != nil {
+            detachedEntries?[key] = entry
+        } else {
+            database?.setEntry(entry, key: key)
+        }
+        dirty = true
+    }
+
     public mutating func reusable(for path: String, mtime: Date, size: Int64) -> [ParsedEvent]? {
         reusableEntry(for: path, mtime: mtime, size: size)?.events
     }
@@ -308,15 +336,18 @@ public struct CostUsageScanCache: Codable, Sendable {
     mutating func reusableEntry(
         for path: String, mtime: Date, size: Int64, projection: UsageIdentityProjection? = nil
     ) -> FileEntry? {
-        let key = entryKey(for: path)
-        let legacyEntry = entries.removeValue(forKey: path)
-        if let legacyEntry {
-            if entries[key] == nil { entries[key] = legacyEntry }
-            dirty = true
+        let key = Self.entryKey(for: path)
+        // New databases contain only hashed keys. The detached legacy
+        // representation still accepts old plain-path fixtures.
+        if let legacy = detachedEntries?[path] {
+            if detachedEntries?[key] == nil { setEntry(legacy, forKey: key) }
+            setEntry(nil, forKey: path)
         }
-        guard let entry = entries[key] else { return nil }
-        if entry.size != size { return nil }
-        if abs(entry.mtime.timeIntervalSince(mtime)) > 1.0 { return nil }
+        let entry = autoreleasepool {
+            if let detachedEntries { return detachedEntries[key] }
+            return database?.entry(key, matching: (mtime, size))
+        }
+        guard let entry, entry.size == size, abs(entry.mtime.timeIntervalSince(mtime)) <= 1 else { return nil }
         if let projection, (entry.usageParserVersion ?? 1) < projection.version,
            entry.events.contains(where: { $0.date >= projection.detailSince }) {
             return nil
@@ -324,62 +355,63 @@ public struct CostUsageScanCache: Codable, Sendable {
         return entry
     }
 
-    /// Last cached events for `path`, ignoring the file fingerprint.
-    /// Used as a stale-data fallback when a fresh parse / RPC is
-    /// impossible — e.g. an AntiGravity `.pb` cascade whose tokens can
-    /// only be re-fetched from the language server, which isn't running
-    /// right now. Returns whatever was cached on a previous successful
-    /// fetch so usage doesn't blink out while Antigravity is closed.
+    /// Preserve stale provider results when local parsing or an RPC is unavailable.
     public func lastKnownEvents(for path: String) -> [ParsedEvent]? {
-        entries[Self.entryKey(for: path)]?.events
+        entry(forKey: Self.entryKey(for: path))?.events
+    }
+
+    func movedUsage(forKey key: String) -> StepDateReceipt? {
+        database?.entryMetadata(key)?.movedUsage ?? detachedEntries?[key]?.movedUsage
     }
 
     public mutating func store(
-        _ events: [ParsedEvent], for path: String, mtime: Date, size: Int64, usageParserVersion: Int? = nil, rolloutVersion: Int? = nil
+        _ events: [ParsedEvent], for path: String, mtime: Date, size: Int64,
+        usageParserVersion: Int? = nil, rolloutVersion: Int? = nil
     ) {
-        let key = entryKey(for: path)
-        entries[key] = FileEntry(
+        let key = Self.entryKey(for: path)
+        // Carry forward only metadata. In particular, a reparse need not
+        // decode the previous events just to preserve their parser version.
+        let previous = detachedEntries?[key]
+        let metadata = database?.entryMetadata(key)
+        setEntry(FileEntry(
             mtime: mtime, size: size, events: events,
-            usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion,
+            usageParserVersion: usageParserVersion ?? metadata?.usageParserVersion ?? previous?.usageParserVersion,
             rolloutVersion: rolloutVersion,
-            movedUsage: entries[key]?.movedUsage
-        )
-        dirty = true
+            movedUsage: metadata?.movedUsage ?? previous?.movedUsage
+        ), forKey: key)
+    }
+
+    mutating func setMovedUsage(_ receipt: StepDateReceipt, forKey key: String) {
+        if var entry = detachedEntries?[key] {
+            entry.movedUsage = receipt
+            setEntry(entry, forKey: key)
+        } else {
+            database?.setMovedUsage(receipt, key: key)
+            dirty = true
+        }
     }
 
     public mutating func prune(known: Set<String>) {
-        let knownKeys = Set(known.map { entryKey(for: $0) })
-        let before = entries.count
-        entries = entries.filter { knownKeys.contains($0.key) }
-        if entries.count != before { dirty = true }
+        prune(known: known, cutoff: nil)
+    }
+
+    mutating func prune(known: Set<String>, cutoff: Date?) {
+        let knownKeys = Set(known.map(Self.entryKey(for:)))
+        let protectLegacy = header.historyEvidenceLost == true
+        let keys = detachedEntries.map { Array($0.keys) }
+            ?? (protectLegacy ? database?.discardableKeys() : database?.keys()) ?? []
+        for key in keys where !knownKeys.contains(key) {
+            setEntry(nil, forKey: key)
+        }
+        guard protectLegacy, let database else { return }
+        let unseen = database.legacyKeys().filter { !knownKeys.contains($0) }
+        if database.expireLegacyEntries(unseen, before: cutoff) { dirty = true }
     }
 
     public static func entryKey(for path: String) -> String {
         PrivacyPreservingHash.fileComponent(prefix: "path-v1", rawValue: path)
     }
 
-    private func entryKey(for path: String) -> String {
-        Self.entryKey(for: path)
-    }
-
-    // MARK: - Disk I/O
-
-    /// Size past which a cache file is *reported* as unusually large. It is
-    /// deliberately NOT a rejection threshold any more.
-    ///
-    /// It used to be: `load` returned an empty cache above 64 MB. On an
-    /// install with ~3k Claude transcripts the file crosses that on its own
-    /// and the result was a permanent thrash loop — every pass re-parsed
-    /// every transcript (GBs of reads, gigabytes of transient JSON
-    /// allocations) and rewrote the same oversized file, which `load` then
-    /// refused again. A cache is not corrupt just because the user has a lot
-    /// of history, and `save` must never write a file `load` would refuse.
-    static let largeFileWarningBytes: Int = 64 * 1024 * 1024
-    /// Corruption guard, far above any realistic cache. 3k Claude
-    /// transcripts produce ~70 MB; 1 GiB is only reachable by a runaway
-    /// writer or a truncated/garbage file, and decoding one of those would
-    /// cost more than skipping it.
-    static let maxFileBytes: Int = 1024 * 1024 * 1024
     /// v3 adds `ParsedEvent.serviceTier` (Claude fast-tier billing) and
     /// fast-multiplier cost semantics; bumping forces a one-time
     /// re-parse so historical events pick up the new field.
@@ -411,192 +443,164 @@ public struct CostUsageScanCache: Codable, Sendable {
     /// parse can supply it, and the ledger re-ingests from that parse.
     public static let currentSchemaVersion = 9
 
-    public static func fileURL(homeDirectory: String, tool: ToolType) -> URL {
-        // An isolated replay may read original logs to retain their stable
-        // source keys. Never let such a run touch the real scan cache.
+    private static func cacheDirectory(homeDirectory: String) -> URL {
+        // An isolated replay may read original logs for stable source keys.
         let root = DemoMode.isEnabled && homeDirectory == RealHomeDirectory.systemPath
             ? RealHomeDirectory.path : homeDirectory
         return URL(fileURLWithPath: root)
             .appendingPathComponent(VibeBarLocalStore.directoryName, isDirectory: true)
             .appendingPathComponent("scan_cache", isDirectory: true)
-            .appendingPathComponent("\(tool.rawValue).json")
+    }
+
+    public static func fileURL(homeDirectory: String, tool: ToolType) -> URL {
+        cacheDirectory(homeDirectory: homeDirectory).appendingPathComponent("\(tool.rawValue).sqlite3")
+    }
+
+    static func legacyFileURL(homeDirectory: String, tool: ToolType) -> URL {
+        cacheDirectory(homeDirectory: homeDirectory).appendingPathComponent("\(tool.rawValue).json")
+    }
+
+    // The witness survives loss of the whole cache directory. Its presence
+    // makes a missing header ambiguous even if no quarantine copy survives.
+    private static func cacheWitnessURL(_ database: URL) -> URL {
+        database.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scan-cache-\(database.deletingPathExtension().lastPathComponent).seen")
+    }
+
+    private static func recordCacheWitness(_ url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        do {
+            try Data().write(to: url, options: .withoutOverwriting)
+            return true
+        } catch {
+            return FileManager.default.fileExists(atPath: url.path)
+        }
     }
 
     public static func load(
-        homeDirectory: String,
-        tool: ToolType,
-        retentionDays: Int? = nil
+        homeDirectory: String, tool: ToolType, retentionDays: Int? = nil
     ) -> CostUsageScanCache {
-        let normalizedRetentionDays = retentionDays.map(CostDataSettings.normalizedRetentionDays)
+        load(homeDirectory: homeDirectory, tool: tool, retentionDays: retentionDays, now: Date())
+    }
+
+    static func load(
+        homeDirectory: String, tool: ToolType, retentionDays: Int?, now: Date
+    ) -> CostUsageScanCache {
+        var cache = CostUsageScanCache(retentionDays: retentionDays)
+        cache.detachedEntries = nil
         let url = fileURL(homeDirectory: homeDirectory, tool: tool)
-        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
-            if size > maxFileBytes {
-                SafeLog.warn(
-                    "CostUsageScanCache discarding implausible cache tool=\(tool.rawValue) bytes=\(size)"
-                )
-                try? FileManager.default.removeItem(at: url)
-                return CostUsageScanCache(retentionDays: normalizedRetentionDays)
+        let cutoff = CostUsageScanner.retentionCutoff(now: now, retentionDays: retentionDays)
+        let witness = cacheWitnessURL(url)
+        let cacheWasSeen = FileManager.default.fileExists(atPath: witness.path)
+        guard let database = CostUsageScanCacheDatabase(url: url) else { return cache }
+        cache.database = database
+        let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
+        var header = database.readHeader()
+        if tool == .gemini { cache.header.geminiCoverageLost = true }
+        if database.invalidHeader || (header == nil && database.hasCommittedCheckpoint()) {
+            guard database.recoverHeader(to: cache.header, quarantiningLegacy: legacy) else {
+                cache.database = nil
+                return cache
             }
-            if size > largeFileWarningBytes {
-                SafeLog.info(
-                    "CostUsageScanCache large cache tool=\(tool.rawValue) bytes=\(size) — still reused"
-                )
+            header = database.readHeader()
+        }
+        cache.recoveredDamage = database.recoveredDamage
+        guard database.isUsable else {
+            cache.database = nil
+            return cache
+        }
+        if header == nil {
+            // The quarantine may have completed immediately before a crash.
+            if cacheWasSeen || database.recoveredDamage || !LastGoodStateFile(url: url, maxBytes: .max).quarantinedNames().isEmpty
+                || !LastGoodStateFile(url: legacy, maxBytes: .max).quarantinedNames().isEmpty {
+                cache.header.historyEvidenceLost = true
+            }
+            if tool == .gemini, cache.header.historyEvidenceLost != true {
+                cache.header.geminiCoverageLost = nil
+            }
+            switch database.migrate(from: legacy, expected: cache.header, cutoff: cutoff) {
+            case .absent:
+                if cache.header.historyEvidenceLost == true { database.commit(cache.header) }
+            case .committed(let migrated, let preservedDamage):
+                header = migrated
+                cache.recoveredDamage = cache.recoveredDamage || preservedDamage
+            case .quarantined:
+                if tool == .gemini { cache.header.geminiCoverageLost = true }
+                cache.recoveredDamage = true
+                cache.header.historyEvidenceLost = true
+                database.commit(cache.header)
+            case .deferred:
+                // The source scan can proceed, but a checkpoint must not
+                // create the header that would suppress the next import.
+                cache.database = nil
             }
         }
-        guard let data = try? Data(contentsOf: url),
-              let cache = try? JSONDecoder().decode(CostUsageScanCache.self, from: data)
-        else {
-            return CostUsageScanCache(retentionDays: normalizedRetentionDays)
+        if var header {
+            if header.schemaVersion > currentSchemaVersion {
+                // A downgrade may scan its inputs, but must not rewrite the newer cache.
+                cache.database = nil
+                return cache
+            }
+            if tool == .gemini, header.geminiCoverageLost == true,
+               let recovered = database.readGeminiCoverage() {
+                header.coveredSessions = recovered
+                header.geminiCoverageLost = nil
+                database.commit(header)
+            }
+            if let imported = header.importedLegacy, imported.matches(legacy) {
+                // A previous commit may have succeeded while removal failed.
+                try? FileManager.default.removeItem(at: legacy)
+            }
+            if header.schemaVersion == currentSchemaVersion, header.retentionDays == cache.retentionDays {
+                cache.header = header
+            } else {
+                cache.header.importedLegacy = header.importedLegacy
+                cache.header.historyEvidenceLost = header.historyEvidenceLost
+                cache.header.coveredSessions = header.coveredSessions
+                cache.header.geminiCoverageLost = header.geminiCoverageLost
+                database.reset(to: cache.header, cutoff: cutoff)
+            }
         }
-        guard cache.schemaVersion == currentSchemaVersion else {
-            try? FileManager.default.removeItem(at: url)
-            return CostUsageScanCache(retentionDays: normalizedRetentionDays)
-        }
-        guard cache.retentionDays == normalizedRetentionDays else {
-            try? FileManager.default.removeItem(at: url)
-            return CostUsageScanCache(retentionDays: normalizedRetentionDays)
+        if header != nil || cache.header.historyEvidenceLost == true {
+            cache.recordedCacheWitness = recordCacheWitness(witness)
         }
         return cache
     }
 
     public func save(homeDirectory: String, tool: ToolType) {
+        guard let detachedEntries else {
+            database?.commit(header)
+            return
+        }
         let url = Self.fileURL(homeDirectory: homeDirectory, tool: tool)
-        let parent = url.deletingLastPathComponent()
-        let fm = FileManager.default
-        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: url, options: .atomic)
-        try? fm.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: url.path
-        )
+        guard let database = CostUsageScanCacheDatabase(url: url) else { return }
+        _ = Self.recordCacheWitness(Self.cacheWitnessURL(url))
+        database.replace(with: detachedEntries, header: header)
     }
 
-    /// Write only when this copy diverged from disk, then mark it clean.
-    /// Callers that hold the cache across passes use this; the unconditional
-    /// `save` stays for tests and one-shot writers.
     public mutating func saveIfDirty(homeDirectory: String, tool: ToolType) {
+        if database?.recoveredDamage == true, header.historyEvidenceLost != true {
+            header.historyEvidenceLost = true
+            dirty = true
+        }
         guard dirty else { return }
         save(homeDirectory: homeDirectory, tool: tool)
+        if let database, database.isUsable, !database.checkpointFailed {
+            let url = Self.fileURL(homeDirectory: homeDirectory, tool: tool)
+            recordedCacheWitness = Self.recordCacheWitness(Self.cacheWitnessURL(url))
+        }
         dirty = false
     }
 
-    public static func eraseAll(homeDirectory: String) {
-        let root = URL(fileURLWithPath: homeDirectory)
-            .appendingPathComponent(VibeBarLocalStore.directoryName, isDirectory: true)
-            .appendingPathComponent("scan_cache", isDirectory: true)
-        try? FileManager.default.removeItem(at: root)
-        CostUsageScanCacheStore.shared.forget()
-    }
-}
-
-/// Process-wide warm copy of the decoded per-tool scan caches.
-///
-/// Decoding `~/.vibebar/scan_cache/<tool>.json` is not cheap once a user has
-/// real history behind them (tens of MB of JSON, hundreds of thousands of
-/// `ParsedEvent`s), and the previous design paid that decode *and* a full
-/// re-encode on every refresh even when not a single session file had
-/// changed. Holding the decoded value here makes the disk read a
-/// once-per-launch cost.
-///
-/// Correctness comes from the file's own identity: the entry records the
-/// (mtime, size) of the cache file as it was after the last read or write,
-/// and a checkout whose stat no longer matches falls back to disk. That
-/// covers a test writing a cache file by hand, another process editing it,
-/// and `eraseAll` deleting it.
-final class CostUsageScanCacheStore: @unchecked Sendable {
-    static let shared = CostUsageScanCacheStore()
-
-    private struct Entry {
-        var cache: CostUsageScanCache
-        var homeDirectory: String
-        var retentionDays: Int?
-        var fileMTime: Date?
-        var fileSize: Int64
-    }
-
-    private let lock = NSLock()
-    /// One slot per tool. Production has exactly one home directory; a test
-    /// pointing the scanner at a temp home simply evicts the previous slot
-    /// instead of accumulating one entry per temp directory.
-    private var entries: [ToolType: Entry] = [:]
-
-    /// The warm cache for `tool`, or a fresh read from disk when there is no
-    /// usable warm copy.
-    func checkout(
-        homeDirectory: String,
-        tool: ToolType,
-        retentionDays: Int?
-    ) -> CostUsageScanCache {
-        let normalized = retentionDays.map(CostDataSettings.normalizedRetentionDays)
-        lock.lock()
-        defer { lock.unlock() }
-        let stat = Self.stat(homeDirectory: homeDirectory, tool: tool)
-        if let entry = entries[tool],
-           entry.homeDirectory == homeDirectory,
-           entry.retentionDays == normalized,
-           entry.fileSize == stat.size,
-           entry.fileMTime == stat.mtime {
-            return entry.cache
+    /// Clear witnesses only when the accounting state that depended on the
+    /// cache is also erased.
+    public static func eraseAll(homeDirectory: String, includingWitnesses: Bool = false) {
+        let directory = cacheDirectory(homeDirectory: homeDirectory)
+        try? FileManager.default.removeItem(at: directory)
+        guard includingWitnesses else { return }
+        for tool in ToolType.allCases {
+            let database = fileURL(homeDirectory: homeDirectory, tool: tool)
+            try? FileManager.default.removeItem(at: cacheWitnessURL(database))
         }
-        let loaded = CostUsageScanCache.load(
-            homeDirectory: homeDirectory,
-            tool: tool,
-            retentionDays: retentionDays
-        )
-        // Re-stat: `load` deletes the file on a schema / retention mismatch.
-        let after = Self.stat(homeDirectory: homeDirectory, tool: tool)
-        entries[tool] = Entry(
-            cache: loaded,
-            homeDirectory: homeDirectory,
-            retentionDays: normalized,
-            fileMTime: after.mtime,
-            fileSize: after.size
-        )
-        return loaded
-    }
-
-    /// Hand the cache back after a pass. `persist: false` keeps the dirty
-    /// flag so an abandoned (cancelled) pass doesn't pay for a full rewrite
-    /// while still keeping the events it did parse.
-    func checkin(
-        _ cache: CostUsageScanCache,
-        homeDirectory: String,
-        tool: ToolType,
-        retentionDays: Int?,
-        persist: Bool = true
-    ) {
-        var cache = cache
-        if persist {
-            cache.saveIfDirty(homeDirectory: homeDirectory, tool: tool)
-        }
-        lock.lock()
-        defer { lock.unlock() }
-        let stat = Self.stat(homeDirectory: homeDirectory, tool: tool)
-        entries[tool] = Entry(
-            cache: cache,
-            homeDirectory: homeDirectory,
-            retentionDays: retentionDays.map(CostDataSettings.normalizedRetentionDays),
-            fileMTime: stat.mtime,
-            fileSize: stat.size
-        )
-    }
-
-    /// Drop every warm copy. Called by the privacy / "clear cost data" erase.
-    func forget() {
-        lock.lock()
-        defer { lock.unlock() }
-        entries.removeAll()
-    }
-
-    private static func stat(homeDirectory: String, tool: ToolType) -> (mtime: Date?, size: Int64) {
-        let url = CostUsageScanCache.fileURL(homeDirectory: homeDirectory, tool: tool)
-        guard let values = try? url.resourceValues(
-            forKeys: [.contentModificationDateKey, .fileSizeKey]
-        ) else {
-            // Sentinel: distinguishable from a real zero-byte file.
-            return (nil, -1)
-        }
-        return (values.contentModificationDate, Int64(values.fileSize ?? 0))
     }
 }

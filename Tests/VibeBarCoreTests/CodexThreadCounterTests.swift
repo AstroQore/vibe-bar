@@ -424,7 +424,6 @@ final class CodexThreadCounterTests: XCTestCase {
             )],
             codexParserVersion: CostUsageScanner.codexParserVersion
         ).save(homeDirectory: home.path, tool: .codex)
-        CostUsageScanCacheStore.shared.forget()
         let replayed = try await scan(home)
         XCTAssertEqual(replayed.allTimeTokens, 1_000_050)
     }

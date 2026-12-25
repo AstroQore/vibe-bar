@@ -10,11 +10,16 @@ package final class TimelineSQLite {
     package let handle: OpaquePointer
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    package init?(url: URL, readOnly: Bool = false, noFollow: Bool = false) {
+    package convenience init?(url: URL, readOnly: Bool = false, noFollow: Bool = false) {
+        self.init(path: url.path, readOnly: readOnly, noFollow: noFollow)
+    }
+
+    /// An empty path opens an anonymous temporary database.
+    package init?(path: String, readOnly: Bool = false, noFollow: Bool = false) {
         let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         var opened: OpaquePointer?
         guard sqlite3_open_v2(
-            url.path,
+            path,
             &opened,
             access | SQLITE_OPEN_FULLMUTEX | (noFollow ? SQLITE_OPEN_NOFOLLOW : 0),
             nil
@@ -54,6 +59,14 @@ package final class TimelineSQLite {
     package var userVersion: Int32 {
         get { readUserVersion() ?? 0 }
         set { exec("PRAGMA user_version = \(newValue)") }
+    }
+
+    @discardableResult
+    package func bindBlob(_ statement: OpaquePointer, _ index: Int32, _ value: Data) -> Bool {
+        if value.isEmpty { return sqlite3_bind_zeroblob(statement, index, 0) == SQLITE_OK }
+        return value.withUnsafeBytes {
+            sqlite3_bind_blob64(statement, index, $0.baseAddress, UInt64($0.count), transient) == SQLITE_OK
+        }
     }
 
     package func bindText(_ statement: OpaquePointer, _ index: Int32, _ value: String) {

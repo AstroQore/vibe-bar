@@ -252,6 +252,7 @@ public actor CostHistoryStore {
         let wholeHistory: Bool
         var movedUsage: [DailyCostPoint]? = nil
         var repairOtherDays: Bool = false
+        var clearsRecentReplacement: Bool = true
     }
 
     /// With a `replacement`, a day from its `fromKey` on that the series
@@ -277,9 +278,11 @@ public actor CostHistoryStore {
                 storage.pendingStepDateRepair = nil
                 storage.pendingStepMoves = nil
             }
-            storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
-            if storage.pendingRecentDayReplacements?.isEmpty == true {
-                storage.pendingRecentDayReplacements = nil
+            if replacement.clearsRecentReplacement {
+                storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
+                if storage.pendingRecentDayReplacements?.isEmpty == true {
+                    storage.pendingRecentDayReplacements = nil
+                }
             }
             if replacement.wholeHistory {
                 storage.pendingFullHistoryReplacements?.removeAll { $0 == tool.rawValue }
@@ -441,18 +444,27 @@ public actor CostHistoryStore {
                            totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
         }
         if dateRepair, snapshot.scanCoverage?.isComplete != true, !totals.isEmpty {
-            // Defer only days with an outstanding transfer. Every other
-            // day can still advance while a different source is offline.
-            if storage.pendingStepMoves != receipts {
-                var staged = storage
-                staged.pendingStepMoves = receipts
-                save(staged, immediately: true)
+            if snapshot.scanCoverage?.liveSourcesComplete == true, storage.pendingStepMoves == receipts {
+                // The durable journal proves both sides of these identified moves.
+                // Leave any broader day correction queued until coverage can prove it.
+                replacement = DayReplacement(
+                    fromKey: "", coveredKeys: [], wholeHistory: false, movedUsage: totals,
+                    clearsRecentReplacement: storage.pendingStepDateRepair == true
+                )
+            } else {
+                // Defer only days with an outstanding transfer. Every other
+                // day can still advance while a different source is offline.
+                if storage.pendingStepMoves != receipts {
+                    var staged = storage
+                    staged.pendingStepMoves = receipts
+                    save(staged, immediately: true)
+                }
+                let affected = Set(totals.map { dateFormatter.string(from: $0.date) })
+                mergeSeries(snapshot.dailyHistory.filter { !affected.contains(dateFormatter.string(from: $0.date)) },
+                            tool: snapshot.tool, retentionDays: retentionDays,
+                            dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
+                return augmentedSnapshot(snapshot, retentionDays: retentionDays)
             }
-            let affected = Set(totals.map { dateFormatter.string(from: $0.date) })
-            mergeSeries(snapshot.dailyHistory.filter { !affected.contains(dateFormatter.string(from: $0.date)) },
-                        tool: snapshot.tool, retentionDays: retentionDays,
-                        dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
-            return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
             let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
@@ -491,6 +503,9 @@ public actor CostHistoryStore {
         _ snapshot: CostSnapshot,
         retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
+        guard snapshot.tool == .cursor else {
+            return mergeAndAugment(snapshot, retentionDays: retentionDays)
+        }
         replaceSeries(
             snapshot.dailyHistory,
             tool: snapshot.tool,
