@@ -60,8 +60,7 @@ public enum ProviderCatalog {
         misc(.ollama, "Ollama"),
         misc(.openRouter, "OpenRouter"),
         misc(.warp, "Warp"),
-        ProviderCompany(id: .deepSeek, name: "DeepSeek", quotaPlacement: .noQuota,
-                        quotaRepresentativeTool: nil, brandMark: nil, borrowedMarkReason: nil),
+        misc(.deepSeek, "DeepSeek"),
     ]
 
     // MARK: Products
@@ -118,6 +117,7 @@ public enum ProviderCatalog {
         whole(.ollama, .ollama, "Ollama", [(.ollama, "Ollama")]),
         whole(.openRouter, .openRouter, "OpenRouter", [(.openRouter, "OpenRouter")]),
         whole(.warp, .warp, "Warp", [(.warp, "Warp")]),
+        whole(.deepSeek, .deepSeek, "DeepSeek", [(.deepSeek, "DeepSeek")]),
     ]
 
     /// The bucket of Cursor's that is Grok Bot rather than Cursor.
@@ -243,6 +243,7 @@ public enum ProviderCatalog {
         mark(.ollama, "ProviderIcon-ollama"),
         mark(.openRouter, "ProviderIcon-openrouter"),
         mark(.warp, "ProviderIcon-warp"),
+        mark(.deepSeek, "ProviderIcon-deepseek"),
     ]
 
     // MARK: - Lookups by identifier

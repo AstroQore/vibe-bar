@@ -217,7 +217,10 @@ public final class QuotaService: ObservableObject {
         } else {
             self.isolatedPersistence = nil
         }
-        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
+        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base).filter { _, quota in
+            // Earlier builds wrote DeepSeek cache timestamps without the wallet.
+            quota.tool != .deepSeek || quota.hasUsageData
+        }
         for quota in cached.values { QuotaAmountText.prepare(quota) }
         self.lastSuccessByAccount = cached
         restoredQuotaIDs = Set(cached.keys)
@@ -307,6 +310,7 @@ public final class QuotaService: ObservableObject {
                 .kiro: KiroQuotaAdapter(),
                 .ollama: OllamaQuotaAdapter(),
                 .openRouter: OpenRouterQuotaAdapter(),
+                .deepSeek: DeepSeekQuotaAdapter(),
                 .warp: WarpQuotaAdapter()
             ],
             mockProvider: mockProvider,

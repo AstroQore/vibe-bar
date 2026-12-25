@@ -143,7 +143,7 @@ private struct MiscProviderGroupCard: View {
             Divider().opacity(0.25)
             // Credit wallets belong to individual copies. Only quota windows
             // have an aggregate to show above the per-copy rows.
-            if (quota.ollamaCredits == nil && quota.tokenPass == nil) || !quota.buckets.isEmpty {
+            if !quota.buckets.isEmpty || (quota.ollamaCredits == nil && quota.tokenPass == nil && quota.apiCredits == nil) {
                 MiscQuotaBody(
                     tool: group.tool,
                     density: density,
@@ -194,7 +194,7 @@ private struct MiscProviderGroupCard: View {
         var seenBucketIDs = Set<String>()
         for instance in group.instances {
             guard let quota = environment.quota(for: instance),
-                  quota.ollamaCredits == nil, quota.tokenPass == nil,
+                  quota.ollamaCredits == nil, quota.tokenPass == nil, quota.apiCredits == nil,
                   !quota.buckets.isEmpty,
                   quota.error == nil else {
                 return true
@@ -357,7 +357,8 @@ private struct MiscQuotaBody: View {
         let visibleError = displayableError(liveError, with: quota)
         let credits = instanceID == nil ? nil : quota?.ollamaCredits
         let pass = instanceID == nil ? nil : quota?.tokenPass
-        if let quota, !quota.buckets.isEmpty || credits != nil || pass != nil {
+        let apiCredits = instanceID == nil ? nil : quota?.apiCredits
+        if let quota, !quota.buckets.isEmpty || credits != nil || pass != nil || apiCredits != nil {
             VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - (isCompact ? 2 : 0))) {
                 // Past the grace window an account-class failure is the
                 // card's state: the reading below it is the last one the
@@ -390,6 +391,11 @@ private struct MiscQuotaBody: View {
                             .font(.system(size: density.resetCountdownFontSize))
                             .foregroundStyle(.tertiary)
                     }
+                }
+                if let apiCredits, !hidesMoney {
+                    if !quota.buckets.isEmpty { Divider().opacity(0.2) }
+                    APICreditRows(credits: apiCredits, density: density, isCompact: isCompact)
+                        .quotaReading(reading)
                 }
                 if let lastUpdated {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastUpdated, now: Date()))

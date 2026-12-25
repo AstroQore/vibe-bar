@@ -114,7 +114,7 @@ Cloud 赠送额度、Duet 每周赠送额度及其 24 小时上限，以及每�
 ## 更多 Coding Plan
 
 Misc 页面保留各服务商原本的额度语义，同时统一成容易扫读的卡片。现有集成包括
-Copilot、OpenCode Go、Ollama Cloud、OpenRouter、Kilo、Kiro、智谱 GLM、小米 MiMo、
+Copilot、OpenCode Go、Ollama Cloud、OpenRouter、DeepSeek、Kilo、Kiro、智谱 GLM、小米 MiMo、
 Kimi、MiniMax、讯飞星火、阿里百炼、火山引擎 Coding/Agent Plan、腾讯混元、百度千帆
 和 Warp。在应用自带的 WebView 里登录、导入浏览器 Cookie，或者粘贴一个 Key——
 服务商控制台提供什么就用什么。
