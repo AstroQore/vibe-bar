@@ -39,7 +39,7 @@ public enum ProviderPlanDisplay {
             else { brand = "Grok" }
         case .cursor:
             // Same bundle, same brand: a Cursor seat on The X Subscription
-            // is "X Ultra", a legacy seat keeps Cursor's own names.
+            // is "X Ultra", a legacy seat is named after the product.
             brand = canonical.hasPrefix("X ") ? "X" : tool.productName
         default: brand = tool.productName
         }
@@ -87,7 +87,7 @@ public enum ProviderPlanDisplay {
             // already normalizes `membershipType` (`ultra` -> `Ultra`,
             // `free_trial` -> `Free Trial`), so the generic formatter is
             // still the right one and the rendered names do not change.
-            // No brand prefix: the card is already titled "Cursor".
+            // No brand prefix: the card is already titled with the product.
             return codexDisplayName(rawPlan)
         case .muse:
             // Meta names its tiers with the product already in front

@@ -371,7 +371,8 @@ struct OverviewQuotaHistoryCard: View {
         }
         var lanes: [(AccountIdentity, QuotaBucket)] = []
         for account in accounts {
-            guard let buckets = quotaService.cachedQuota(for: account.id)?.buckets else { continue }
+            guard let quota = quotaService.cachedQuota(for: account.id) else { continue }
+            let buckets = settingsStore.displayVisibility.project(quota).buckets
             for bucket in buckets where drawableCount(account: account, bucket: bucket) > 1 {
                 lanes.append((account, bucket))
             }

@@ -9,19 +9,47 @@ extension AppSettings {
 
     /// The quota arrangement this Mac publishes for viewers: the Overview's
     /// company order and visibility, the Misc page's order and visibility,
-    /// the bar figure, the stale bound, and the providers hidden on their
-    /// own (ChatGPT Chat while its switch is off, as `ChatGPTQuotaPresentation`
-    /// leaves it out of the OpenAI card). Cheap — a handful of small arrays —
-    /// and read once per sync tick, never per frame.
-    public var deviceSyncQuotaPresentation: SyncQuotaPresentation {
-        SyncQuotaPresentation(
+    /// the bar figure, the stale bound, and the sources switched off inside a
+    /// shown company. Cheap — a handful of small arrays — and read once per
+    /// sync tick, never per frame.
+    ///
+    /// - Parameter registry: names the buckets discovered at run time. The
+    ///   wire hides a subscription whose credits stay on bucket by bucket,
+    ///   because hiding the provider would take its credits along.
+    public func deviceSyncQuotaPresentation(registry: QuotaFieldRegistry) -> SyncQuotaPresentation {
+        let off = DisplayItemCatalog.all.filter { $0.isSurfaced && !isDisplayItemOn($0) }
+        var providers = RetiredQuotaProviders.tools
+        var buckets: [SyncQuotaHiddenBucket] = []
+        var amounts: [SyncQuotaHiddenAmount] = []
+        for item in off {
+            for tool in item.tools {
+                switch item.kind {
+                case .product:
+                    providers.insert(tool)
+                case .subscriptionQuota:
+                    let ids = item.bucketIDs ?? Set(MenuBarFieldCatalog.mergedFields(registry: registry).lazy
+                        .filter { $0.tool == tool }.map(\.bucketId)
+                        .filter { DisplayItemCatalog.item(tool: tool, bucketID: $0)?.id == item.id })
+                    buckets += ids.sorted().map { .init(provider: tool.rawValue, target: .bucket($0)) }
+                    if item.bucketIDs == nil { amounts.append(.init(provider: tool.rawValue, amountClass: .resetCredits)) }
+                case .subscriptionCredits:
+                    amounts.append(.init(provider: tool.rawValue, amountClass: .subscriptionCredits))
+                // A console balance is read on this Mac and never published.
+                case .apiCredits:
+                    break
+                }
+            }
+        }
+        return SyncQuotaPresentation(
             coreOrder: orderedCoreProviders,
             visibleCore: Set(visibleCoreProviderList),
             miscOrder: miscProviderInstances.map(\.tool).filter { $0 != .typeSafe },
             visibleMisc: Set(visibleMiscProviderList).subtracting([.typeSafe]),
             displayMode: displayMode,
             staleAfterSeconds: quotaStaleAfterSeconds,
-            hiddenProviders: RetiredQuotaProviders.tools
+            hiddenProviders: providers,
+            hiddenBuckets: buckets.isEmpty ? nil : buckets,
+            hiddenAmounts: amounts.isEmpty ? nil : amounts
         )
     }
 }

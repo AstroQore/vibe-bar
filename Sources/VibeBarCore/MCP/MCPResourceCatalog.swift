@@ -68,7 +68,10 @@ public enum MCPResourceCatalog {
             lines.append("| \(tool.vendorName) | \(tool.quotaSubProviderName()) | `\(tool.rawValue)` |")
         }
         lines.append("")
-        lines.append("Grok Bot is a cloud-only SubProvider that shares Cursor's adapter: it appears")
+        lines.append("Grok Build under tool key `cursor` is the product formerly named Cursor. The key, and")
+        lines.append("the `cursor` harness for sessions of the Cursor app, keep their names.")
+        lines.append("")
+        lines.append("Grok Bot is a cloud-only SubProvider that shares that adapter: it appears")
         lines.append("as the `grok_bot_weekly` bucket under the `cursor` tool. Its conversations")
         lines.append("are listed as sessions from the app's own local cache, which carries no model,")
         lines.append("tokens or cost. Cursor's dashboard ledger does record its requests (client type")
@@ -196,7 +199,7 @@ public enum MCPResourceCatalog {
 
         | The user asks | Call |
         | --- | --- |
-        | "how much Codex / Claude / Gemini / Grok / Cursor / Muse Code / Muse do I have left?" | `quota.get` |
+        | "how much Codex / Claude / Gemini / Grok / Grok Build / Muse Code / Muse do I have left?" | `quota.get` |
         | "when does my 5-hour window reset?" | `quota.get` (`buckets[].resetAt`) |
         | "am I going to run out before the reset?" | `quota.get` with `includeForecast: true` |
         | "refresh my usage" | `quota.refresh`, then `quota.get` |

@@ -10,7 +10,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
             (.gemini, "Google AI Ultra 5X", ["Google AI Ultra 5x", "Google AI Ultra", "Ultra", "Ultra 5x", "5x"]),
             (.antigravity, "Google AI Ultra Lite", ["Google AI Ultra Lite", "Google AI Ultra Lite", "Ultra Lite", "Ultra Lite", "Ultra Lite"]),
             (.grok, "supergrok_heavy", ["SuperGrok Heavy", "SuperGrok Heavy", "Heavy", "Heavy", "Heavy"]),
-            (.cursor, "Pro+", ["Cursor Pro+", "Cursor Pro+", "Pro+", "Pro+", "Pro+"]),
+            (.cursor, "Pro+", ["Grok Build Pro+", "Grok Build Pro+", "Pro+", "Pro+", "Pro+"]),
             (.codex, "plus", ["ChatGPT Plus", "ChatGPT Plus", "Plus", "Plus", "Plus"])
         ]
         for (tool, rawPlan, expected) in examples {
@@ -142,7 +142,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
         XCTAssertEqual(ToolType.gemini.quotaSubProviderName(), "Gemini Web")
         XCTAssertEqual(ToolType.antigravity.quotaSubProviderName(), "AntiGravity")
         XCTAssertEqual(ToolType.grok.quotaSubProviderName(), "Grok")
-        XCTAssertEqual(ToolType.cursor.quotaSubProviderName(), "Cursor")
+        XCTAssertEqual(ToolType.cursor.quotaSubProviderName(), "Grok Build")
         XCTAssertEqual(
             ToolType.cursor.quotaSubProviderName(bucketID: "grok_bot_weekly"),
             "Grok Bot"

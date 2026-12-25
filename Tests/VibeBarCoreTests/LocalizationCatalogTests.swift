@@ -143,7 +143,7 @@ final class LocalizationCatalogTests: XCTestCase {
         // Model, product and discovered-bucket names come back untouched.
         for identifier in [
             "Sonnet", "Opus", "Fable", "Codex Spark", "Gemini Models",
-            "Claude & GPT Models", "Cursor Models", "gpt-5.5",
+            "Claude & GPT Models", "Grok Build Models", "gpt-5.5",
         ] {
             XCTAssertEqual(
                 QuotaGroupLabelLocalizer.display(identifier), identifier,

@@ -11,10 +11,18 @@ public final class SettingsStore: ObservableObject {
             // preference, and a surface that kept rendering the old one
             // would be showing a setting the file no longer holds.
             applyLanguage()
+            let visibility = DisplayVisibility(settings: settings)
+            if visibility != displayVisibility { displayVisibility = visibility }
             guard !isAdoptingExternalChange else { return }
             schedulePersist()
         }
     }
+
+    /// `settings` resolved into what is switched on. It changes only when the
+    /// answer does, so a surface can follow it without waking for every other
+    /// setting. Published after `settings`; a subscriber of `$settings` that
+    /// needs both builds its own from the value it was handed.
+    @Published public private(set) var displayVisibility = DisplayVisibility(settings: .default)
 
     /// Push `settings.language` into `L10n`, which is what every lookup
     /// reads.
@@ -215,6 +223,7 @@ public final class SettingsStore: ObservableObject {
         // `didSet` does not run for assignments made inside `init`, so the
         // language chosen in a previous session has to be installed here.
         applyLanguage()
+        displayVisibility = DisplayVisibility(settings: settings)
         startWatching(url)
     }
 
@@ -281,7 +290,7 @@ public final class SettingsStore: ObservableObject {
 
     private nonisolated static func fileDiffersFromBaseline() -> Bool {
         writeQueue.sync {
-            guard let theirs = SettingsDocument.read(from: fileURL) else { return false }
+            guard let theirs = readTheirs() else { return false }
             return !SettingsDocument.equal(theirs, baseline)
         }
     }
@@ -300,7 +309,7 @@ public final class SettingsStore: ObservableObject {
         // and a write landing between deciding and recording would leave the
         // baseline describing a file this store never actually took on.
         Self.writeQueue.sync {
-            guard let theirs = SettingsDocument.read(from: Self.fileURL) else { return }
+            guard let theirs = Self.readTheirs() else { return }
             // Our own write, coming back to us.
             guard !SettingsDocument.equal(theirs, Self.baseline) else { return }
             let theirChanges = SettingsDocument.changedKeys(from: Self.baseline, to: theirs)
@@ -403,6 +412,17 @@ public final class SettingsStore: ObservableObject {
     }
 
     private nonisolated static let chatRetirementKey = "chatGPTChat"
+    private nonisolated static let displayItemsKey = "displayItems"
+
+    /// The file as another writer left it. One that rewrote the document
+    /// without `displayItems` has never heard of it, which is not the person
+    /// switching every source back on: the switches last seen still stand.
+    /// Only ever called on `writeQueue`.
+    private nonisolated static func readTheirs() -> SettingsDocument.Object? {
+        guard var theirs = SettingsDocument.read(from: fileURL) else { return nil }
+        if theirs[displayItemsKey] == nil { theirs[displayItemsKey] = baseline[displayItemsKey] }
+        return theirs
+    }
 
     /// Patch only the retired switches and their defaults version, preserving
     /// any keys a second settings writer owns inside the same object.
@@ -441,7 +461,7 @@ public final class SettingsStore: ObservableObject {
         SharedFileLock.withLock(named: "settings", in: fileURL.deletingLastPathComponent()) {
             // Re-read rather than trusting the baseline: something else may have
             // written since, and its keys have to survive this write.
-            let theirs = SettingsDocument.read(from: fileURL) ?? baseline
+            let theirs = readTheirs() ?? baseline
             // Against this process's own previous value, never against the
             // file. A settings file written by an older version is missing
             // keys that decoding materialises as defaults here; measured
@@ -492,7 +512,9 @@ public final class SettingsStore: ObservableObject {
                 // process that recorded these as written would leave them out
                 // of the next merge and off the disk until it restarted.
                 baseline = merged
-                editedKeys.formUnion(changed)
+                // The load-time migration fills `displayItems` in; nobody
+                // chose anything by it, so losing it is not worth a notice.
+                editedKeys.formUnion(sequence == nil ? changed.subtracting([displayItemsKey]) : changed)
                 lastMine = mine
                 guard readable else { return }
                 // Their value is our position now for anything we are not
@@ -518,6 +540,7 @@ public final class SettingsStore: ObservableObject {
         var migrated = settings
         migrated.mockEnabled = false
         migrated.migrateTypeSafeConsoleCreditOptIn()
+        migrated.migrateDisplayItems()
         // Claude bucket IDs were renamed when Daily Routines moved out of the
         // headline weekly group. Rewrite stale field IDs in-place so the user
         // doesn't have to re-pick everything in Settings.

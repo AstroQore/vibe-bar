@@ -116,7 +116,7 @@ enum PageModuleCatalog {
         // `remoteConfigured` cannot change this list: Remote machines has no
         // `layoutPageID`, so the `compactMap` drops it either way. Passing
         // false keeps the editor from depending on a service it never reads.
-        OverviewPage.visiblePages(settings: settings, hasDevices: false).compactMap { page in
+        OverviewPage.visiblePages(settings: settings, visibility: DisplayVisibility(settings: settings), hasDevices: false).compactMap { page in
             guard let id = page.layoutPageID else { return nil }
             return (id, page.label)
         }
@@ -217,6 +217,7 @@ enum PageModuleCatalog {
                 fallbackHeight: FallbackHeight.resetCompareAll
             )
         )
+        let visibility = environment.settingsStore.displayVisibility
         let hasCostData = self.hasCostData(environment: environment, settings: settings)
         if hasCostData {
             // The composition explorer opens the cost band rather than the
@@ -235,7 +236,7 @@ enum PageModuleCatalog {
             )
         }
         if settings.overviewQuotaGranularity == .company {
-            for tool in settings.visibleCoreProviderList {
+            for tool in settings.visibleCoreProviderList where visibility.showsQuotaCard(tool) {
                 let title = tool == .codex ? ToolType.chatGPTQuotaTitle : "\(tool.vendorName) Quota"
                 result.append(
                     PageModuleDescriptor(
@@ -273,7 +274,7 @@ enum PageModuleCatalog {
                 )
             )
         }
-        for tool in overviewCostProviders(settings: settings) {
+        for tool in overviewCostProviders(settings: settings, visibility: visibility) {
             result.append(
                 PageModuleDescriptor(
                     id: .cost(tool: tool),
@@ -286,7 +287,7 @@ enum PageModuleCatalog {
                 )
             )
         }
-        if settings.isCoreProviderVisible(.gemini) {
+        if ToolType.googleAIPair.contains(where: visibility.showsUsage) {
             result.append(
                 PageModuleDescriptor(
                     id: .cost(tool: .gemini),
@@ -339,12 +340,19 @@ enum PageModuleCatalog {
 
     @MainActor
     static func overviewQuotaPartitions(environment: AppEnvironment, settings: AppSettings) -> [OverviewQuotaPartition] {
+        let visibility = environment.settingsStore.displayVisibility
         // The X Subscription: Grok's and Cursor's quotas read one pool, drawn
         // once under the bundle's name; Cursor adds no card of its own.
         let sharedPool = SharedPoolSummary.resolve(environment: environment)
         let unified = environment.isXSubscriptionUnified
         return settings.visibleCoreProviderList.flatMap { company in
             company.coreProviderMembers.flatMap { member -> [OverviewQuotaPartition] in
+                // With no window of its own left, a source still gets its one
+                // card when its credits are on.
+                guard visibility.showsQuota(member)
+                    || (member == company && DisplayItemCatalog.sources(of: company).contains {
+                        !$0.coversBuckets && visibility.shows($0.id)
+                    }) else { return [] }
                 if sharedPool != nil, member == .grok {
                     return [OverviewQuotaPartition.sharedPool(granularity: settings.overviewQuotaGranularity)]
                 }
@@ -363,7 +371,7 @@ enum PageModuleCatalog {
                     ? environment.accountStore.accounts(for: .gemini).sorted { $0.id < $1.id }
                     : (environment.account(for: member).map { [$0] } ?? [])
                 let buckets = accounts.isEmpty ? (environment.quota(for: member)?.buckets ?? [])
-                    : accounts.flatMap { environment.quotaService.cachedQuota(for: $0.id)?.buckets ?? [] }
+                    : accounts.flatMap { environment.displayedQuota(accountID: $0.id)?.buckets ?? [] }
                 return OverviewQuotaPartition.partitions(tool: member, buckets: buckets,
                     granularity: settings.overviewQuotaGranularity)
             }
@@ -407,6 +415,9 @@ enum PageModuleCatalog {
         // provider page's modules in one segment, so `masonryPhase` never
         // reorders them and the appends below are the layout.
         let costTitle = tool.vendorName
+        let showsQuotaWindows = tool.coreProviderMembers.contains(
+            where: environment.settingsStore.displayVisibility.showsQuota
+        )
         let resetHistory = PageModuleDescriptor(
             id: .custom("reset-history-compare:\(tool.rawValue)"),
             kind: .resetHistoryCompare,
@@ -428,19 +439,23 @@ enum PageModuleCatalog {
         guard let snapshot = detailCostSnapshot(tool: tool, environment: environment),
               snapshot.jsonlFilesFound > 0
         else {
-            result.append(
-                PageModuleDescriptor(
-                    id: .custom("cost-empty:\(tool.rawValue)"),
-                    kind: .costEmpty,
-                    displayName: "\(costTitle) Cost — no data",
-                    defaultColumn: 1,
-                    accent: .cost,
-                    masonryPhase: .cost,
-                    fallbackHeight: FallbackHeight.placeholder
+            // Usage that is switched off is not usage that was not found.
+            let usageTools = tool == .gemini ? ToolType.googleAIPair : [tool]
+            if usageTools.contains(where: environment.settingsStore.displayVisibility.showsUsage) {
+                result.append(
+                    PageModuleDescriptor(
+                        id: .custom("cost-empty:\(tool.rawValue)"),
+                        kind: .costEmpty,
+                        displayName: "\(costTitle) Cost — no data",
+                        defaultColumn: 1,
+                        accent: .cost,
+                        masonryPhase: .cost,
+                        fallbackHeight: FallbackHeight.placeholder
+                    )
                 )
-            )
+            }
             // Neither card depends on cost data, so both still close the page.
-            result.append(resetHistory)
+            if showsQuotaWindows { result.append(resetHistory) }
             result.append(serviceStatus)
             return result
         }
@@ -480,7 +495,7 @@ enum PageModuleCatalog {
         // After the ranking, not above the cost cards: the page's headline is
         // what this provider costs, and the reset table is the retrospective
         // under it.
-        result.append(resetHistory)
+        if showsQuotaWindows { result.append(resetHistory) }
         result.append(
             PageModuleDescriptor(
                 id: .custom("heatmap-year:\(tool.rawValue)"),
@@ -529,6 +544,8 @@ enum PageModuleCatalog {
         tool: ToolType,
         environment: AppEnvironment
     ) -> [QuotaGroupModule] {
+        let visibility = environment.settingsStore.displayVisibility
+        guard visibility.showsQuotaCard(tool) else { return [] }
         let buckets: [QuotaBucket]
         let accountId: String?
         var additional: [FillTimelineSeries] = []
@@ -542,14 +559,14 @@ enum PageModuleCatalog {
                 .accounts(for: .gemini)
                 .sorted { $0.id < $1.id }
             let geminiAccount = geminiAccounts.first { account in
-                environment.quotaService.cachedQuota(for: account.id)?.buckets.isEmpty == false
+                environment.displayedQuota(accountID: account.id)?.buckets.isEmpty == false
             } ?? geminiAccounts.first
             accountId = geminiAccount?.id
             buckets = geminiAccount.flatMap {
-                environment.quotaService.cachedQuota(for: $0.id)?.buckets
+                environment.displayedQuota(accountID: $0.id)?.buckets
             } ?? []
             if let antigravity = environment.account(for: .antigravity) {
-                additional = (environment.quotaService.cachedQuota(for: antigravity.id)?.buckets ?? [])
+                additional = (environment.displayedQuota(accountID: antigravity.id)?.buckets ?? [])
                     .map { FillTimelineSeries(tool: .antigravity, accountId: antigravity.id, bucket: $0) }
             }
         } else if tool == .codex {
@@ -561,7 +578,7 @@ enum PageModuleCatalog {
             accountId = environment.account(for: .muse)?.id
             buckets = environment.quota(for: .muse)?.buckets ?? []
             if let agent = environment.account(for: .museAgent) {
-                additional = (environment.quotaService.cachedQuota(for: agent.id)?.buckets ?? [])
+                additional = (environment.displayedQuota(accountID: agent.id)?.buckets ?? [])
                     .map { FillTimelineSeries(tool: .museAgent, accountId: agent.id, bucket: $0) }
             }
         } else if tool == .grok {
@@ -581,7 +598,7 @@ enum PageModuleCatalog {
             }
             buckets = environment.quota(for: .grok)?.buckets ?? []
             if !environment.isXSubscriptionUnified, let cursor = environment.account(for: .cursor) {
-                additional = (environment.quotaService.cachedQuota(for: cursor.id)?.buckets ?? [])
+                additional = (environment.displayedQuota(accountID: cursor.id)?.buckets ?? [])
                     .map { FillTimelineSeries(tool: .cursor, accountId: cursor.id, bucket: $0) }
             }
         } else {
@@ -589,15 +606,21 @@ enum PageModuleCatalog {
             buckets = environment.quota(for: tool)?.buckets ?? []
         }
         // A newer reading another device made of the same account wins the
-        // card's figures; the card says where they came from.
+        // card's figures; the card says where they came from. The overlay may
+        // bring a bucket back, so what is hidden is taken out again.
         let modules = QuotaGroupModuleBuilder.modules(
             pageTool: tool,
-            buckets: DeviceSyncQuotaOverlay.buckets(buckets, remote: environment.syncedQuota(accountID: accountId)),
+            buckets: DeviceSyncQuotaOverlay.buckets(buckets, remote: environment.syncedQuota(accountID: accountId))
+                .filter { visibility.showsBucket(tool: tool, id: $0.id) },
             primaryAccountId: accountId,
             additionalQuotaSeries: additional
         )
         guard modules.isEmpty else { return modules }
-        return [QuotaGroupModuleBuilder.placeholderModule(pageTool: tool, accountId: accountId)]
+        // The card waits on a source that is on, never on one that is off.
+        let awaited = tool.coreProviderMembers.first(where: visibility.showsQuota) ?? tool
+        return [QuotaGroupModuleBuilder.placeholderModule(
+            pageTool: tool, tool: awaited, accountId: environment.account(for: awaited)?.id ?? accountId
+        )]
     }
 
     /// Tools whose refresh button the provider-header quota card pumps.
@@ -629,6 +652,7 @@ enum PageModuleCatalog {
         case .grok:
             return grokCostSnapshot(environment: environment)
         default:
+            guard environment.settingsStore.displayVisibility.showsUsage(tool) else { return nil }
             return environment.costService.snapshot(for: tool)
         }
     }
@@ -643,7 +667,7 @@ enum PageModuleCatalog {
     @MainActor
     static func googleAICostSnapshot(environment: AppEnvironment) -> CostSnapshot {
         environment.costService.combinedSnapshot(
-            of: ToolType.googleAIPair,
+            of: ToolType.googleAIPair.filter(environment.settingsStore.displayVisibility.showsUsage),
             labelledAs: .antigravity
         )
     }
@@ -660,8 +684,8 @@ enum PageModuleCatalog {
     /// Cost providers rendered as their own per-provider card on the Overview.
     /// Google AI is rendered separately (combined Gemini + AntiGravity), so it
     /// is not listed here.
-    static func overviewCostProviders(settings: AppSettings) -> [ToolType] {
-        settings.visibleCoreProviderList.filter { tool in
+    static func overviewCostProviders(settings: AppSettings, visibility: DisplayVisibility) -> [ToolType] {
+        settings.visibleCoreProviderList.filter(visibility.showsUsage).filter { tool in
             tool == .codex || tool == .claude || tool == .grok || tool == .muse
                 || tool == .devin || tool == .mistralVibe
         }
@@ -683,14 +707,16 @@ enum PageModuleCatalog {
         settings: AppSettings
     ) -> CostRollup {
         var groups: [CostSnapshotGroup] = []
-        if settings.isCoreProviderVisible(.gemini) {
-            groups.append(CostSnapshotGroup(label: .antigravity, tools: ToolType.googleAIPair))
+        let visibility = environment.settingsStore.displayVisibility
+        let googleTools = ToolType.googleAIPair.filter(visibility.showsUsage)
+        if !googleTools.isEmpty {
+            groups.append(CostSnapshotGroup(label: .antigravity, tools: googleTools))
         }
-        if settings.isCoreProviderVisible(.grok) {
+        if visibility.showsUsage(.grok) {
             groups.append(CostSnapshotGroup(label: .grok, tools: ToolType.grokFamily))
         }
         return environment.costService.rollup(
-            individualTools: overviewCostProviders(settings: settings).filter { $0 != .grok },
+            individualTools: overviewCostProviders(settings: settings, visibility: visibility).filter { $0 != .grok },
             groups: groups,
             labelledAs: .codex
         )
@@ -704,11 +730,10 @@ enum PageModuleCatalog {
     /// dictionary lookups instead of a full cross-provider combine.
     @MainActor
     static func hasCostData(environment: AppEnvironment, settings: AppSettings) -> Bool {
-        var tools = overviewCostProviders(settings: settings)
-        if settings.isCoreProviderVisible(.gemini) {
-            tools.append(contentsOf: ToolType.googleAIPair)
-        }
-        if settings.isCoreProviderVisible(.grok) {
+        let visibility = environment.settingsStore.displayVisibility
+        var tools = overviewCostProviders(settings: settings, visibility: visibility)
+        tools.append(contentsOf: ToolType.googleAIPair.filter(visibility.showsUsage))
+        if visibility.showsUsage(.grok) {
             tools.append(.cursor)
         }
         return environment.costService.hasJSONLFiles(in: tools)

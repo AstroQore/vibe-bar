@@ -65,7 +65,7 @@ enum UpcomingResets {
             // (Gemini, say) refill per account.
             let accounts = environment.accountStore.accounts(for: tool)
             for account in accounts {
-                guard let quota = environment.quotaService.cachedQuota(for: account.id) else { continue }
+                guard let quota = environment.displayedQuota(accountID: account.id) else { continue }
                 let accountLabel = accounts.count > 1 ? account.displayLabel : nil
                 for bucket in quota.buckets {
                     guard bucket.hasPercentage, let resetAt = bucket.countdownResetAt,

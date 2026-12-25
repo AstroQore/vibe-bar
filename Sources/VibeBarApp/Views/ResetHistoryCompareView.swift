@@ -45,7 +45,7 @@ enum ResetHistoryLanes {
                 // Not `guard let`: an account with no cached quota can still
                 // have recorded cycles, and dropping it here is exactly how a
                 // renamed bucket used to vanish.
-                let quota = environment.quotaService.cachedQuota(for: account.id)
+                let quota = environment.displayedQuota(accountID: account.id)
                 let accountLabel = accounts.count > 1 ? account.displayLabel : nil
                 var liveBucketIds: Set<String> = []
                 for bucket in quota?.buckets ?? [] {
@@ -116,7 +116,9 @@ enum ResetHistoryLanes {
                 registry: registry
             )
         )
-        return out
+        // Last, so a recorded or signed-out lane is dropped by the same rule.
+        let visibility = environment.settingsStore.displayVisibility
+        return out.filter { visibility.showsBucket(tool: $0.tool, id: $0.bucketId) }
     }
 
     /// Lanes for accounts `AccountStore` no longer lists.
@@ -310,7 +312,7 @@ struct ResetHistoryCompareCard: View {
         let sync: UInt64
         let accounts: [AccountIdentity]
         let tools: [ToolType]?
-        let visible: [ToolType]
+        let visibility: DisplayVisibility
         let axis: ResetHistoryAxis
         let window: ResetHistoryComparison.Window
         let hour: Double
@@ -338,7 +340,7 @@ struct ResetHistoryCompareCard: View {
         let input = ComparisonInput(
             history: quotaService.resetJournalRevision, readings: quotaService.capacityEvidenceRevision,
             sync: quotaService.deviceSyncQuotaRevision, accounts: environment.accountStore.accounts, tools: tools,
-            visible: ToolType.dedicatedCardProviders.filter { settingsStore.settings.isCoreProviderVisible($0) },
+            visibility: settingsStore.displayVisibility,
             axis: axis, window: window, hour: floor(Date().timeIntervalSinceReferenceDate / 3600))
         CardShell(density: density, spacing: 8) {
             header

@@ -113,7 +113,7 @@ final class CursorServiceStatusTests: XCTestCase {
         ))
         XCTAssertEqual(spaceXAI.tool, .grok)
         XCTAssertEqual(spaceXAI.indicator, .minor)
-        XCTAssertEqual(spaceXAI.groups.map(\.name), ["Grok", "Cursor", "Grok Bot"])
+        XCTAssertEqual(spaceXAI.groups.map(\.name), ["Grok", "Grok Build", "Grok Bot"])
 
         let grokGroup = spaceXAI.groups[0]
         let cursorGroup = spaceXAI.groups[1]
@@ -142,7 +142,7 @@ final class CursorServiceStatusTests: XCTestCase {
         ))
         XCTAssertEqual(cursorOnly.tool, .grok)
         XCTAssertEqual(cursorOnly.indicator, .minor)
-        XCTAssertEqual(cursorOnly.groups.map(\.name), ["Cursor", "Grok Bot"])
+        XCTAssertEqual(cursorOnly.groups.map(\.name), ["Grok Build", "Grok Bot"])
 
         let googleFallback = ServiceStatusSnapshot.preferredGoogleAI(
             gemini: nil,

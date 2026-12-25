@@ -14,12 +14,14 @@ struct MenuBarDefaultStage: View {
     @StateObject private var inputs = MenuBarStripInputObserver()
 
     var body: some View {
-        let item = settingsStore.settings.menuBarItem(kind)
+        let savedItem = settingsStore.settings.menuBarItem(kind)
+        let shownItem = settingsStore.displayVisibility.project(savedItem)
+        let item = shownItem ?? savedItem
         let composition = MenuBarNativeRenderer.composition(for: item, registry: quotaService.fieldRegistry, quota: { environment.quota(for: $0) })
         let zoom = MenuBarStageView.baseZoom * scale
         TimelineView(QuotaClockSchedule(isActive: composition.needsForecastClock(colorBasis: settingsStore.settings.menuBarColorBasis), interval: 300)) { clock in
             Group {
-                if item.layout == .iconOnly {
+                if shownItem == nil || item.layout == .iconOnly {
                     if let image = ProviderBrandIcon.image(for: kind) {
                         Image(nsImage: image).resizable().frame(width: 16 * zoom, height: 16 * zoom)
                     }

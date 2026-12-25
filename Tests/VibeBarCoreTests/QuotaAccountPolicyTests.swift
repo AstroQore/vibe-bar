@@ -58,8 +58,8 @@ final class QuotaAccountPolicyTests: XCTestCase {
             settings: settings
         )
         XCTAssertEqual(input.accounts.map(\.identity), [codex])
-        XCTAssertFalse(settings.deviceSyncQuotaPresentation.miscOrder?.contains(.typeSafe) == true)
-        XCTAssertFalse(settings.deviceSyncQuotaPresentation.visibleMisc?.contains(.typeSafe) == true)
+        XCTAssertFalse(settings.deviceSyncQuotaPresentation(registry: .empty).miscOrder?.contains(.typeSafe) == true)
+        XCTAssertFalse(settings.deviceSyncQuotaPresentation(registry: .empty).visibleMisc?.contains(.typeSafe) == true)
     }
 
     func testWalletOnlyDeepSeekIsExcludedFromQuotaPublication() throws {

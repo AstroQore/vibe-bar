@@ -136,12 +136,16 @@ struct QuotaResetJournalView: View {
             }
         }
         .onChange(of: JournalInput(revision: quotaService.resetJournalRevision, tools: tools,
-                                   accountId: accountId, bucketId: bucketId), initial: true) { _, input in
+                                   accountId: accountId, bucketId: bucketId,
+                                   visibility: settingsStore.displayVisibility), initial: true) { _, input in
+            let visibility = input.visibility
             let timeline = ResetJournalTimeline.items(
-                cycles: quotaService.historyByAccountBucket.values.flatMap { $0 },
-                featureResets: quotaService.featureResetHistory,
-                redemptions: quotaService.resetRedemptions,
-                grants: quotaService.resetCreditGrants,
+                cycles: quotaService.historyByAccountBucket.values.flatMap { $0 }
+                    .filter { visibility.showsCompany(of: $0.tool) && visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+                featureResets: quotaService.featureResetHistory
+                    .filter { visibility.showsCompany(of: $0.tool) && visibility.showsBucket(tool: $0.tool, id: $0.bucketId) },
+                redemptions: quotaService.resetRedemptions.filter { visibility.showsCompany(of: $0.resolvedTool) && visibility.showsMainQuota($0.resolvedTool) },
+                grants: quotaService.resetCreditGrants.filter { visibility.showsCompany(of: $0.resolvedTool) && visibility.showsMainQuota($0.resolvedTool) },
                 tools: input.tools,
                 accountId: input.accountId,
                 bucketId: input.bucketId
@@ -156,6 +160,7 @@ struct QuotaResetJournalView: View {
         let tools: [ToolType]?
         let accountId: String?
         let bucketId: String?
+        let visibility: DisplayVisibility
     }
 
     /// A credit line: received (+1), or spent (−1) with no refill matched to
@@ -277,7 +282,7 @@ struct QuotaResetJournalView: View {
         }
     }
     private func lane(_ sample: SubscriptionWindowSample) -> String {
-        let bucket = quotaService.cachedQuota(for: sample.accountId)?.bucket(id: sample.bucketId)
+        let bucket = environment.displayedQuota(accountID: sample.accountId)?.bucket(id: sample.bucketId)
         let title = bucket?.title ?? ResetHistoryLanes.retiredBucketTitle(
             tool: sample.tool, bucketId: sample.bucketId, registry: quotaService.fieldRegistry)
         return sample.tool.vendorName + " · " + sample.tool.nativeQuotaProductName(bucketID: sample.bucketId)

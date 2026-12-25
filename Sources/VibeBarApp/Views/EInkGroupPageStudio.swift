@@ -74,7 +74,9 @@ struct EInkGroupPageStudio: View {
             } else if let snapshot {
                 layout = EInkPresetExploder.explode(slide: slide, orientation: .degrees0, profile: profile, snapshot: snapshot)
             } else { layout = EInkCanvasLayout(profile: profile, orientation: .degrees0) }
-            sections = EInkFieldSection.sections(registry: quotaService.fieldRegistry)
+            sections = EInkFieldSection.sections(
+                registry: quotaService.fieldRegistry, visibility: settingsStore.displayVisibility
+            )
             ready = true
         }
     }

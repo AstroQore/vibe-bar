@@ -22,7 +22,9 @@ struct MenuBarFieldsEditor: View {
 
     private func rebuildCaches() {
         mergedOptionsById = Dictionary(
-            MenuBarFieldCatalog.mergedFields(registry: quotaService.fieldRegistry).map { ($0.id, $0) },
+            MenuBarFieldCatalog.mergedFields(registry: quotaService.fieldRegistry)
+                .filter { settingsStore.displayVisibility.showsBucket(tool: $0.tool, id: $0.bucketId) }
+                .map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         liveIds = liveFieldIds(merged: mergedOptionsById)
@@ -53,6 +55,7 @@ struct MenuBarFieldsEditor: View {
         }
         .onAppear { rebuildCaches() }
         .onChange(of: quotaService.fieldRegistry) { _, _ in rebuildCaches() }
+        .onChange(of: settingsStore.displayVisibility) { _, _ in rebuildCaches() }
         .onReceive(quotaService.$lastSuccessByAccount) { _ in
             liveIds = liveFieldIds(merged: mergedOptionsById)
         }
@@ -225,6 +228,8 @@ struct MenuBarFieldsEditor: View {
                 && sections.allSatisfy({ $0.section.tool != section.tool }) {
                 options.append(MenuBarFieldCatalog.option(for: discovered))
             }
+            // `merged` holds only what is switched on.
+            options.removeAll { merged[$0.id] == nil }
             options.removeAll { option in
                 !discoveredIds.contains(option.id)
                     && hidden.contains(option.id)
@@ -328,10 +333,11 @@ struct MenuBarFieldsEditor: View {
 
     private func move(_ fieldId: String, by offset: Int) {
         updateItem { item in
-            guard let index = item.selectedFieldIds.firstIndex(of: fieldId) else { return }
-            let target = index + offset
-            guard item.selectedFieldIds.indices.contains(target) else { return }
-            item.selectedFieldIds.swapAt(index, target)
+            // Neighbours are the rows on screen, not saved fields without one.
+            var shown = item.selectedFieldIds.filter { mergedOptionsById[$0] != nil }
+            guard let index = shown.firstIndex(of: fieldId), shown.indices.contains(index + offset) else { return }
+            shown.swapAt(index, index + offset)
+            item.selectedFieldIds = DisplayVisibility.reordering(item.selectedFieldIds, to: shown)
         }
     }
 

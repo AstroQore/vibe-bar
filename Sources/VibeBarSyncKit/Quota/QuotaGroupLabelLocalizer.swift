@@ -44,9 +44,18 @@ public enum QuotaGroupLabelLocalizer {
         "weekly credits": { L10n.Quota.Group.weeklyCredits },
     ]
 
+    /// Product names that changed after readings were stored under them.
+    /// Caches, history and synced records keep the old spelling, which their
+    /// group identities are built from; only the label shown moves on.
+    private static let renamed: [String: String] = [
+        "cursor": "Grok Build",
+        "cursor models": "Grok Build Models",
+    ]
+
     /// The label to show for a contract group name.
     public static func display(_ contractLabel: String) -> String {
         let trimmed = contractLabel.trimmingCharacters(in: .whitespaces)
+        if let current = renamed[trimmed.lowercased()] { return current }
         if let table = table[trimmed.lowercased()]?() { return table }
         return measured(trimmed) ?? contractLabel
     }

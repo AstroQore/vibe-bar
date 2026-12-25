@@ -82,10 +82,10 @@ struct UsageQuotaSection: View {
     /// Accounts with at least one window, in the popover's provider order.
     private var accounts: [UsageQuotaTable.Account] {
         var out: [UsageQuotaTable.Account] = []
-        for tool in ToolType.dedicatedCardProviders {
+        for tool in ToolType.dedicatedCardProviders where settingsStore.displayVisibility.showsCompany(of: tool) {
             let list = environment.accountStore.accounts(for: tool)
             for account in list {
-                guard let quota = quotaService.cachedQuota(for: account.id), !quota.buckets.isEmpty else { continue }
+                guard let quota = environment.displayedQuota(accountID: account.id), !quota.buckets.isEmpty else { continue }
                 out.append(UsageQuotaTable.Account(
                     tool: tool,
                     accountId: account.id,
@@ -98,7 +98,7 @@ struct UsageQuotaSection: View {
         // The X Subscription pool once, not once per account that reads it.
         return UsageQuotaTable.foldingSharedPool(
             out,
-            pool: SharedPoolSummary.resolve(environment: environment),
+            pool: settingsStore.displayVisibility.showsQuota(.grok) ? SharedPoolSummary.resolve(environment: environment) : nil,
             grokAccountId: environment.account(for: .grok)?.id,
             cursorAccountId: environment.account(for: .cursor)?.id,
             subsumesCursorAccount: environment.isXSubscriptionUnified

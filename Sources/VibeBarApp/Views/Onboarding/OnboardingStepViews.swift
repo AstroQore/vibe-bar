@@ -110,10 +110,8 @@ private struct OnboardingCoreProviderCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
-                Toggle(L10n.Onboarding.Subscriptions.showInOverview, isOn: visibilityBinding)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.caption)
+                Toggle(L10n.Settings.Provider.show, isOn: visibilityBinding)
+                    .settingsSwitch()
             }
             credentialHint
             actions
@@ -242,7 +240,7 @@ private struct OnboardingCoreProviderCard: View {
                 Button {
                     environment.openOpenAIWebLogin()
                 } label: {
-                    Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.crop.circle.badge.key")
+                    Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.badge.key")
                 }
             case .claude:
                 Button {
@@ -254,7 +252,7 @@ private struct OnboardingCoreProviderCard: View {
                 Button {
                     environment.openClaudeWebLogin()
                 } label: {
-                    Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.crop.circle.badge.key")
+                    Label(L10n.Onboarding.Cookies.openWebViewLogin, systemImage: "person.badge.key")
                 }
             case .gemini:
                 Button {
@@ -442,12 +440,6 @@ struct OnboardingAPIKeyProvidersStep: View {
         let unfolded = visible && expanded.contains(instance.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Toggle(isOn: visibilityBinding(instance.id)) {
-                    EmptyView()
-                }
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .help(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: instance.tool.menuTitle))
                 ToolBrandBadge(tool: instance.tool, iconSize: 17, containerSize: 24)
                     .opacity(visible ? 1 : 0.55)
                 // `menuTitle` alone renders both Volcengine plans as
@@ -478,6 +470,8 @@ struct OnboardingAPIKeyProvidersStep: View {
                 .disabled(!visible)
                 // The pill draws no disabled state of its own.
                 .opacity(visible ? 1 : 0.4)
+                Toggle(L10n.Onboarding.ApiKeys.showOnMiscPage(provider: instance.tool.menuTitle), isOn: visibilityBinding(instance.id))
+                    .settingsSwitch()
             }
             if unfolded {
                 MiscProviderCredentialRows(instance: instance)

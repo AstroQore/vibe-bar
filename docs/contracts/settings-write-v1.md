@@ -84,6 +84,15 @@ when they are missing or the version is below `1`. An existing non-object
 value passes through unchanged and receives no retirement marker. Desktop
 can continue to pass through `chatGPTChat` as an unowned top-level key.
 
+### Source switches
+
+`displayItems` maps a source id (`claude/duet`) to a boolean. It holds only
+what the person set: an absent id means the source's default, and an id a
+client does not know is kept as it is. `enabledConsoleCredits` stays the value
+to read for the two API-credit sources; a writer that changes one of them
+sets both keys. A client that does not know `displayItems` passes it through
+like any unowned key.
+
 ### Format
 
 Pretty-printed, keys sorted, written to a temporary file and renamed.

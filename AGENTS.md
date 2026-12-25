@@ -80,6 +80,7 @@ Single SwiftPM package, four products, one internal library and one test target:
 │       ├── CompanionSkills/       # vibe-bar + vibe-bar-memory skills the app installs (§ 7)
 │       ├── Compat/                # agent-session-kit re-export + host defaults
 │       ├── Credentials/           # CLI credential readers + Keychain store
+│       ├── Display/               # Source switches and what is drawn (§ 7.1)
 │       ├── MCP/                   # MCP dispatch, tools, DTOs (see § 5.1)
 │       ├── Models/                # Plain data types (settings, quotas, cost)
 │       ├── Services/              # Cost scanner, quota refresh, status fetch
@@ -1561,6 +1562,10 @@ gate reads. With it on:
   rather than the status item — the status item lives in the menu bar of
   whichever display the pointer last touched.
 
+`VIBEBAR_DEMO_EXPANDED_SOURCES=<id>,<id>` opens those source rows of a
+company's Settings page (`DisplayItemID` raw values), for a capture of their
+controls.
+
 `DemoMode.bootstrap` refuses a demo home that resolves to the real home,
 so the live store can never be put into a mode that stops refreshing it.
 
@@ -2818,12 +2823,24 @@ in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
 | Google AI  | Gemini Web            | 5 Hours, Weekly                           |
 | Google AI  | AntiGravity           | Gemini Models, Claude & GPT Models        |
 | SpaceXSI   | Grok                  | Weekly Credits — on The X Subscription the one pool, drawn once under the plan's name with per-product shares |
-| SpaceXSI   | Cursor                | Weekly (The X Subscription pool); Cursor Models, Other Models (legacy plans) |
+| SpaceXSI   | Grok Build            | Weekly (The X Subscription pool); Grok Build Models, Other Models (legacy plans). Named Cursor until 2026-12 |
 | SpaceXSI   | Grok Bot              | Weekly (cloud-only SubProvider)           |
 | Meta AI    | Muse Code             | 5 Hours, Weekly                           |
 | Meta AI    | Muse                  | Weekly                                    |
 | Cognition  | Devin                 | Daily, Weekly                             |
 | Mistral AI | Mistral Vibe          | Monthly                                   |
+
+**Cursor is Grok Build.** Only the names shown changed: the SubProvider's
+`name` / `toolName`, field titles, plan prefixes. Everything stored, synced
+or shared with Vibe Bar Desktop keeps the old word: `ToolType.cursor`,
+`SubProviderID.cursor`, `misc-cursor`, bucket and group keys
+(`cursor.models`), the `cursor` harness (the Cursor app's own sessions, still
+called Cursor), event identities, `ProviderIcon-cursor`. Three places translate
+between the two: `QuotaGroupLabelLocalizer.renamed` (a stored `groupTitle`),
+`QuotaShareVocabulary.displayLabels` (a stored product share, which folds into
+Grok Build's row), and `ToolType.storedSubProviderName(_:)` (Overview card ids
+and custom SubProvider labels, whose keys carry a name). "Cursor" stays where
+it means the app, its domain or its files.
 
 **The X Subscription.** xAI bills Grok (Chat, Imagine, Voice, Bot, Build)
 and Cursor from one weekly pool. When the **Grok account** is on it, the
@@ -2874,6 +2891,40 @@ buckets, cross-counts, timestamp format and frequency counts, and aggregate
 billing-ID, token and price checks. Billing IDs stay in memory and are used
 only to count repeats. Account events do not enter history, the usage ledger,
 or device sync.
+
+**Sources and their switches.** A company page in Settings
+(`CompanySettingsPage`) lists its data sources: subscription quota,
+subscription credits, API credits, Duet, or a whole product. Each has one
+switch and one connection block, and off means drawn nowhere.
+
+- `DisplayItemCatalog` (`Sources/VibeBarCore/Display/`) names them.
+  `AppSettings.displayItems` holds only what the person set, unknown ids
+  included; an API-credit switch is also written to `enabledConsoleCredits`,
+  which is what older builds read and what this one reads back. A company
+  with one source has one switch, the company's own.
+- `SettingsStore.displayVisibility` is the answer, resolved once per change.
+  **Draw from `AppEnvironment.quota(for:)` or `displayedQuota(accountID:)`**,
+  which have gone through `DisplayVisibility.project(_:)`; a surface that
+  lists fields, lanes or tools itself asks `showsBucket`, `showsQuota` or
+  `showsUsage`. `quotaService.cachedQuota(for:)` is the whole reading, for
+  recording, forecasting, publishing and MCP.
+- Off is display only. The account is still polled, cached, recorded and
+  answered over MCP; it raises no alert. API credits are the exception:
+  their reader stops, because nothing else rides on that request.
+- Usage reports read from the ledger (the Workbench Usage page and the E-ink
+  usage slides) count every harness on this Mac, whatever is hidden. The
+  popover's cost cards and totals follow `showsUsage`.
+- A saved menu bar strip, mini window, canvas or E-ink slide is filtered
+  when drawn (`DisplayVisibility+Layouts.swift`), never edited, and an
+  editor that reorders what it shows keeps the rest in place
+  (`reordering(_:to:)`).
+- Hiding a company reached only the pages before `displayItems` existed. The
+  one-time migration records companies a saved layout still drew
+  (`company-<tool>/saved-layouts`) so an update removes nothing; using the
+  company's switch clears the record. Pages, reset records and alerts leave
+  such a company out: they ask `showsCompany(of:)`.
+- A new source needs a catalogue entry, a name, a `SourceControls` case, and
+  its own way through `project(_:)` if it is not a bucket.
 
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on
@@ -3257,7 +3308,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.42.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.43.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
@@ -4202,6 +4253,10 @@ because each one passed its first round of tests.
   An older writer can drop the key, which withdraws consent. The macOS model
   flushes explicit consent changes via SettingsStore. The engine reads the
   persisted choice before transport and journals withdrawal in its sync store.
+- **A key another writer has never heard of is not a choice it made.** A
+  file that comes back without `displayItems` keeps the switches last seen
+  (`SettingsStore.readTheirs`); reading its absence as "everything on" would
+  undo the person's switches whenever an older client rewrote the file.
 - **Testing the merge function is not testing the merge.** Replacing the
   store's merged write with a whole-file one left every test of the pure
   helper green. If a change claims the file survives a save, a test has

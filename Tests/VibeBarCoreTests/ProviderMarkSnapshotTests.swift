@@ -22,7 +22,7 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         "zai": ("Zhipu", "GLM", "GLM Coding Plan"),
         "minimax": ("MiniMax", "MiniMax", "MiniMax Token Plan"),
         "kimi": ("Moonshot", "Kimi", "Kimi Coding Plan"),
-        "cursor": ("SpaceXSI", "Cursor", "Cursor"),
+        "cursor": ("SpaceXSI", "Grok Build", "Grok Build"),
         "muse": ("Meta AI", "Muse Code", "Muse Code"),
         "museAgent": ("Meta AI", "Muse", "Muse"),
         "devin": ("Cognition", "Devin", "Devin"),

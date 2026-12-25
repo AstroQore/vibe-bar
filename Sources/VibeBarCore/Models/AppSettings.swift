@@ -47,9 +47,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var cookieImportBrowsers: [String]?
     public var grokDesktopHookEnabled = false
     public var grokDesktopHookDrainPending = false
-    /// L1 providers shown on the Overview surface. Hiding one keeps its
-    /// credentials, refresh schedule, and history intact; it only removes the
-    /// provider's Overview card, totals contribution, status tile, and tab.
+    /// L1 providers shown at all. Hiding one keeps its credentials, refresh
+    /// schedule, and history intact; it removes the provider from every
+    /// surface that draws it (`DisplayVisibility`).
     public var visibleCoreProviders: Set<ToolType>
     /// User-controlled order for the four core provider families. The same
     /// order drives Settings, the popover switcher, and Overview quota cards.
@@ -160,6 +160,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     /// The memory engine: bound vault and its switches (`docs/memory-engine.md`).
     public var memory: MemorySettings = .default
+
+    /// The switches of individual sources, keyed by `DisplayItemID`: only
+    /// what the person set, an absent id meaning the catalogue's default.
+    /// Ids this build does not know are kept as they are. Nil in a file from
+    /// before the key existed (`migrateDisplayItems`).
+    public internal(set) var displayItems: [String: Bool]? = [:]
 
     /// Console billing sources individually enabled on this Mac.
     public var enabledConsoleCredits: Set<ConsoleCreditProvider> = []
@@ -621,6 +627,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case memory
         case modelEndpoints
         case enabledConsoleCredits
+        case displayItems
         case exitRegionGuard
         case quotaAlerts
         case usagePage
@@ -890,6 +897,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         let enabledConsoleCredits = (try? c.decode([String].self, forKey: .enabledConsoleCredits)) ?? []
         self.enabledConsoleCredits = Set(enabledConsoleCredits.compactMap(ConsoleCreditProvider.init(rawValue:)))
         self.unrecognizedConsoleCredits = Set(enabledConsoleCredits).subtracting(self.enabledConsoleCredits.map(\.rawValue))
+        // Lossy per entry, so one unreadable switch costs only itself.
+        self.displayItems = (try? c.decodeIfPresent([String: LossyDisplaySwitch].self, forKey: .displayItems))?
+            .compactMapValues(\.value)
         self.exitRegionGuard =
             (try? c.decodeIfPresent(ExitRegionSettings.self, forKey: .exitRegionGuard)) ?? .default
         // Absent (every file written before alerts existed) is "off".
@@ -974,6 +984,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(memory, forKey: .memory)
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(unrecognizedConsoleCredits.union(enabledConsoleCredits.map(\.rawValue)).sorted(), forKey: .enabledConsoleCredits)
+        try c.encodeIfPresent(displayItems, forKey: .displayItems)
         try c.encode(exitRegionGuard, forKey: .exitRegionGuard)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
         try c.encode(usagePage, forKey: .usagePage)
@@ -1003,6 +1014,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if let override = Self.normalizedProviderPlanLabels(providerPlanLabels)[tool] {
             return override
         }
+        return detectedPlanLabel(for: tool, quotaPlan: quotaPlan, accountPlan: accountPlan)
+    }
+
+    /// The badge the account itself gives, whatever the person typed over it.
+    public func detectedPlanLabel(
+        for tool: ToolType, quotaPlan: String? = nil, accountPlan: String? = nil
+    ) -> String? {
         if let label = ProviderPlanDisplay.displayName(for: tool, rawPlan: quotaPlan, format: subscriptionNameFormat) {
             return label
         }
@@ -1033,6 +1051,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             visibleCoreProviders.remove(representative)
         }
         visibleCoreProviders = Self.normalizedVisibleCoreProviders(visibleCoreProviders)
+        forgetSavedLayouts(of: representative)
     }
 
     public var orderedCoreProviders: [ToolType] {
@@ -1987,5 +2006,13 @@ public struct MCPServerSettings: Codable, Equatable, Sendable {
         try c.encode(enabled, forKey: .enabled)
         try c.encode(allowRefreshTools, forKey: .allowRefreshTools)
         try c.encode(allowSkillInstall, forKey: .allowSkillInstall)
+    }
+}
+
+private struct LossyDisplaySwitch: Decodable {
+    let value: Bool?
+
+    init(from decoder: Decoder) throws {
+        value = try? decoder.singleValueContainer().decode(Bool.self)
     }
 }
