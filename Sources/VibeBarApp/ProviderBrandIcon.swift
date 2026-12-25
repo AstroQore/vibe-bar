@@ -73,11 +73,16 @@ enum ProviderBrandIcon {
 
     static func image(
         for tool: ToolType,
+        tokenPlanVariant: TencentTokenPlanVariant? = nil,
         size: NSSize = NSSize(width: 16, height: 16),
         tint: NSColor? = nil,
         appearance: NSAppearance? = nil
     ) -> NSImage? {
-        image(for: tool.markSource, size: size, tint: tint, appearance: appearance)
+        var source = tool.markSource
+        if tool == .tencentTokenPlan, let tokenPlanVariant {
+            source = MarkSource(resourceName: tokenPlanVariant.iconResourceName, drawScale: source.drawScale)
+        }
+        return image(for: source, size: size, tint: tint, appearance: appearance)
     }
 
     static func image(
@@ -503,11 +508,13 @@ struct ToolBrandIconView: View {
     /// clear that on its own — Codex's teal is 2.06:1 on white, and Ollama's
     /// near-black 1.22:1 on a dark list.
     var brandColored: Bool = false
+    var tokenPlanVariant: TencentTokenPlanVariant?
 
     var body: some View {
         Group {
             if let image = ProviderBrandIcon.image(
                 for: tool,
+                tokenPlanVariant: tokenPlanVariant,
                 size: NSSize(width: size, height: size),
                 tint: brandColored
                     ? ProviderBrandIcon.brandAccent(for: tool)
@@ -542,6 +549,7 @@ struct ToolBrandBadge: View {
     var iconSize: CGFloat = 17
     var containerSize: CGFloat = 24
     var brandColored: Bool = false
+    var tokenPlanVariant: TencentTokenPlanVariant?
 
     var body: some View {
         // Render the brand glyph naked — AQ flagged that the
@@ -552,7 +560,8 @@ struct ToolBrandBadge: View {
         // `containerSize` frame is kept so call sites that align
         // multiple badges horizontally don't shift after the
         // chrome comes off.
-        ToolBrandIconView(tool: tool, size: effectiveIconSize, brandColored: brandColored)
+        ToolBrandIconView(tool: tool, size: effectiveIconSize, brandColored: brandColored,
+                          tokenPlanVariant: tokenPlanVariant)
             .frame(width: containerSize, height: containerSize, alignment: .center)
             .accessibilityHidden(true)
     }
@@ -672,7 +681,7 @@ struct BrandLogoIconView: View {
         if let mark = logo.brandMark {
             BrandMarkIconView(mark: mark, size: size)
         } else {
-            ToolBrandIconView(tool: logo.tool, size: size)
+            ToolBrandIconView(tool: logo.tool, size: size, tokenPlanVariant: .from(bucketID: logo.bucketId))
         }
     }
 }
@@ -688,7 +697,7 @@ struct QuotaBrandIconView: View {
         if let mark = BrandMark.subProvider(tool: tool, bucketID: bucketID) {
             BrandMarkIconView(mark: mark, size: size)
         } else {
-            ToolBrandIconView(tool: tool, size: size)
+            ToolBrandIconView(tool: tool, size: size, tokenPlanVariant: .from(bucketID: bucketID))
         }
     }
 }

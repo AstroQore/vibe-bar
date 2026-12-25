@@ -180,7 +180,7 @@ enum MenuBarNativeRenderer {
         case let .provider(tool): return ProviderBrandIcon.image(for: tool, size: size, tint: tint, appearance: appearance)
         case let .brand(logo):
             if let mark = logo.brandMark { return ProviderBrandIcon.image(for: mark, size: size, tint: tint, appearance: appearance) }
-            return ProviderBrandIcon.image(for: logo.tool, size: size, tint: tint, appearance: appearance)
+            return ProviderBrandIcon.image(for: logo.tool, tokenPlanVariant: .from(bucketID: logo.bucketId), size: size, tint: tint, appearance: appearance)
         case .app: return ProviderBrandIcon.image(for: MenuBarItemKind.compact, size: size, tint: tint, appearance: appearance)
         }
     }
