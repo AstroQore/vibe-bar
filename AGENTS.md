@@ -1002,59 +1002,48 @@ and e-ink rows. A new countdown call site reads that property, never
 ### Whole-window estimates
 
 `QuotaCapacityEstimator` estimates what a whole window holds: the tokens and
-API-list-price cost this Mac's ledger attributes to the pool since the window
-began (`resetAt − rawWindowSeconds`), divided by the share used. The join
-between the quota axis and the usage axis is one table,
-`QuotaCapacityAttributionTable` — Codex 5 Hours / Weekly ↔ Codex + ChatGPT
-Work; Claude 5 Hours / Weekly ↔ Claude Code + Claude Cowork; Claude's Opus,
-Sonnet and Fable weekly limits ↔ the same harnesses, models containing that
-family name; AntiGravity's Gemini and Claude + GPT pools ↔ AntiGravity rows
-by model family. A bucket without a row gets no estimate.
+API-list-price cost attributable to the quota pool, divided by the increase
+in used percentage since the window started or last refilled.
+`QuotaCapacityAttributionTable` maps buckets to their usage harnesses and,
+for model-scoped Claude and AntiGravity buckets, model families.
 
-**It is a lower bound of the window, from this Mac's usage only.** The web
-and desktop apps, cloud tasks and other machines draw on the same pool
-without reaching this ledger, so local tokens ÷ used share understates the
-window, and the UI says "this Mac's usage only". Other skews, stated rather
-than corrected: Claude Code rows billed to an API key rather than the
-subscription inflate it; usage after the last cost scan (15-minute cadence)
-is missing until the next one; Codex Spark usage is counted in the Codex pool
-because the code has no evidence it is not. No figure is given — the reason
-is an enum — under 5% used, at 100% (later calls may be paid from credits),
-without a window start, for a window not started, without attribution,
-when the ledger does not reach back to the window start (it began later, or
-the start falls in days already folded into daily rollups), with nothing
-attributed in the window, when another account of the same provider had a
-window overlapping this one and was read during it (`multipleAccounts` — the
-ledger has no account dimension, so one Mac's usage would be counted against
-every account's window), when the allowance refilled inside the window at a
-time not known to within 30 minutes or the reads leave a gap over 12 hours
-that could hide such a refill (`refilledMidWindow`), in privacy mode, or
-without a ledger. With a single account in use the estimate is unaffected.
+An estimate is approximate. Provider shares are rounded, and logs may be
+missing or copied between machines. Usage rows have no subscription account
+field. For a full peer with provider usage, every quota record received since
+counting began must name exactly one account of that provider, under the
+portable tag bound to this reading. A matching record must already have been
+held when counting began or before the peer's first use in the window.
+A write-only probe may contribute when every active full device's current
+quota record is known and together they identify just that portable account.
+An estimate that counts a probe carries an unverified-writer flag. If any
+contributing peer fails these checks, or the local reading has a device-local
+tag, the estimate uses this device's usage. Revoked devices are excluded.
+Overlapping local accounts withhold the estimate.
 
-**A refill inside the window moves the counting start.** A reset credit or an
-early provider reset refills the allowance while the scheduled reset stays,
-so `resetAt − window` would still name the old fill's start and count its
-tokens against the new share. `QuotaCapacityEstimator.countingStart` reads
-only what is already recorded — the bucket's used-percent reads
-(`observationsByAccountBucket`: a fall of two points or more between reads),
-its cycles (`historyByAccountBucket`: one completed inside the window,
-bracketed by `resetDetails` or exact when a credit receipt is attached) and
-the account's credit events (`resetRedemptions`: receipts are exact,
-inferred ones bracketed by `observedAfter`). Events within five minutes of
-the window start are the reset that began it. The latest refill inside the
-window, bracketed within 30 minutes, makes its first-read-after the counting
-start (the minutes before that read are left out, keeping a lower bound);
-anything less certain is `refilledMidWindow`.
+The ledger uses the existing sync index winner order for published event
+copies and includes raw local detail that is absent from that projection.
+Remote requests without portable identity and unsplittable aggregate buckets
+are omitted. A lagging peer contributes only its available eligible detail.
+The second containing the counting start is retained for compatibility with
+the local ledger's start rule. The second containing a fractional cutoff is
+excluded because its rows could have arrived after the quota reading.
 
-The query (`UsageEventLedger.quotaWindowUsage`) is a range scan of
-`usage_events_tool_ts_idx` for one tool and one window plus two `MIN`
-lookups. `AppEnvironment.scheduleCapacityEstimates` runs it off the main
-actor after a refresh, caches the answer per (account, bucket) stamped with
-the window start and `contentRevision()`, re-queries only when either moved,
-and publishes `capacityEstimates` only on change. Cards read the dictionary;
-nothing queries while drawing. The card shows a reliable estimate as one
-caption line and nothing otherwise; MCP `quota.get` with `includeForecast`
-carries `capacityEstimate` with its basis or reason.
+A refill uses the same account and bucket's timeline, completed cycles and
+credit events. A narrower compatible bracket replaces the encompassing drop,
+and an exact credit inside that bracket begins counting at the receipt with a
+zero baseline. A nonzero post-refill observation supplies the baseline when
+counting begins at that observation. Brackets wider than 30 minutes and gaps
+over 12 hours withhold the estimate. At least five percentage points of
+increase are required, which limits integer quantization noise.
+
+Capacity and product figures require a complete local scan and no pending
+rollup rebuild. Later incomplete scans can retain a compatible previous
+estimate. Erase revokes readiness. Capacity ledger queries run on the ledger
+actor and are cached by account and bucket, counting start, reading cutoff,
+receipt evidence and local and sync revisions, including identity backfill.
+A local sum can be reused up to the next request. Results stay bound to their
+source reading and account configuration. Cards format the caption in the
+current locale when drawing. MCP also checks the returned quota reading.
 
 ### Session index refresh
 

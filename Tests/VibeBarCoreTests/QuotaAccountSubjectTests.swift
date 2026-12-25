@@ -56,6 +56,30 @@ final class QuotaAccountSubjectTests: XCTestCase {
         SyncQuota.accountHash(local, scalar: scalar, device: "synthetic-device")
     }
 
+    func testFirstAcceptedRefillMovesProductCountingStartAtQueryTime() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let service = service(home, QuotaSubjectTestVault().store(), enabled: { false })
+        let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3_600)
+        let reset = start.addingTimeInterval(18_000)
+        let before = start.addingTimeInterval(1_200)
+        let refill = start.addingTimeInterval(1_500)
+        service.storeReading(snapshot(nil, 70, before, reset: reset), now: before)
+        let current = service.storeReading(snapshot(nil, 10, refill, reset: reset),
+                                           now: refill.addingTimeInterval(2))
+        await service.finishPersistence()
+
+        let bucket = try XCTUnwrap(current.buckets.first)
+        let key = SubscriptionHistoryKey(accountId: current.accountId, bucketId: bucket.id)
+        XCTAssertEqual(service.observationsByAccountBucket[key]?.last?.sampledAt, refill.addingTimeInterval(2))
+        XCTAssertTrue(service.historyByAccountBucket[key]?.contains {
+            $0.completedAt == refill.addingTimeInterval(2) && $0.creditRedemptionDate == nil
+        } == true)
+        let counting = service.capacityCountingStart(for: current, bucket: bucket, windowStart: start)
+        XCTAssertEqual(counting, .from(refill, baselineUsedPercent: 10))
+        XCTAssertEqual(QuotaProductLocalUsage.countingFrom(bucket: bucket, privacyMode: false,
+            sharedWithOtherAccount: false, countingStart: counting), refill)
+    }
+
     func testRestoresPortableReadingAndClearsVaultWithoutPuttingEmailInCache() async throws {
         let home = try makeTemporaryVibeBarHome()
         let vault = QuotaSubjectTestVault()

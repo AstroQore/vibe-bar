@@ -37,7 +37,7 @@ enum SettingsSectionID: String {
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
         case .googleAI: "Google AI"
-        case .xAI: "SpaceXAI"
+        case .xAI: ToolType.grok.vendorName
         case .metaAI: "Meta AI"
         case .cognition: "Cognition"
         case .mistralAI: "Mistral AI"
@@ -113,7 +113,7 @@ enum SettingsDestination: Hashable {
             case .codex: return "OpenAI"
             case .claude: return "Anthropic"
             case .gemini: return "Google AI"
-            case .grok: return "SpaceXAI"
+            case .grok: return ToolType.grok.vendorName
             case .muse: return "Meta AI"
             case .devin: return "Cognition"
             case .mistralVibe: return "Mistral AI"
@@ -529,7 +529,7 @@ struct SettingsView: View {
                     }
 
                     if selectedSection == .xAI {
-                    settingsSection("SpaceXAI") {
+                    settingsSection(ToolType.grok.vendorName) {
                         coreProviderSummary(
                             representative: .grok,
                             healthProviders: [.grok]
@@ -620,10 +620,10 @@ struct SettingsView: View {
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .grok)
                         } label: {
-                            Label(L10n.Settings.checkConnections(company: "SpaceXAI"), systemImage: "checkmark.circle")
+                            Label(L10n.Settings.checkConnections(company: ToolType.grok.vendorName), systemImage: "checkmark.circle")
                         }
 
-                        Link(L10n.Settings.openStatusPage(company: "SpaceXAI"),
+                        Link(L10n.Settings.openStatusPage(company: ToolType.grok.vendorName),
                              destination: ToolType.grok.statusPageURL)
                             .font(.caption2)
                     }

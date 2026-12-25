@@ -17,7 +17,7 @@ public enum PricingProviderFamily: String, Codable, CaseIterable, Sendable, Iden
         case .codex: "OpenAI · ChatGPT Agentic"
         case .claude: "Anthropic · Claude"
         case .gemini: "Google AI · Gemini Web"
-        case .grok: "SpaceXAI · Grok"
+        case .grok: "\(ToolType.grok.vendorName) · Grok"
         case .antigravity: "Google AI · AntiGravity"
         case .muse: "Meta AI · Muse Code"
         case .mistral: "Mistral AI · Mistral Vibe"

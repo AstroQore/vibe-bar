@@ -76,7 +76,7 @@ public struct QuotaProductLocalUsage: Sendable, Equatable {
         guard !privacyMode, !sharedWithOtherAccount, !bucket.notStarted,
               bucket.hasPercentage, !bucket.hasRollingReset,
               let windowStart = QuotaCapacityEstimator.windowStart(for: bucket),
-              case .from(let start) = countingStart
+              case .from(let start, _) = countingStart
         else { return nil }
         return max(start, windowStart)
     }

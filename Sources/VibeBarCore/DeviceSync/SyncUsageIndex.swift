@@ -15,6 +15,7 @@ struct SyncUsageAttachment: Sendable, Equatable {
     var useLegacyTotals = true
     var excludedLegacyDevices: Set<String> = []
     var excludedDevices: Set<String> = []
+    var revokedDevices: Set<String> = []
 }
 
 extension SyncStore {
@@ -528,7 +529,7 @@ extension SyncStore {
         }
     }
 
-    private static func chooseWinners(_ db: SyncDatabase, unpublishedLocal: String?) throws {
+    static func chooseWinners(_ db: SyncDatabase, unpublishedLocal: String?) throws {
         let fallback = unpublishedLocal == nil ? "" : """
             AND e.device!=?
             AND NOT EXISTS (SELECT 1 FROM usage_local_ids WHERE id=d.id)
