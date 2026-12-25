@@ -224,6 +224,7 @@ public struct CostUsageScanCache: Codable {
     private var detachedEntries: [String: FileEntry]?
     private var database: CostUsageScanCacheDatabase?
     private var recoveredDamage = false
+    private var recordedCacheWitness = true
     private var preserveLegacyEntries = false
     private var hasUnseenLegacyEntries = false
     var canCompleteScan: Bool {
@@ -233,7 +234,9 @@ public struct CostUsageScanCache: Codable {
     }
 
     var allowsHistoryReplacement: Bool {
-        header.historyEvidenceLost != true && !hasUnseenLegacyEntries
+        guard recordedCacheWitness, header.historyEvidenceLost != true,
+              !hasUnseenLegacyEntries, let database else { return false }
+        return !database.hasHistoricalLoss() && database.isUsable
     }
 
     public var schemaVersion: Int { header.schemaVersion }
@@ -394,6 +397,11 @@ public struct CostUsageScanCache: Codable {
         let keys = detachedEntries.map { Array($0.keys) }
             ?? (protectLegacy ? database?.discardableKeys() : database?.keys()) ?? []
         for key in keys where !knownKeys.contains(key) {
+            if let entry = database?.entry(key),
+               entry.events.contains(where: { event in cutoff.map { event.date >= $0 } ?? true }) {
+                // This row was the last witness for a source absent from the scan.
+                header.historyEvidenceLost = true
+            }
             setEntry(nil, forKey: key)
         }
         guard protectLegacy, let database else { return }
@@ -454,6 +462,23 @@ public struct CostUsageScanCache: Codable {
         cacheDirectory(homeDirectory: homeDirectory).appendingPathComponent("\(tool.rawValue).json")
     }
 
+    // The witness survives loss of the whole cache directory. Its presence
+    // makes a missing header ambiguous even if no quarantine copy survives.
+    private static func cacheWitnessURL(_ database: URL) -> URL {
+        database.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scan-cache-\(database.deletingPathExtension().lastPathComponent).seen")
+    }
+
+    private static func recordCacheWitness(_ url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        do {
+            try Data().write(to: url, options: .withoutOverwriting)
+            return true
+        } catch {
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
     public static func load(
         homeDirectory: String, tool: ToolType, retentionDays: Int? = nil
     ) -> CostUsageScanCache {
@@ -467,6 +492,8 @@ public struct CostUsageScanCache: Codable {
         cache.detachedEntries = nil
         let url = fileURL(homeDirectory: homeDirectory, tool: tool)
         let cutoff = CostUsageScanner.retentionCutoff(now: now, retentionDays: retentionDays)
+        let witness = cacheWitnessURL(url)
+        let cacheWasSeen = FileManager.default.fileExists(atPath: witness.path)
         guard let database = CostUsageScanCacheDatabase(url: url) else { return cache }
         cache.database = database
         // Hashed legacy keys predate source-kind metadata. An AntiGravity
@@ -474,8 +501,11 @@ public struct CostUsageScanCache: Codable {
         cache.preserveLegacyEntries = tool == .antigravity
         let legacy = legacyFileURL(homeDirectory: homeDirectory, tool: tool)
         var header = database.readHeader()
-        if database.invalidHeader,
-           database.recoverHeader(to: cache.header, quarantiningLegacy: legacy) {
+        if database.invalidHeader || (header == nil && database.hasCommittedCheckpoint()) {
+            guard database.recoverHeader(to: cache.header, quarantiningLegacy: legacy) else {
+                cache.database = nil
+                return cache
+            }
             header = database.readHeader()
         }
         cache.recoveredDamage = database.recoveredDamage
@@ -485,7 +515,7 @@ public struct CostUsageScanCache: Codable {
         }
         if header == nil {
             // The quarantine may have completed immediately before a crash.
-            if database.recoveredDamage || !LastGoodStateFile(url: url, maxBytes: .max).quarantinedNames().isEmpty
+            if cacheWasSeen || database.recoveredDamage || !LastGoodStateFile(url: url, maxBytes: .max).quarantinedNames().isEmpty
                 || !LastGoodStateFile(url: legacy, maxBytes: .max).quarantinedNames().isEmpty {
                 cache.header.historyEvidenceLost = true
             }
@@ -523,6 +553,9 @@ public struct CostUsageScanCache: Codable {
                 database.reset(to: cache.header, cutoff: cutoff)
             }
         }
+        if header != nil || cache.header.historyEvidenceLost == true {
+            cache.recordedCacheWitness = recordCacheWitness(witness)
+        }
         return cache
     }
 
@@ -533,6 +566,7 @@ public struct CostUsageScanCache: Codable {
         }
         let url = Self.fileURL(homeDirectory: homeDirectory, tool: tool)
         guard let database = CostUsageScanCacheDatabase(url: url) else { return }
+        _ = Self.recordCacheWitness(Self.cacheWitnessURL(url))
         database.replace(with: detachedEntries, header: header)
     }
 
@@ -543,6 +577,10 @@ public struct CostUsageScanCache: Codable {
         }
         guard dirty else { return }
         save(homeDirectory: homeDirectory, tool: tool)
+        if let database, database.isUsable, !database.checkpointFailed {
+            let url = Self.fileURL(homeDirectory: homeDirectory, tool: tool)
+            recordedCacheWitness = Self.recordCacheWitness(Self.cacheWitnessURL(url))
+        }
         dirty = false
     }
 

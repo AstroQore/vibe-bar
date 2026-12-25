@@ -43,10 +43,12 @@ public enum CostUsageScanner {
             SafeLog.warn("Usage scan could not complete cross-file deduplication for \(tool.rawValue)")
         }
         if snapshot != nil || tool == .codex || tool == .claude {
-            let complete = snapshot?.scanCoverage?.isComplete == true && !Task.isCancelled
+            let coverage = snapshot?.scanCoverage
+            let complete = coverage?.isComplete == true && !Task.isCancelled
             if let ledger = eventSink as? UsageEventLedger {
-                await ledger.scanPassFinished(tool: tool, complete: complete,
-                                              allowsHistoryReplacement: snapshot?.scanCoverage?.allowsHistoryReplacement != false)
+                let liveSourcesComplete = (coverage?.liveSourcesComplete ?? coverage?.isComplete) == true
+                await ledger.scanPassFinished(tool: tool, complete: liveSourcesComplete && !Task.isCancelled,
+                                              allowsHistoryReplacement: complete)
             } else {
                 await eventSink?.scanPassFinished(tool: tool, complete: complete)
             }
@@ -315,8 +317,8 @@ public enum CostUsageScanner {
         }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .codex)
         var snapshot = countingGuardianCopies(aggregator).snapshot(jsonlFilesFound: files.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         return snapshot
     }
 
@@ -394,7 +396,7 @@ public enum CostUsageScanner {
             spans.append((first, last))
         }
 
-        func coverage(isComplete: Bool) -> CostScanCoverage {
+        func coverage(isComplete: Bool, allowsHistoryReplacement: Bool = true) -> CostScanCoverage {
             var days: Set<Date> = []
             var reachedThrough: Date?
             for span in spans.sorted(by: { $0.start < $1.start }) {
@@ -410,7 +412,9 @@ public enum CostUsageScanner {
                 }
                 reachedThrough = max(reachedThrough ?? span.end, span.end)
             }
-            return CostScanCoverage(isComplete: isComplete, coveredDays: days)
+            var coverage = CostScanCoverage(isComplete: isComplete && allowsHistoryReplacement, coveredDays: days)
+            if !allowsHistoryReplacement { coverage.liveSourcesComplete = isComplete }
+            return coverage
         }
 
         static func rolloutStart(fileName: String, calendar: Calendar) -> Date? {
@@ -1190,8 +1194,8 @@ public enum CostUsageScanner {
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .claude)
         guard deduplication.aggregate(into: &aggregator) else { return nil }
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         return snapshot
     }
 
@@ -1427,8 +1431,8 @@ public enum CostUsageScanner {
         }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .gemini)
         var snapshot = aggregator.snapshot(jsonlFilesFound: allFiles.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         return snapshot
     }
 
@@ -1876,8 +1880,8 @@ public enum CostUsageScanner {
         }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .grok)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
-        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         snapshot.scanCoverage?.grokDesktopShares = desktopDays
         return snapshot
     }
@@ -2366,8 +2370,8 @@ public enum CostUsageScanner {
         }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .noQuotaHarness)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         return snapshot
     }
 
@@ -2838,8 +2842,8 @@ public enum CostUsageScanner {
         }
         cache.saveIfDirty(homeDirectory: homeDirectory, tool: .mistralVibe)
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
-        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         return snapshot
     }
 
@@ -3889,8 +3893,8 @@ public enum CostUsageScanner {
         if let ledger, await ledger.failedToIngestDuringPass(.antigravity) {
             allDatabasesRead = false
         }
-        snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead && cache.canCompleteScan)
-        snapshot.scanCoverage?.allowsHistoryReplacement = cache.allowsHistoryReplacement
+        snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead && cache.canCompleteScan,
+                                                  allowsHistoryReplacement: cache.allowsHistoryReplacement)
         snapshot.scanCoverage?.stepMoves = movedUsage
         snapshot.scanCoverage?.returningMoves = returningMoves
         return snapshot

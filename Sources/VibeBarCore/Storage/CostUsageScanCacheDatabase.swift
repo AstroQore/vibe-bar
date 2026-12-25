@@ -72,6 +72,9 @@ final class CostUsageScanCacheDatabase {
                CREATE TABLE IF NOT EXISTS scan_header (
                    id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL
                );
+               CREATE TABLE IF NOT EXISTS scan_checkpoint (
+                   id INTEGER PRIMARY KEY CHECK (id = 1), history_evidence_lost INTEGER NOT NULL
+               );
                CREATE TABLE IF NOT EXISTS scan_entries (
                    key TEXT PRIMARY KEY, mtime REAL NOT NULL, size INTEGER NOT NULL,
                    usage_version INTEGER, rollout_version INTEGER, moved_usage BLOB,
@@ -131,10 +134,10 @@ final class CostUsageScanCacheDatabase {
         guard begin() else { return false }
         defer { rollback() }
         invalidHeader = false
-        _ = readHeader()
+        let header = readHeader()
         guard !failed else { return false }
         // Another connection may have repaired it while we waited.
-        guard invalidHeader else { return true }
+        guard header == nil else { return true }
         let fm = FileManager.default
         guard !["-wal", "-shm"].contains(where: { fm.fileExists(atPath: url.path + $0) }) else { return false }
         do {
@@ -142,20 +145,9 @@ final class CostUsageScanCacheDatabase {
         } catch {
             return false
         }
-        // An undecodable header cannot identify a previously imported JSON
-        // generation. Preserve any leftover separately rather than replay it
-        // over the SQLite rows that survived.
-        do {
-            let old = try LegacyScanCacheJSON(url: legacy)
-            let store = LastGoodStateFile(url: legacy, maxBytes: .max)
-            guard case .quarantined = quarantineLegacy(legacy, generation: old.generation, using: store) else {
-                return false
-            }
-        } catch is LegacyScanCacheJSON.Missing {
-            // No leftover to preserve.
-        } catch {
-            return false
-        }
+        // Capture a leftover generation for cleanup only after the repair
+        // commits. The checkpoint prevents import even if cleanup fails.
+        let leftover = try? LegacyScanCacheJSON(url: legacy)
         // Write a valid header in the repair transaction. There is no
         // intermediate "unmigrated" state for a competing scan to observe.
         guard db.exec("""
@@ -169,8 +161,23 @@ final class CostUsageScanCacheDatabase {
             invalidHeader = true
             return false
         }
+        if let leftover {
+            _ = quarantineLegacy(legacy, generation: leftover.generation,
+                                 using: LastGoodStateFile(url: legacy, maxBytes: .max))
+        }
         recoveredDamage = true
         return true
+    }
+
+    func hasCommittedCheckpoint() -> Bool {
+        query("SELECT 1 FROM scan_checkpoint WHERE id = 1") { _ in true } == true
+            || query("SELECT 1 FROM scan_entries LIMIT 1") { _ in true } == true
+    }
+
+    func hasHistoricalLoss() -> Bool {
+        query("SELECT history_evidence_lost FROM scan_checkpoint WHERE id = 1") {
+            sqlite3_column_int($0, 0) != 0
+        } == true
     }
 
     func keys() -> [String] { keys("SELECT key FROM scan_entries") }
@@ -306,9 +313,9 @@ final class CostUsageScanCacheDatabase {
     }
 
     func reset(to header: Header, cutoff: Date?) {
-        mutate("DELETE FROM scan_entries WHERE key NOT IN (SELECT key FROM scan_legacy_entries)")
-        // A live source must be re-parsed under the new policy. Keep its
-        // retained events available if the source has already gone away.
+        // Invalidate the fingerprints while keeping evidence of each source
+        // until discovery can prove it is still available or retention expires.
+        mutate("INSERT OR IGNORE INTO scan_legacy_entries SELECT key FROM scan_entries")
         invalidateLegacyFingerprints()
         if let cutoff { expireLegacyEntries(legacyKeys(), before: cutoff) }
         commit(header)
@@ -339,7 +346,14 @@ final class CostUsageScanCacheDatabase {
     }
 
     @discardableResult
-    func commit(_ header: Header) -> Bool {
+    func commit(_ proposed: Header) -> Bool {
+        var header = proposed
+        // The marker survives a missing header and serializes the sticky
+        // evidence across writers that may have loaded an older header.
+        if begin(), hasHistoricalLoss() { header.historyEvidenceLost = true }
+        mutate("INSERT OR REPLACE INTO scan_checkpoint VALUES (1, ?)") {
+            sqlite3_bind_int($0, 1, header.historyEvidenceLost == true ? 1 : 0)
+        }
         if let payload = try? encoder.encode(header) {
             mutate("INSERT OR REPLACE INTO scan_header VALUES (1, ?)") { bind(payload, $0, 1) }
         } else {

@@ -238,7 +238,8 @@ final class CostScanCachePerformanceTests: XCTestCase {
         try FileManager.default.removeItem(at: sqlite)
 
         let migrated = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, retentionDays: 0)
-        XCTAssertEqual(migrated?.scanCoverage?.isComplete, true)
+        XCTAssertEqual(migrated?.scanCoverage?.isComplete, false)
+        XCTAssertEqual(migrated?.scanCoverage?.liveSourcesComplete, true)
         if archive {
             let archived = home.appendingPathComponent(".codex/archived_sessions")
             try FileManager.default.createDirectory(at: archived, withIntermediateDirectories: true)
@@ -252,14 +253,94 @@ final class CostScanCachePerformanceTests: XCTestCase {
             let next = await CostUsageScanner.scan(
                 tool: .codex, homeDirectory: home.path, now: now, retentionDays: 0, eventSink: ledger
             )
-            XCTAssertEqual(next?.scanCoverage?.isComplete, true)
+            XCTAssertEqual(next?.scanCoverage?.isComplete, false)
             let complete = await ledger.quotaCapacityScanIsComplete(for: .codex)
             let ready = try await ledger.quotaCapacityReady(for: .codex)
             XCTAssertTrue(complete)
             XCTAssertTrue(ready)
             XCTAssertEqual(next?.allTimeRequests, archive ? 1 : 0)
             let reopened = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex, retentionDays: 0)
-            XCTAssertNil(reopened.entries[oldKey])
+            XCTAssertEqual(reopened.entries[oldKey]?.events.count, 1)
+        }
+    }
+
+    func testLossyRecoveryKeepsHistoryAndRollupPendingAcrossReopen() async throws {
+        for damage in ["sqlite", "invalid-json", "skipped-entry", "missing", "pruned"] {
+            try await assertLossyRecoveryPreservesAccounting(damage: damage)
+        }
+    }
+
+    private func assertLossyRecoveryPreservesAccounting(damage: String) async throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let timestamp = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        let sessions = home.appendingPathComponent(".codex/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let live = sessions.appendingPathComponent("live.jsonl")
+        let removed = sessions.appendingPathComponent("removed.jsonl")
+        let log = #"{"timestamp":"\#(timestamp)","type":"event_msg","payload":{"type":"token_count","model":"gpt-5","info":{"last_token_usage":{"input_tokens":1000,"output_tokens":100}}}}"#
+        try log.write(to: live, atomically: true, encoding: .utf8)
+        try log.replacingOccurrences(of: "1000", with: "2000")
+            .write(to: removed, atomically: true, encoding: .utf8)
+        let ledgerFile = home.appendingPathComponent("ledger.sqlite3")
+        let ledger = try UsageEventLedger(url: ledgerFile)
+        let initial = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
+        let before = try XCTUnwrap(initial)
+        let point = try XCTUnwrap(before.dailyHistory.first)
+        XCTAssertGreaterThan(point.costUSD, 0)
+        XCTAssertEqual(before.allTimeRequests, 2)
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        try await ledger.rollupAndPrune(now: now.addingTimeInterval(86_400), detailDays: 0, retentionDays: 30)
+        let usageBefore = try await ledger.summary(filter)
+        try executeCacheSQL(
+            """
+            INSERT INTO ledger_meta(key, value) VALUES ('rollup_rebuild_pending:codex', '1');
+            DELETE FROM ingested_files WHERE tool = 'codex';
+            """,
+            at: ledgerFile
+        )
+
+        let historyFile = home.appendingPathComponent("cost_history.json")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let day = formatter.string(from: point.date)
+        let json = #"{"schemaVersion":2,"calculationVersion":\#(CostUsagePricing.calculationVersion),"historyCorrectionVersion":7,"entries":[{"tool":"codex","date":"\#(day)","costUSD":\#(point.costUSD),"totalTokens":\#(point.totalTokens)}]}"#
+        try json.write(to: historyFile, atomically: true, encoding: .utf8)
+
+        let sqlite = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .codex)
+        let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .codex)
+        switch damage {
+        case "sqlite":
+            try Data(repeating: 65, count: 4096).write(to: sqlite)
+        case "invalid-json":
+            try FileManager.default.removeItem(at: sqlite)
+            try Data("{".utf8).write(to: legacy)
+        case "skipped-entry":
+            try FileManager.default.removeItem(at: sqlite)
+            try Data(#"{"schemaVersion":9,"entries":{"removed.jsonl":{}}}"#.utf8).write(to: legacy)
+        case "missing":
+            try FileManager.default.removeItem(at: sqlite)
+        default:
+            break
+        }
+        try FileManager.default.removeItem(at: removed)
+        for _ in 0..<2 {
+            let reopened = try UsageEventLedger(url: ledgerFile)
+            let history = CostHistoryStore(fileURL: historyFile)
+            let scan = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: reopened)
+            let snapshot = try XCTUnwrap(scan)
+            XCTAssertEqual(snapshot.scanCoverage?.isComplete, false, damage)
+            let saved = await history.mergeAndAugment(snapshot, retentionDays: 30)
+            await history.flushPendingWrites()
+            XCTAssertEqual(saved.allTimeTokens, before.allTimeTokens, damage)
+            XCTAssertEqual(saved.allTimeCostUSD, before.allTimeCostUSD, damage)
+            let pending = try await reopened.isRollupRebuildPending(.codex)
+            XCTAssertTrue(pending, damage)
+            let usage = try await reopened.summary(filter)
+            XCTAssertGreaterThanOrEqual(usage.realTotalTokens, usageBefore.realTotalTokens, damage)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(usage.costMicros), try XCTUnwrap(usageBefore.costMicros), damage)
         }
     }
 
@@ -285,6 +366,26 @@ final class CostScanCachePerformanceTests: XCTestCase {
         }
     }
 
+    func testMissingHeaderDoesNotReplayLegacyAfterEveryRowWasRemoved() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let date = Date()
+        var old = CostUsageScanCache()
+        old.store([event(date)], for: "old.jsonl", mtime: date, size: 42)
+        let legacy = try writeLegacy(old, home: home)
+        let saved = try Data(contentsOf: legacy)
+        let imported = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
+        XCTAssertEqual(imported.entries.count, 1)
+        let sqlite = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .codex)
+        try executeCacheSQL("DELETE FROM scan_entries; DELETE FROM scan_header", at: sqlite)
+        try saved.write(to: legacy)
+
+        let repaired = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
+        XCTAssertTrue(repaired.entries.isEmpty)
+        XCTAssertFalse(repaired.allowsHistoryReplacement)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
     func testDamagedLegacyDefersHistoricalReplacementAfterReopen() async throws {
         let home = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -294,8 +395,8 @@ final class CostScanCachePerformanceTests: XCTestCase {
         let first = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, retentionDays: 0)
         XCTAssertEqual(first?.scanCoverage?.isComplete, false)
         let reopened = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, retentionDays: 0)
-        XCTAssertEqual(reopened?.scanCoverage?.isComplete, true)
-        XCTAssertEqual(reopened?.scanCoverage?.allowsHistoryReplacement, false)
+        XCTAssertEqual(reopened?.scanCoverage?.isComplete, false)
+        XCTAssertEqual(reopened?.scanCoverage?.liveSourcesComplete, true)
     }
 
     func testPruneRemovesEmptyRecoveredEntryWithUnlimitedRetention() throws {
@@ -312,6 +413,25 @@ final class CostScanCachePerformanceTests: XCTestCase {
         let reopened = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex, retentionDays: 0)
         XCTAssertTrue(reopened.entries.isEmpty)
         XCTAssertTrue(reopened.canCompleteScan)
+    }
+
+    func testRetentionEmptiedLegacyEntryDoesNotBlockCoverage() throws {
+        let home = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-30 * 86_400)
+        var old = CostUsageScanCache(retentionDays: 0)
+        old.store([event(oldDate)], for: "vanished.pb", mtime: oldDate, size: 42)
+        let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .antigravity)
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(old).write(to: legacy)
+
+        var migrated = CostUsageScanCache.load(homeDirectory: home.path, tool: .antigravity, retentionDays: 7, now: now)
+        XCTAssertEqual(migrated.lastKnownEvents(for: "vanished.pb")?.count, 0)
+        migrated.prune(known: [], cutoff: CostUsageScanner.retentionCutoff(now: now, retentionDays: 7))
+        migrated.saveIfDirty(homeDirectory: home.path, tool: .antigravity)
+        XCTAssertNil(migrated.lastKnownEvents(for: "vanished.pb"))
+        XCTAssertTrue(migrated.allowsHistoryReplacement)
     }
 
     func testLegacyCheckpointFailureDoesNotLoseRotatedUsageOrPublishedCost() async throws {
@@ -368,6 +488,7 @@ final class CostScanCachePerformanceTests: XCTestCase {
             try executeCacheSQL("""
                 DELETE FROM scan_entries;
                 DELETE FROM scan_header;
+                DELETE FROM scan_checkpoint;
                 CREATE TRIGGER block_header BEFORE INSERT ON scan_header
                 BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END;
                 """, at: sqlite)
@@ -392,17 +513,13 @@ final class CostScanCachePerformanceTests: XCTestCase {
         }
         let next = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
         let recovered = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
-        XCTAssertEqual(next?.scanCoverage?.isComplete, true)
-        XCTAssertEqual(next?.scanCoverage?.allowsHistoryReplacement, !corruptHeader)
-        if corruptHeader {
-            XCTAssertEqual(recovered.entries[rotatedKey]?.events.first?.input, 2_000)
-            let displayedAfterRecovery = await history.mergeAndAugment(try XCTUnwrap(next), retentionDays: 30)
-            await history.flushPendingWrites()
-            XCTAssertEqual(displayedAfterRecovery.allTimeCostUSD, before.allTimeCostUSD)
-            XCTAssertEqual(displayedAfterRecovery.allTimeTokens, before.allTimeTokens)
-        } else {
-            XCTAssertNil(recovered.entries[rotatedKey])
-        }
+        XCTAssertEqual(next?.scanCoverage?.isComplete, false)
+        XCTAssertEqual(next?.scanCoverage?.liveSourcesComplete, true)
+        XCTAssertEqual(recovered.entries[rotatedKey]?.events.first?.input, 2_000)
+        let displayedAfterRecovery = await history.mergeAndAugment(try XCTUnwrap(next), retentionDays: 30)
+        await history.flushPendingWrites()
+        XCTAssertEqual(displayedAfterRecovery.allTimeCostUSD, before.allTimeCostUSD)
+        XCTAssertEqual(displayedAfterRecovery.allTimeTokens, before.allTimeTokens)
     }
 
     private func executeCacheSQL(_ sql: String, at url: URL) throws {
@@ -566,10 +683,13 @@ final class CostScanCachePerformanceTests: XCTestCase {
         let line = #"{"timestamp":"2025-11-05T06:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":100,"output_tokens":100}}}}"# + "\n"
         let now = Date(timeIntervalSince1970: 1_762_339_200)
         func compare(_ count: Int) async {
-            let incremental = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+            var incremental = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
             CostUsageScanCache.eraseAll(homeDirectory: home.path)
-            let rebuilt = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+            var rebuilt = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
             XCTAssertEqual(incremental?.allTimeRequests, count)
+            XCTAssertEqual(rebuilt?.scanCoverage?.isComplete, false)
+            incremental?.scanCoverage = nil
+            rebuilt?.scanCoverage = nil
             XCTAssertEqual(incremental, rebuilt)
         }
 
