@@ -544,6 +544,7 @@ enum KimiResponseParser {
 
         var buckets: [QuotaBucket] = []
         if let weekly = makeBucket(
+            observedAt: now,
             id: "kimi.weekly",
             title: "Weekly",
             shortLabel: "Wk",
@@ -556,6 +557,7 @@ enum KimiResponseParser {
             let label = rate.window?.shortLabel ?? "5h"
             let title = rate.window?.title ?? "5 Hours"
             if let bucket = makeBucket(
+                observedAt: now,
                 id: "kimi.rate",
                 title: title,
                 shortLabel: label,
@@ -681,6 +683,7 @@ enum KimiResponseParser {
     }
 
     private static func makeBucket(
+        observedAt: Date,
         id: String,
         title: String,
         shortLabel: String,
@@ -704,7 +707,7 @@ enum KimiResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: windowSeconds,
-            amount: QuotaAmount(used: reportedUsed, limit: limit)
+            amount: QuotaAmount(used: reportedUsed, limit: limit, unit: .other, observedAt: observedAt)
         )
     }
 

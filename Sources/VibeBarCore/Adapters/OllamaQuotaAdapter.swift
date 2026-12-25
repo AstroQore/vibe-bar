@@ -180,7 +180,7 @@ enum OllamaResponseParser {
     private static let dollarNumber = #"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"#
     private static let walletHeading = #"<h[1-6]\b[^>]*>\s*Usage credits\s*(?:<span\b[^>]*>\s*([^<]*)</span\s*>\s*)?</h[1-6]\s*>"#
 
-    static func parse(html: String, now _: Date) throws -> Snapshot {
+    static func parse(html: String, now: Date) throws -> Snapshot {
         let page = html.replacingOccurrences(
             of: #"(?is)<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>"#,
             with: "",
@@ -196,7 +196,7 @@ enum OllamaResponseParser {
             ?? capture(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, in: page)
 
         var buckets: [QuotaBucket] = []
-        if let monthly = parseWindow(["Monthly usage", "Free usage"], in: page, supportsDollarRatio: true) {
+        if let monthly = parseWindow(["Monthly usage", "Free usage"], in: page, dollarObservation: now) {
             buckets.append(QuotaBucket(
                 id: "ollama.monthly",
                 title: "Monthly",
@@ -245,12 +245,12 @@ enum OllamaResponseParser {
     private static func parseWindow(
         _ labels: [String],
         in page: String,
-        supportsDollarRatio: Bool = false
+        dollarObservation: Date? = nil
     ) -> (percent: Double, resetAt: Date?, blockedByWeek: Bool, amount: QuotaAmount?)? {
         let nextLabel = #">\s*(?:\#(usageLabels)|Monthly credits used)\s*<"#
         for label in labels {
             guard let chunk = content(after: #">\s*\#(label)\s*<"#, in: page, stoppingAt: nextLabel) else { continue }
-            let amount = supportsDollarRatio ? dollarUsage(in: chunk) : nil
+            let amount = dollarObservation.flatMap { dollarUsage(in: chunk, observedAt: $0) }
             let percent = capture(#"([0-9]+(?:\.[0-9]+)?)\s*%\s*used\b"#, in: chunk).flatMap(Double.init)
                 ?? amount.map { min(100, $0.used / $0.limit * 100) }
                 ?? capture(#"(?<![-\w])width\s*:\s*([0-9]+(?:\.[0-9]+)?)%"#, in: chunk).flatMap(Double.init)
@@ -266,13 +266,15 @@ enum OllamaResponseParser {
         return nil
     }
 
-    private static func dollarUsage(in chunk: String) -> QuotaAmount? {
-        let amounts = captures(#"\$(\#(dollarNumber))\s+of\s+\$(\#(dollarNumber))\s+used\b"#, in: chunk)
-        guard amounts.count == 2,
-              let used = usd(amounts[0]), let limit = usd(amounts[1]), limit > 0,
+    private static func dollarUsage(in chunk: String, observedAt: Date) -> QuotaAmount? {
+        let amounts = captures(#"((?:[-−]\s*)?\$\#(dollarNumber))\s+of\s+(\$\#(dollarNumber))\s+used\b"#, in: chunk)
+        guard amounts.count == 2, let dollar = amounts[0].firstIndex(of: "$"),
+              let used = usd(String(amounts[0].suffix(from: amounts[0].index(after: dollar)))),
+              let limit = usd(String(amounts[1].dropFirst())), limit > 0,
               (used / limit).isFinite
         else { return nil }
-        return QuotaAmount(used: used, limit: limit, currencyCode: "USD")
+        return QuotaAmount(used: used, limit: limit, currencyCode: "USD", unit: .currency("USD"),
+                           observedAt: observedAt, isProviderReading: dollar == amounts[0].startIndex)
     }
 
     private static func parseWallet(_ page: String) -> (plan: String?, credits: OllamaCreditUsage?) {

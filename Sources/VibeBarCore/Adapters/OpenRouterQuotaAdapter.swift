@@ -33,8 +33,10 @@ public struct OpenRouterQuotaAdapter: QuotaAdapter {
 
         let baseURL = Self.resolveBaseURL(environment: environment, settings: settings)
         let credits = try await fetchCredits(baseURL: baseURL, apiKey: apiKey)
+        let creditsObservedAt = now()
         let keyStats = try? await fetchKeyStats(baseURL: baseURL, apiKey: apiKey)
-        let snapshot = OpenRouterResponseParser.snapshot(credits: credits, keyStats: keyStats)
+        let snapshot = OpenRouterResponseParser.snapshot(credits: credits, keyStats: keyStats,
+                                                         creditsObservedAt: creditsObservedAt, keyObservedAt: now())
 
         return AccountQuota(
             accountId: account.id,
@@ -156,7 +158,8 @@ enum OpenRouterResponseParser {
 
     static func snapshot(
         credits: OpenRouterCredits,
-        keyStats: OpenRouterKeyStats?
+        keyStats: OpenRouterKeyStats?,
+        creditsObservedAt: Date = Date(), keyObservedAt: Date = Date()
     ) -> Snapshot {
         var buckets: [QuotaBucket] = []
 
@@ -170,7 +173,8 @@ enum OpenRouterResponseParser {
                 shortLabel: "Key",
                 usedPercent: usage / limit * 100,
                 groupTitle: "\(money(usage)) / \(money(limit))",
-                amount: QuotaAmount(used: keyStats.usage, limit: limit, currencyCode: "USD")
+                amount: QuotaAmount(used: keyStats.usage, limit: limit, currencyCode: "USD",
+                                    unit: .currency("USD"), observedAt: keyObservedAt)
             ))
         }
 
@@ -183,7 +187,8 @@ enum OpenRouterResponseParser {
                 shortLabel: "Credits",
                 usedPercent: used / credits.totalCredits * 100,
                 groupTitle: "\(money(remaining)) left",
-                amount: QuotaAmount(used: used, limit: credits.totalCredits, currencyCode: "USD")
+                amount: QuotaAmount(used: credits.totalUsage, limit: credits.totalCredits, currencyCode: "USD",
+                                    unit: .currency("USD"), observedAt: creditsObservedAt)
             ))
         }
 

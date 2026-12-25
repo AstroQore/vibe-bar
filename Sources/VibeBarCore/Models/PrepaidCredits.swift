@@ -147,6 +147,7 @@ extension ProviderExtras {
         }
         var extras = current ?? ProviderExtras(tool: .claude)
         extras.subscriptionCredits = .claude(prepaid: .unread(reason, last: last), promotions: promotions)
+        extras.subscriptionCreditsObservedAt = previous.subscriptionCreditsObservedAt
         return extras
     }
 }

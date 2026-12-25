@@ -201,7 +201,7 @@ enum MimoResponseParser {
             resetAt: detail?.periodEnd,
             rawWindowSeconds: 30 * 86_400,
             quantity: limit > 0 ? QuotaQuantity(used: used, remaining: max(0, limit - max(0, used)), limit: limit) : nil,
-            amount: QuotaAmount(used: item.used?.value, limit: limit)
+            amount: QuotaAmount(used: item.used?.value, limit: limit, unit: .other, observedAt: now)
         )
 
         return Snapshot(buckets: [bucket], planName: detail?.planName)

@@ -17,6 +17,8 @@ public enum QuotaCacheStore {
         /// When `subscriptionCredits` was read. `queriedAt` also moves when a
         /// single bucket is replaced. Older caches lack it and use `queriedAt`.
         var subscriptionCreditsReadAt: Date?
+        var subscriptionCreditsObservedAt: Date?
+        var amountProviderScope: String?
         var apiCredits: APICredits?
         /// The daily usage split (ChatGPT Agentic). Decoded leniently: a
         /// copy this build cannot read is dropped, never the quota.
@@ -25,7 +27,7 @@ public enum QuotaCacheStore {
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
             case subscriptionCredits, readingID, mixedSources, breaksSubjectContinuity, requiresBindingForEmailTag, subscriptionCreditsReadAt
-            case apiCredits
+            case apiCredits, subscriptionCreditsObservedAt, amountProviderScope
         }
 
         init(from decoder: Decoder) throws {
@@ -43,6 +45,8 @@ public enum QuotaCacheStore {
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
             subscriptionCredits = try? c.decodeIfPresent(SubscriptionCredits.self, forKey: .subscriptionCredits)
             subscriptionCreditsReadAt = try? c.decodeIfPresent(Date.self, forKey: .subscriptionCreditsReadAt)
+            subscriptionCreditsObservedAt = try? c.decodeIfPresent(Date.self, forKey: .subscriptionCreditsObservedAt)
+            amountProviderScope = try? c.decodeIfPresent(String.self, forKey: .amountProviderScope)
             apiCredits = try? c.decodeIfPresent(APICredits.self, forKey: .apiCredits)
             usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
         }
@@ -61,6 +65,8 @@ public enum QuotaCacheStore {
             self.ollamaCredits = quota.ollamaCredits
             self.subscriptionCredits = quota.providerExtras?.subscriptionCredits
             self.subscriptionCreditsReadAt = subscriptionCredits == nil ? nil : quota.providerExtras?.updatedAt
+            self.subscriptionCreditsObservedAt = quota.providerExtras?.subscriptionCreditsObservedAt
+            self.amountProviderScope = quota.amountProviderScope
             self.apiCredits = quota.providerExtras?.tool == quota.tool ? quota.providerExtras?.apiCredits : nil
             self.usageBreakdown = quota.usageBreakdown
         }
@@ -77,7 +83,8 @@ public enum QuotaCacheStore {
                 providerExtras: subscriptionCredits != nil || apiCredits != nil
                     ? ProviderExtras(tool: tool, updatedAt: subscriptionCreditsReadAt ?? queriedAt,
                                      ollamaCredits: tool == .ollama ? ollamaCredits : nil,
-                                     subscriptionCredits: subscriptionCredits, apiCredits: apiCredits)
+                                     subscriptionCredits: subscriptionCredits, apiCredits: apiCredits,
+                                     subscriptionCreditsObservedAt: subscriptionCreditsObservedAt)
                     : ollamaCredits.map {
                         ProviderExtras(tool: .ollama, updatedAt: queriedAt, ollamaCredits: $0)
                     },
@@ -86,6 +93,7 @@ public enum QuotaCacheStore {
                 usageBreakdown: usageBreakdown
             )
             quota.readingID = readingID
+            quota.amountProviderScope = amountProviderScope
             quota.requiresBindingForEmailTag = requiresBindingForEmailTag == true
             quota.emailCoversAllBuckets = mixedSources != true
             quota.breaksSubjectContinuity = breaksSubjectContinuity == true

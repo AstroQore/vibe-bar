@@ -50,6 +50,38 @@ public actor DeviceSyncQuotaService {
     private var publicationAccounts: [String: String] = [:]
     private static let publicationAccountsKey = "quota_publication_accounts"
 
+    private struct AmountIdentity: Equatable {
+        let tag: String
+        let providerScope: String?
+        /// On a transition, require a new provider observation after the
+        /// transition was detected. This also covers an intervening local tag.
+        let amountsAfter: Int64
+
+        var wire: SyncJSON {
+            SyncJSON.object(["tag": .string(tag), "after": .int(amountsAfter)])
+                .setting("scope", providerScope.map(SyncJSON.string))
+        }
+
+        init(tag: String, amountsAfter: Int64, providerScope: String? = nil) {
+            self.tag = tag
+            self.providerScope = providerScope
+            self.amountsAfter = amountsAfter
+        }
+
+        init?(_ wire: SyncJSON) {
+            guard let tag = wire["tag"]?.text, let after = wire["after"]?.number else { return nil }
+            self.init(tag: tag, amountsAfter: after, providerScope: wire["scope"]?.text)
+        }
+
+        func replacingTag(_ next: String, scope: String?, now: Int64) -> Self {
+            let after = next == tag ? amountsAfter : max(amountsAfter, now)
+            return .init(tag: next, amountsAfter: after, providerScope: scope)
+        }
+    }
+
+    private var amountIdentities: [String: AmountIdentity] = [:]
+    private static let amountIdentitiesKey = "quota_amount_identities"
+
     public init(engine: DeviceSyncEngine) {
         self.engine = engine
     }
@@ -74,11 +106,35 @@ public actor DeviceSyncQuotaService {
         publication = nil
         publishedWire = nil
         publicationAccounts = [:]
+        amountIdentities = [:]
     }
 
     public func hasPendingPublication() -> Bool { pending || forecastPending }
 
+    private func rememberedAmountIdentities() async throws -> [String: AmountIdentity] {
+        try await engine.store.metadata(Self.amountIdentitiesKey)?
+            .dictionary?.reduce(into: [:]) { $0[$1.key.text] = AmountIdentity($1.value) } ?? [:]
+    }
+
+    private func resolvedTags(_ accounts: [DeviceSyncLocalQuota], scalar: Data, device: String,
+                              includeAmounts: Bool, identities: [String: AmountIdentity]) -> [String: SyncQuota.ResolvedTag] {
+        Dictionary(accounts.map { account in
+            let slot = SyncQuota.deviceLocalAccountHash(account, scalar: scalar, device: device)
+            let saved = identities[slot]
+            let tag = SyncQuota.resolveTag(account, scalar: scalar, device: device, includeAmounts: includeAmounts,
+                cachedProviderTag: saved?.providerScope == account.snapshot?.amountProviderScope ? saved?.tag : nil)
+            return (account.identity.id, tag)
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var readIncludesAmounts = false
+
     public func read(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date()) async throws -> DeviceSyncQuotaSelection {
+        try await read(local: local, enabled: enabled, now: now, includeAmounts: false)
+    }
+
+    package func read(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date(),
+                      includeAmounts: Bool) async throws -> DeviceSyncQuotaSelection {
         guard enabled, let group = await group(), let time = SyncQuota.seconds(now) else { return .init() }
         let revision = await engine.collectionRevision(SyncQuota.collection)
         let members = ([group.local] + group.peers).map {
@@ -86,7 +142,7 @@ public actor DeviceSyncQuotaService {
         }
         let forecastRevision = await engine.collectionRevision(SyncQuotaForecast.collection)
         let day = time / SyncQuotaForecast.day
-        if readRevision == revision, readForecastRevision == forecastRevision,
+        if !includeAmounts, !readIncludesAmounts, readRevision == revision, readForecastRevision == forecastRevision,
            readMembers == members, readLocal == local, readDay == day,
            let readAt, readAt <= time, time < nextReadChange { return previousSelection }
         let heads = try await engine.store.visibleHeads(collection: SyncQuota.collection)
@@ -127,11 +183,14 @@ public actor DeviceSyncQuotaService {
         var shared: [String: DeviceSyncQuotaSnapshot] = [:]
         var evidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence] = [:]
         var boundReadingIDs: [String: UUID] = [:]
+        let identities = includeAmounts ? try await rememberedAmountIdentities() : [:]
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id, includeAmounts: includeAmounts, identities: identities)
         for account in local {
-            let hash = SyncQuota.accountHash(account, scalar: group.scalar, device: group.local.id)
+            guard let tag = tags[account.identity.id] else { continue }
+            let hash = tag.hash
             let key = SyncQuota.Key(tool: account.identity.tool, accountHash: hash)
             guard let candidate = winners.removeValue(forKey: key) else { continue }
-            let ownEntry = SyncQuota.entry(account, scalar: group.scalar, device: group.local.id, now: time)
+            let ownEntry = SyncQuota.entry(account, scalar: group.scalar, device: group.local.id, now: time, tag: tag)
             let own = ownEntry.flatMap { entry -> DeviceSyncQuotaSnapshot? in
                 guard !entry.buckets.isEmpty else { return nil }
                 return entry.snapshot(source: DeviceSyncOrigin(group.local))
@@ -151,7 +210,9 @@ public actor DeviceSyncQuotaService {
             for bucket in selected.buckets {
                 let id = SyncQuotaForecast.laneID(tool: key.tool, account: hash, bucket: bucket.id)
                 // Local evidence never travels through the publication gate.
-                let ownLane = account.trustedEvidence(for: bucket.id).map {
+                let ownLane = account.trustedEvidence(for: bucket.id, after: includeAmounts
+                    ? identities[SyncQuota.deviceLocalAccountHash(account, scalar: group.scalar, device: group.local.id)]?.amountsAfter
+                    : nil).map {
                     SyncQuotaForecast.Lane(tool: key.tool, account: hash, bucket: bucket.id, evidence: $0, now: time)
                 }
                 let lanes = [ownLane].compactMap { $0 } + group.peers.compactMap { forecastPeers[$0.id]?.lanes[id] }
@@ -159,6 +220,7 @@ public actor DeviceSyncQuotaService {
                     SyncQuotaForecast.Lane.merged(lanes, accountID: account.identity.id, now: time)
             }
         }
+        readIncludesAmounts = includeAmounts
         let capacitySources = try await capacitySources(local: local, group: group, heads: heads, time: time)
         readForecastRevision = forecastRevision
         readDay = day
@@ -236,6 +298,13 @@ public actor DeviceSyncQuotaService {
     public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, presentation: SyncQuotaPresentation? = nil,
                         sharedPool: DeviceSyncQuotaSharedPool? = nil, identityReady: Bool = true,
                         now: Date = Date()) async throws {
+        try await publish(local: local, enabled: enabled, presentation: presentation,
+                          sharedPool: sharedPool, identityReady: identityReady, now: now, includeAmounts: false)
+    }
+
+    package func publish(local: [DeviceSyncLocalQuota], enabled: Bool, presentation: SyncQuotaPresentation? = nil,
+                         sharedPool: DeviceSyncQuotaSharedPool? = nil, identityReady: Bool = true,
+                         now: Date = Date(), includeAmounts: Bool) async throws {
         guard identityReady, !publishing, let group = await group(), let time = SyncQuota.seconds(now), !publishing else { return }
         publishing = true
         defer { publishing = false }
@@ -247,18 +316,43 @@ public actor DeviceSyncQuotaService {
             publishedWire = stored
             publicationAccounts = try await engine.store.metadata(Self.publicationAccountsKey)?
                 .dictionary?.reduce(into: [:]) { $0[$1.key.text] = $1.value.text } ?? [:]
+            amountIdentities = try await rememberedAmountIdentities()
             didLoadPublication = true
         }
         var entries: [SyncQuota.Key: SyncQuota.Entry] = [:]
         var desiredAccounts: [String: String] = [:]
+        var amountEligible: Set<SyncQuota.Key> = []
         var replacements: [String: SyncQuota.Key] = [:]
         var knownAccounts = publicationAccounts
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id,
+                                includeAmounts: includeAmounts, identities: amountIdentities)
         if enabled {
+            var identities = amountIdentities
             for account in local {
-                guard let entry = SyncQuota.publishableEntry(account, scalar: group.scalar, device: group.local.id, now: time),
+                let localHash = SyncQuota.deviceLocalAccountHash(account, scalar: group.scalar, device: group.local.id)
+                guard let resolved = tags[account.identity.id] else { continue }
+                let tag = resolved.hash
+                let prior: AmountIdentity
+                if let remembered = identities[localHash] {
+                    prior = remembered
+                } else {
+                    let previous = publication?.entries.filter { $0.tool == account.identity.tool } ?? []
+                    let associated = previous.first {
+                        publicationAccounts[$0.accountHash] == localHash || $0.accountHash == localHash
+                    }
+                    let fallback = previous.count == 1 && local.filter { $0.identity.tool == account.identity.tool }.count == 1
+                        ? previous.first : nil
+                    prior = .init(tag: (associated ?? fallback)?.accountHash ?? tag, amountsAfter: 0)
+                }
+                let barrier = prior.tag == tag ? time : max(time, SyncQuota.latestAmountObservation(in: account, now: time) ?? 0)
+                let identity = prior.replacingTag(tag, scope: resolved.providerScope, now: barrier)
+                identities[localHash] = identity
+                guard let entry = SyncQuota.publishableEntry(account, scalar: group.scalar, device: group.local.id, now: time,
+                                                             includeAmounts: includeAmounts,
+                                                             amountsAfter: identity.amountsAfter, tag: resolved),
                       entries[entry.key].map({ $0.fetchedAt < entry.fetchedAt }) ?? true else { continue }
                 entries[entry.key] = entry
-                let localHash = SyncQuota.deviceLocalAccountHash(account, scalar: group.scalar, device: group.local.id)
+                if resolved.permitsAmounts { amountEligible.insert(entry.key) } else { amountEligible.remove(entry.key) }
                 desiredAccounts[entry.accountHash] = localHash
                 replacements[localHash] = entry.key
                 // Before this version a writer may have no metadata yet.
@@ -269,24 +363,36 @@ public actor DeviceSyncQuotaService {
                     if knownAccounts[hash] == nil { knownAccounts[hash] = localHash }
                 }
             }
+            if identities != amountIdentities {
+                try await engine.store.setMetadata(Self.amountIdentitiesKey, .object(Dictionary(
+                    uniqueKeysWithValues: identities.map { (SyncJSONKey($0.key), $0.value.wire) }
+                )))
+                amountIdentities = identities
+            }
         }
         let previous = publication?.entries ?? []
         var removed = false
         var changed = false
-        var retagged: Set<SyncQuota.Key> = []
+        var retagged: [SyncQuota.Key: SyncQuota.Key] = [:]
         var switchedSubject = false
         let localCounts = Dictionary(grouping: local, by: { $0.identity.tool }).mapValues(\.count)
         for old in previous {
             guard let new = entries[old.key] else {
                 if let localHash = knownAccounts[old.accountHash], let replacement = replacements[localHash] {
-                    retagged.insert(old.key)
+                    retagged[old.key] = replacement
                     switchedSubject = switchedSubject || (old.accountHash != localHash && replacement.accountHash != localHash)
                     if !SyncQuota.isRecent(old.fetchedAt, now: time) { switchedSubject = true }
-                } else if knownAccounts[old.accountHash] == nil, localCounts[old.tool] == 1,
+                } else if localCounts[old.tool] == 1,
+                          includeAmounts || old.tool == .codex || knownAccounts[old.accountHash] == nil,
                           previous.filter({ $0.tool == old.tool }).count == 1,
-                          entries.keys.contains(where: { $0.tool == old.tool }),
+                          let replacement = entries.keys.first(where: { $0.tool == old.tool }),
                           SyncQuota.isRecent(old.fetchedAt, now: time) {
-                    retagged.insert(old.key)
+                    retagged[old.key] = replacement
+                    if let oldSlot = knownAccounts[old.accountHash], oldSlot != desiredAccounts[replacement.accountHash],
+                       !old.extras.deviceLocal, entries[replacement]?.extras.deviceLocal == false,
+                       includeAmounts || old.tool == .codex {
+                        switchedSubject = true
+                    }
                 } else {
                     removed = true
                 }
@@ -294,7 +400,18 @@ public actor DeviceSyncQuotaService {
             }
             guard SyncQuota.isRecent(old.fetchedAt, now: time) else { removed = true; continue }
             // `last_attempt_at` alone is not a change; see `Entry.differs`.
-            if !new.differs(from: old) || old.fetchedAt > new.fetchedAt {
+            if includeAmounts {
+                let localHash = desiredAccounts[new.accountHash] ?? new.accountHash
+                let floor = amountEligible.contains(old.key) ? amountIdentities[localHash]?.amountsAfter ?? 0 : Int64.max
+                let eligibleOld = old.droppingStaleAmounts(now: time, after: floor)
+                let candidate = eligibleOld.reconcilingAmounts(with: new, now: time, keepQuota: old.fetchedAt > new.fetchedAt)
+                if candidate.differsForPublication(from: old, now: time) || eligibleOld != old {
+                    entries[old.key] = candidate
+                    changed = true
+                } else {
+                    entries[old.key] = eligibleOld
+                }
+            } else if !new.differs(from: old) || old.fetchedAt > new.fetchedAt {
                 entries[old.key] = old
             } else {
                 changed = true
@@ -317,7 +434,7 @@ public actor DeviceSyncQuotaService {
         let decision = localGrok?.xSubscription == false && sharedPool?.name == SyncQuotaSharedPool.xSubscriptionName
             && sharedPool?.percentFrom == nil ? nil : sharedPool
         var pool = enabled ? SyncQuota.sharedPool(decision, local: local, entries: entries,
-                                                  scalar: group.scalar, device: group.local.id) : nil
+                                                  scalar: group.scalar, device: group.local.id, tags: tags) : nil
         // Only a record that will exist carries the arrangement.
         if !entries.isEmpty, arrangement != publication?.presentation || pool != publication?.sharedPool { changed = true }
         pending = changed || removed || !retagged.isEmpty || added
@@ -337,11 +454,25 @@ public actor DeviceSyncQuotaService {
         if let publication, let publishedAt = publication.publishedAt, time < publishedAt + SyncQuota.minimumInterval,
            !replacesCursorWithGrok, !exitsUnifiedPool, !replacesExpired, !switchedSubject {
             guard removed else { return }
+            let desired = entries
             let retained = previous.filter {
-                (eligibleEntries[$0.key] != nil || retagged.contains($0.key)) && SyncQuota.isRecent($0.fetchedAt, now: time)
+                (eligibleEntries[$0.key] != nil || (!includeAmounts && retagged[$0.key] != nil))
+                    && SyncQuota.isRecent($0.fetchedAt, now: time)
             }
             deferred = changed || !retagged.isEmpty || added
-            entries = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0) })
+            entries = Dictionary(uniqueKeysWithValues: retained.map { old in
+                guard includeAmounts else { return (old.key, old) }
+                let localHash = knownAccounts[old.accountHash] ?? old.accountHash
+                let floor = amountEligible.contains(old.key) ? amountIdentities[localHash]?.amountsAfter ?? 0 : Int64.max
+                return (old.key, old.droppingStaleAmounts(now: time, after: floor))
+            })
+            // A mixed removal cannot split a tag replacement across commits.
+            if includeAmounts {
+                for replacement in retagged.values {
+                    if let entry = desired[replacement] { entries[replacement] = entry }
+                }
+                entries = SyncQuota.cappedPublicationEntries(entries)
+            }
             arrangement = enabled ? withRetiredProviders(publication.presentation) : nil
             // Keep the previous pool when all its rows survive. When Cursor
             // leaves a unified pool, derive the current Grok-only decision
@@ -354,11 +485,11 @@ public actor DeviceSyncQuotaService {
                 }
                     ? pool : nil
             } ?? SyncQuota.sharedPool(decision, local: local, entries: entries,
-                                     scalar: group.scalar, device: group.local.id)
+                                     scalar: group.scalar, device: group.local.id, tags: tags)
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
         let next = SyncQuota.Record(publishedAt: time, entries: sorted, presentation: arrangement, sharedPool: pool)
-        let payload = try next.fittedWire(withoutAmounts: true)
+        let payload = try next.fittedWire(withoutAmounts: !includeAmounts)
         // Compare the fitted shape to the actual committed bytes. In
         // particular a discarded share or a change to only last_attempt_at
         // must not trigger repeated publication.
@@ -424,6 +555,11 @@ public actor DeviceSyncQuotaService {
 
     public func publishForecast(local: [DeviceSyncLocalQuota], enabled: Bool, identityReady: Bool = true,
                                 now: Date = Date()) async throws {
+        try await publishForecast(local: local, enabled: enabled, identityReady: identityReady, now: now, includeAmounts: false)
+    }
+
+    package func publishForecast(local: [DeviceSyncLocalQuota], enabled: Bool, identityReady: Bool = true,
+                                 now: Date = Date(), includeAmounts: Bool) async throws {
         let collection = SyncQuotaForecast.collection
         guard identityReady, !forecastPublishing, let group = await group(),
               await engine.collectionKey(collection) != nil, let time = SyncQuota.seconds(now),
@@ -444,7 +580,10 @@ public actor DeviceSyncQuotaService {
                 SyncQuotaForecast.Lane(row, now: time, allowExpired: true).map { ($0.id, row) }
             }, uniquingKeysWith: { first, _ in first })
         }
-        let desired = forecastLanes(local, scalar: group.scalar, device: group.local.id, now: time).lanes.mapValues(\.wire)
+        let identities = includeAmounts ? try await rememberedAmountIdentities() : [:]
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id, includeAmounts: includeAmounts, identities: identities)
+        let desired = forecastLanes(local, scalar: group.scalar, device: group.local.id, now: time,
+                                    tags: tags, includeAmounts: includeAmounts, identities: identities).lanes.mapValues(\.wire)
         let previous = forecastPublication ?? [:]
         let deletes = previous.keys.filter { desired[$0] == nil }.sorted()
         let updates = desired.keys.filter { previous[$0] != desired[$0] }.sorted()
@@ -467,19 +606,22 @@ public actor DeviceSyncQuotaService {
     }
 
     private func forecastLanes(_ accounts: [DeviceSyncLocalQuota], scalar: Data, device: String,
-                               now: Int64) -> LocalLanes {
+                               now: Int64, tags: [String: SyncQuota.ResolvedTag], includeAmounts: Bool,
+                               identities: [String: AmountIdentity]) -> LocalLanes {
         let day = now / SyncQuotaForecast.day
-        if let localLanes, localLanes.day == day, localLanes.accounts == accounts,
+        if !includeAmounts, let localLanes, localLanes.day == day, localLanes.accounts == accounts,
            localLanes.time <= now, now < localLanes.nextExpiration { return localLanes }
         var nextExpiration = Int64.max
         var lanes: [String: SyncQuotaForecast.Lane] = [:]
         for account in accounts {
-            guard SyncQuota.portableAccountFields(account) != nil,
-                  let entry = SyncQuota.publishableEntry(account, scalar: scalar, device: device, now: now)
+            guard let tag = tags[account.identity.id], tag.portable,
+                  let entry = SyncQuota.publishableEntry(account, scalar: scalar, device: device, now: now, tag: tag)
             else { continue }
             nextExpiration = min(nextExpiration, SyncQuota.expiresAt(entry.fetchedAt))
+            let slot = SyncQuota.deviceLocalAccountHash(account, scalar: scalar, device: device)
+            let floor = includeAmounts ? identities[slot]?.amountsAfter : nil
             for bucket in entry.buckets {
-                guard let evidence = account.trustedEvidence(for: bucket.id) else { continue }
+                guard let evidence = account.trustedEvidence(for: bucket.id, after: floor) else { continue }
                 let lane = SyncQuotaForecast.Lane(tool: entry.tool, account: entry.accountHash,
                                                   bucket: bucket.id, evidence: evidence, now: now)
                 guard !lane.points.isEmpty || !lane.cycles.isEmpty else { continue }
@@ -489,7 +631,7 @@ public actor DeviceSyncQuotaService {
         let bounded = Dictionary(uniqueKeysWithValues: lanes.keys.sorted().prefix(SyncQuotaForecast.maximumLanes)
             .compactMap { id in lanes[id].map { (id, $0) } })
         let result = LocalLanes(time: now, day: day, nextExpiration: nextExpiration, accounts: accounts, lanes: bounded)
-        localLanes = result
+        if !includeAmounts { localLanes = result }
         return result
     }
 

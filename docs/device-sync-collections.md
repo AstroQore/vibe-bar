@@ -73,7 +73,7 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `accounts[].account` | 32-byte HMAC, unpadded base64url |
 | `accounts[].fetched_at` | Time of the successful observation |
 | `accounts[].plan` | Label, up to 96 UTF-8 bytes, or null |
-| `accounts[].buckets` | Up to 128 bucket objects |
+| `accounts[].buckets` | Up to 128 bucket objects. An account may carry a wallet with an empty bucket array |
 | `buckets[].id`, `title`, `short_label`, `group_title` | Bucket ID and labels, at most 160 bytes except short label (80) |
 | `buckets[].used_ppm` | Used fraction in parts per million, 0–1,000,000, or null |
 | `buckets[].reset_at`, `window_seconds` | Reported reset time and duration, or null |
@@ -85,10 +85,20 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `accounts[].state` | Optional refresh state: `ok`, `stale`, `refresh_failed` or `needs_sign_in` |
 | `accounts[].last_attempt_at` | Optional time of the writer's last refresh attempt, successful or not |
 | `accounts[].device_local` | Optional `true` when the account HMAC is `device-local` (see below); omitted otherwise |
+| `accounts[].credits` | Optional API or subscription wallets with separately timed balance and spend |
 | `accounts[].reset_credits` | Optional reset-credit inventory with its own observation time |
 | `buckets[].money` | Optional monetary or credit-denominated limit and remaining balance for this reading |
 | `presentation` | Optional record-level object: how the writer arranges its quota surfaces; see below |
 | `shared_pool` | Optional record-level object: which of the record's rows the writer draws as one shared pool; see below |
+
+`credits` carries up to eight wallets, one per `class` (`subscription` or
+`api`) and `unit`. Each has its own `observed_at` and at least one of a
+total, a grant list, or monthly spend. A signed total can represent debt.
+Inconsistent topped-up and granted subtotals drop independently of the total.
+Grants are sorted by expiry, with undated grants last, and limited to 32.
+Monthly spend carries its own observation time and a provider-reported period
+start. Grant identifiers, names, scope, billing links, and credit history stay
+on the device.
 
 `reset_credits` carries `observed_at`, `available` (0–1,000), and an optional
 `credits` array of at most 32 entries and no more than `available`. Each
@@ -103,6 +113,34 @@ the limit). Amounts are integer millionths. Both observation times must be
 in 1…now + 300. A bucket's final wire `used_ppm` must satisfy
 `abs((limit_micros - remaining_micros) * 1_000_000 - used_ppm * limit_micros) <= 5_000 * limit_micros`.
 A null percentage or a failed check drops only `money`.
+
+Each amount uses the time its source reported it. The projector accepts
+observations up to 30 days old. A carried reset inventory keeps its observed
+count and expiry detail, so the reader can apply per-credit expiry itself.
+The publisher also leaves window expiry to the reader. Bucket amounts require
+an explicit currency or provider credits and a measured, in-range value.
+The publisher checks the final integer percentage after rounding.
+
+Amount content changes qualify for publication under the usual 60-second
+throttle. When content is identical, its observation time qualifies only
+when it advances by more than six hours from the last acknowledged payload.
+Changing account tags breaks amount continuity, even through an intermediate
+device-local tag. The quota record removes the old tag and adds the new one
+together. An unambiguous Codex account switch also commits the replacement
+atomically when automatic discovery changes the local slot ID.
+
+The Mac uses one tag resolver for quota publication, peer matching, forecast
+lanes, and shared-pool rows. The production percentage path uses the legacy
+tag derivation for wire compatibility. The internal amount mode uses Unicode
+default mailbox case mapping and prefers the organization ID reported by a
+Claude web reading. A restored reading can reuse an organization tag only
+when the stored organization fingerprint matches. Devices with different
+identity evidence or different tag modes can publish separate rows.
+
+Codex publishes amounts only when the bearer reading's account matches the
+provider ID used in the tag. Cookie usage and reset responses lack that
+binding, so their wallet and reset observations remain local. The percentage
+path still publishes the bucket readings from its existing fallback.
 
 `shares` is an array of at most 16 objects `{"label": String, "used_ppm":
 Int}`, from the same observation as the bucket's percentage. Each

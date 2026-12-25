@@ -19,6 +19,15 @@ final class OllamaQuotaAdapterTests: XCTestCase {
     </section>
     """
 
+    func testSignedDollarCaptionCannotPublishPositiveAmount() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let html = "<div><span>Monthly usage</span><span>-$4 of $10 used</span></div>"
+        let snapshot = try OllamaResponseParser.parse(html: html, now: now)
+        let bucket = try XCTUnwrap(snapshot.buckets.first)
+        XCTAssertEqual(bucket.usedPercent, 40)
+        XCTAssertNil(SyncQuota.money(bucket.amount, usedPPM: 400_000, now: 1_800_000_000))
+    }
+
     func testWeeklyBlockAndLongModelListHaveIndependentResetTimes() throws {
         let html = """
         <span>Session usage</span><span>Weekly limit reached</span>

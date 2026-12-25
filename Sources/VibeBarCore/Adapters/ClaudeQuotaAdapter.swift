@@ -189,10 +189,11 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         } catch {
             throw QuotaError.parseFailure(String(describing: error))
         }
+        let resetObservedAt = Date()
         // Use the same session and the organization that actually returned usage,
         // including after a stale organization ID was replaced.
         let resolvedID = organizationID
-        async let prepaid = prepaidCredits(organizationID: resolvedID, cookieHeader: cookieHeader)
+        async let prepaid = prepaidObservation(organizationID: resolvedID, cookieHeader: cookieHeader)
         let webAccount = await webAccountInfo(organizationID: resolvedID, cookieHeader: cookieHeader)
         // Web path already has the cookie header in hand — pass it directly to
         // the routines fetcher to avoid a redundant keychain read.
@@ -203,9 +204,10 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         if let routines {
             replaceRoutinesBucket(in: &buckets, with: routinesBucket(from: routines))
         }
-        let extras = await ClaudeResponseParser.parseExtraUsage(data: data, prepaid: prepaid)
+        let (wallet, walletObservedAt) = await prepaid
+        let extras = ClaudeResponseParser.parseExtraUsage(data: data, prepaid: wallet, prepaidObservedAt: walletObservedAt)
 
-        return AccountQuota(
+        var quota = AccountQuota(
             accountId: account.id,
             tool: .claude,
             buckets: buckets,
@@ -214,13 +216,21 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
             queriedAt: Date(),
             error: nil,
             providerExtras: extras,
-            resetCredits: ClaudeResetCreditsParser.parse(data: data, buckets: buckets)
+            resetCredits: ClaudeResetCreditsParser.parse(data: data, buckets: buckets, now: resetObservedAt)
         )
+        quota.bindAmountProviderID(resolvedID)
+        return quota
     }
 
     /// Optional wallet lookup. A missing wallet, access error or timeout must
     /// never cause a login retry or discard the ordinary usage windows; the
     /// state says why there is no balance.
+    private func prepaidObservation(organizationID: String, cookieHeader: String) async -> (PrepaidCredits, Date?) {
+        let wallet = await prepaidCredits(organizationID: organizationID, cookieHeader: cookieHeader)
+        if case .unread = wallet { return (wallet, nil) }
+        return (wallet, Date())
+    }
+
     private func prepaidCredits(organizationID: String, cookieHeader: String) async -> PrepaidCredits {
         guard let url = URL(string: "https://claude.ai/api/organizations/\(organizationID)/prepaid/credits")
         else { return .unread(.notRequested) }

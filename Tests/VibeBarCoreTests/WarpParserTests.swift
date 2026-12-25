@@ -173,4 +173,22 @@ final class WarpParserTests: XCTestCase {
         XCTAssertEqual(snap.bonusNextExpiration, formatter.date(from: "2026-05-15T00:00:00Z"))
         XCTAssertEqual(snap.bonusNextExpirationRemaining, 15)
     }
+    func testInvalidBonusEntryCannotHideInValidSum() throws {
+        for bad in ["-10", "false", #""invalid""# ] {
+            let raw = Data("""
+            {"data":{"user":{"__typename":"UserOutput","user":{
+                "requestLimitInfo":{"requestLimit":100,"requestsUsedSinceLastRefresh":40},
+                "bonusGrants":[{"requestCreditsGranted":100,"requestCreditsRemaining":\(bad)}],
+                "workspaces":[{"bonusGrantsInfo":{"grants":[
+                    {"requestCreditsGranted":100,"requestCreditsRemaining":50}
+                ]}}]
+            }}}}
+            """.utf8)
+            let snapshot = try WarpResponseParser.parse(data: raw, now: now)
+            let bonus = try XCTUnwrap(WarpResponseParser.buckets(from: snapshot).buckets.first { $0.id == "warp.bonus" })
+            XCTAssertEqual(bonus.amount?.limit, 200)
+            XCTAssertFalse(try XCTUnwrap(bonus.amount).isPublishableReading)
+        }
+    }
+
 }

@@ -147,6 +147,7 @@ public enum WarpResponseParser {
         public var bonusNextExpiration: Date?
         public var bonusNextExpirationRemaining: Int
         public var updatedAt: Date
+        var bonusAmountsAreValid = false
     }
 
     public struct ParsedBuckets {
@@ -241,7 +242,7 @@ public enum WarpResponseParser {
             bonusCreditsTotal: bonus.total,
             bonusNextExpiration: bonus.nextExpiration,
             bonusNextExpirationRemaining: bonus.nextExpirationRemaining,
-            updatedAt: now
+            updatedAt: now, bonusAmountsAreValid: bonus.amountsAreValid
         )
     }
 
@@ -270,11 +271,13 @@ public enum WarpResponseParser {
             rawWindowSeconds: nil,
             groupTitle: primaryGroup,
             amount: snapshot.isUnlimited
-                ? nil : QuotaAmount(used: snapshot.requestsUsed, limit: snapshot.requestLimit)
+                ? nil : QuotaAmount(used: snapshot.requestsUsed, limit: snapshot.requestLimit,
+                                    unit: .other, observedAt: snapshot.updatedAt)
         ))
 
         if snapshot.bonusCreditsTotal > 0 || snapshot.bonusCreditsRemaining > 0 {
-            let bonusUsed = max(0, snapshot.bonusCreditsTotal - snapshot.bonusCreditsRemaining)
+            let (used, overflow) = snapshot.bonusCreditsTotal.subtractingReportingOverflow(snapshot.bonusCreditsRemaining)
+            let bonusUsed = max(0, overflow ? (snapshot.bonusCreditsRemaining < 0 ? Int.max : Int.min) : used)
             let bonusPercent: Double
             if snapshot.bonusCreditsTotal > 0 {
                 bonusPercent = min(100.0, max(0.0, Double(bonusUsed) / Double(snapshot.bonusCreditsTotal) * 100.0))
@@ -299,7 +302,8 @@ public enum WarpResponseParser {
                 resetAt: snapshot.bonusNextExpiration,
                 rawWindowSeconds: nil,
                 groupTitle: bonusGroup,
-                amount: QuotaAmount(used: bonusUsed, limit: snapshot.bonusCreditsTotal)
+                amount: QuotaAmount(remaining: Double(snapshot.bonusCreditsRemaining),
+                                    limit: Double(snapshot.bonusCreditsTotal), unit: .credits, observedAt: snapshot.updatedAt, isProviderReading: snapshot.bonusAmountsAreValid)
             ))
         }
 
@@ -313,6 +317,7 @@ public enum WarpResponseParser {
         let granted: Int
         let remaining: Int
         let expiration: Date?
+        let amountsAreValid: Bool
     }
 
     private struct BonusSummary {
@@ -320,31 +325,41 @@ public enum WarpResponseParser {
         let total: Int
         let nextExpiration: Date?
         let nextExpirationRemaining: Int
+        let amountsAreValid: Bool
     }
 
     private static func parseBonusCredits(from userObj: [String: Any]) -> BonusSummary {
         var grants: [BonusGrant] = []
-
-        if let bonusGrants = userObj["bonusGrants"] as? [[String: Any]] {
-            for grant in bonusGrants {
-                grants.append(parseBonusGrant(from: grant))
-            }
+        var containersAreValid = true
+        func appendGrants(_ raw: Any?) {
+            guard let raw, !(raw is NSNull) else { return }
+            guard let rows = raw as? [Any] else { containersAreValid = false; return }
+            let objects = rows.compactMap { $0 as? [String: Any] }
+            containersAreValid = containersAreValid && objects.count == rows.count
+            grants += objects.map(parseBonusGrant)
         }
 
-        if let workspaces = userObj["workspaces"] as? [[String: Any]] {
+        appendGrants(userObj["bonusGrants"])
+        if let raw = userObj["workspaces"], !(raw is NSNull) {
+            let rows = raw as? [Any] ?? []
+            let workspaces = rows.compactMap { $0 as? [String: Any] }
+            containersAreValid = raw is [Any] && rows.count == workspaces.count && containersAreValid
             for workspace in workspaces {
-                guard let bonusGrantsInfo = workspace["bonusGrantsInfo"] as? [String: Any],
-                      let workspaceGrants = bonusGrantsInfo["grants"] as? [[String: Any]] else {
-                    continue
-                }
-                for grant in workspaceGrants {
-                    grants.append(parseBonusGrant(from: grant))
-                }
+                guard let raw = workspace["bonusGrantsInfo"], !(raw is NSNull) else { continue }
+                guard let info = raw as? [String: Any] else { containersAreValid = false; continue }
+                appendGrants(info["grants"])
             }
         }
 
-        let totalRemaining = grants.reduce(0) { $0 + $1.remaining }
-        let totalGranted = grants.reduce(0) { $0 + $1.granted }
+        func sum(_ values: [Int]) -> Int {
+            values.reduce(0) { current, value in
+                let (total, overflow) = current.addingReportingOverflow(value)
+                if overflow { containersAreValid = false }
+                return overflow ? (value < 0 ? Int.min : Int.max) : total
+            }
+        }
+        let totalRemaining = sum(grants.map(\.remaining))
+        let totalGranted = sum(grants.map(\.granted))
 
         let expiring = grants.compactMap { grant -> (date: Date, remaining: Int)? in
             guard grant.remaining > 0, let expiration = grant.expiration else { return nil }
@@ -355,10 +370,7 @@ public enum WarpResponseParser {
         let nextExpirationRemaining: Int
         if let earliest = expiring.min(by: { $0.date < $1.date }) {
             let earliestKey = Int(earliest.date.timeIntervalSince1970)
-            let remaining = expiring.reduce(0) { result, item in
-                let key = Int(item.date.timeIntervalSince1970)
-                return result + (key == earliestKey ? item.remaining : 0)
-            }
+            let remaining = sum(expiring.filter { Int($0.date.timeIntervalSince1970) == earliestKey }.map(\.remaining))
             nextExpiration = earliest.date
             nextExpirationRemaining = remaining
         } else {
@@ -370,7 +382,8 @@ public enum WarpResponseParser {
             remaining: totalRemaining,
             total: totalGranted,
             nextExpiration: nextExpiration,
-            nextExpirationRemaining: nextExpirationRemaining
+            nextExpirationRemaining: nextExpirationRemaining,
+            amountsAreValid: containersAreValid && grants.allSatisfy(\.amountsAreValid)
         )
     }
 
@@ -378,7 +391,10 @@ public enum WarpResponseParser {
         let granted = intValue(grant["requestCreditsGranted"])
         let remaining = intValue(grant["requestCreditsRemaining"])
         let expiration = (grant["expiration"] as? String).flatMap(parseDate)
-        return BonusGrant(granted: granted, remaining: remaining, expiration: expiration)
+        let rawGrant = ProviderCount.exact(grant["requestCreditsGranted"])
+        let rawRemaining = ProviderCount.exact(grant["requestCreditsRemaining"])
+        let valid = rawGrant.map { total in rawRemaining.map { $0 >= 0 && $0 <= total } ?? false } ?? false
+        return BonusGrant(granted: granted, remaining: remaining, expiration: expiration, amountsAreValid: valid)
     }
 
     private static func intValue(_ value: Any?) -> Int {

@@ -405,7 +405,7 @@ private struct ZaiRawLimit: Decodable {
             usedPercent: computed,
             resetAt: resetAt,
             rawWindowSeconds: windowSeconds,
-            amount: QuotaAmount(remaining: remaining.map(Double.init), limit: usage.map(Double.init))
+            amount: QuotaAmount(remaining: remaining.map(Double.init), limit: usage.map(Double.init), unit: .other, observedAt: now)
         )
         // Annotate token-limit buckets with a group title so the UI
         // can disambiguate primary from session-window when both are

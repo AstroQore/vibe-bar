@@ -25,14 +25,16 @@ public enum ClaudeResetCreditsParser {
     public static func parse(data: Data, buckets: [QuotaBucket], now: Date = Date()) -> ResetCredits? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ember = root["cedar_ember"] as? [String: Any] else { return nil }
-        let grants = ember["grants"] as? [[String: Any]] ?? []
+        let reportedGrants = ember["grants"] as? [[String: Any]]
+        let grants = reportedGrants ?? []
         let bucketIDs = buckets.map(\.id)
         var tokens: [ResetCreditToken] = []
         var expirations: [Date] = []
         var available = 0
+        var observedCredits: [ResetCredits.Observation.Credit] = []
         for grant in grants {
             guard let rawID = grant["id"] as? String, !rawID.isEmpty,
-                  let left = intValue(grant["resets_left"]) else { continue }
+                  let left = ProviderCount.exact(grant["resets_left"]), (0...1_000).contains(left) else { return nil }
             let starts = parseDate(grant["starts_at"])
             let ends = parseDate(grant["ends_at"])
             let clears = (grant["clears"] as? [String] ?? []).flatMap { bucketIDsCleared(by: $0, in: bucketIDs) }
@@ -45,12 +47,18 @@ public enum ClaudeResetCreditsParser {
             let live = (starts.map { $0 <= now } ?? true) && (ends.map { $0 > now } ?? true)
             guard live, token.remaining > 0 else { continue }
             available += token.remaining
-            if let ends { expirations += Array(repeating: ends, count: token.remaining) }
+            if let ends {
+                expirations += Array(repeating: ends, count: token.remaining)
+                observedCredits += Array(repeating: .init(expiresAt: ends, clears: token.clears),
+                                         count: token.remaining)
+            }
         }
-        return ResetCredits(
+        let credits = ResetCredits(
             availableCount: available,
             availableExpirations: expirations.count == available ? expirations : nil,
             tokens: tokens)
+        guard reportedGrants != nil, tokens.count == grants.count else { return credits }
+        return credits.observed(at: now, credits: observedCredits)
     }
 
     /// Maps one of Claude's `clears` window names onto the bucket ids
@@ -73,14 +81,6 @@ public enum ClaudeResetCreditsParser {
     private static func uniqued(_ ids: [String]) -> [String] {
         var seen: Set<String> = []
         return ids.filter { seen.insert($0).inserted }
-    }
-
-    private static func intValue(_ raw: Any?) -> Int? {
-        switch raw {
-        case let n as NSNumber: return n.intValue
-        case let s as String: return Int(s)
-        default: return nil
-        }
     }
 
     private static let isoFractional: ISO8601DateFormatter = {

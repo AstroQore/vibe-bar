@@ -70,7 +70,7 @@ public enum CodexResetCreditsFetcher {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        guard let count = anyInt(root["available_count"]), count >= 0 else { return nil }
+        guard let count = ProviderCount.exact(root["available_count"]), count >= 0 else { return nil }
 
         let credits = (root["credits"] as? [[String: Any]]) ?? []
         let expirations = credits
@@ -88,20 +88,11 @@ public enum CodexResetCreditsFetcher {
         }
         return ResetCredits(availableCount: count, nextExpiresAt: expirations.first,
                                  availableExpirations: Array(expirations.prefix(count)), redemptions: redemptions)
+            .observed(at: now, credits: expirations.prefix(count).map { .init(expiresAt: $0) })
     }
 
     private static func isAvailable(_ raw: Any?) -> Bool {
         (raw as? String)?.caseInsensitiveCompare("available") == .orderedSame
-    }
-
-    private static func anyInt(_ raw: Any?) -> Int? {
-        switch raw {
-        case let n as NSNumber: return n.intValue
-        case let i as Int:      return i
-        case let d as Double:   return Int(d)
-        case let s as String:   return Int(s)
-        default:                return nil
-        }
     }
 
     private static let isoFractional: ISO8601DateFormatter = {

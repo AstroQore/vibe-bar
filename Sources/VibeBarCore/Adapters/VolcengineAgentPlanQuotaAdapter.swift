@@ -322,7 +322,7 @@ enum VolcengineAgentPlanResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: kind.windowSeconds,
-            amount: QuotaAmount(used: window.used, limit: quota)
+            amount: QuotaAmount(used: window.used, limit: quota, unit: .other, observedAt: Date())
         )
     }
 

@@ -262,7 +262,8 @@ enum CursorResponseParser {
             let scale = money ? 100.0 : 1
             return (
                 clampPercent(Double(used) / Double(limit) * 100),
-                QuotaAmount(used: Double(used) / scale, limit: Double(limit) / scale, currencyCode: money ? "USD" : nil)
+                QuotaAmount(used: Double(used) / scale, limit: Double(limit) / scale, currencyCode: money ? "USD" : nil,
+                            unit: money ? .currency("USD") : .other, observedAt: now)
             )
         }
         let total: (percent: Double, amount: QuotaAmount?) = {

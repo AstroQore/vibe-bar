@@ -160,10 +160,13 @@ public struct APICreditSpend: Codable, Hashable, Sendable {
     public let used: Decimal
     public let limit: Decimal?
     public let observedAt: Date
+    /// Provider-reported start of the spend period, if present.
+    public let periodStart: Date?
 
-    public init(used: Decimal, limit: Decimal? = nil, observedAt: Date) {
+    public init(used: Decimal, limit: Decimal? = nil, observedAt: Date, periodStart: Date? = nil) {
         self.used = used
         self.limit = limit
         self.observedAt = observedAt
+        self.periodStart = periodStart
     }
 }

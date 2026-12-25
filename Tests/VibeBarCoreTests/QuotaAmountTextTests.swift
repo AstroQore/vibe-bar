@@ -329,14 +329,25 @@ final class QuotaAmountTextTests: XCTestCase {
             XCTAssertNil(QuotaAmountText.groupDetail(for: row, hidesMoney: true))
         }
         let plain = try XCTUnwrap(try buckets(#"{"used":25,"total":100}"#).first)
-        XCTAssertEqual(plain.amount, QuotaAmount(used: 25, limit: 100))
+        XCTAssertEqual(plain.amount, QuotaAmount(used: 25, limit: 100, unit: .other, observedAt: now))
         XCTAssertEqual(caption(plain, .used, hidesMoney: true), "25 / 100 used")
+        let named = try XCTUnwrap(try buckets(#"{"usedCredits":25,"totalCredits":100}"#).first)
+        XCTAssertEqual(named.amount?.unit, .credits)
+        let mixed = try XCTUnwrap(try buckets(#"{"used":25,"totalCredits":100}"#).first)
+        XCTAssertEqual(mixed.amount?.unit, .other)
+        let badBonus = try XCTUnwrap(try buckets(blocks,
+            pass: #"{"currentPeriodUsageUsd":5,"currentPeriodBaseCreditsUsd":50,"currentPeriodBonusCreditsUsd":"invalid"}"#).last)
+        XCTAssertFalse(try XCTUnwrap(badBonus.amount).isPublishableReading)
+        let over = try XCTUnwrap(try buckets(#"{"creditBlocks":[{"balance_mUsd":110000000,"amount_mUsd":100000000}]}"#).first)
+        XCTAssertEqual(caption(over, .used), "$0.00 / $100.00 used")
+        let stamp = try XCTUnwrap(SyncQuota.seconds(now))
+        XCTAssertNil(SyncQuota.money(over.amount, usedPPM: 0, now: stamp))
     }
 
     func testMimoCarriesReportedTokens() throws {
         let usage = #"{"code":0,"data":{"usage":{"items":[{"name":"plan_total_token","used":1000,"limit":4000}]}}}"#
         let row = try XCTUnwrap(MimoResponseParser.parse(usageData: Data(usage.utf8), detailData: nil, now: now).buckets.first)
-        XCTAssertEqual(row.amount, QuotaAmount(used: 1000, limit: 4000))
+        XCTAssertEqual(row.amount, QuotaAmount(used: 1000, limit: 4000, unit: .other, observedAt: now))
     }
 
     func testCopilotNeedsBothFigures() throws {
@@ -345,7 +356,7 @@ final class QuotaAmountTextTests: XCTestCase {
             return try XCTUnwrap(CopilotResponseParser.parse(data: Data(json.utf8), now: now).buckets.first).amount
         }
         XCTAssertEqual(try amount(#"{"entitlement":300,"remaining":120,"percent_remaining":40,"quota_id":"p"}"#),
-                       QuotaAmount(used: 180, limit: 300))
+                       QuotaAmount(used: 180, limit: 300, unit: .other, observedAt: now))
         XCTAssertNil(try amount(#"{"entitlement":300,"percent_remaining":40,"quota_id":"p"}"#))
     }
 
@@ -357,7 +368,7 @@ final class QuotaAmountTextTests: XCTestCase {
                 summary: summary, userInfo: nil, requestUsage: nil, now: now).buckets.first)
         }
         XCTAssertEqual(try bucket(#"{"used":500,"limit":2000}"#).amount,
-                       QuotaAmount(used: 5, limit: 20, currencyCode: "USD"))
+                       QuotaAmount(used: 5, limit: 20, currencyCode: "USD", unit: .currency("USD"), observedAt: now))
         XCTAssertNil(try bucket(#"{"used":500,"limit":2000,"totalPercentUsed":12}"#).amount)
         XCTAssertNil(try bucket(#"{"used":500,"limit":2000,"autoPercentUsed":12}"#).amount)
     }
@@ -366,21 +377,24 @@ final class QuotaAmountTextTests: XCTestCase {
         let warp = WarpResponseParser.buckets(from: .init(
             requestLimit: 1500, requestsUsed: 600, nextRefreshTime: nil, isUnlimited: false,
             bonusCreditsRemaining: 50, bonusCreditsTotal: 150,
-            bonusNextExpiration: nil, bonusNextExpirationRemaining: 0, updatedAt: now
+            bonusNextExpiration: nil, bonusNextExpirationRemaining: 0, updatedAt: now, bonusAmountsAreValid: true
         )).buckets
-        XCTAssertEqual(warp.map(\.amount), [QuotaAmount(used: 600, limit: 1500), QuotaAmount(used: 100, limit: 150)])
+        XCTAssertEqual(warp.map(\.amount), [
+            QuotaAmount(used: 600, limit: 1500, unit: .other, observedAt: now),
+            QuotaAmount(used: 100, limit: 150, unit: .credits, observedAt: now)
+        ])
         XCTAssertEqual(warp.map { QuotaAmountText.groupDetail(for: $0, hidesMoney: false) }, [nil, nil])
 
         let kiro = try KiroResponseParser.parse(output: "(12.5 of 50 covered in plan) 25%", now: now).buckets
-        XCTAssertEqual(kiro.first?.amount, QuotaAmount(used: 12.5, limit: 50))
+        XCTAssertEqual(kiro.first?.amount, QuotaAmount(used: 12.5, limit: 50, unit: .credits, observedAt: now))
 
         func miniMax(_ row: String) throws -> QuotaAmount? {
             let json = #"{"base_resp":{"status_code":0},"model_remains":[\#(row)]}"#
             return try MiniMaxResponseParser.parse(data: Data(json.utf8), now: now).buckets.first?.amount
         }
         XCTAssertEqual(try miniMax(#"{"model_name":"MiniMax-M2","current_interval_total_count":1500,"current_interval_usage_count":300}"#),
-                       QuotaAmount(used: 300, limit: 1500))
+                       QuotaAmount(used: 300, limit: 1500, unit: .other, observedAt: now))
         XCTAssertEqual(try miniMax(#"{"model_name":"MiniMax-M2","current_interval_total_count":1500,"current_interval_remaining_percent":60}"#),
-                       QuotaAmount(used: 600, limit: 1500, isEstimated: true))
+                       QuotaAmount(used: 600, limit: 1500, isEstimated: true, unit: .other, observedAt: now))
     }
 }

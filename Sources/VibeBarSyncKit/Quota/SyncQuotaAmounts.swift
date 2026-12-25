@@ -9,8 +9,12 @@ public struct SyncQuotaMoney: Sendable, Equatable {
     public let remainingMicros: Int64
     public let observedAt: Int64
 
+    static func validUnit(_ unit: String) -> Bool {
+        unit == "credits" || (unit.utf8.count == 3 && unit.utf8.allSatisfy { (65...90).contains($0) })
+    }
+
     public init?(unit: String, limitMicros: Int64, remainingMicros: Int64, observedAt: Int64) {
-        guard unit == "credits" || (unit.utf8.count == 3 && unit.utf8.allSatisfy { (65...90).contains($0) }),
+        guard Self.validUnit(unit),
               (1...Self.maximumMicros).contains(limitMicros), (0...limitMicros).contains(remainingMicros),
               (1...SyncJSON.limit).contains(observedAt) else { return nil }
         self.unit = unit

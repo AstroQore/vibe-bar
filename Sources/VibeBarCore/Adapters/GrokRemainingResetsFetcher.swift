@@ -41,7 +41,7 @@ public enum GrokRemainingResetsFetcher {
         now: Date = Date()
     ) async -> ResetCredits? {
         guard await RefusalBackoff.shared.allows(now: now) else { return nil }
-        let response = await fetchResponse(credentials: credentials, session: session, endpoint: endpoint, now: now)
+        let response = await fetchResponse(credentials: credentials, session: session, endpoint: endpoint)
         if let response, response.httpStatus != 200 || (response.grpcStatus ?? 0) != 0 {
             await RefusalBackoff.shared.refused(at: now)
         }
@@ -69,7 +69,7 @@ public enum GrokRemainingResetsFetcher {
         credentials: GrokCredentials,
         session: URLSession = .shared,
         endpoint: URL = Self.defaultEndpoint,
-        now: Date = Date()
+        now: Date? = nil
     ) async -> Response? {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -96,7 +96,7 @@ public enum GrokRemainingResetsFetcher {
         guard status == nil || status == 0 else {
             return Response(httpStatus: 200, grpcStatus: status, credits: nil)
         }
-        return Response(httpStatus: 200, grpcStatus: status ?? 0, credits: parse(data, now: now))
+        return Response(httpStatus: 200, grpcStatus: status ?? 0, credits: parse(data, now: now ?? Date()))
     }
 
     /// The call's gRPC status, from the headers or the trailer frame; `nil`
@@ -114,6 +114,7 @@ public enum GrokRemainingResetsFetcher {
         let bytes = [UInt8](data)
         var index = 0
         var tokens: [ResetCreditToken] = []
+        var sawMessage = false
         while index < bytes.count {
             guard index + 5 <= bytes.count else { return nil }
             let flags = bytes[index]
@@ -128,6 +129,7 @@ public enum GrokRemainingResetsFetcher {
             } else if flags == 0 {
                 guard let parsed = parseResponseMessage(frame) else { return nil }
                 tokens += parsed
+                sawMessage = true
             } else {
                 return nil
             }
@@ -135,11 +137,12 @@ public enum GrokRemainingResetsFetcher {
         }
         let live = tokens.filter { $0.expiresAt.map { $0 > now } ?? true }
         let expirations = live.compactMap(\.expiresAt)
-        return ResetCredits(
+        let credits = ResetCredits(
             availableCount: live.count,
             availableExpirations: expirations.count == live.count ? expirations : nil,
             tokens: tokens,
             inferenceRequiresObservedReset: true)
+        return sawMessage ? credits.observed(at: now, credits: expirations.map { .init(expiresAt: $0) }) : credits
     }
 
     private static func parseResponseMessage(_ bytes: [UInt8]) -> [ResetCreditToken]? {

@@ -402,18 +402,21 @@ public final class QuotaService: ObservableObject {
             // answered by the Claude Code login cannot see them, which is not
             // the same as there being none.
             if quota.tool == .claude, !switched, quota.resetCredits == nil,
-               let known = lastSuccessByAccount[account.id]?.resetCredits {
-                quota.resetCredits = known.carriedForward(now: Date())
+               let known = previous?.resetCredits {
+                var carried = known.carriedForward(now: Date())
+                if previous?.amountProviderScope != quota.amountProviderScope { carried.observation = nil }
+                quota.resetCredits = carried
             }
             // The prepaid wallet is web-only too, and its own request can
             // fail while the usage windows refresh. Keep the last balance
             // under its own time, beside this refresh's reason. Another
             // mailbox's balance is never carried.
             if quota.tool == .claude, !switched {
-                quota.providerExtras = ProviderExtras.keepingPrepaidReading(
-                    quota.providerExtras,
-                    previous: lastSuccessByAccount[account.id]?.providerExtras
-                )
+                var previousExtras = previous?.providerExtras
+                if previous?.amountProviderScope != quota.amountProviderScope {
+                    previousExtras?.subscriptionCreditsObservedAt = nil
+                }
+                quota.providerExtras = ProviderExtras.keepingPrepaidReading(quota.providerExtras, previous: previousExtras)
             }
             // Claude leaves a window that has not started out of the payload;
             // keep one this account was seen with, as not started, instead of
@@ -465,7 +468,9 @@ public final class QuotaService: ObservableObject {
     /// `max(300, 2 × refresh interval)`, else ok). Error text stays here.
     public func localQuotaForSync(_ identity: AccountIdentity, settings: AppSettings? = nil,
                                   now: Date = Date()) -> DeviceSyncLocalQuota {
-        let snapshot = localCachedQuota(for: identity.id)
+        let reading = lastSuccessByAccount[identity.id]
+        let snapshot = reading?.removingExpiredGrants(at: Date())
+        let untrimmedBuckets = reading?.buckets == snapshot?.buckets ? nil : reading?.buckets
         let subject = subjects[identity.id]
         let readingState = readingStates[identity.id]
         let loginEmail = QuotaAccountSubject.normalizedEmail(identity.email)
@@ -494,7 +499,8 @@ public final class QuotaService: ObservableObject {
         }
         guard let settings, let snapshot else {
             return .init(identity: identity, snapshot: snapshot, evidence: evidence, portableEmail: portableEmail,
-                         trustedIntervals: intervals, lastTrustedEmail: subject?.email, suppressEmailIdentity: suppressEmail)
+                         trustedIntervals: intervals, lastTrustedEmail: subject?.email, suppressEmailIdentity: suppressEmail,
+                         untrimmedBuckets: untrimmedBuckets)
         }
         let state: SyncQuotaAccountState
         if let error = lastErrorByAccount[identity.id] {
@@ -508,7 +514,8 @@ public final class QuotaService: ObservableObject {
                      planLabel: settings.planBadgeLabel(for: identity.tool, quotaPlan: snapshot.plan,
                                                         accountPlan: identity.plan),
                      state: state, lastAttemptAt: lastAttemptedByAccount[identity.id], portableEmail: portableEmail,
-                     trustedIntervals: intervals, lastTrustedEmail: subject?.email, suppressEmailIdentity: suppressEmail)
+                     trustedIntervals: intervals, lastTrustedEmail: subject?.email, suppressEmailIdentity: suppressEmail,
+                     untrimmedBuckets: untrimmedBuckets)
     }
 
     public func applyDeviceSyncQuota(_ selection: DeviceSyncQuotaSelection) {

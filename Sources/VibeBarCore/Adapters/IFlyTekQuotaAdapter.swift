@@ -171,6 +171,7 @@ enum IFlyTekResponseParser {
 
         var buckets: [QuotaBucket] = []
         if let bucket = makeBucket(
+            observedAt: now,
             id: "iflytek.daily",
             title: "Daily",
             shortLabel: "Day",
@@ -181,6 +182,7 @@ enum IFlyTekResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "iflytek.fiveHour",
             title: "5 Hours",
             shortLabel: "5h",
@@ -191,6 +193,7 @@ enum IFlyTekResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "iflytek.weekly",
             title: "Weekly",
             shortLabel: "Wk",
@@ -201,6 +204,7 @@ enum IFlyTekResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "iflytek.package",
             title: "Package",
             shortLabel: "Pkg",
@@ -224,6 +228,7 @@ enum IFlyTekResponseParser {
     }
 
     private static func makeBucket(
+        observedAt: Date,
         id: String,
         title: String,
         shortLabel: String,
@@ -242,7 +247,7 @@ enum IFlyTekResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: windowSeconds,
-            amount: QuotaAmount(used: used, limit: limit)
+            amount: QuotaAmount(used: used, limit: limit, unit: .other, observedAt: observedAt)
         )
     }
 

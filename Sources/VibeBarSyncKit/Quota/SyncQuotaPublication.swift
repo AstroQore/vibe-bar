@@ -2,8 +2,8 @@ import Foundation
 
 extension SyncQuotaFitting {
     /// Fit a caller-validated publication candidate in both forms. Amount
-    /// timestamps are evaluated independently. Wallets and estimates stay
-    /// raw here; their structural codecs belong with their eventual sources.
+    /// timestamps are evaluated independently. Preserve raw fields while
+    /// fitting a caller-validated snapshot.
     package static func publication(_ candidate: SyncJSON, now: Int64, enabled: Bool) throws
         -> (before: Result, after: Result) {
         func deleted(_ reason: String) -> (Result, Result) {
@@ -19,10 +19,10 @@ extension SyncQuotaFitting {
         return (try fit(prepared), try fit(stripAmounts(prepared)))
     }
 
-    private static func freshAmounts(in account: SyncJSON, now: Int64) -> SyncJSON {
+    package static func freshAmounts(in account: SyncJSON, now: Int64, after: Int64 = 0) -> SyncJSON {
         func current(_ value: SyncJSON?) -> Bool {
             guard let at = SyncQuotaWire.observed(value?["observed_at"], now: now) else { return false }
-            return now - at <= 30 * 86_400
+            return at > after && now - at <= 30 * 86_400
         }
         guard let buckets = account["buckets"]?.items else { return account }
         var updated = account.setting("buckets", .array(buckets.map { bucket in

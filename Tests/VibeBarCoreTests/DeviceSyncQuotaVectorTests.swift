@@ -16,6 +16,13 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         "hidden-amount-unknown-class", "hidden-unknown-provider", "empty-lists-marker"
     ]
 
+    private let walletDecodes: Set<String> = [
+        "absent-credits", "grant-unknown-kind", "grant-bad-state-and-limit", "invalid-unit",
+        "unknown-currency", "unknown-class", "duplicate-wallet", "wallet-limit", "balance-mismatch",
+        "balance-part-exceeds", "negative-total", "grant-order", "grant-no-expiry-last",
+        "empty-wallet", "spend-only-wrong-time", "optional-fields-isolated"
+    ]
+
     private let recordDecodes: Set<String> = [
         "account-limit", "bucket-limit", "nullable-absent",
         "record-invalid-published_at", "record-missing-published", "published-out-of-domain"
@@ -30,8 +37,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
     // allowlist above is the projection covered here, plus the raw JSON
     // rejection cases. The other decoder cases are counted below by name.
     private let unsupportedKinds = [
-        "merge": "Cross-device selection, folding, visibility and amount merging",
-        "tag": "Account tag derivation; this change keeps the existing identity scheme"
+        "merge": "Cross-device selection, folding, visibility and amount merging"
     ]
 
     func testQuotaProtocolVectors() throws {
@@ -44,10 +50,16 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         var covered: [String: Int] = [:]
         var omitted: [String: [String]] = [:]
         var visitedDecodes: Set<String> = []
+        let decodes = amountDecodes.union(recordDecodes).union(walletDecodes)
         for (name, vector) in cases.sorted(by: { $0.key < $1.key }) {
             let kind = try XCTUnwrap(vector["operation"] as? String, name)
             if unsupportedKinds[kind] != nil && !presentationMerges.contains(name) {
                 omitted[kind, default: []].append(name)
+                continue
+            }
+            if kind == "tag" {
+                try compareTag(vector, name: name)
+                covered[kind, default: 0] += 1
                 continue
             }
             let records = try XCTUnwrap(vector["records"] as? [String: Any], name)
@@ -57,7 +69,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
                 covered[kind, default: 0] += 1
                 continue
             }
-            if kind == "decode" && !amountDecodes.union(recordDecodes).contains(name) {
+            if kind == "decode" && !decodes.contains(name) {
                 omitted[kind, default: []].append(name)
                 continue
             }
@@ -107,12 +119,12 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
             }
             covered[kind, default: 0] += 1
         }
-        XCTAssertEqual(visitedDecodes, amountDecodes.union(recordDecodes))
-        XCTAssertEqual(covered, ["decode": 33, "fit_snapshot": 10, "fit_presentation": 2, "publication": 5, "merge": 3])
-        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 72, "merge": 57, "tag": 9])
+        XCTAssertEqual(visitedDecodes, decodes)
+        XCTAssertEqual(covered, ["decode": 49, "fit_snapshot": 10, "fit_presentation": 2, "publication": 5, "tag": 9, "merge": 3])
+        XCTAssertEqual(omitted.mapValues(\.count), ["decode": 56, "merge": 57])
         XCTAssertEqual(covered.values.reduce(0, +) + omitted.values.flatMap { $0 }.count, cases.count)
-        print("V2-QUOTA vectors covered: 53 (33 decode, 10 fit_snapshot, 2 fit_presentation, 5 publication, 3 presentation merge projections)")
-        print("V2-QUOTA decode scope exclusions (legacy/base fields, shares, pool, wallet and estimate validation):",
+        print("V2-QUOTA vectors covered: 78 (49 decode, 10 fit_snapshot, 2 fit_presentation, 5 publication, 9 tag, 3 presentation merge projections)")
+        print("V2-QUOTA decode scope exclusions (legacy/base fields, shares, pool and estimate validation):",
               omitted["decode", default: []].joined(separator: ", "))
         for kind in unsupportedKinds.keys.sorted() {
             print("V2-QUOTA excluded \(kind) (\(unsupportedKinds[kind, default: ""])):",
@@ -232,11 +244,41 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
                        .object([:]))
     }
 
+    private func compareTag(_ vector: [String: Any], name: String) throws {
+        func hex(_ text: String) throws -> Data {
+            let digits = Array(text)
+            return try Data(stride(from: 0, to: digits.count, by: 2).map {
+                try XCTUnwrap(UInt8(String(digits[$0...($0 + 1)]), radix: 16), name)
+            })
+        }
+        let provider = try XCTUnwrap((vector["provider"] as? String).flatMap(ToolType.init(rawValue:)), name)
+        let scalar = try hex(XCTUnwrap(vector["scalar_hex"] as? String, name))
+        let kind = try XCTUnwrap(vector["kind"] as? String, name)
+        let evidence = vector["evidence"] as? [String] ?? []
+        let tag: String
+        switch kind {
+        case "provider-id":
+            tag = SyncQuota.accountHash(tool: provider, fields: [.text(kind), .bytes(try hex(
+                XCTUnwrap(vector["evidence_hex"] as? String, name)))], scalar: scalar)
+        case "email":
+            let local = DeviceSyncLocalQuota(identity: .init(id: "fixture", tool: provider, source: .oauthCLI),
+                                            snapshot: nil, portableEmail: try XCTUnwrap(evidence.first, name))
+            tag = SyncQuota.accountHash(local, scalar: scalar, device: "unused", protocolEmail: true)
+        case "device-local":
+            let local = DeviceSyncLocalQuota(identity: .init(id: evidence[1], tool: provider, source: .oauthCLI),
+                                            snapshot: nil)
+            tag = SyncQuota.accountHash(local, scalar: scalar, device: evidence[0])
+        default:
+            return XCTFail("Unknown tag kind: \(kind)")
+        }
+        XCTAssertEqual(tag, vector["expected"] as? String, name)
+    }
+
     private func amountProjection(_ wire: SyncJSON) -> SyncJSON {
         let accounts = (wire["accounts"]?.items ?? []).map { account in
             SyncJSON.object(["buckets": .array((account["buckets"]?.items ?? []).map {
                 SyncJSON.object([:]).setting("money", $0["money"])
-            })]).setting("reset_credits", account["reset_credits"])
+            })]).setting("reset_credits", account["reset_credits"]).setting("credits", account["credits"])
         }
         let presentation = SyncJSON.object([:]).setting("hidden_buckets", wire["presentation"]?["hidden_buckets"])
             .setting("hidden_amounts", wire["presentation"]?["hidden_amounts"])

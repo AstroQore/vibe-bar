@@ -262,7 +262,8 @@ public enum ClaudeResponseParser {
 
     /// Monthly spend and the prepaid wallet are in cents. Promotional amounts
     /// are already dollars and can be present when extra usage is disabled.
-    public static func parseExtraUsage(data: Data, prepaid: PrepaidCredits = .unread(.notRequested)) -> ProviderExtras? {
+    public static func parseExtraUsage(data: Data, prepaid: PrepaidCredits = .unread(.notRequested),
+                                       prepaidObservedAt: Date? = nil) -> ProviderExtras? {
         guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else { return nil }
         var promotions = duetWindows(in: json)
         if let cloud = cloudCredit(in: json) { promotions.append(cloud) }
@@ -286,7 +287,8 @@ public enum ClaudeResponseParser {
             extraUsageSpendUSD: spendUSD,
             extraUsageLimitUSD: limitUSD,
             extraUsageEnabled: enabled,
-            subscriptionCredits: credits
+            subscriptionCredits: credits,
+            subscriptionCreditsObservedAt: prepaidObservedAt
         )
     }
 

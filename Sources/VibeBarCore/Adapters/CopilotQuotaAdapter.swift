@@ -161,6 +161,7 @@ enum CopilotResponseParser {
         var buckets: [QuotaBucket] = []
         if let premium = response.quotaSnapshots?.premiumInteractions,
            let bucket = makeBucket(
+               observedAt: now,
                id: "copilot.premium",
                title: "Premium",
                shortLabel: "Premium",
@@ -171,6 +172,7 @@ enum CopilotResponseParser {
         }
         if let chat = response.quotaSnapshots?.chat,
            let bucket = makeBucket(
+               observedAt: now,
                id: "copilot.chat",
                title: "Chat",
                shortLabel: "Chat",
@@ -198,6 +200,7 @@ enum CopilotResponseParser {
     }
 
     private static func makeBucket(
+        observedAt: Date,
         id: String,
         title: String,
         shortLabel: String,
@@ -215,7 +218,7 @@ enum CopilotResponseParser {
             resetAt: resetAt,
             rawWindowSeconds: nil,
             amount: snapshot.hasRemaining
-                ? QuotaAmount(remaining: snapshot.remaining, limit: snapshot.entitlement) : nil
+                ? QuotaAmount(remaining: snapshot.remaining, limit: snapshot.entitlement, unit: .other, observedAt: observedAt) : nil
         )
     }
 }
