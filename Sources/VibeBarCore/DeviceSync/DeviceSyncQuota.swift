@@ -87,11 +87,12 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
     /// bucket keeps this Mac's shares and never takes the peer's.
     public func overlay(on local: AccountQuota?, accountID: String) -> AccountQuota {
         var quota = local ?? AccountQuota(accountId: accountID, tool: tool, buckets: [])
-        let localBuckets = Dictionary(quota.buckets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let localBuckets = Dictionary(quota.buckets.map { (SyncJSONKey($0.id), $0) }, uniquingKeysWith: { first, _ in first })
         quota.queriedAt = fetchedAt
         quota.plan = plan ?? quota.plan
         quota.buckets = buckets.map { remote in
-            var bucket = localBuckets[remote.id] ?? QuotaBucket(
+            let measured = localBuckets[SyncJSONKey(remote.id)]
+            var bucket = measured ?? QuotaBucket(
                 id: remote.id, title: remote.title, shortLabel: remote.shortLabel, usedPercent: 0,
                 groupTitle: remote.groupTitle
             )
@@ -100,7 +101,7 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
             }
             // Carry a measured percentage only within the same cycle. Timing
             // and window state always follow the selected observation.
-            let keepMeasurement = remote.usedPercent == nil && localBuckets[remote.id]?.hasPercentage == true
+            let keepMeasurement = remote.usedPercent == nil && measured?.hasPercentage == true
                 && bucket.resetAt.flatMap(SyncQuota.seconds) == remote.resetAt.flatMap(SyncQuota.seconds)
                 && bucket.notStarted == remote.notStarted && bucket.hasRollingReset == remote.hasRollingReset
             if !keepMeasurement { bucket.usedPercent = remote.usedPercent ?? 0 }
@@ -111,7 +112,7 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
             if keepMeasurement { return bucket }
             if source.isRemote {
                 bucket.dropLocalFigures(publishedGroupTitle: remote.groupTitle)
-            } else if let measured = localBuckets[remote.id] {
+            } else if let measured {
                 bucket.reconcileAmount(with: measured)
             }
             let quantity = bucket.quantity
@@ -342,7 +343,7 @@ enum SyncQuota {
         }
 
         func fittedWire(limit: Int = SyncQuota.limit, withoutAmounts: Bool = false) throws -> SyncJSON? {
-            guard entries.count <= maximumAccounts else { return nil }
+            try syncRequire(entries.count <= maximumAccounts, "quota_account_limit")
             return try SyncQuotaFitting.fit(withoutAmounts ? SyncQuotaFitting.stripAmounts(wire) : wire,
                                            limit: limit).snapshot
         }
@@ -361,8 +362,8 @@ enum SyncQuota {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
             }
-            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], accounts: Dictionary(entries.map {
-                ($0.tool.rawValue + "/" + $0.accountHash, Set($0.buckets.map(\.id)))
+            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], bucketKeysByAccount: Dictionary(entries.map {
+                ($0.tool.rawValue + "/" + $0.accountHash, Set($0.buckets.map { SyncJSONKey($0.id) }))
             }, uniquingKeysWith: { $0.union($1) }))
         }
     }
@@ -428,13 +429,24 @@ enum SyncQuota {
         func row(_ row: DeviceSyncQuotaSharedPool.Row) -> SyncQuotaSharedPool.Row? {
             guard let account = identities[row.accountID] else { return nil }
             let key = Key(tool: account.identity.tool, accountHash: accountHash(account, scalar: scalar, device: device))
-            guard let entry = entries[key], row.bucket.map({ id in entry.buckets.contains { $0.id == id } }) ?? true
+            guard let entry = entries[key], row.bucket.map({ id in entry.buckets.contains { $0.id.utf8.elementsEqual(id.utf8) } }) ?? true
             else { return nil }
             return .init(tool: key.tool, account: key.accountHash, bucket: row.bucket)
         }
         guard let stand = row(decision.row) else { return nil }
         return SyncQuotaSharedPool(name: decision.name, row: stand, percentFrom: decision.percentFrom.flatMap(row),
                                    members: decision.members.compactMap(row))
+    }
+
+    /// Keep the newest distinct accounts, with ascending provider and tag
+    /// breaking ties. The publisher sorts the selected entries again for wire order.
+    static func cappedPublicationEntries(_ entries: [Key: Entry]) -> [Key: Entry] {
+        guard entries.count > maximumAccounts else { return entries }
+        let newest = entries.values.sorted {
+            if $0.fetchedAt != $1.fetchedAt { return $0.fetchedAt > $1.fetchedAt }
+            return ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash)
+        }.prefix(maximumAccounts)
+        return Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0) })
     }
 
     static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {

@@ -397,7 +397,7 @@ public enum SyncViewerPayloads {
             let marked = payload["presentation"] != nil
             if marked { portableDevices.insert(device) }
             var newest = Date.distantPast
-            var carried: [String: Set<String>] = [:]
+            var carried: [String: Set<SyncJSONKey>] = [:]
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now, marked: marked),
                       account.fetchedAt <= wall else { continue }
@@ -410,7 +410,7 @@ public enum SyncViewerPayloads {
                         portable: marked && !account.isDeviceLocal, source: estimate))
                 }
                 readingDevices[account.id, default: []].insert(device)
-                carried[account.id, default: []].formUnion(account.buckets.map(\.id))
+                carried[account.id, default: []].formUnion(account.buckets.map { SyncJSONKey($0.id) })
                 newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
                 selected[account.id] = account
@@ -422,7 +422,7 @@ public enum SyncViewerPayloads {
                arrangement.map({ (newest, published) > $0.rank }) ?? true {
                 arrangement = (presentation, (newest, published), device)
             }
-            if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], accounts: carried) {
+            if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], bucketKeysByAccount: carried) {
                 pools.append((pool.published(by: device), (newest, published), device))
             }
         }
@@ -468,14 +468,14 @@ public enum SyncViewerPayloads {
               (try? SyncCrypto.binary(wire["account"], 32)) != nil,
               let fetched = wire["fetched_at"]?.number, (1...max(1, now + 300)).contains(fetched),
               let buckets = wire["buckets"]?.items, buckets.count <= 128 else { return nil }
-        var seen: Set<String> = []
+        var seen: Set<SyncJSONKey> = []
         // Optional additions; each malformed one is dropped alone.
         let extras = SyncQuotaAccountExtras(wire: wire, now: now)
         return SyncViewQuotaAccount(
             tool: tool, account: hash, plan: label(wire["plan"]?.text, limit: 96),
             fetchedAt: Date(timeIntervalSince1970: Double(fetched)),
             buckets: buckets.compactMap {
-                guard let bucket = quotaBucket($0), seen.insert(bucket.id).inserted else { return nil }
+                guard let bucket = quotaBucket($0), seen.insert(SyncJSONKey(bucket.id)).inserted else { return nil }
                 guard let reset = $0["reset_at"]?.number, reset > now,
                       let estimate = SyncQuotaWindowEstimate($0["window_estimate"], ppm: $0["used_ppm"]?.number,
                           reset: reset, duration: $0["window_seconds"]?.number,
@@ -488,7 +488,7 @@ public enum SyncViewerPayloads {
     }
 
     private static func quotaBucket(_ wire: SyncJSON) -> SyncViewQuotaBucket? {
-        guard let id = label(wire["id"]?.text, limit: 160), let title = label(wire["title"]?.text, limit: 160),
+        guard let id = SyncQuotaWire.label(wire["id"]?.text, limit: 160), let title = label(wire["title"]?.text, limit: 160),
               let short = label(wire["short_label"]?.text, limit: 80),
               let notStarted = wire["not_started"]?.boolean else { return nil }
         let ppm = wire["used_ppm"]?.number
