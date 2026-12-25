@@ -337,7 +337,7 @@ extension PricingDataSet {
                 codex: .init(displayName: "OpenAI", models: [:]),
                 claude: .init(displayName: "Anthropic", models: [:]),
                 gemini: .init(displayName: "Google AI", models: [:]),
-                grok: .init(displayName: "SpaceXSI", models: [:]),
+                grok: .init(displayName: ToolType.grok.vendorName, models: [:]),
                 antigravity: .init(displayName: "Google AI", models: [:]),
                 muse: .init(displayName: "Meta AI", models: [:]),
                 mistral: .init(displayName: "Mistral AI", models: [:]),

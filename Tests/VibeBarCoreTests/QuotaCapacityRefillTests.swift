@@ -25,7 +25,7 @@ final class QuotaCapacityRefillTests: XCTestCase {
         redemptions: [ResetCreditEvent] = []
     ) -> QuotaCapacityEstimator.CountingStart {
         QuotaCapacityEstimator.countingStart(
-            bucketId: "weekly", windowStart: windowStart, now: now,
+            accountId: "a", bucketId: "weekly", windowStart: windowStart, now: now,
             observations: observations, cycles: cycles, redemptions: redemptions
         )
     }
@@ -45,6 +45,24 @@ final class QuotaCapacityRefillTests: XCTestCase {
                                             observedBefore: windowStart.addingTimeInterval(600))
         )
         XCTAssertEqual(start(observations: boundaryReads, cycles: [boundaryCycle]), .from(windowStart))
+    }
+
+    func testScheduledResetWithLastHighReadingAfterNominalStartUsesWholeWindow() {
+        let oldReset = windowStart.addingTimeInterval(240)
+        let newReset = windowStart.addingTimeInterval(604_800)
+        var high = point(120, 85)
+        high.resetAt = oldReset
+        var low = point(420, 3)
+        low.resetAt = newReset
+        let details = QuotaResetDetails(previousResetAt: oldReset, nextResetAt: newReset,
+            previousUsedPercent: 85, nextUsedPercent: 3,
+            observedAfter: high.sampledAt, observedBefore: low.sampledAt)
+        let cycle = SubscriptionWindowSample(accountId: "a", tool: .codex, bucketId: "weekly",
+            windowEnd: oldReset, peakUsedPercent: 85, lastUsedPercent: 85, firstSeenAt: windowStart.addingTimeInterval(-hour),
+            lastSeenAt: high.sampledAt, completedAt: low.sampledAt, resetDetails: details)
+        let reads = [high, low] + steadyReads.dropFirst(4)
+        XCTAssertEqual(start(observations: reads), .from(windowStart))
+        XCTAssertEqual(start(observations: reads, cycles: [cycle]), .from(windowStart))
     }
 
     func testObservedDropWithAKnownTimeCountsFromTheReadAfterIt() {
@@ -82,6 +100,12 @@ final class QuotaCapacityRefillTests: XCTestCase {
         XCTAssertEqual(start(observations: steadyReads, redemptions: [inferred]), .refillTimeUnknown)
     }
 
+    func testExactCreditShortlyAfterWindowStartStillCountsAsRefill() {
+        let spent = windowStart.addingTimeInterval(180)
+        let receipt = ResetCreditEvent(id: "r1", occurredAt: spent)
+        XCTAssertEqual(start(observations: steadyReads, redemptions: [receipt]), .from(spent))
+    }
+
     func testCycleClosedByACreditInsideTheWindow() {
         let credit = windowStart.addingTimeInterval(40 * hour)
         let cycle = SubscriptionWindowSample(
@@ -97,6 +121,134 @@ final class QuotaCapacityRefillTests: XCTestCase {
                                                    nextUsedPercent: 0, observedAfter: credit,
                                                    observedBefore: credit.addingTimeInterval(10 * 60))
         XCTAssertEqual(start(observations: steadyReads, cycles: [bracketed]), .from(credit.addingTimeInterval(10 * 60)))
+    }
+
+    func testCorroboratedResetBeatsCoarseObservationAtSameTime() {
+        let after = 24 * hour + 50 * 60
+        var reads = Array(steadyReads.prefix(13))
+        let resetRead = point(24 * hour + hour, 0)
+        let credit = ResetCreditEvent(id: "r1", occurredAt: resetRead.sampledAt, inferred: true,
+                                     observedAfter: windowStart.addingTimeInterval(after))
+        reads.append(resetRead)
+        for index in 1...11 {
+            reads.append(point(25 * hour + Double(index) * 4 * hour, Double(index)))
+        }
+        XCTAssertEqual(start(observations: reads, redemptions: [credit]), .from(resetRead.sampledAt))
+    }
+
+    func testNonzeroReadAfterDropUsesOnlyTheIncrease() {
+        let resetRead = point(24 * hour + 600, 20)
+        var reads = (0...12).map { point(Double($0) * 2 * hour, Double($0) * 7) }
+        reads.append(resetRead)
+        for index in 1...12 {
+            let offset = 24 * hour + 600 + Double(index) * 3 * hour
+            reads.append(point(offset, min(30, 20 + Double(index))))
+        }
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 30,
+                                 resetAt: windowStart.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+        let usage = QuotaWindowLedgerUsage(requests: 10, unpricedRequests: 0, tokens: 100_000,
+                                           costMicros: 10_000_000, earliestUsageAt: windowStart,
+                                           detailFloorDay: nil, windowStartDay: "2023-11-15")
+        let result = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
+                                                     privacyMode: false, countingStart: start(observations: reads))
+        XCTAssertEqual(result.tokens, 1_000_000)
+        XCTAssertEqual(result.costUSD ?? 0, 100.0, accuracy: 1e-9)
+    }
+
+    func testAnotherAccountReadingCannotMoveCountingStart() {
+        let time = windowStart.addingTimeInterval(71 * hour)
+        let other = FillTimelinePoint(accountId: "b", tool: .codex, bucketId: "weekly",
+                                      slotStart: time, usedPercent: 1, sampledAt: time)
+        XCTAssertEqual(start(observations: steadyReads + [other]), .from(windowStart))
+    }
+
+    func testEarlyNonzeroDropUsesItsOwnBaseline() {
+        let reads = [point(120, 60), point(540, 20), point(1200, 30)]
+        let result = QuotaCapacityEstimator.countingStart(
+            accountId: "a", bucketId: "weekly", windowStart: windowStart,
+            now: windowStart.addingTimeInterval(1200), observations: reads, cycles: [], redemptions: []
+        )
+        XCTAssertEqual(result, .from(windowStart.addingTimeInterval(540), baselineUsedPercent: 20))
+    }
+
+    func testExactReceiptInsideHourlyDropWins() {
+        let spent = windowStart.addingTimeInterval(6000)
+        let reads = [point(3600, 60), point(7800, 5), point(9000, 15)]
+        let result = QuotaCapacityEstimator.countingStart(
+            accountId: "a", bucketId: "weekly", windowStart: windowStart,
+            now: windowStart.addingTimeInterval(9000), observations: reads, cycles: [],
+            redemptions: [ResetCreditEvent(id: "receipt", occurredAt: spent)]
+        )
+        XCTAssertEqual(result, .from(spent))
+    }
+
+    func testNarrowInferredRefillInsideHourlyDropKeepsObservedBaseline() {
+        let before = windowStart.addingTimeInterval(4800)
+        let after = windowStart.addingTimeInterval(5100)
+        let end = windowStart.addingTimeInterval(9000)
+        let details = QuotaResetDetails(previousResetAt: now, nextResetAt: now, previousUsedPercent: 60,
+                                        nextUsedPercent: 3, observedAfter: before, observedBefore: after)
+        let cycle = SubscriptionWindowSample(accountId: "a", tool: .codex, bucketId: "weekly",
+            windowEnd: now, peakUsedPercent: 60, lastUsedPercent: 60, firstSeenAt: windowStart,
+            lastSeenAt: before, completedAt: after, resetDetails: details)
+        let result = QuotaCapacityEstimator.countingStart(
+            accountId: "a", bucketId: "weekly", windowStart: windowStart, now: end,
+            observations: [point(3600, 60), point(7800, 5), point(9000, 15)], cycles: [cycle], redemptions: []
+        )
+        XCTAssertEqual(result, .from(after, baselineUsedPercent: 3))
+    }
+
+    func testSecondsIncludeStartButExcludeAmbiguousCutoff() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("CapacitySeconds")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let timestamps = [100.8, 105.8]
+        let events = timestamps.map { time in
+            UsageLedgerFixtures.priced(UsageLedgerFixtures.event(
+                date: windowStart.addingTimeInterval(time), input: Int(time), output: 0, harness: .codex
+            ))
+        }
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: events))
+        let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
+            from: windowStart.addingTimeInterval(100.2), to: windowStart.addingTimeInterval(105.2))
+        XCTAssertEqual(usage.tokens, 100)
+    }
+
+    func testHistoricalOverlapWithholdsCapacityAndProductUsage() {
+        let at = windowStart.addingTimeInterval(60)
+        let reset = windowStart.addingTimeInterval(604_800)
+        let other = FillTimelinePoint(accountId: "b", tool: .codex, bucketId: "weekly",
+            slotStart: at, usedPercent: 12, sampledAt: at, resetAt: reset, rawWindowSeconds: 604_800)
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 20,
+                                resetAt: reset, rawWindowSeconds: 604_800)
+        let shared = QuotaCapacityEstimator.hasOverlappingAccount(accountId: "a", tool: .codex,
+            windowStart: windowStart, windowEnd: reset, accounts: [], observations: [other])
+        let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: nil,
+            privacyMode: false, sharedWithOtherAccount: shared)
+        XCTAssertEqual(estimate.unreliableReason, .multipleAccounts)
+        XCTAssertNil(QuotaProductLocalUsage.countingFrom(bucket: bucket, privacyMode: false,
+            sharedWithOtherAccount: shared, countingStart: .from(windowStart)))
+    }
+
+    func testHistoricalOtherAccountAndReadingConsistency() {
+        let at = windowStart.addingTimeInterval(60)
+        let other = FillTimelinePoint(accountId: "b", tool: .codex, bucketId: "weekly",
+                                      slotStart: at, usedPercent: 1, sampledAt: at)
+        XCTAssertTrue(QuotaCapacityEstimator.hasOtherAccountReading(accountId: "a", tool: .codex,
+            from: windowStart, to: now, observations: [other]))
+        XCTAssertFalse(QuotaCapacityEstimator.hasOverlappingAccount(accountId: "a", tool: .codex,
+            windowStart: windowStart, windowEnd: now, accounts: [], observations: [other]))
+
+        var bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 20,
+                                resetAt: windowStart.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+        let usage = QuotaWindowLedgerUsage(requests: 1, unpricedRequests: 0, tokens: 100,
+            costMicros: 100, earliestUsageAt: windowStart, detailFloorDay: nil, windowStartDay: "2023-11-15")
+        var estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage, privacyMode: false)
+        estimate.readingAt = at
+        XCTAssertTrue(estimate.matchesReading(bucket, at: at))
+        bucket.usedPercent += 1
+        XCTAssertTrue(estimate.matchesWindow(bucket))
+        XCTAssertFalse(estimate.matchesReading(bucket, at: at))
+        XCTAssertFalse(estimate.matchesReading(bucket, at: at.addingTimeInterval(1)))
     }
 
     func testALongSilenceCannotRuleARefillOut() {

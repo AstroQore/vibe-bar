@@ -584,7 +584,7 @@ public enum ProviderCatalogDocument {
         if let product = subProvider.productID.flatMap(ProviderCatalog.product) {
             return "\(product.name) (`\(product.id.rawValue)`)"
         }
-        // The X Subscription spans SpaceXAI's SubProviders; whether it is a
+        // The X Subscription spans SpaceXSI's SubProviders; whether it is a
         // product over them is open. Elsewhere the code states no product.
         return subProvider.companyID == .spaceXAI ? missing(.unknown, question: 7) : missing(.notApplicable)
     }

@@ -98,6 +98,15 @@ public actor SyncStore {
         // SQLite inherits the database mode when it creates WAL sidecars.
         try db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON")
         try db.exec(Self.rangeTimeSchema)
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS quota_receipts (
+                owner TEXT NOT NULL, head INTEGER NOT NULL, received INTEGER NOT NULL, accounts BLOB NOT NULL,
+                PRIMARY KEY(owner,head)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS quota_receipt_gaps (
+                owner TEXT PRIMARY KEY, head INTEGER NOT NULL, received INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            """)
         try extras.prepare(db)
         try db.exec("""
             CREATE TABLE IF NOT EXISTS usage_published (
@@ -318,6 +327,8 @@ public actor SyncStore {
                 DELETE FROM usage_projector_acknowledged;
                 DELETE FROM usage_publication_journal;
                 DELETE FROM sync_range_times;
+                DELETE FROM quota_receipts;
+                DELETE FROM quota_receipt_gaps;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
             try Self.setRetiredAccounts(retired, in: db)
@@ -539,6 +550,10 @@ public actor SyncStore {
                         try syncRequire(canRead, "read_grant")
                         try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)", Self.scope(record.scope))
                         try db.run("UPDATE streams SET dirty=1 WHERE collection=? AND owner=?", Self.scope(record.scope))
+                        if record.scope.collection == SyncCollection.quota, record.scope.owner != device,
+                           receivedAt > 0 {
+                            try Self.noteSupersededQuotaVersion(db, record: record, at: receivedAt)
+                        }
                         try Self.put(db, phase: .staged, record: record)
                     }
                 }
@@ -563,7 +578,7 @@ public actor SyncStore {
                         guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
                         if try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
                                           visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
-                                          pin: pin, decode: decode) {
+                                          pin: pin, quotaReceiptAt: scope.owner == device ? 0 : receivedAt, decode: decode) {
                             removed.insert(scope.collection)
                         }
                         if scope.collection == SyncCollection.usageSummary,
@@ -650,7 +665,7 @@ public actor SyncStore {
 
     private static func drain(_ db: SyncDatabase, scope: SyncScope, candidate: Data?, verified: Data?, visible: Data?,
                               floor: SyncCheckpoint?, pin: SyncRosterPin,
-                              decode: (SyncRecord) throws -> SyncJSON?) throws -> Bool {
+                              quotaReceiptAt: Int64, decode: (SyncRecord) throws -> SyncJSON?) throws -> Bool {
         let keys = Self.scope(scope)
         let staged: [Value] = [.int(Phase.staged.rawValue)] + keys
         let previous = try verified.map { try SyncHead(SyncJSON.parse($0)) }
@@ -746,6 +761,9 @@ public actor SyncStore {
                 WHERE phase=? AND collection=? AND owner=? AND dirty=1
                 """, staged)
             try db.run("UPDATE streams SET visible=? WHERE collection=? AND owner=?", [.bytes(candidate)] + keys)
+            if scope.collection == SyncCollection.quota, quotaReceiptAt > 0, candidate != visible {
+                try recordQuotaReceipt(db, head: head, at: quotaReceiptAt)
+            }
             return false
         } catch let error as SyncProtocolError {
             if error.code == "keys_unavailable" { return false }
@@ -816,6 +834,80 @@ public actor SyncStore {
             let value = try SyncJSON.parse(data)
             return value == .object([:]) ? nil : value
         }
+    }
+
+    /// A drain may receive a newer version before it can verify the previous
+    /// staged version. The missing account list interrupts the trusted run.
+    private static func noteSupersededQuotaVersion(_ db: SyncDatabase, record: SyncRecord, at: Int64) throws {
+        let owner = Value.text(record.scope.owner)
+        guard let overwritten = try db.all("""
+            SELECT head FROM records WHERE phase=? AND collection=? AND owner=?
+                AND bucket=? AND key=? AND dirty>0 AND head<?
+            """, [.int(Phase.staged.rawValue)] + scope(record.scope)
+                + [.int(Int64(record.bucket)), .bytes(record.key), .int(record.number)]).first?.first?.int
+        else { return }
+        try db.run("""
+            INSERT INTO quota_receipt_gaps VALUES (?,?,?)
+            ON CONFLICT(owner) DO UPDATE SET received=excluded.received
+            """, [owner, .int(overwritten), .int(at)])
+    }
+
+    private static func recordQuotaReceipt(_ db: SyncDatabase, head: SyncHead, at: Int64) throws {
+        let owner = Value.text(head.scope.owner)
+        if let gap = try db.all("SELECT head,received FROM quota_receipt_gaps WHERE owner=?", [owner]).first,
+           let number = gap[0].int, number < head.number {
+            let empty = try SyncJSON.object([:]).encoded()
+            try db.run("INSERT OR IGNORE INTO quota_receipts VALUES (?,?,?,?)",
+                       [owner, .int(number), gap[1], .bytes(empty)])
+            try db.run("DELETE FROM quota_receipt_gaps WHERE owner=?", [owner])
+        }
+        let previous = try db.all("""
+            SELECT head,received,accounts FROM quota_receipts WHERE owner=? ORDER BY head DESC LIMIT 1
+            """, [owner]).first
+        guard head.number > (previous?[0].int ?? 0) else { return }
+        let rows = try db.all("""
+            SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL
+            """, [.int(Phase.visible.rawValue)] + scope(head.scope))
+        let tags = try rows.count == 1 ? rows[0][0].bytes.flatMap {
+            SyncQuotaReceipt.accountTags(try SyncJSON.parse($0))
+        } : nil
+        let accounts = try SyncJSON.object(Dictionary(uniqueKeysWithValues:
+            (tags ?? [:]).map { (SyncJSONKey($0.key), .string($0.value)) })).encoded()
+        // Consecutive versions with identical account lists are one run.
+        // An unreadable or withdrawn version cuts the previous run.
+        if accounts == previous?[2].bytes { return }
+        let received = max(at, previous?[1].int ?? 0)
+        try db.run("INSERT INTO quota_receipts VALUES (?,?,?,?)",
+                   [owner, .int(head.number), .int(received), .bytes(accounts)])
+        // Retain the last transition before the longest supported window.
+        try db.run("""
+            DELETE FROM quota_receipts WHERE owner=? AND head<(
+                SELECT MAX(head) FROM quota_receipts WHERE owner=? AND received<?)
+            """, [owner, owner, .int(received - 63_072_000)])
+    }
+
+    package func quotaReceipts(owners: Set<String>, matchingHeads: [String: Data]) throws
+        -> (versions: [String: [SyncQuotaReceipt]], completeOwners: Set<String>) {
+        let db = try db()
+        let current = try db.all("""
+            SELECT owner,visible FROM streams WHERE collection=? AND state='current' AND candidate=visible
+            """, [.text(SyncCollection.quota)])
+        let complete = Set(current.compactMap { row -> String? in
+            guard let owner = row[0].text, owners.contains(owner), let head = row[1].bytes,
+                  head == matchingHeads[owner] else { return nil }
+            return owner
+        })
+        var result: [String: [SyncQuotaReceipt]] = [:]
+        for owner in complete {
+            result[owner] = try db.all("""
+                SELECT received,accounts FROM quota_receipts WHERE owner=? ORDER BY head
+                """, [.text(owner)]).map { row in
+                    let tags = try SyncJSON.parse(row[1].bytes!).dictionary ?? [:]
+                    return .init(receivedAt: row[0].int!, accounts: Dictionary(uniqueKeysWithValues:
+                        tags.compactMap { key, value in value.text.map { (key.text, $0) } }))
+                }
+        }
+        return (result, complete)
     }
 
     /// Where a paged read of visible records resumes: the last row's primary
