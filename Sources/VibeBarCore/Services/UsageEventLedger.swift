@@ -2857,8 +2857,12 @@ public actor UsageEventLedger: CostUsageEventSink {
                 )
             }
             if Self.foldedSourceTools.contains(tool) {
-                // The rebuilt days now hold exactly what the sources staged:
-                // that is each source's folded share from here on.
+                // A skipped day kept its original total. Never publish a
+                // withdrawable share for usage that did not enter that total.
+                for day in candidates.intersection(ambiguous) {
+                    try run("DELETE FROM usage_rollup_rebuild WHERE tool = ? AND day = ?",
+                            [toolBinding, .text(day)])
+                }
                 try run("DELETE FROM usage_source_rollups WHERE tool = ?", [toolBinding])
                 try run(
                     """

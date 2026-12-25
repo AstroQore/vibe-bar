@@ -473,6 +473,15 @@ final class SourceReplacementTests: XCTestCase {
             try ledgerRows(directory, "SELECT day, fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
             [["2026-07-20", "4000"], ["2026-09-10", "90"]]
         )
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT day FROM usage_source_rollups WHERE tool = 'grok'"),
+            [["2026-09-10"]]
+        )
+        try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 2, sourceKey: "grok-s1", []))
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' AND day = '2026-07-20'"),
+            [["4000"]]
+        )
     }
 
     // MARK: - Mistral Vibe end to end
