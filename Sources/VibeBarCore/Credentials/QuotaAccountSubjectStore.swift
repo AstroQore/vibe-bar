@@ -101,7 +101,7 @@ actor QuotaAccountReadingStore {
     typealias States = [String: QuotaAccountReadingState]
     private let paths: VibeBarLocalStore.QuotaPaths
     private let write: @Sendable (States, URL, URL) throws -> Void
-    private var states: States?
+    private enum WriteError: Error { case unreadableState }
 
     init(paths: VibeBarLocalStore.QuotaPaths,
          write: @escaping @Sendable (States, URL, URL) throws -> Void) {
@@ -109,18 +109,27 @@ actor QuotaAccountReadingStore {
         self.write = write
     }
 
-    func load() -> States {
-        if let states { return states }
-        let loaded = (try? VibeBarLocalStore.readJSON(States.self, from: paths.quotaAccountReadingStateURL)) ?? [:]
-        states = loaded
-        return loaded
+    private func load() -> StateFileRead<States> {
+        do {
+            return .loaded(try VibeBarLocalStore.readJSON(States.self, from: paths.quotaAccountReadingStateURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .missing
+        } catch {
+            return .unreadable
+        }
+    }
+
+    /// Nil means the file exists but its contents could not be established.
+    func snapshot() -> States? {
+        let state = load()
+        guard !state.isUnreadable else { return nil }
+        return state.value ?? [:]
     }
 
     func save(_ state: QuotaAccountReadingState, for key: String) throws {
-        var next = load()
+        guard var next = snapshot() else { throw WriteError.unreadableState }
         next[key] = state
         try write(next, paths.quotaAccountReadingStateURL, paths.base)
-        states = next
     }
 
     nonisolated static func key(_ accountID: String) -> String {

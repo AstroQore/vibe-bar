@@ -77,7 +77,8 @@ public final class QuotaService: ObservableObject {
     private let persistQuotaSubjects: () -> Bool
     private let subjectLoadTimeout: Double
     private let subjectWriteUptime: () -> TimeInterval
-    private var retrySubjectWriteAt: TimeInterval = 0
+    private var retrySubjectWriteAt: [String: TimeInterval] = [:]
+    private var readingStateUnavailable = false
     private var subjects: [String: QuotaAccountSubject] = [:]
     private var readingStates: [String: QuotaAccountReadingState] = [:]
     private var didStartSubjectLoad = false
@@ -434,7 +435,7 @@ public final class QuotaService: ObservableObject {
                               readingID == readingState.boundReadingID, readingID == readingState.latestReadingID {
             subject.email
         } else { nil as String? }
-        let restrictLoginEvidence = readingState?.requiresLoginEvidenceBinding == true
+        let restrictLoginEvidence = readingStateUnavailable || readingState?.requiresLoginEvidenceBinding == true
             || snapshot?.requiresBindingForEmailTag == true
             || (loginEmail != nil && (subject.map { $0.email != loginEmail } ?? unresolvedVaultSubjects.contains(identity.id)))
         let intervals: [ClosedRange<Date>]? = if let portableEmail, portableEmail != loginEmail || restrictLoginEvidence {
@@ -548,9 +549,10 @@ public final class QuotaService: ObservableObject {
             defer { self.pendingSubjectClears.remove(accountId) }
             let subject = self.subjects.removeValue(forKey: accountId)
             let key = QuotaAccountReadingStore.key(accountId)
-            let existing = await self.readingStore.load()[key]
+            let existing = await self.readingStore.snapshot()?[key]
             self.readingStates.removeValue(forKey: accountId)
             self.unresolvedVaultSubjects.remove(accountId)
+            self.retrySubjectWriteAt.removeValue(forKey: accountId)
             guard subject != nil || existing?.subjectID != nil || existing?.pendingDeletion == true else { return }
             // Sign-out removes previously stored identity even when quota sync
             // is off. Only the opaque deletion marker remains if vault I/O fails.
@@ -583,6 +585,8 @@ public final class QuotaService: ObservableObject {
                 // A restart before the next raw reading must also see the
                 // break, without changing the vault or reading-state file.
                 quota.readingID = nil
+                quota.breaksSubjectContinuity = true
+                lastSuccessByAccount[id] = quota
                 let cache = isolatedPersistence?.cache ?? .shared
                 enqueueReading(for: id) { _ = await cache.saveImmediately(quota) }
             }
@@ -810,25 +814,31 @@ public final class QuotaService: ObservableObject {
         let cachedReadingIDs = lastSuccessByAccount.compactMapValues(\.readingID)
         let generation = subjectPersistenceGeneration
         subjectLoadTask = Task { [weak self, readingStore, subjectLoadTimeout] in
-            let stored = await readingStore.load()
+            defer { self?.subjectLoadTask = nil }
+            guard let stored = await readingStore.snapshot() else {
+                self?.readingStateUnavailable = true
+                return
+            }
             let accounts = Set(accountIDs.filter { stored[QuotaAccountReadingStore.key($0)]?.subjectID != nil })
             let deletionKeys = Set(stored.filter { $0.value.pendingDeletion == true }.keys)
             let result = await AsyncTimeout.run(seconds: subjectLoadTimeout) {
                 await subjectStore.load(accounts: accounts, deletionKeys: deletionKeys)
             }
             guard let self else { return }
-            defer { self.subjectLoadTask = nil }
             let loaded: [String: QuotaAccountSubject]?
             if case .completed(let values) = result { loaded = values } else { loaded = nil }
             if let loaded {
                 for id in loaded.keys where deletionKeys.contains(QuotaAccountReadingStore.key(id)) {
                     let key = QuotaAccountReadingStore.key(id)
-                    guard await readingStore.load()[key]?.pendingDeletion == true,
+                    guard await readingStore.snapshot()?[key]?.pendingDeletion == true,
                           await subjectStore.save(nil, for: id) else { continue }
                     try? await readingStore.save(.init(migrationDecided: true), for: key)
                 }
             }
-            let currentStates = await readingStore.load()
+            guard let currentStates = await readingStore.snapshot() else {
+                self.readingStateUnavailable = true
+                return
+            }
             for id in accountIDs where !self.pendingSubjectClears.contains(id) {
                 guard var state = currentStates[QuotaAccountReadingStore.key(id)], state.pendingDeletion != true else { continue }
                 if loaded == nil, state.subjectID != nil {
@@ -912,11 +922,15 @@ public final class QuotaService: ObservableObject {
                                 sampledAt: Date, precedingReadingID: UUID?, offGap: Bool, generation: UInt64) async -> Bool {
         guard let subjectStore else { return true }
         let key = QuotaAccountReadingStore.key(id)
+        guard let stored = await readingStore.snapshot() else {
+            readingStateUnavailable = true
+            return false
+        }
         var state: QuotaAccountReadingState
         if let liveState = readingStates[id] {
             state = liveState
         } else {
-            let previousState = await readingStore.load()[key]
+            let previousState = stored[key]
             state = .init(migrationDecided: previousState?.migrationDecided ?? false)
             state.pendingDeletion = previousState?.pendingDeletion
             state.requiresLoginEvidenceBinding = previousState?.requiresLoginEvidenceBinding
@@ -933,7 +947,7 @@ public final class QuotaService: ObservableObject {
         guard mailbox != nil || readingStates[id] != nil || login == nil || offGap else { return true }
         var lookupUnavailable = false
         if mailbox != nil, unresolvedVaultSubjects.contains(id) {
-            if subjectWriteUptime() < retrySubjectWriteAt {
+            if subjectWriteUptime() < retrySubjectWriteAt[id, default: 0] {
                 lookupUnavailable = true
             } else {
                 let result = await AsyncTimeout.run(seconds: subjectLoadTimeout) {
@@ -941,6 +955,7 @@ public final class QuotaService: ObservableObject {
                 }
                 if case .completed(let loaded?) = result {
                     unresolvedVaultSubjects.remove(id)
+                    retrySubjectWriteAt.removeValue(forKey: id)
                     subjects[id] = loaded[id]
                     if state.subjectID != loaded[id]?.subjectID {
                         state.intervals = []
@@ -948,7 +963,7 @@ public final class QuotaService: ObservableObject {
                         state.migrationSample = nil
                     }
                 } else {
-                    retrySubjectWriteAt = subjectWriteUptime() + 600
+                    retrySubjectWriteAt[id] = subjectWriteUptime() + 600
                     lookupUnavailable = true
                 }
             }
@@ -976,14 +991,15 @@ public final class QuotaService: ObservableObject {
                 let sameMailbox = previous.flatMap { $0.email == mailbox ? $0 : nil }
                 let replacement = sameMailbox ?? QuotaAccountSubject(email: mailbox, subjectID: UUID())
                 if replacement != previous {
-                    if subjectWriteUptime() < retrySubjectWriteAt {
+                    if subjectWriteUptime() < retrySubjectWriteAt[id, default: 0] {
                         subjectUnavailable = true
                     } else if !(await subjectStore.save(replacement, for: id)) {
-                        retrySubjectWriteAt = subjectWriteUptime() + 600
+                        retrySubjectWriteAt[id] = subjectWriteUptime() + 600
                         subjectUnavailable = true
                     }
                 }
                 if !subjectUnavailable {
+                    retrySubjectWriteAt.removeValue(forKey: id)
                     subject = replacement
                     subjects[id] = replacement
                     state.intervals = []

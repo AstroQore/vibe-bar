@@ -783,6 +783,75 @@ final class QuotaAccountSubjectTests: XCTestCase {
         XCTAssertEqual(restarted.localQuotaForSync(identity).portableEmail, "user@example.com")
     }
 
+    func testUnreadableReadingStateRejectsWritesAndPreservesOriginalBytes() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        try VibeBarLocalStore.ensureDirectory(base)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        let bytes = Data("{\"existing-subject\":".utf8)
+        try bytes.write(to: paths.quotaAccountReadingStateURL)
+        let store = QuotaAccountReadingStore(paths: paths, write: {
+            try VibeBarLocalStore.writeJSON($0, to: $1, base: $2)
+        })
+        do {
+            try await store.save(.init(migrationDecided: true), for: "synthetic-new-subject")
+            XCTFail("An unreadable state file must block updates")
+        } catch {
+            // The original bytes may still be recoverable outside this store.
+        }
+        XCTAssertEqual(try Data(contentsOf: paths.quotaAccountReadingStateURL), bytes)
+    }
+
+    func testLateBucketPatchCannotRestoreBindingAfterDisablingSync() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        var enabled = true
+        let running = service(home, vault.store(), enabled: { enabled })
+        let reading = running.storeReading(snapshot("user@example.com", 20, Date()))
+        await running.finishPersistence()
+        XCTAssertEqual(running.localQuotaForSync(identity).portableEmail, "user@example.com")
+
+        enabled = false
+        running.quotaSubjectPersistenceChanged(enabled: false, accountIDs: [identity.id])
+        var patch = try XCTUnwrap(reading.buckets.first)
+        patch.usedPercent = 35
+        XCTAssertFalse(running.replaceBucket(patch, for: identity.id, readingID: reading.readingID))
+        XCTAssertTrue(running.replaceBucket(patch, for: identity.id, readingID: running.readingID(for: identity.id)))
+        await running.finishPersistence()
+
+        let restarted = service(home, vault.store())
+        await restarted.finishPersistence()
+        let local = restarted.localQuotaForSync(identity)
+        XCTAssertEqual(local.snapshot?.buckets.first?.usedPercent, 35)
+        XCTAssertNil(local.snapshot?.readingID)
+        XCTAssertEqual(local.snapshot?.breaksSubjectContinuity, true)
+        XCTAssertNil(local.portableEmail)
+    }
+
+    func testVaultFailureBackoffDoesNotSuppressAnotherAccount() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let backing = QuotaSubjectTestVault()
+        let underlying = backing.store()
+        let blockedID = identity.id
+        let vault = QuotaAccountSubjectStore(read: underlying.read, write: { id, data in
+            if id == blockedID { throw CocoaError(.fileWriteNoPermission) }
+            try underlying.write(id, data)
+        }, delete: underlying.delete)
+        let quota = service(home, vault)
+        let now = Date()
+        quota.storeReading(snapshot("blocked@example.com", 15, now))
+        await quota.finishPersistence()
+        XCTAssertNil(quota.localQuotaForSync(identity).portableEmail)
+
+        let other = AccountIdentity(id: "synthetic-second-account", tool: identity.tool, source: .localProbe)
+        var reading = snapshot("other@example.com", 25, now)
+        reading.accountId = other.id
+        quota.storeReading(reading, identity: other)
+        await quota.finishPersistence()
+        XCTAssertEqual(quota.localQuotaForSync(other).portableEmail, "other@example.com")
+        XCTAssertEqual(backing.writeCount, 1)
+    }
+
     func testLegacyStableIdentityTagsAndReadingEmailPrecedence() {
         let claude = AccountIdentity(id: "claude-web", tool: .claude, email: " USER@example.com ", source: .webCookie)
         let cursor = AccountIdentity(id: "cursor-web", tool: .cursor, email: "cursor@example.com",
