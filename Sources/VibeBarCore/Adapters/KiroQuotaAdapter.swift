@@ -161,7 +161,7 @@ enum KiroResponseParser {
                 usedPercent: primaryPercent,
                 resetAt: usage?.resetAt,
                 groupTitle: "\(money(primaryUsed)) / \(money(primaryTotal)) covered",
-                amount: QuotaAmount(used: usage?.used, limit: usage?.total)
+                amount: QuotaAmount(used: usage?.used, limit: usage?.total, unit: .credits, observedAt: now)
             )
         ]
 
@@ -173,7 +173,7 @@ enum KiroResponseParser {
                 usedPercent: bonus.total > 0 ? bonus.used / bonus.total * 100 : 0,
                 resetAt: bonus.expiryDays.map { now.addingTimeInterval(TimeInterval($0 * 86_400)) },
                 groupTitle: "\(money(bonus.used)) / \(money(bonus.total)) credits",
-                amount: QuotaAmount(used: bonus.used, limit: bonus.total)
+                amount: QuotaAmount(used: bonus.used, limit: bonus.total, unit: .credits, observedAt: now)
             ))
         }
 

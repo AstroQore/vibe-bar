@@ -88,6 +88,7 @@ public enum CodexResetCreditsFetcher {
         }
         return ResetCredits(availableCount: count, nextExpiresAt: expirations.first,
                                  availableExpirations: Array(expirations.prefix(count)), redemptions: redemptions)
+            .observed(at: now, credits: expirations.prefix(count).map { .init(expiresAt: $0) })
     }
 
     private static func isAvailable(_ raw: Any?) -> Bool {

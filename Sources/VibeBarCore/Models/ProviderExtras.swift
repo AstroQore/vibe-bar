@@ -5,6 +5,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let tool: ToolType
     public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
     public internal(set) var subscriptionCredits: SubscriptionCredits?
+    var subscriptionCreditsObservedAt: Date?
     public let apiCredits: APICredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
@@ -25,7 +26,8 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         ollamaCredits: OllamaCreditUsage? = nil,
         tokenPass: TokenPassCredit? = nil,
         subscriptionCredits: SubscriptionCredits? = nil,
-        apiCredits: APICredits? = nil
+        apiCredits: APICredits? = nil,
+        subscriptionCreditsObservedAt: Date? = nil
     ) {
         self.tool = tool
         self.creditsRemainingUSD = creditsRemainingUSD
@@ -38,10 +40,11 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         self.tokenPass = tokenPass
         self.subscriptionCredits = subscriptionCredits
         self.apiCredits = apiCredits
+        self.subscriptionCreditsObservedAt = subscriptionCreditsObservedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tool, creditsRemainingUSD, subscriptionCredits, apiCredits, creditsTopupURL
+        case tool, creditsRemainingUSD, subscriptionCredits, apiCredits, creditsTopupURL, subscriptionCreditsObservedAt
         case extraUsageSpendUSD, extraUsageLimitUSD, extraUsageEnabled, updatedAt, ollamaCredits, tokenPass
     }
 
@@ -58,6 +61,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         ollamaCredits = try container.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
         tokenPass = try container.decodeIfPresent(TokenPassCredit.self, forKey: .tokenPass)
         // An unsupported future wallet must not invalidate the cached quota.
+        subscriptionCreditsObservedAt = try? container.decodeIfPresent(Date.self, forKey: .subscriptionCreditsObservedAt)
         apiCredits = try? container.decodeIfPresent(APICredits.self, forKey: .apiCredits)
     }
 

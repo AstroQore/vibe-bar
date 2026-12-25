@@ -22,6 +22,8 @@ final class VercelTokenPassQuotaAdapterTests: XCTestCase {
         XCTAssertEqual(quota.buckets.first?.rawWindowSeconds, 18_000)
         XCTAssertEqual(quota.buckets.last?.resetAt, ISO8601DateFormatter().date(from: "2027-02-01T00:00:00Z"))
         XCTAssertEqual(quota.tokenPass?.remainingUSD, 3.75)
+        let at = try XCTUnwrap(SyncQuota.seconds(quota.queriedAt))
+        XCTAssertEqual(SyncQuota.money(quota.buckets.last?.amount, usedPPM: 250_000, now: at)?.limitMicros, 5_000_000)
         XCTAssertEqual(try JSONDecoder().decode(AccountQuota.self, from: JSONEncoder().encode(quota)), quota)
     }
 
@@ -34,6 +36,8 @@ final class VercelTokenPassQuotaAdapterTests: XCTestCase {
         let idle = try parse(#"{"token_pass":{"remaining":"3","window":{"limit":1,"used":"0","resets_at":null}}}"#)
         XCTAssertTrue(try XCTUnwrap(idle.buckets.first).notStarted)
         XCTAssertEqual(idle.buckets.last?.usedPercent, 40)
+        let at = try XCTUnwrap(SyncQuota.seconds(idle.queriedAt))
+        XCTAssertNil(SyncQuota.money(idle.buckets.last?.amount, usedPPM: 400_000, now: at))
     }
 
     func testUnknownIsNotZero() throws {

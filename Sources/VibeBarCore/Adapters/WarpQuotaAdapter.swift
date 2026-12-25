@@ -270,7 +270,8 @@ public enum WarpResponseParser {
             rawWindowSeconds: nil,
             groupTitle: primaryGroup,
             amount: snapshot.isUnlimited
-                ? nil : QuotaAmount(used: snapshot.requestsUsed, limit: snapshot.requestLimit)
+                ? nil : QuotaAmount(used: snapshot.requestsUsed, limit: snapshot.requestLimit,
+                                    unit: .other, observedAt: snapshot.updatedAt)
         ))
 
         if snapshot.bonusCreditsTotal > 0 || snapshot.bonusCreditsRemaining > 0 {
@@ -299,7 +300,8 @@ public enum WarpResponseParser {
                 resetAt: snapshot.bonusNextExpiration,
                 rawWindowSeconds: nil,
                 groupTitle: bonusGroup,
-                amount: QuotaAmount(used: bonusUsed, limit: snapshot.bonusCreditsTotal)
+                amount: QuotaAmount(remaining: Double(snapshot.bonusCreditsRemaining),
+                                    limit: Double(snapshot.bonusCreditsTotal), unit: .credits, observedAt: snapshot.updatedAt)
             ))
         }
 

@@ -10,10 +10,23 @@ import Foundation
 /// `availableCount` is authoritative. `nextExpiresAt` is the earliest expiry
 /// among still-available, non-expired credits when the provider reports one.
 ///
-/// Stored as `AccountQuota.resetCredits` and in `~/.vibebar/quotas/`; the
-/// property names are the wire keys, so they stay as the Codex-only type
-/// spelled them and older cache files decode unchanged.
+/// The display inventory and its optional original observation are cached
+/// with `AccountQuota`. The display keys retain their original spelling so
+/// older caches decode unchanged.
 public struct ResetCredits: Codable, Hashable, Sendable {
+    /// Immutable provider inventory, separate from the display's expiry filtering.
+    var observation: Observation?
+
+    struct Observation: Codable, Hashable, Sendable {
+        struct Credit: Codable, Hashable, Sendable {
+            let expiresAt: Date
+            var clears: [String]? = nil
+        }
+        let observedAt: Date
+        let available: Int
+        var credits: [Credit] = []
+    }
+
     public var availableCount: Int
     public var nextExpiresAt: Date?
     /// One entry per available credit, sorted by expiry. Nil means only the
@@ -42,6 +55,12 @@ public struct ResetCredits: Codable, Hashable, Sendable {
         self.grants = grants
         self.tokens = tokens
         self.inferenceRequiresObservedReset = inferenceRequiresObservedReset
+    }
+
+    func observed(at time: Date, credits: [Observation.Credit] = []) -> Self {
+        var copy = self
+        copy.observation = .init(observedAt: time, available: availableCount, credits: credits)
+        return copy
     }
 
     /// Whether there is at least one reset to spend (the gate the UI uses to

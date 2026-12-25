@@ -1510,6 +1510,175 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
+    func testAmountPublicationThrottlesAndReusesAcknowledgedBytesAfterRestart() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "fixture", tool: .claude, accountId: "fixture-org", source: .oauthCLI)
+            func reading(used: Double, observed: Date) -> DeviceSyncLocalQuota {
+                let amount = QuotaAmount(used: used, limit: 100.0, currencyCode: "USD",
+                                         unit: .currency("USD"), observedAt: observed)
+                let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: used,
+                                         amount: amount)
+                let extras = ProviderExtras(tool: .claude, subscriptionCredits: .claude(prepaid: .available(usd: 7), promotions: []),
+                                            subscriptionCreditsObservedAt: observed)
+                return .init(identity: identity, snapshot: .init(accountId: identity.id, tool: .claude,
+                    buckets: [bucket], queriedAt: start, providerExtras: extras,
+                    resetCredits: ResetCredits(availableCount: 0).observed(at: observed)))
+            }
+            let first = reading(used: 20, observed: start)
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [first], enabled: true, now: start, includeAmounts: false)
+            let baseline = try await writer.publishedRecords(collection: SyncQuota.collection)
+            let scalarValue = await writer.collectionKey(SyncQuota.collection)
+            let scalar = try XCTUnwrap(scalarValue)
+            let time = Int64(start.timeIntervalSince1970)
+            let hash = SyncQuota.accountHash(first, scalar: scalar, device: writerID)
+            // The PR A wire shape, built without using the new projector.
+            let prior = SyncQuota.Record(publishedAt: time, entries: [.init(tool: .claude, accountHash: hash,
+                fetchedAt: time, plan: nil, buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)])],
+                presentation: .init(hiddenProviders: RetiredQuotaProviders.tools))
+            XCTAssertEqual(try baseline.first?.encoded(), try prior.fittedWire(withoutAmounts: true)?.encoded())
+            XCTAssertEqual(baseline.first.map(SyncQuotaFitting.stripAmounts), baseline.first)
+
+            let afterThrottle = start.addingTimeInterval(60)
+            try await service.publish(local: [first], enabled: true, now: afterThrottle, includeAmounts: true)
+            try await reader.pull()
+            let full = try await self.reviewQuotaRecord(reader, writerID, afterThrottle)
+            XCTAssertEqual(full.entries.first?.buckets.first?.money?.remainingMicros, 80_000_000)
+            XCTAssertEqual(full.entries.first?.credits?.first?.totalMicros, 7_000_000)
+            XCTAssertEqual(full.entries.first?.resetCredits?.available, 0)
+
+            let next = reading(used: 40, observed: afterThrottle.addingTimeInterval(1))
+            try await service.publish(local: [next], enabled: true, now: afterThrottle.addingTimeInterval(1), includeAmounts: true)
+            let throttled = try await writer.publishedRecords(collection: SyncQuota.collection)
+            XCTAssertEqual(throttled.first?["published_at"], .int(time + 60))
+            let restart = DeviceSyncQuotaService(engine: writer)
+            try await restart.publish(local: [next], enabled: true, now: start.addingTimeInterval(120), includeAmounts: true)
+            let changed = try await writer.publishedRecords(collection: SyncQuota.collection)
+            XCTAssertEqual(changed.first?["published_at"], .int(time + 120))
+
+            let again = DeviceSyncQuotaService(engine: writer)
+            try await again.publish(local: [next], enabled: true, now: start.addingTimeInterval(180), includeAmounts: true)
+            let kept = try await writer.publishedRecords(collection: SyncQuota.collection)
+            XCTAssertEqual(kept, changed)
+        }
+    }
+
+    func testAmountTagTransitionThroughDeviceLocalRejectsCarriedAmountsAfterRestart() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "fixture-slot", tool: .claude, source: .oauthCLI)
+            func reading(_ mailbox: String?, at elapsed: Int, observed: Int) -> DeviceSyncLocalQuota {
+                let date = start.addingTimeInterval(Double(elapsed))
+                let amountDate = start.addingTimeInterval(Double(observed))
+                let amount = QuotaAmount(used: 25.0, limit: 100.0, unit: .credits, observedAt: amountDate)
+                let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 25, amount: amount)
+                return .init(identity: identity, snapshot: .init(accountId: identity.id, tool: identity.tool,
+                    buckets: [bucket], queriedAt: date, resetCredits: ResetCredits(availableCount: 0).observed(at: amountDate)),
+                    portableEmail: mailbox)
+            }
+            let mailbox = "fixture@example.com"
+            let first = reading(mailbox, at: 0, observed: 0)
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [first], enabled: true, now: start, includeAmounts: true)
+            try await service.publish(local: [reading(nil, at: 1, observed: 0)], enabled: true,
+                                      now: start.addingTimeInterval(1), includeAmounts: true)
+            // Even an intermediate tag that was throttled must break continuity.
+            let restarted = DeviceSyncQuotaService(engine: writer)
+            let restoredAt = start.addingTimeInterval(60)
+            try await restarted.publish(local: [reading(mailbox, at: 60, observed: 0)], enabled: true,
+                                        now: restoredAt, includeAmounts: true)
+            try await reader.pull()
+            let restored = try await self.reviewQuotaRecord(reader, writerID, restoredAt)
+            XCTAssertEqual(restored.entries.count, 1)
+            XCTAssertNil(restored.entries.first?.buckets.first?.money)
+            XCTAssertNil(restored.entries.first?.resetCredits)
+
+            let freshAt = start.addingTimeInterval(120)
+            try await restarted.publish(local: [reading(mailbox, at: 120, observed: 120)], enabled: true,
+                                        now: freshAt, includeAmounts: true)
+            try await reader.pull()
+            let fresh = try await self.reviewQuotaRecord(reader, writerID, freshAt)
+            XCTAssertNotNil(fresh.entries.first?.buckets.first?.money)
+
+            let switchedAt = start.addingTimeInterval(180)
+            try await restarted.publish(local: [reading("another@example.com", at: 180, observed: 120)],
+                                        enabled: true, now: switchedAt, includeAmounts: true)
+            try await reader.pull()
+            let switched = try await self.reviewQuotaRecord(reader, writerID, switchedAt)
+            XCTAssertEqual(switched.entries.count, 1)
+            XCTAssertNotEqual(switched.entries.first?.accountHash, fresh.entries.first?.accountHash)
+            XCTAssertNil(switched.entries.first?.buckets.first?.money)
+            XCTAssertNil(switched.entries.first?.resetCredits)
+        }
+    }
+
+    func testExpiredAmountsStayOutWhenReusingPublishedQuota() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            let at = start.addingTimeInterval(-2_592_000)
+            func reading(id: String, fetched: Date) -> DeviceSyncLocalQuota {
+                let identity = AccountIdentity(id: id, tool: .codex, accountId: id, source: .oauthCLI)
+                let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Week", usedPercent: 50,
+                    amount: QuotaAmount(used: 5, limit: 10, unit: .credits, observedAt: at))
+                return .init(identity: identity, snapshot: .init(accountId: id, tool: .codex, buckets: [bucket],
+                    queriedAt: fetched, providerExtras: .init(tool: .codex, subscriptionCredits: .codex(balance: 6),
+                                                             subscriptionCreditsObservedAt: at),
+                    resetCredits: ResetCredits(availableCount: 0).observed(at: at)))
+            }
+            let first = reading(id: "fixture-first", fetched: start)
+            let second = reading(id: "fixture-second", fetched: start)
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [first, second], enabled: true, now: start, includeAmounts: true)
+            try await reader.pull()
+            let before = try await self.reviewQuotaRecord(reader, writerID, start)
+            XCTAssertTrue(before.entries.allSatisfy { $0.resetCredits != nil && $0.credits != nil && $0.buckets.first?.money != nil })
+
+            let after = start.addingTimeInterval(1)
+            let older = reading(id: "fixture-first", fetched: start.addingTimeInterval(-5))
+            try await service.publish(local: [older], enabled: true, now: after, includeAmounts: true)
+            try await reader.pull()
+            let retained = try await self.reviewQuotaRecord(reader, writerID, after)
+            XCTAssertEqual(retained.entries.count, 1)
+            XCTAssertEqual(retained.entries.first?.fetchedAt, SyncQuota.seconds(start))
+            XCTAssertNil(retained.entries.first?.resetCredits)
+            XCTAssertNil(retained.entries.first?.credits)
+            XCTAssertNil(retained.entries.first?.buckets.first?.money)
+        }
+    }
+
+    func testClaudeOrganizationTagSurvivesRestoringTheSameReading() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "fixture-web", tool: .claude, source: .oauthCLI)
+            var reading = AccountQuota(accountId: identity.id, tool: .claude,
+                buckets: [], queriedAt: now, providerExtras: .init(tool: .claude,
+                    subscriptionCredits: .claude(prepaid: .available(usd: 9), promotions: []),
+                    subscriptionCreditsObservedAt: now))
+            reading.bindAmountProviderID("fixture-web-organization")
+            func local(_ reading: AccountQuota) -> DeviceSyncLocalQuota {
+                .init(identity: identity, snapshot: reading, portableEmail: "fixture@example.com")
+            }
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [local(reading)], enabled: true, now: now, includeAmounts: true)
+            try await reader.pull()
+            let published = try await self.reviewQuotaRecord(reader, writerID, now)
+            let scalarValue = await writer.collectionKey(SyncQuota.collection)
+            let expected = SyncQuota.accountHash(tool: .claude, fields: [.text("provider-id"), .text("fixture-web-organization")],
+                                                 scalar: try XCTUnwrap(scalarValue))
+            XCTAssertEqual(published.entries.first?.accountHash, expected)
+            XCTAssertEqual(published.entries.first?.credits?.first?.totalMicros, 9_000_000)
+            let cache = try JSONEncoder().encode(QuotaCacheStore.StoredQuota(reading))
+            XCTAssertFalse(String(decoding: cache, as: UTF8.self).contains("fixture-web-organization"))
+            let restored = try JSONDecoder().decode(QuotaCacheStore.StoredQuota.self, from: cache).quota(accountId: identity.id)
+            let restart = DeviceSyncQuotaService(engine: writer)
+            try await restart.publish(local: [local(restored)], enabled: true, now: now.addingTimeInterval(60), includeAmounts: true)
+            let rows = try await writer.publishedRecords(collection: SyncQuota.collection)
+            XCTAssertEqual(rows.first?["published_at"]?.number, SyncQuota.seconds(now))
+            XCTAssertEqual(rows.first?["accounts"]?.items?.first?["account"]?.text, expected)
+        }
+    }
+
     func testLegacyQuotaRetagAndForecastContinuityUseAcknowledgedWriterRows() async throws {
         try await withQuotaPeers { writer, reader, writerID in
             let now = Date(timeIntervalSince1970: 1_800_000_000)

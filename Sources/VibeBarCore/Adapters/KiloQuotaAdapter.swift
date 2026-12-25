@@ -210,8 +210,10 @@ enum KiloResponseParser {
                 usedPercent: total > 0 ? used / total * 100 : 100,
                 groupTitle: "\(figure(used))/\(figure(total)) credits",
                 amount: QuotaAmount(
-                    used: credits.used ?? credits.remaining.map { total - $0 }, limit: total,
-                    currencyCode: credits.isUSD ? "USD" : nil
+                    used: credits.reportedUsed, limit: total,
+                    currencyCode: credits.isUSD ? "USD" : nil,
+                    unit: credits.isUSD ? .currency("USD") : .credits, observedAt: now,
+                    isProviderReading: credits.validForPublication
                 )
             ))
         }
@@ -230,7 +232,8 @@ enum KiloResponseParser {
                 resetAt: pass.resetsAt,
                 groupTitle: group,
                 amount: QuotaAmount(
-                    used: pass.used ?? pass.remaining.map { total - $0 }, limit: total, currencyCode: "USD"
+                    used: pass.reportedUsed ?? pass.remaining.map { total - $0 }, limit: total, currencyCode: "USD",
+                    unit: .currency("USD"), observedAt: now, isProviderReading: pass.validForPublication
                 )
             ))
         }
@@ -302,21 +305,29 @@ enum KiloResponseParser {
     /// `isUSD` marks the `_mUsd` fields; the plain keys do not say their unit.
     private static func creditFields(
         from payload: Any?
-    ) -> (used: Double?, total: Double?, remaining: Double?, isUSD: Bool) {
+    ) -> (used: Double?, total: Double?, remaining: Double?, isUSD: Bool, validForPublication: Bool, reportedUsed: Double?) {
         let contexts = dictionaryContexts(from: payload)
         if let blocks = firstArray(forKeys: ["creditBlocks"], in: contexts) {
             var total = 0.0
             var remaining = 0.0
+            var valid = true
             var sawTotal = false
             var sawRemaining = false
             for case let block as [String: Any] in blocks {
-                if let amount = double(from: block["amount_mUsd"]) {
+                let amount = double(from: block["amount_mUsd"])
+                let balance = double(from: block["balance_mUsd"])
+                if let amount {
                     total += amount / 1_000_000
                     sawTotal = true
                 }
-                if let balance = double(from: block["balance_mUsd"]) {
+                if let balance {
                     remaining += balance / 1_000_000
                     sawRemaining = true
+                }
+                if let amount, let balance {
+                    valid = valid && amount.isFinite && balance.isFinite && balance >= 0 && balance <= amount
+                } else {
+                    valid = false
                 }
             }
             if sawTotal || sawRemaining {
@@ -324,7 +335,8 @@ enum KiloResponseParser {
                     sawTotal && sawRemaining ? max(0, total - remaining) : nil,
                     sawTotal ? max(0, total) : nil,
                     sawRemaining ? max(0, remaining) : nil,
-                    true
+                    true, valid && sawTotal && sawRemaining && remaining <= total,
+                    sawTotal && sawRemaining ? total - remaining : nil
                 )
             }
         }
@@ -337,41 +349,53 @@ enum KiloResponseParser {
         var remaining = firstDouble(forKeys: ["remaining", "remainingCredits", "creditsRemaining"], in: blockContexts)
             ?? firstDouble(forKeys: ["remaining", "remainingCredits", "creditsRemaining"], in: contexts)
 
+        let valid = total.map { total in
+            (used.map { (0...max(0, total)).contains($0) } ?? true)
+                && (remaining.map { (0...max(0, total)).contains($0) } ?? true)
+        } ?? false
         if total == nil, let used, let remaining { total = used + remaining }
-        if used == nil, let total, let remaining { used = max(0, total - remaining) }
+        let reportedUsed = used ?? total.flatMap { total in remaining.map { total - $0 } }
+        if used == nil { used = reportedUsed.map { max(0, $0) } }
         if remaining == nil, let total, let used { remaining = max(0, total - used) }
 
         if used == nil, total == nil, remaining == nil,
            let balance = firstDouble(forKeys: ["totalBalance_mUsd"], in: contexts) {
             let dollars = max(0, balance / 1_000_000)
-            return (0, dollars, dollars, true)
+            return (0, dollars, dollars, true, false, 0)
         }
-        return (used, total, remaining, false)
+        return (used, total, remaining, false, valid, reportedUsed)
     }
 
     private struct PassFields {
         let used: Double?
+        let reportedUsed: Double?
         let total: Double?
         let remaining: Double?
         let bonus: Double?
         let resetsAt: Date?
+        let validForPublication: Bool
     }
 
     private static func passFields(from payload: Any?) -> PassFields {
         if let subscription = subscriptionData(from: payload) {
-            let used = double(from: subscription["currentPeriodUsageUsd"]).map { max(0, $0) }
-            let base = double(from: subscription["currentPeriodBaseCreditsUsd"]).map { max(0, $0) }
-            let bonus = max(0, double(from: subscription["currentPeriodBonusCreditsUsd"]) ?? 0)
+            let rawUsed = double(from: subscription["currentPeriodUsageUsd"])
+            let rawBase = double(from: subscription["currentPeriodBaseCreditsUsd"])
+            let rawBonus = double(from: subscription["currentPeriodBonusCreditsUsd"]) ?? 0
+            let used = rawUsed.map { max(0, $0) }
+            let base = rawBase.map { max(0, $0) }
+            let bonus = max(0, rawBonus)
             let total = base.map { $0 + bonus }
             return PassFields(
                 used: used,
+                reportedUsed: rawUsed,
                 total: total,
                 remaining: total.flatMap { total in used.map { max(0, total - $0) } },
                 bonus: bonus > 0 ? bonus : nil,
                 resetsAt: date(from: subscription["nextBillingAt"])
                     ?? date(from: subscription["nextRenewalAt"])
                     ?? date(from: subscription["renewsAt"])
-                    ?? date(from: subscription["renewAt"])
+                    ?? date(from: subscription["renewAt"]),
+                validForPublication: [rawUsed ?? -1, rawBase ?? -1, rawBonus].allSatisfy { $0.isFinite && $0 >= 0 }
             )
         }
 
@@ -388,10 +412,14 @@ enum KiloResponseParser {
         let bonus = moneyAmount(centsKeys: ["bonusCents"], milliUSDKeys: ["bonus_mUsd"], plainKeys: ["bonus", "bonusCredits"], in: contexts)
         return PassFields(
             used: used,
+            reportedUsed: used,
             total: total ?? combinedTotal(used: used, remaining: remaining),
             remaining: remaining,
             bonus: bonus,
-            resetsAt: firstDate(forKeys: ["resetAt", "resetsAt", "nextResetAt", "nextRenewalAt", "expiresAt"], in: contexts)
+            resetsAt: firstDate(forKeys: ["resetAt", "resetsAt", "nextResetAt", "nextRenewalAt", "expiresAt"], in: contexts),
+            validForPublication: total.map { total in
+                (remaining.map { $0 >= 0 && $0 <= total } ?? true) && (bonus.map { $0 >= 0 } ?? true)
+            } ?? false
         )
     }
 

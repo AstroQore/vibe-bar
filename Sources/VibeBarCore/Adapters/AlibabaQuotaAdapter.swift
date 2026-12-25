@@ -582,6 +582,7 @@ enum AlibabaResponseParser {
 
         var buckets: [QuotaBucket] = []
         if let bucket = makeBucket(
+            observedAt: now,
             id: "alibaba.5h",
             title: "5 Hours",
             shortLabel: "5h",
@@ -593,6 +594,7 @@ enum AlibabaResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "alibaba.weekly",
             title: "Weekly",
             shortLabel: "Wk",
@@ -604,6 +606,7 @@ enum AlibabaResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "alibaba.monthly",
             title: "Monthly",
             shortLabel: "Mo",
@@ -624,6 +627,7 @@ enum AlibabaResponseParser {
     }
 
     private static func makeBucket(
+        observedAt: Date,
         id: String,
         title: String,
         shortLabel: String,
@@ -645,7 +649,7 @@ enum AlibabaResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: nil,
-            amount: QuotaAmount(used: reportedUsed, limit: total)
+            amount: QuotaAmount(used: reportedUsed, limit: total, unit: .other, observedAt: observedAt)
         )
     }
 

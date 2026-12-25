@@ -191,6 +191,7 @@ enum BaiduQianfanResponseParser {
 
         var buckets: [QuotaBucket] = []
         if let bucket = makeBucket(
+            observedAt: now,
             id: "baiduQianfan.5h",
             title: "5 Hours",
             shortLabel: "5h",
@@ -200,6 +201,7 @@ enum BaiduQianfanResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "baiduQianfan.weekly",
             title: "Weekly",
             shortLabel: "Wk",
@@ -209,6 +211,7 @@ enum BaiduQianfanResponseParser {
             buckets.append(bucket)
         }
         if let bucket = makeBucket(
+            observedAt: now,
             id: "baiduQianfan.monthly",
             title: "Monthly",
             shortLabel: "Mo",
@@ -227,6 +230,7 @@ enum BaiduQianfanResponseParser {
     }
 
     private static func makeBucket(
+        observedAt: Date,
         id: String,
         title: String,
         shortLabel: String,
@@ -245,7 +249,7 @@ enum BaiduQianfanResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: windowSeconds,
-            amount: QuotaAmount(used: window.used, limit: limit)
+            amount: QuotaAmount(used: window.used, limit: limit, unit: .other, observedAt: observedAt)
         )
     }
 

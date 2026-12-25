@@ -8,6 +8,16 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     public var email: String?
     // Persisted by QuotaCacheStore alongside a sanitized snapshot.
     public internal(set) var readingID: UUID?
+    // The organization that actually served a web reading. Persist only its
+    // local fingerprint, never the provider's original identifier.
+    var amountProviderID: String?
+    var amountProviderScope: String?
+
+    mutating func bindAmountProviderID(_ id: String) {
+        amountProviderID = id
+        amountProviderScope = PrivacyPreservingHash.fileComponent(prefix: "quota-amount-scope", rawValue: id)
+    }
+
     var emailCoversAllBuckets = true
     var requiresBindingForEmailTag = false
     var breaksSubjectContinuity = false

@@ -25,11 +25,13 @@ public enum ClaudeResetCreditsParser {
     public static func parse(data: Data, buckets: [QuotaBucket], now: Date = Date()) -> ResetCredits? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ember = root["cedar_ember"] as? [String: Any] else { return nil }
-        let grants = ember["grants"] as? [[String: Any]] ?? []
+        let reportedGrants = ember["grants"] as? [[String: Any]]
+        let grants = reportedGrants ?? []
         let bucketIDs = buckets.map(\.id)
         var tokens: [ResetCreditToken] = []
         var expirations: [Date] = []
         var available = 0
+        var observedCredits: [ResetCredits.Observation.Credit] = []
         for grant in grants {
             guard let rawID = grant["id"] as? String, !rawID.isEmpty,
                   let left = intValue(grant["resets_left"]) else { continue }
@@ -45,12 +47,18 @@ public enum ClaudeResetCreditsParser {
             let live = (starts.map { $0 <= now } ?? true) && (ends.map { $0 > now } ?? true)
             guard live, token.remaining > 0 else { continue }
             available += token.remaining
-            if let ends { expirations += Array(repeating: ends, count: token.remaining) }
+            if let ends {
+                expirations += Array(repeating: ends, count: token.remaining)
+                observedCredits += Array(repeating: .init(expiresAt: ends, clears: token.clears),
+                                         count: token.remaining)
+            }
         }
-        return ResetCredits(
+        let credits = ResetCredits(
             availableCount: available,
             availableExpirations: expirations.count == available ? expirations : nil,
             tokens: tokens)
+        guard reportedGrants != nil, tokens.count == grants.count else { return credits }
+        return credits.observed(at: now, credits: observedCredits)
     }
 
     /// Maps one of Claude's `clears` window names onto the bucket ids

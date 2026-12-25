@@ -602,7 +602,7 @@ enum AlibabaTokenPlanResponseParser {
         if let groups = findFirstArray(["SubscriptionGroupList", "subscriptionGroupList"], in: dict) {
             for raw in groups {
                 guard let group = raw as? [String: Any] else { continue }
-                guard let bucket = bucketForGroup(group, productCode: productCode) else { continue }
+                guard let bucket = bucketForGroup(group, productCode: productCode, now: now) else { continue }
                 buckets.append(bucket)
             }
         }
@@ -616,7 +616,7 @@ enum AlibabaTokenPlanResponseParser {
             if let summary = findFirstDictionary(matchingAnyKey: [
                 "TotalValue", "TotalSurplusValue"
             ], in: dict),
-               let bucket = bucketForFlatSummary(summary, productCode: productCode) {
+               let bucket = bucketForFlatSummary(summary, productCode: productCode, now: now) {
                 buckets.append(bucket)
             }
         }
@@ -639,7 +639,7 @@ enum AlibabaTokenPlanResponseParser {
         return Snapshot(buckets: buckets, planName: planName)
     }
 
-    private static func bucketForGroup(_ group: [String: Any], productCode: String) -> QuotaBucket? {
+    private static func bucketForGroup(_ group: [String: Any], productCode: String, now: Date) -> QuotaBucket? {
         let specType = (anyString(["SpecType", "specType"], in: group) ?? "standard").lowercased()
         let equityList = (group["EquityList"] as? [Any])
             ?? (group["equityList"] as? [Any])
@@ -673,11 +673,11 @@ enum AlibabaTokenPlanResponseParser {
             resetAt: nextFlush,
             rawWindowSeconds: 30 * 86_400,
             groupTitle: groupLabel,
-            amount: QuotaAmount(remaining: reportedSurplus, limit: total)
+            amount: QuotaAmount(remaining: reportedSurplus, limit: total, unit: .credits, observedAt: now)
         )
     }
 
-    private static func bucketForFlatSummary(_ summary: [String: Any], productCode: String) -> QuotaBucket? {
+    private static func bucketForFlatSummary(_ summary: [String: Any], productCode: String, now: Date) -> QuotaBucket? {
         let total = parseDouble(summary["TotalValue"] ?? summary["totalValue"]) ?? 0
         let reportedSurplus = parseDouble(summary["TotalSurplusValue"] ?? summary["totalSurplusValue"])
         let surplus = reportedSurplus ?? 0
@@ -693,7 +693,7 @@ enum AlibabaTokenPlanResponseParser {
             resetAt: reset,
             rawWindowSeconds: 30 * 86_400,
             groupTitle: productCode.contains("teams") ? "Team" : "Token Plan",
-            amount: QuotaAmount(remaining: reportedSurplus, limit: total)
+            amount: QuotaAmount(remaining: reportedSurplus, limit: total, unit: .other, observedAt: now)
         )
     }
 

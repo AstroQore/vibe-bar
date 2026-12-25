@@ -172,6 +172,7 @@ public struct DeviceSyncQuotaSelection: Equatable, Sendable {
 public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let identity: AccountIdentity
     public let snapshot: AccountQuota?
+    var untrimmedBuckets: [QuotaBucket]?
     public let evidence: [String: DeviceSyncQuotaEvidence]
     public let portableEmail: String?
     private(set) var suppressEmailIdentity = false
@@ -205,12 +206,13 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence],
          planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
          portableEmail: String?, trustedIntervals: [ClosedRange<Date>]?, lastTrustedEmail: String?,
-         suppressEmailIdentity: Bool = false) {
+         suppressEmailIdentity: Bool = false, untrimmedBuckets: [QuotaBucket]? = nil) {
         self.init(identity: identity, snapshot: snapshot, evidence: evidence, planLabel: planLabel, state: state,
                   lastAttemptAt: lastAttemptAt, portableEmail: portableEmail)
         self.trustedIntervals = trustedIntervals
         self.lastTrustedEmail = lastTrustedEmail
         self.suppressEmailIdentity = suppressEmailIdentity
+        self.untrimmedBuckets = untrimmedBuckets
     }
 
     public func withPublicationEligibility(_ eligible: Bool) -> Self {
@@ -272,6 +274,7 @@ enum SyncQuota {
         /// omitted from the wire when absent.
         var extras: SyncQuotaAccountExtras = .none
         var resetCredits: SyncQuotaResetCredits?
+        var credits: [SyncQuotaWallet]?
 
         var key: Key { .init(tool: tool, accountHash: accountHash) }
 
@@ -286,6 +289,7 @@ enum SyncQuota {
                 "buckets": .array(buckets.map { SyncQuota.bucketWire($0, now: now) })])
             return extras.applied(to: base)
                 .setting("reset_credits", resetCredits?.wire(bucketIDs: buckets.map(\.id), now: now))
+                .setting("credits", credits.map { .array($0.map(\.wire)) })
         }
 
         /// Whether the two differ in anything but `last_attempt_at`. The
@@ -365,6 +369,10 @@ enum SyncQuota {
         for account in (payload["accounts"]?.items ?? []).prefix(maximumAccounts) {
             consider(account["fetched_at"])
             consider(account["reset_credits"]?["observed_at"])
+            for wallet in (account["credits"]?.items ?? []).prefix(8) {
+                consider(wallet["observed_at"])
+                consider(wallet["spend"]?["observed_at"])
+            }
             for bucket in (account["buckets"]?.items ?? []).prefix(maximumBuckets) {
                 consider(bucket["money"]?["observed_at"])
             }
@@ -372,21 +380,26 @@ enum SyncQuota {
         return next
     }
 
-    static func portableAccountFields(_ local: DeviceSyncLocalQuota) -> [SyncCrypto.Field]? {
+    static func portableAccountFields(_ local: DeviceSyncLocalQuota, protocolEmail: Bool = false) -> [SyncCrypto.Field]? {
         if let providerID = local.identity.accountId, !providerID.isEmpty {
             return [.text("provider-id"), .text(providerID)]
         }
         guard !local.suppressEmailIdentity, local.snapshot?.emailCoversAllBuckets != false else { return nil }
         let loginEmail = local.snapshot?.requiresBindingForEmailTag == true ? nil : local.identity.email
-        if let email = QuotaAccountSubject.normalizedEmail(local.portableEmail)
-            ?? QuotaAccountSubject.normalizedEmail(loginEmail) {
+        func normalize(_ value: String?) -> String? {
+            guard protocolEmail else { return QuotaAccountSubject.normalizedEmail(value) }
+            guard let value else { return nil }
+            let email = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(with: Locale(identifier: "und"))
+            return email.contains("@") ? email : nil
+        }
+        if let email = normalize(local.portableEmail) ?? normalize(loginEmail) {
             return [.text("email"), .text(email)]
         }
         return nil
     }
 
-    static func accountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> String {
-        guard let fields = portableAccountFields(local) else {
+    static func accountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, protocolEmail: Bool = false) -> String {
+        guard let fields = portableAccountFields(local, protocolEmail: protocolEmail) else {
             return deviceLocalAccountHash(local, scalar: scalar, device: device)
         }
         return accountHash(tool: local.identity.tool, fields: fields, scalar: scalar)
@@ -423,26 +436,35 @@ enum SyncQuota {
                                    members: decision.members.compactMap(row))
     }
 
-    static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
+    static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64,
+                                 includeAmounts: Bool = false, amountsAfter: Int64 = 0,
+                                 providerTag: String? = nil) -> Entry? {
         // Phase one has account-level observation time only. replaceBucket
         // advances queriedAt for the whole snapshot, including untouched buckets.
         guard !RetiredQuotaProviders.contains(local.identity.tool), local.isPublishableAccount,
               let quota = local.snapshot,
-              let entry = entry(local, scalar: scalar, device: device, now: now),
+              let entry = entry(local, scalar: scalar, device: device, now: now,
+                                includeAmounts: includeAmounts, amountsAfter: amountsAfter, providerTag: providerTag),
               isRecent(entry.fetchedAt, now: now) else { return nil }
-        // Wallet-only observations stay local until the wire carries API amounts.
+        // Keep the pre-amount publication shape when no wallet can go out.
         if quota.buckets.isEmpty, quota.providerExtras?.tool == quota.tool,
-           quota.providerExtras?.apiCredits?.wallets.isEmpty == false {
+           quota.providerExtras?.apiCredits?.wallets.isEmpty == false, entry.credits?.isEmpty != false {
             return nil
         }
         return entry
     }
 
-    static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
+    static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64,
+                      includeAmounts: Bool = false, amountsAfter: Int64 = 0, providerTag: String? = nil) -> Entry? {
         guard let quota = local.snapshot, quota.tool == local.identity.tool,
               let fetchedAt = seconds(quota.queriedAt), fetchedAt <= now + 300 else { return nil }
         var seen: Set<String> = []
-        let buckets = quota.buckets.prefix(maximumBuckets).compactMap { bucket -> DeviceSyncQuotaBucket? in
+        let taggedProvider = providerTag ?? (includeAmounts ? quota.amountProviderID.map {
+            accountHash(tool: quota.tool, fields: [.text("provider-id"), .text($0)], scalar: scalar)
+        } : nil)
+        let canIncludeAmounts = includeAmounts && (quota.amountProviderScope == nil || taggedProvider != nil)
+        let measured = canIncludeAmounts ? local.untrimmedBuckets ?? quota.buckets : quota.buckets
+        let buckets = measured.prefix(maximumBuckets).compactMap { bucket -> DeviceSyncQuotaBucket? in
             guard let id = safeLabel(bucket.id, limit: 160), seen.insert(id).inserted,
                   let title = safeLabel(bucket.title, limit: 160),
                   let shortLabel = safeLabel(bucket.shortLabel, limit: 80) else { return nil }
@@ -453,16 +475,28 @@ enum SyncQuota {
                          windowSeconds: bucket.rawWindowSeconds.flatMap { (1...63_072_000).contains($0) ? $0 : nil },
                          notStarted: bucket.notStarted, hasRollingReset: bucket.hasRollingReset,
                          grantExpiresAt: bucket.grantExpiresAt,
-                         shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)))
+                         shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)),
+                         money: canIncludeAmounts ? money(bucket.amount, usedPPM: percent.map(ppm), now: now) : nil)
         }
-        return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
+        let tag = taggedProvider ?? accountHash(local, scalar: scalar, device: device, protocolEmail: canIncludeAmounts)
+        var entry = Entry(tool: quota.tool, accountHash: tag,
                      fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets,
                      extras: SyncQuotaAccountExtras(planLabel: local.planLabel, state: local.state,
                                                     lastAttemptAt: local.lastAttemptAt,
-                                                    deviceLocal: portableAccountFields(local) == nil))
+                                                    deviceLocal: taggedProvider == nil && portableAccountFields(local, protocolEmail: canIncludeAmounts) == nil))
+        if canIncludeAmounts {
+            entry.resetCredits = resetInventory(quota.resetCredits, bucketIDs: buckets.map(\.id), now: now)
+            if quota.providerExtras?.tool == quota.tool {
+                entry.credits = wallets(quota.providerExtras, now: now)
+            }
+            if amountsAfter > 0 {
+                return decodeEntry(SyncQuotaFitting.freshAmounts(in: entry.wire(now: now), now: now, after: amountsAfter), now: now)
+            }
+        }
+        return entry
     }
 
-    private static func decodeEntry(_ wire: SyncJSON, now: Int64) -> Entry? {
+    static func decodeEntry(_ wire: SyncJSON, now: Int64) -> Entry? {
         guard let tool = wire["provider"]?.text.flatMap(ToolType.init(rawValue:)),
               let hash = wire["account"]?.text, hash.utf8.count == 43,
               (try? SyncCrypto.binary(wire["account"], 32)) != nil,
@@ -475,7 +509,8 @@ enum SyncQuota {
         }
         return Entry(tool: tool, accountHash: hash, fetchedAt: fetchedAt, plan: safeLabel(wire["plan"]?.text, limit: 96),
                      buckets: decoded, extras: SyncQuotaAccountExtras(wire: wire, now: now),
-                     resetCredits: SyncQuotaResetCredits(wire: wire["reset_credits"], bucketIDs: decoded.map(\.id), now: now))
+                     resetCredits: SyncQuotaResetCredits(wire: wire["reset_credits"], bucketIDs: decoded.map(\.id), now: now),
+                     credits: SyncQuotaWallet.decode(wire["credits"], now: now))
     }
 
     static func ppm(_ percent: Double) -> Int64 { Int64((percent * 10_000).rounded()) }

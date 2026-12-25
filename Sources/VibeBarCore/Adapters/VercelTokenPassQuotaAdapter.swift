@@ -118,7 +118,8 @@ public struct VercelTokenPassQuotaAdapter: QuotaAdapter {
             buckets.append(QuotaBucket(id: "vercel.fiveHour", title: "5 Hours", shortLabel: "5h",
                 usedPercent: min(1, window.used.value / limit) * 100, resetAt: window.resetsAt,
                 rawWindowSeconds: 18_000, notStarted: window.used.value == 0 && window.resetsAt == nil,
-                amount: QuotaAmount(used: window.used.value, limit: limit, currencyCode: "USD")))
+                amount: QuotaAmount(used: window.used.value, limit: limit, currencyCode: "USD",
+                                    unit: .currency("USD"), observedAt: now)))
         }
         // Current API responses carry the actual monthly grant. Earlier
         // responses expose only the documented 20% five-hour cap.
@@ -126,7 +127,8 @@ public struct VercelTokenPassQuotaAdapter: QuotaAdapter {
         if let grant, grant > 0, let remaining, remaining <= grant {
             buckets.append(QuotaBucket(id: "vercel.monthly", title: "Monthly", shortLabel: "Month",
                 usedPercent: (1 - remaining / grant) * 100, resetAt: pass.resetsAt,
-                amount: QuotaAmount(remaining: remaining, limit: grant, currencyCode: "USD")))
+                amount: QuotaAmount(remaining: remaining, limit: grant, currencyCode: "USD",
+                                    unit: .currency("USD"), observedAt: now, isProviderReading: pass.granted != nil)))
         }
         guard !buckets.isEmpty || remaining != nil else { throw QuotaError.parseFailure("") }
         let credit = TokenPassCredit(remainingUSD: remaining, resetAt: pass.resetsAt)

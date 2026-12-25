@@ -68,12 +68,13 @@ public enum CodexResponseParser {
 
     /// Separate from the count of manual rate-limit resets. An explicit zero
     /// is useful, but an unlimited plan or a missing balance is not zero.
-    public static func parseCredits(data: Data) -> ProviderExtras? {
+    public static func parseCredits(data: Data, observedAt: Date = Date()) -> ProviderExtras? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let credits = root["credits"] as? [String: Any],
               credits["unlimited"] as? Bool != true,
               let balance = SubscriptionCredits.amount(credits["balance"]) else { return nil }
-        return ProviderExtras(tool: .codex, subscriptionCredits: .codex(balance: balance))
+        return ProviderExtras(tool: .codex, subscriptionCredits: .codex(balance: balance),
+                              subscriptionCreditsObservedAt: observedAt)
     }
 
     /// Available manual rate-limit reset count inlined in the `/wham/usage`

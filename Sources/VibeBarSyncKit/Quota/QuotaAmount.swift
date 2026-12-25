@@ -4,10 +4,25 @@ import Foundation
 /// reports them: requests, credits or tokens as a plain number, money with
 /// its currency.
 ///
-/// Display only. The percentage stays the provider's own reading, so an
-/// amount never feeds pace, forecast, history or the sync wire, and a bucket
-/// whose provider reports only a percentage simply has none.
+/// The percentage remains the provider's reading for pace, forecast and
+/// history. Sync can project a separately timed, eligible amount beside it.
 public struct QuotaAmount: Codable, Hashable, Sendable {
+    public enum Unit: Codable, Hashable, Sendable {
+        case currency(String)
+        case credits
+        case other
+    }
+
+    /// Missing provenance in older caches makes the amount display-only.
+    public let unit: Unit?
+    public let observedAt: Date?
+    private let rejectedForPublication: Bool?
+
+    public var isPublishableReading: Bool {
+        !isEstimated && rejectedForPublication == nil
+            && used.isFinite && limit.isFinite && used >= 0 && used <= limit
+    }
+
     /// Not capped at `limit`: an overage is a real reading.
     public let used: Double
     public let limit: Double
@@ -19,19 +34,39 @@ public struct QuotaAmount: Codable, Hashable, Sendable {
     /// Nil unless both figures are usable. A missing `used` is unknown, not
     /// zero, so callers pass the optional through rather than defaulting it.
     public init?(used: Double?, limit: Double?, currencyCode: String? = nil, isEstimated: Bool = false) {
+        self.init(used: used, limit: limit, currencyCode: currencyCode, isEstimated: isEstimated, unit: nil, observedAt: nil)
+    }
+
+    public init?(used: Double?, limit: Double?, currencyCode: String? = nil, isEstimated: Bool = false,
+                 unit: Unit?, observedAt: Date?, isProviderReading: Bool = true) {
         guard let used, let limit, used.isFinite, limit.isFinite, limit > 0 else { return nil }
         self.used = max(0, used)
         self.limit = limit
         self.currencyCode = currencyCode
         self.isEstimated = isEstimated
+        self.unit = unit
+        self.observedAt = observedAt
+        self.rejectedForPublication = used < 0 || !isProviderReading ? true : nil
     }
 
     public init?(used: Int?, limit: Int?, isEstimated: Bool = false) {
-        self.init(used: used.map(Double.init), limit: limit.map(Double.init), isEstimated: isEstimated)
+        self.init(used: used, limit: limit, isEstimated: isEstimated, unit: nil, observedAt: nil)
+    }
+
+    public init?(used: Int?, limit: Int?, isEstimated: Bool = false, unit: Unit?, observedAt: Date?) {
+        self.init(used: used.map(Double.init), limit: limit.map(Double.init), isEstimated: isEstimated,
+                  unit: unit, observedAt: observedAt)
     }
 
     public init?(remaining: Double?, limit: Double?, currencyCode: String? = nil) {
-        self.init(used: remaining.flatMap { left in limit.map { $0 - left } }, limit: limit, currencyCode: currencyCode)
+        self.init(remaining: remaining, limit: limit, currencyCode: currencyCode, unit: nil, observedAt: nil)
+    }
+
+    public init?(remaining: Double?, limit: Double?, currencyCode: String? = nil,
+                 unit: Unit?, observedAt: Date?, isProviderReading: Bool = true) {
+        self.init(used: remaining.flatMap { left in limit.map { $0 - left } }, limit: limit, currencyCode: currencyCode,
+                  unit: unit, observedAt: observedAt,
+                  isProviderReading: isProviderReading && remaining.map { $0 >= 0 && $0 <= (limit ?? 0) } == true)
     }
 
     public var remaining: Double { max(0, limit - used) }
@@ -82,11 +117,9 @@ public enum QuotaFigureTitle {
 }
 
 extension QuotaBucket {
-    /// The bucket now shows another device's percentage. The wire carries no
-    /// absolute figures, and an equal percentage proves nothing about them
-    /// (50 of 100 and 100 of 200 are both 50%), so this Mac's never survive:
-    /// not the amount, not the count, not the ones in its group title, which
-    /// gives way to the title published with the percentage.
+    /// An equal remote percentage cannot validate the local figures
+    /// (50 of 100 and 100 of 200 are both 50%). Clear them and use the
+    /// published title when the local title contains figures.
     public mutating func dropLocalFigures(publishedGroupTitle: String?) {
         showsAnotherDevicesReading = true
         amount = nil

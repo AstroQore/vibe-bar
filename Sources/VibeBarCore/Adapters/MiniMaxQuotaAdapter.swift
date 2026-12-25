@@ -435,7 +435,7 @@ enum MiniMaxResponseParser {
             groupTitle: groupTitle,
             // With a remaining percentage the count is worked back from it.
             amount: countsAreReported
-                ? QuotaAmount(used: used, limit: total, isEstimated: usedPercentOverride != nil) : nil
+                ? QuotaAmount(used: used, limit: total, isEstimated: usedPercentOverride != nil, unit: .other, observedAt: now) : nil
         )
     }
 

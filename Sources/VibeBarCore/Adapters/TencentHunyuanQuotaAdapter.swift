@@ -297,7 +297,7 @@ enum TencentHunyuanResponseParser {
             usedPercent: percent,
             resetAt: parseShanghaiDate(window.endTime),
             rawWindowSeconds: windowSeconds,
-            amount: QuotaAmount(used: window.used, limit: window.total)
+            amount: QuotaAmount(used: window.used, limit: window.total, unit: .other, observedAt: Date())
         )
     }
 

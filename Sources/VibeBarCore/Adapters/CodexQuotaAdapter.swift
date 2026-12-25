@@ -67,6 +67,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             throw mapURLError(error)
         }
 
+        let usageObservedAt = Date()
         let http = response as? HTTPURLResponse
         switch http?.statusCode {
         case .some(200), .none:
@@ -103,7 +104,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
         }
 
         let resetCredits = await resolveResetCredits(
-            usageData: data,
+            usageData: data, observedAt: usageObservedAt,
             accessToken: credential.accessToken,
             accountId: credential.accountId
         )
@@ -118,7 +119,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             email: credential.email ?? account.email,
             queriedAt: Date(),
             error: nil,
-            providerExtras: CodexResponseParser.parseCredits(data: data),
+            providerExtras: CodexResponseParser.parseCredits(data: data, observedAt: usageObservedAt),
             resetCredits: resetCredits,
             usageBreakdown: usageBreakdown
         )
@@ -155,6 +156,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
     /// reset-credit data at all, so the UI simply omits the row.
     private func resolveResetCredits(
         usageData: Data,
+        observedAt: Date,
         accessToken: String,
         accountId: String?
     ) async -> ResetCredits? {
@@ -168,7 +170,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
         ) {
             return enriched
         }
-        return ResetCredits(availableCount: inlineCount)
+        return ResetCredits(availableCount: inlineCount).observed(at: observedAt)
     }
 
     /// Adds the used / received record when `CodexResetCreditHistoryGate`
@@ -210,6 +212,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             throw mapURLError(error)
         }
 
+        let usageObservedAt = Date()
         let http = response as? HTTPURLResponse
         switch http?.statusCode {
         case .some(200), .none:
@@ -236,7 +239,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
         let detailedCredits = await CodexResetCreditsFetcher.fetch(
             cookieHeader: cookieHeader, accountId: account.accountId, session: session)
         let resetCredits = await (detailedCredits ?? CodexResponseParser.parseResetCreditsAvailableCount(data: data)
-            .map { ResetCredits(availableCount: $0) })
+            .map { ResetCredits(availableCount: $0).observed(at: usageObservedAt) })
             .asyncMap { await withResetHistory($0, auth: .cookie(header: cookieHeader, accountId: account.accountId),
                                                accountKey: account.id, buckets: buckets) }
 
@@ -248,7 +251,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             email: account.email,
             queriedAt: Date(),
             error: nil,
-            providerExtras: CodexResponseParser.parseCredits(data: data),
+            providerExtras: CodexResponseParser.parseCredits(data: data, observedAt: usageObservedAt),
             resetCredits: resetCredits
         )
     }

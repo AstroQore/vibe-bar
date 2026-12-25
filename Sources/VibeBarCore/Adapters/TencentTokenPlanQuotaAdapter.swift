@@ -355,7 +355,7 @@ enum TencentTokenPlanResponseParser {
             resetAt: resetAt,
             rawWindowSeconds: 30 * 86_400,
             groupTitle: displayLabel,
-            amount: QuotaAmount(used: usedValue, limit: capacity)
+            amount: QuotaAmount(used: usedValue, limit: capacity, unit: .other, observedAt: Date())
         )
     }
 
