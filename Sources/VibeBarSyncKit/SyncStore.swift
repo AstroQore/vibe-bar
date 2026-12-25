@@ -1581,8 +1581,17 @@ public actor SyncStore {
                     try Self.setMetadata(db, SyncQuotaPublication.fallbackKey, work["quota_fallback"])
                 } else {
                     try Self.setMetadata(db, SyncQuotaPublication.fallbackKey, nil)
-                    let withdrawing = try Self.metadata(db, SyncQuotaPublication.intentKey) == .string("withdrawing")
-                    if work["quota_withdrawal"] == .bool(true) || !withdrawing {
+                    let intent = (try Self.metadata(db, SyncQuotaPublication.intentKey)?.text)
+                        .flatMap(SyncQuotaPublication.Intent.init(rawValue:))
+                    let deleted = work["changes"]?.items?.contains {
+                        $0["id"] == .string("quota") && $0["deleted"] == .bool(true)
+                    } ?? false
+                    let confirmed = switch intent {
+                    case .deleting: deleted
+                    case .withdrawing: work["quota_withdrawal"] == .bool(true)
+                    case .armed, nil: true
+                    }
+                    if confirmed {
                         try Self.setMetadata(db, SyncQuotaPublication.intentKey, nil)
                         try Self.setMetadata(db, SyncQuotaPublication.candidateKey, nil)
                     }

@@ -496,12 +496,21 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// Process an owed quota withdrawal without starting polling or
     /// publishing presence. A paused engine releases its store on return.
     public func withdrawQuotaAmounts(force: Bool = true) async throws {
+        try await withdrawQuota(requested: quotaWithdrawalRequest(force: force))
+    }
+
+    private func quotaWithdrawalRequest(force: Bool) -> SyncQuotaPublication.Intent? {
+        guard force else { return nil }
+        return quotaPublicationPolicy().quotaEnabled ? .withdrawing : .deleting
+    }
+
+    private func withdrawQuota(requested: SyncQuotaPublication.Intent?) async throws {
         guard await hasStoredState() else { return }
         try await exclusive(reportFailures: false) {
             let alreadyOpen = context != nil
             do {
                 try await Self.$quotaWithdrawalNetwork.withValue(true) {
-                    try await settleQuotaWithdrawal(force: force)
+                    try await settleQuotaWithdrawal(requested: requested)
                 }
             } catch {
                 if alreadyOpen { await report(error) }
@@ -514,11 +523,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     /// Retry only the withdrawal operation, releasing its store between attempts.
     package func retryPausedQuotaWithdrawal(force: Bool) async throws {
+        let request = quotaWithdrawalRequest(force: force)
         var delay = Duration.seconds(1)
-        var force = force
         while true {
             do {
-                try await withdrawQuotaAmounts(force: force)
+                // A failed store write may have left no durable intent yet.
+                try await withdrawQuota(requested: request)
                 return
             } catch {
                 try Task.checkCancellation()
@@ -526,8 +536,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 let minimum = (error as? SyncRelayError)?.minimumWait ?? .zero
                 try await timing.sleep(max(delay, minimum))
                 delay = min(delay * 2, .seconds(60))
-                // The first attempt persists its intent before touching transport.
-                force = false
             }
         }
     }

@@ -2686,6 +2686,91 @@ extension DeviceSyncLifecycleTests {
         await resumed.stop()
     }
 
+    func testQuotaPausedPercentageDeletionRetriesAfterLockedVault() async throws {
+        let (fixture, writer) = try await quotaFixture()
+        try await fixture.publish(writer)
+        let before = try await quotaPublished(writer)
+        XCTAssertNil(quotaMoney(before))
+        await writer.stop()
+        try fixture.setConsent(nil, quotaEnabled: false)
+        fixture.vault.setLocked(true)
+        let paused = fixture.engine(privacyPaused: { true })
+        let task = Task { try await paused.retryPausedQuotaWithdrawal(force: true) }
+        defer { task.cancel() }
+        try await eventually { !fixture.time.waits.isEmpty }
+        fixture.vault.setLocked(false)
+        fixture.time.advance(.seconds(1))
+        try await task.value
+        let records = try await paused.publishedRecords(collection: "quota")
+        XCTAssertFalse(records.contains { $0["kind"] == .string("quota_snapshot") })
+        await paused.stop()
+    }
+
+    func testQuotaExplicitWithdrawalIntentSurvivesLockedVaultAndRestart() async throws {
+        for delete in [true, false] {
+            let (fixture, writer) = try await quotaFixture()
+            // A percentage-only record has no armed marker to recover from.
+            try await fixture.publish(writer)
+            await writer.stop()
+            try fixture.setConsent(.declined, quotaEnabled: !delete)
+            fixture.vault.setLocked(true)
+            let paused = fixture.engine(privacyPaused: { true })
+            do {
+                try await paused.withdrawQuotaAmounts(force: true)
+                XCTFail("Expected the fixture vault to be locked")
+            } catch {
+                XCTAssertEqual((error as? SyncProtocolError)?.code, "keys_unavailable")
+            }
+
+            fixture.vault.setLocked(false)
+            // A later settings write cannot discharge an earlier explicit
+            // request. Only the corresponding Relay acknowledgement can.
+            try fixture.setConsent(.agreed)
+            let restarted = fixture.engine(privacyPaused: { true })
+            try await restarted.withdrawQuotaAmounts(force: false)
+            let records = try await restarted.publishedRecords(collection: "quota")
+            let snapshot = records.first { $0["kind"] == .string("quota_snapshot") }
+            XCTAssertEqual(snapshot == nil, delete)
+            if let snapshot { XCTAssertNil(quotaMoney(snapshot)) }
+            let commits = await fixture.relay.commits
+            XCTAssertEqual(commits.map(\.collection), ["quota", "quota"])
+            let intent = try await restarted.store.metadata("quota_amounts_intent")
+            XCTAssertNil(intent)
+            await restarted.stop()
+        }
+    }
+
+    func testQuotaCleanAcknowledgmentDoesNotDischargePendingDeletion() async throws {
+        let (fixture, writer) = try await quotaFixture()
+        try fixture.setConsent(.agreed)
+        try await fixture.publish(writer)
+        try fixture.setConsent(.declined)
+        await fixture.relay.loseNextQuotaReceipt()
+        do {
+            try await writer.withdrawQuotaAmounts()
+            XCTFail("Expected the amount-free receipt to be lost")
+        } catch SyncRelayError.unavailable {}
+
+        try fixture.setConsent(.declined, quotaEnabled: false)
+        await fixture.relay.respondToQuota([.init(status: 503, body: Data())])
+        do {
+            try await writer.withdrawQuotaAmounts()
+            XCTFail("Expected the deletion to fail after settling the older receipt")
+        } catch SyncRelayError.unavailable {}
+        let debt = try await writer.store.metadata("quota_amounts_intent")
+        XCTAssertEqual(debt, .string("deleting"))
+        await writer.stop()
+
+        try fixture.setConsent(.agreed)
+        let restarted = fixture.engine(privacyPaused: { true })
+        try await restarted.withdrawQuotaAmounts(force: false)
+        let records = try await restarted.publishedRecords(collection: "quota")
+        XCTAssertFalse(records.contains { $0["kind"] == .string("quota_snapshot") })
+        let intent = try await restarted.store.metadata("quota_amounts_intent")
+        XCTAssertNil(intent)
+        await restarted.stop()
+    }
+
     func testQuotaPrivacyPauseDoesNotPublishLegacyLabelMigration() async throws {
         let (fixture, engine) = try await quotaFixture()
         let now = fixture.time.wall

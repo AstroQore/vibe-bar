@@ -135,9 +135,11 @@ email. Email uses Unicode whitespace trimming and default lowercase mapping.
 A reading without trusted portable evidence uses the device ID and local
 account ID. Claude subscription readings use the normalized trusted
 mailbox, or a device-local tag when no trusted mailbox is available. Web
-and OAuth readings of the same mailbox use the same tag. Organization tags
-remain supported by the protocol for a future migration when all sources
-provide an organization ID. Publication, peer matching, forecast lanes,
+and OAuth/CLI readings of the same mailbox use the same tag. As on the
+current main branch, this can merge readings from different Claude
+organizations that share one mailbox. Organization tags remain supported
+by the protocol and can be enabled once the OAuth/CLI sources also provide
+an organization ID. Publication, peer matching, forecast lanes,
 shared-pool rows and capacity receipts share the same identity rule.
 
 From the previous shipped percentage publisher, eligible email tags can
@@ -170,7 +172,9 @@ the outcome unknown. An identity conflict stops writing.
 
 The outbox records whether a transport attempt was made. A missing attempt
 marker is treated as unknown. The sync store records potential exposure before
-transport and keeps withdrawal intent until acknowledgement. The replacement
+transport. It records explicit withdrawal or deletion before restoring the
+sync identity. A deletion intent stays pending until a deletion is
+acknowledged, even if an older amount-free update is acknowledged first. The replacement
 fits the complete amount-free candidate independently. If that candidate
 cannot be published, the writer sends a deletion. A publisher resumes the work
 after reconnect or restart. A confirmed storage rejection of a withdrawal retries with fewer shares, then a

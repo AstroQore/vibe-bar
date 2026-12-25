@@ -17,6 +17,10 @@ enum SyncQuotaPublication {
     static let candidateKey = "quota_withdrawal_candidate"
     static let fallbackKey = "quota_amounts_fallback"
 
+    enum Intent: String {
+        case armed, withdrawing, deleting
+    }
+
     static func containsAmounts(_ work: SyncJSON) -> Bool {
         work["changes"]?.items?.contains { change in
             guard let payload = change["payload"] else { return false }
@@ -49,10 +53,25 @@ enum SyncQuotaPublication {
 extension DeviceSyncEngine {
     /// Runs under the same exclusive operation as flush and send. No network
     /// retry of a different collection can run ahead of a failed withdrawal.
-    func settleQuotaWithdrawal(force: Bool = false) async throws {
+    func settleQuotaWithdrawal(requested: SyncQuotaPublication.Intent? = nil) async throws {
         guard !settlingQuotaWithdrawal else { return }
-        let intent = try await store.metadata(SyncQuotaPublication.intentKey)?.text
-        guard force || intent == "withdrawing" || !quotaPublicationPolicy().includesAmounts else { return }
+        let policy = quotaPublicationPolicy()
+        let savedIntent = (try await store.metadata(SyncQuotaPublication.intentKey)?.text)
+            .flatMap(SyncQuotaPublication.Intent.init(rawValue:))
+        let intent: SyncQuotaPublication.Intent?
+        if let requested {
+            // Identity restore may fail before we can inspect the writer's
+            // record. Persist the requested action without needing its keys.
+            let action: SyncQuotaPublication.Intent = savedIntent == .deleting || !policy.quotaEnabled
+                ? .deleting : requested
+            if savedIntent != action {
+                try await store.setMetadata(SyncQuotaPublication.intentKey, .string(action.rawValue))
+            }
+            intent = action
+        } else {
+            intent = savedIntent
+        }
+        guard intent == .withdrawing || intent == .deleting || !policy.includesAmounts else { return }
         guard let current = try await restore(), current.configuration.phase == .member,
               current.pin?.latest?.devices[current.device]?.writes(SyncQuotaPublication.collection) == true
         else { return }
@@ -62,7 +81,7 @@ extension DeviceSyncEngine {
         let queuedPayload = work?["changes"]?.items?.first?["payload"]
         let queuedNeedsWithdrawal = queuedPayload.map(SyncQuotaPublication.needsWithdrawal) ?? false
         var published: SyncJSON?
-        if intent == nil && !queuedNeedsWithdrawal && !force {
+        if intent == nil && !queuedNeedsWithdrawal && policy.quotaEnabled {
             guard !checkedLegacyQuota else { return }
             published = try await publishedQuota(current)
             if published.map(SyncQuotaPublication.needsWithdrawal) != true {
@@ -70,22 +89,21 @@ extension DeviceSyncEngine {
                 return
             }
         }
-        if intent != "withdrawing", intent != nil || queued != nil || published != nil {
-            try await store.setMetadata(SyncQuotaPublication.intentKey, .string("withdrawing"))
-        }
         let savedCandidate = try await store.metadata(SyncQuotaPublication.candidateKey)
         if published == nil { published = try await publishedQuota(current) }
         let fallback = try await store.metadata(SyncQuotaPublication.fallbackKey)
         let candidate = savedCandidate ?? work?["quota_fallback"] ?? queuedPayload ?? fallback ?? published
-        if force, intent == nil, queued == nil, published == nil { return }
+        if queued == nil, published == nil, intent != .withdrawing, intent != .deleting { return }
+        let action: SyncQuotaPublication.Intent = intent == .deleting || !quotaPublicationPolicy().quotaEnabled
+            ? .deleting : .withdrawing
         // Keep the clean candidate even if the first envelope is refused and
         // the process exits before a replacement can enter the outbox.
-        let clean = try SyncQuotaPublication.withdrawalWork(candidate, enabled: quotaPublicationPolicy().quotaEnabled,
+        let clean = try SyncQuotaPublication.withdrawalWork(candidate, enabled: action != .deleting,
                                                            at: timing.wallSeconds())
         let cleanPayload = clean["changes"]?.items?.first.flatMap { change in
             change["deleted"] == .bool(true) ? nil : change["payload"]
         } ?? .null
-        try await store.setMetadata([(SyncQuotaPublication.intentKey, .string("withdrawing")),
+        try await store.setMetadata([(SyncQuotaPublication.intentKey, .string(action.rawValue)),
                                      (SyncQuotaPublication.candidateKey, cleanPayload)])
         settlingQuotaWithdrawal = true
         defer { settlingQuotaWithdrawal = false }
@@ -99,7 +117,7 @@ extension DeviceSyncEngine {
             do {
                 try await sendTransport(queued)
                 if work?["quota_withdrawal"] == .bool(true) {
-                    if quotaPublicationPolicy().quotaEnabled || work?["changes"]?.items?.first?["deleted"] == .bool(true) {
+                    if action != .deleting || work?["changes"]?.items?.first?["deleted"] == .bool(true) {
                         return
                     }
                 }
@@ -110,7 +128,7 @@ extension DeviceSyncEngine {
             }
         }
         let replacement = try await makeCommit(collection, work: SyncQuotaPublication.withdrawalWork(
-            candidate, enabled: quotaPublicationPolicy().quotaEnabled, at: timing.wallSeconds()))
+            candidate, enabled: action != .deleting, at: timing.wallSeconds()))
         try await store.save(replacement)
         try await sendTransport(replacement)
     }
