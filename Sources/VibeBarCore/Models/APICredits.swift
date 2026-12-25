@@ -101,6 +101,8 @@ public struct APICreditGrant: Codable, Hashable, Identifiable, Sendable {
 
     /// A local digest of a provider-scoped stable ID. The raw ID is discarded.
     public let id: String
+    /// Older caches and reads with positional fallback IDs have no stable history key.
+    let hasStableID: Bool?
     public let kind: Kind
     public let state: State
     public let name: String?
@@ -124,12 +126,13 @@ public struct APICreditGrant: Codable, Hashable, Identifiable, Sendable {
     }
 
     init(
-        namespace: String, providerID: String, kind: Kind, state: State,
+        namespace: String, providerID: String, kind: Kind, state: State, hasStableID: Bool = true,
         name: String? = nil, remaining: Decimal, limit: Decimal? = nil,
         issuedAt: Date? = nil, startsAt: Date? = nil, expiresAt: Date? = nil, scope: String? = nil
     ) {
         self.id = SHA256.hash(data: Data((namespace + ":" + providerID).utf8))
             .map { String(format: "%02x", $0) }.joined()
+        self.hasStableID = hasStableID
         self.kind = kind
         self.state = state
         self.name = VisibleSecretRedactor.dropIfSensitive(name)
