@@ -39,7 +39,9 @@ final class AppEnvironment: ObservableObject {
                 previewSessions: DeviceSyncDemo.sessionPreview)
         }
         let quotaAmountsAllowed = Mutex(preferences.includeQuotaAmounts)
-        let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } })
+        let privacyPaused = Mutex(settingsStore.settings.costData.privacyModeEnabled)
+        let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
+                                      privacyPaused: { privacyPaused.withLock { $0 } })
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true) }
         let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
             ensureCollections: { _ in try await engine.ensureCurrentCollections() })
@@ -70,12 +72,14 @@ final class AppEnvironment: ObservableObject {
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
+            privacyPauseChanged: { paused in privacyPaused.withLock { $0 = paused } },
             quotaConsentChanged: { allowed in quotaAmountsAllowed.withLock { $0 = allowed } },
             writePreferences: { [weak self] preferences in
                 guard let store = self?.settingsStore else { return }
                 let consentChanged = preferences.quotaAmountsConsent != store.settings.deviceSync.quotaAmountsConsent
+                let quotaChanged = preferences.syncQuota != store.settings.deviceSync.syncQuota
                 store.settings.deviceSync = preferences
-                if consentChanged { store.flush() }
+                if consentChanged || quotaChanged { store.flush() }
             },
             usageChanged: { [weak self] in
                 guard let self else { return }

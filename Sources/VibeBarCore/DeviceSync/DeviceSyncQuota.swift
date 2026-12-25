@@ -410,10 +410,7 @@ enum SyncQuota {
     }
 
     static func portableAccountFields(_ local: DeviceSyncLocalQuota) -> [SyncCrypto.Field]? {
-        if local.identity.tool == .claude, let organization = local.snapshot?.amountProviderID {
-            return [.text("provider-id"), .text(organization)]
-        }
-        if let providerID = local.identity.accountId, !providerID.isEmpty {
+        if local.identity.tool != .claude, let providerID = local.identity.accountId, !providerID.isEmpty {
             return [.text("provider-id"), .text(providerID)]
         }
         guard !local.suppressEmailIdentity, local.snapshot?.emailCoversAllBuckets != false else { return nil }
@@ -450,32 +447,37 @@ enum SyncQuota {
         let providerScope: String?
     }
 
-    static func resolveTag(_ local: DeviceSyncLocalQuota, scalar: Data, device: String,
-                           cachedProviderTag: String? = nil) -> ResolvedTag {
-        let quota = local.snapshot
-        let scope = quota?.amountProviderScope
-        if local.identity.tool == .claude, let scope {
-            let providerTag = quota?.amountProviderID.map {
+    // Organization tag support for protocol conformance and a future
+    // migration once all Claude reading sources can provide the organization.
+    static func claudeOrganizationTag(_ local: DeviceSyncLocalQuota, scalar: Data,
+                                      cachedProviderTag: String? = nil) -> ResolvedTag? {
+        if local.identity.tool == .claude, let scope = local.snapshot?.amountProviderScope {
+            let providerTag = local.snapshot?.amountProviderID.map {
                 accountHash(tool: .claude, fields: [.text("provider-id"), .text($0)], scalar: scalar)
             } ?? cachedProviderTag
             if let providerTag {
                 return .init(hash: providerTag, portable: true, permitsAmounts: true, providerScope: scope)
             }
-            return .init(hash: deviceLocalAccountHash(local, scalar: scalar, device: device),
-                         portable: false, permitsAmounts: false, providerScope: nil)
         }
+        return nil
+    }
+
+    static func resolveTag(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> ResolvedTag {
+        let scope = local.snapshot?.amountProviderScope
+        let fields = portableAccountFields(local)
         let permitted: Bool
         if local.identity.tool == .codex {
             permitted = local.identity.accountId.map {
                 scope == AccountQuota.amountScope(for: $0)
             } ?? false
+        } else if local.identity.tool == .claude {
+            permitted = scope == nil || fields != nil
         } else {
             permitted = scope == nil
         }
-        let fields = portableAccountFields(local)
         let hash = fields.map { accountHash(tool: local.identity.tool, fields: $0, scalar: scalar) }
             ?? deviceLocalAccountHash(local, scalar: scalar, device: device)
-        return .init(hash: hash, portable: fields != nil, permitsAmounts: permitted, providerScope: nil)
+        return .init(hash: hash, portable: fields != nil, permitsAmounts: permitted, providerScope: local.identity.tool == .claude ? scope : nil)
     }
 
     static func sharedPool(_ decision: DeviceSyncQuotaSharedPool?, local: [DeviceSyncLocalQuota], entries: [Key: Entry],

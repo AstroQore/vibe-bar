@@ -2,12 +2,13 @@ import Foundation
 
 extension DeviceSyncEngine {
     public init(homeDirectory: String = RealHomeDirectory.path,
-                allowsQuotaAmounts: @escaping @Sendable () -> Bool = { true }) {
+                allowsQuotaAmounts: @escaping @Sendable () -> Bool = { true },
+                privacyPaused: @escaping @Sendable () -> Bool = { false }) {
         let settingsURL = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent("settings.json")
         self.init(store: SyncStore(homeDirectory: homeDirectory), vault: SyncIdentityStore(), attempts: 5,
                   systemEvents: { SyncSystemEvent.live() }, disabled: { DemoMode.isEnabled },
-                  quotaPublicationPolicy: {
+                  privacyPaused: privacyPaused, quotaPublicationPolicy: {
                       let saved = DeviceSyncPreferences.publicationPolicy(from: settingsURL)
                       return .init(quotaEnabled: saved.quotaEnabled,
                                    includesAmounts: saved.includesAmounts && allowsQuotaAmounts())

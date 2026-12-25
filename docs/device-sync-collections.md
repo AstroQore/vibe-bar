@@ -133,15 +133,16 @@ The Mac derives the tag from the generation-1 quota key and the available
 identity evidence. A provider account ID takes precedence over a trusted
 email. Email uses Unicode whitespace trimming and default lowercase mapping.
 A reading without trusted portable evidence uses the device ID and local
-account ID. For Claude, an organization ID on the reading takes precedence.
-A restored reading can reuse an organization tag when its stored organization
-fingerprint matches. Publication, peer matching, forecast lanes, shared-pool
-rows and capacity receipts use the same tag regardless of consent.
+account ID. Claude subscription readings use the normalized trusted
+mailbox, or a device-local tag when no trusted mailbox is available. Web
+and OAuth readings of the same mailbox use the same tag. Organization tags
+remain supported by the protocol for a future migration when all sources
+provide an organization ID. Publication, peer matching, forecast lanes,
+shared-pool rows and capacity receipts share the same identity rule.
 
-On upgrade, a Claude reading with an organization ID can move from an email
-or device-local tag to an organization tag. Email tags can also change where
-the old normalization differed. The complete quota snapshot replaces the
-old tag and updates the new tag, shares and pool references together. Peers
+From the previous shipped percentage publisher, eligible email tags can
+change where the previous normalization differed. The complete snapshot replaces
+the old tag and updates the new tag, shares and pool references together. Peers
 using different evidence may temporarily show separate rows. Forecast lanes
 are incremental and reconcile in their own collection. History stays under
 the local account and bucket IDs. The publisher collects new trusted evidence
@@ -171,10 +172,13 @@ The outbox records whether a transport attempt was made. A missing attempt
 marker is treated as unknown. The sync store records potential exposure before
 transport and keeps withdrawal intent until acknowledgement. The replacement
 fits the complete amount-free candidate independently. If that candidate
-cannot be published, the writer sends a deletion. A running publisher resumes
-the work after reconnect or restart. Entering Privacy Mode pauses normal
-sync; an explicit decline can restore the engine once to finish the withdrawal
-and release its store.
+cannot be published, the writer sends a deletion. A publisher resumes the work
+after reconnect or restart. A confirmed storage rejection of a withdrawal retries with fewer shares, then a
+deletion if needed. Entering Privacy Mode pauses normal sync and defers
+label migration. An owed withdrawal can open the engine for a single
+attempt and release the store between attempts. These attempts back off
+while privacy remains enabled. Turning quota sync off also withdraws the
+published record during the pause.
 
 ### Publication labels
 

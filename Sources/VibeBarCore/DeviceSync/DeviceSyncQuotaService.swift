@@ -80,7 +80,7 @@ public actor DeviceSyncQuotaService {
         }
 
         func replacingTag(_ next: String, scope: String?, now: Int64, observedAt: Int64) -> Self {
-            let after = next == tag ? amountsAfter : max(amountsAfter, now)
+            let after = next == tag && scope == providerScope ? amountsAfter : max(amountsAfter, now)
             let since = next == tag ? forecastSince : max(forecastSince, observedAt)
             return .init(tag: next, amountsAfter: after, providerScope: scope, forecastSince: since)
         }
@@ -123,15 +123,9 @@ public actor DeviceSyncQuotaService {
             .dictionary?.reduce(into: [:]) { $0[$1.key.text] = AmountIdentity($1.value) } ?? [:]
     }
 
-    private func resolvedTags(_ accounts: [DeviceSyncLocalQuota], scalar: Data, device: String,
-                              identities: [String: AmountIdentity]) -> [String: SyncQuota.ResolvedTag] {
+    private func resolvedTags(_ accounts: [DeviceSyncLocalQuota], scalar: Data, device: String) -> [String: SyncQuota.ResolvedTag] {
         Dictionary(accounts.map { account in
-            let slot = SyncQuota.deviceLocalAccountHash(account, scalar: scalar, device: device)
-            let saved = identities[slot]
-            let cachedProviderTag = saved.flatMap { identity in
-                identity.providerScope == account.snapshot?.amountProviderScope && identity.tag != slot ? identity.tag : nil
-            }
-            let tag = SyncQuota.resolveTag(account, scalar: scalar, device: device, cachedProviderTag: cachedProviderTag)
+            let tag = SyncQuota.resolveTag(account, scalar: scalar, device: device)
             return (account.identity.id, tag)
         }, uniquingKeysWith: { first, _ in first })
     }
@@ -185,8 +179,7 @@ public actor DeviceSyncQuotaService {
         var shared: [String: DeviceSyncQuotaSnapshot] = [:]
         var evidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence] = [:]
         var boundReadingIDs: [String: UUID] = [:]
-        let identities = try await rememberedAmountIdentities()
-        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id, identities: identities)
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id)
         for account in local {
             guard let tag = tags[account.identity.id] else { continue }
             let hash = tag.hash
@@ -325,8 +318,7 @@ public actor DeviceSyncQuotaService {
         var amountEligible: Set<SyncQuota.Key> = []
         var replacements: [String: SyncQuota.Key] = [:]
         var knownAccounts = publicationAccounts
-        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id,
-                                identities: amountIdentities)
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id)
         if enabled {
             var identities = amountIdentities
             for account in local {
@@ -343,7 +335,8 @@ public actor DeviceSyncQuotaService {
                     }
                     let fallback = previous.count == 1 && local.filter { $0.identity.tool == account.identity.tool }.count == 1
                         ? previous.first : nil
-                    prior = .init(tag: (associated ?? fallback)?.accountHash ?? tag, amountsAfter: 0)
+                    prior = .init(tag: (associated ?? fallback)?.accountHash ?? tag, amountsAfter: 0,
+                                  providerScope: resolved.providerScope)
                 }
                 let barrier = prior.tag == tag ? time : max(time, SyncQuota.latestAmountObservation(in: account, now: time) ?? 0)
                 let oldReading = publication?.entries.first {
@@ -575,7 +568,7 @@ public actor DeviceSyncQuotaService {
             }, uniquingKeysWith: { first, _ in first })
         }
         let identities = try await rememberedAmountIdentities()
-        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id, identities: identities)
+        let tags = resolvedTags(local, scalar: group.scalar, device: group.local.id)
         let desired = forecastLanes(local, scalar: group.scalar, device: group.local.id, now: time,
                                     tags: tags, identities: identities).lanes.mapValues(\.wire)
         let previous = forecastPublication ?? [:]

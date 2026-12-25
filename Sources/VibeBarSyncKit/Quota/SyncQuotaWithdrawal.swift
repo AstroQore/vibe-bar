@@ -26,7 +26,6 @@ enum SyncQuotaPublication {
 
     static func needsWithdrawal(_ payload: SyncJSON) -> Bool {
         payload == .null || SyncQuotaFitting.stripAmounts(payload) != payload
-            || SyncQuotaPublicationLabels.clean(payload) != payload
     }
 
     static func withdrawalWork(_ candidate: SyncJSON?, enabled: Bool, at: Int64) throws -> SyncJSON {
@@ -99,8 +98,13 @@ extension DeviceSyncEngine {
             }
             do {
                 try await sendTransport(queued)
-                if work?["quota_withdrawal"] == .bool(true) { return }
+                if work?["quota_withdrawal"] == .bool(true) {
+                    if quotaPublicationPolicy().quotaEnabled || work?["changes"]?.items?.first?["deleted"] == .bool(true) {
+                        return
+                    }
+                }
             } catch let error as SyncRelayError where error == .staleGeneration || error == .rosterConflict || error == .storagePressure {
+                if work?["quota_withdrawal"] == .bool(true) { throw error }
                 // The Relay confirmed the exact envelope was refused. An
                 // ambiguous response, cancellation or identity conflict throws.
             }

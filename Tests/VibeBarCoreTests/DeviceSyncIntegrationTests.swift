@@ -1517,7 +1517,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
     func testAmountPublicationThrottlesAndReusesAcknowledgedBytesAfterRestart() async throws {
         try await withQuotaPeers(includeAmounts: true) { writer, reader, writerID in
             let start = Date(timeIntervalSince1970: 1_800_000_000)
-            let identity = AccountIdentity(id: "fixture", tool: .claude, accountId: "fixture-org", source: .oauthCLI)
+            let identity = AccountIdentity(id: "fixture", tool: .claude, email: "fixture@example.invalid", accountId: "fixture-org", source: .oauthCLI)
             func reading(used: Double, observed: Date) -> DeviceSyncLocalQuota {
                 let amount = QuotaAmount(used: used, limit: 100.0, currencyCode: "USD",
                                          unit: .currency("USD"), observedAt: observed)
@@ -1653,7 +1653,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
-    func testClaudeOrganizationTagSurvivesRestoringTheSameReading() async throws {
+    func testClaudeEmailTagMatchesAcrossWebOAuthAndRestoredReadings() async throws {
         try await withQuotaPeers(includeAmounts: true) { writer, reader, writerID in
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             let identity = AccountIdentity(id: "fixture-web", tool: .claude, source: .oauthCLI)
@@ -1675,13 +1675,16 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             try await reader.pull()
             let published = try await self.reviewQuotaRecord(reader, writerID, now)
             let scalarValue = await writer.collectionKey(SyncQuota.collection)
-            let expected = SyncQuota.accountHash(tool: .claude, fields: [.text("provider-id"), .text("fixture-web-organization")],
+            let expected = SyncQuota.accountHash(tool: .claude, fields: [.text("email"), .text("fixture@example.com")],
                                                  scalar: try XCTUnwrap(scalarValue))
+            var oauth = reading
+            oauth.amountProviderScope = nil
+            oauth.amountProviderID = nil
             XCTAssertEqual(published.entries.first?.accountHash, expected)
             XCTAssertEqual(published.sharedPool?.row.account, expected)
             let lanes = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
             XCTAssertEqual(lanes.first?["account"]?.text, expected)
-            let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [local(reading)], enabled: true, now: now)
+            let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [local(oauth)], enabled: true, now: now)
             XCTAssertTrue(selection.remoteOnly.isEmpty)
             XCTAssertEqual(selection.sharedSnapshots[identity.id]?.accountHash, expected)
             XCTAssertEqual(published.entries.first?.credits?.first?.totalMicros, 9_000_000)
@@ -1865,7 +1868,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
                                      resetAt: nextWindow.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
             func quota(_ tool: ToolType, _ account: String, when: Date) -> DeviceSyncLocalQuota {
                 let identity = AccountIdentity(id: tool.rawValue + account, tool: tool,
-                                               accountId: account, source: .oauthCLI)
+                                               email: "\(account)@example.invalid", accountId: account, source: .oauthCLI)
                 let snapshot = AccountQuota(accountId: identity.id, tool: tool, buckets: [bucket], queriedAt: when)
                 return .init(identity: identity, snapshot: snapshot)
             }

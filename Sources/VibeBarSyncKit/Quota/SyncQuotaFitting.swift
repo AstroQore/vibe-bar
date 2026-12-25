@@ -82,6 +82,10 @@ public enum SyncQuotaFitting {
                  bucketFields: ["money", "window_estimate"])
     }
 
+    static func stripShares(_ snapshot: SyncJSON) -> SyncJSON {
+        removing(from: snapshot, bucketFields: ["shares"])
+    }
+
     private static func removing(from snapshot: SyncJSON, accountFields: [SyncJSONKey] = [],
                                  bucketFields: [SyncJSONKey]) -> SyncJSON {
         guard let accounts = snapshot["accounts"]?.items else { return snapshot }

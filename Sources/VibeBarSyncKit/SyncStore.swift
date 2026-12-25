@@ -1431,6 +1431,7 @@ public actor SyncStore {
 
     package enum PendingRefusal: Sendable {
         case definite
+        case quotaStorage
         case storage(SyncHead)
         case displaced(SyncHead)
     }
@@ -1441,6 +1442,12 @@ public actor SyncStore {
             guard try Self.contains(db, pending: pending) else { return }
             switch reason {
             case .definite: break
+            case .quotaStorage:
+                let change = try SyncJSON.parse(pending.plaintext)["changes"]?.items?.first
+                if let payload = change?["payload"], change?["deleted"] != .bool(true) {
+                    let smaller = SyncQuotaFitting.stripShares(payload)
+                    try Self.setMetadata(db, SyncQuotaPublication.candidateKey, smaller == payload ? .null : smaller)
+                }
             case let .storage(head):
                 if let plan = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: head.scope) {
                     try Self.recordUsagePublicationStorageStop(.init(plan: plan.key,
