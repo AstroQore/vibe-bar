@@ -173,3 +173,70 @@ final class DeviceSyncQuotaAmountsTests: XCTestCase {
     }
 
 }
+
+extension DeviceSyncQuotaAmountsTests {
+    func testPublicationLabelsKeepStablePlanModelAndWindowSemantics() throws {
+        struct Example {
+            let provider: ToolType
+            let id: String
+            let group: String?
+            let expectedGroup: String?
+            var title = "Model M2.5"
+            var shortLabel = "5h"
+            var window = 18_000
+            var plan: String? = "Pro 2"
+            var expectedPlan: String? = "Pro 2"
+        }
+        let examples: [Example] = [
+            .init(provider: .openRouter, id: "openrouter.key", group: "$1.25 / $5.00", expectedGroup: nil,
+                  plan: "$5 cap", expectedPlan: nil),
+            .init(provider: .openRouter, id: "openrouter.credits", group: "$3.00 left", expectedGroup: nil,
+                  plan: "API key label", expectedPlan: nil),
+            .init(provider: .kiro, id: "kiro.credits", group: "12 / 50 covered", expectedGroup: nil),
+            .init(provider: .kiro, id: "kiro.bonus", group: "7 / 20 credits", expectedGroup: nil),
+            .init(provider: .kilo, id: "kilo.credits", group: "7/20 credits", expectedGroup: nil,
+                  plan: "Pro 2 · Auto top-up: $5", expectedPlan: "Pro 2 · Auto top-up: enabled"),
+            .init(provider: .kilo, id: "kilo.pass", group: "$2 / $5 (+ $3 bonus)", expectedGroup: nil,
+                  plan: "Auto top-up: $5", expectedPlan: "Auto top-up: enabled"),
+            .init(provider: .minimax, id: "minimax.coding.0.m2-5", group: "70/100 · 5 hours", expectedGroup: "5 hours"),
+            .init(provider: .minimax, id: "minimax.weekly", group: "70% left · weekly", expectedGroup: "weekly"),
+            .init(provider: .minimax, id: "minimax.service", group: "70/100 left", expectedGroup: nil),
+            .init(provider: .claude, id: "daily_routines", group: "Daily Routines", expectedGroup: "Daily Routines",
+                  title: "Today · 4 / 15", shortLabel: "4/15", window: 86_400),
+            .init(provider: .warp, id: "warp.credits", group: "60 / 100 credits", expectedGroup: nil),
+            .init(provider: .warp, id: "warp.credits", group: "Unlimited", expectedGroup: "Unlimited"),
+            .init(provider: .warp, id: "warp.bonus", group: "7 bonus left · expires Jan 5", expectedGroup: nil),
+            .init(provider: .museAgent, id: "weekly", group: nil, expectedGroup: nil,
+                  plan: "Pro 2 · Additional tokens: 70 / 100", expectedPlan: "Pro 2"),
+            .init(provider: .museAgent, id: "weekly", group: nil, expectedGroup: nil,
+                  plan: "Provider top-up row: 70 / 100", expectedPlan: nil)
+        ]
+        let formattedKiloPlan = "Kilo Pro 2 · Auto Top Up: $5"
+        XCTAssertEqual(SyncQuotaPublicationLabels.plan(formattedKiloPlan, provider: "kilo"),
+                       "Kilo Pro 2 · Auto top-up: enabled")
+        let now: Int64 = 1_900_000_000
+        for example in examples {
+            let identity = AccountIdentity(id: "fixture", tool: example.provider, source: .cliDetected)
+            let bucket = QuotaBucket(id: example.id, title: example.title, shortLabel: example.shortLabel,
+                usedPercent: 20, rawWindowSeconds: example.window, groupTitle: example.group)
+            let quota = AccountQuota(accountId: identity.id, tool: identity.tool, buckets: [bucket],
+                                     plan: example.plan, queriedAt: Date(timeIntervalSince1970: Double(now)))
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: quota, planLabel: example.plan)
+            for includesAmounts in [false, true] {
+                let entry = try XCTUnwrap(SyncQuota.entry(local, scalar: Data(count: 32), device: "fixture", now: now,
+                                                          includeAmounts: includesAmounts))
+                XCTAssertEqual(entry.plan, example.expectedPlan, example.id)
+                XCTAssertEqual(entry.extras.planLabel, example.expectedPlan, example.id)
+                let published = try XCTUnwrap(entry.buckets.first)
+                XCTAssertEqual(published.groupTitle, example.expectedGroup, example.id)
+                XCTAssertEqual(published.title, example.id == "daily_routines" ? "Today" : example.title, example.id)
+                XCTAssertEqual(published.shortLabel, example.id == "daily_routines" ? "Routines" : bucket.shortLabel, example.id)
+                XCTAssertEqual(published.id, example.id)
+                let localProjection = SyncQuota.entry(local, scalar: Data(count: 32), device: "fixture", now: now,
+                                                     publicationLabels: false)
+                XCTAssertEqual(localProjection?.buckets.first?.groupTitle, example.group)
+                XCTAssertEqual(localProjection?.buckets.first?.shortLabel, bucket.shortLabel)
+            }
+        }
+    }
+}

@@ -263,7 +263,7 @@ final class DeviceSyncQuotaVectorTests: XCTestCase {
         case "email":
             let local = DeviceSyncLocalQuota(identity: .init(id: "fixture", tool: provider, source: .oauthCLI),
                                             snapshot: nil, portableEmail: try XCTUnwrap(evidence.first, name))
-            tag = SyncQuota.accountHash(local, scalar: scalar, device: "unused", protocolEmail: true)
+            tag = SyncQuota.accountHash(local, scalar: scalar, device: "unused")
         case "device-local":
             let local = DeviceSyncLocalQuota(identity: .init(id: evidence[1], tool: provider, source: .oauthCLI),
                                             snapshot: nil)
