@@ -55,7 +55,7 @@ final class QuotaResetJournalTests: XCTestCase {
         XCTAssertEqual(samples.first?.resetDetails?.creditRedeemedAt, receipt.occurredAt)
     }
 
-    func testFeatureRefillsAreRetainedWithoutAConfidentPercentage() async throws {
+    func testRetiredFeatureRefillsDoNotCreateJournalEntries() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -71,10 +71,7 @@ final class QuotaResetJournalTests: XCTestCase {
         await store.flushPendingWrites()
         let reloaded = SubscriptionHistoryStore(fileURL: url)
         let records = await reloaded.allFeatureResets()
-        XCTAssertEqual(records.count, 1)
-        XCTAssertEqual(records.first?.resetDetails?.previousRemaining, 20)
-        XCTAssertEqual(records.first?.resetDetails?.nextRemaining, 1000)
-        XCTAssertEqual(records.first?.resetKind, .earlyClockUnchanged)
+        XCTAssertTrue(records.isEmpty)
         let forecastCycles = await reloaded.allSamples()
         XCTAssertTrue(forecastCycles.isEmpty)
     }

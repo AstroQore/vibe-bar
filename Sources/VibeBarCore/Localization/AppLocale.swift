@@ -125,6 +125,22 @@ public enum AppLocale {
         )
     }
 
+    /// An allowance figure: grouped with at most two decimals, and the
+    /// language's own short form ("4.1B" / "41亿") from a million up, where
+    /// every digit of a token budget no longer fits a card.
+    public static func quantity(_ value: Double) -> String {
+        let short = abs(value) >= 1_000_000
+        return value.formatted(memoized(short ? "short" : "grouped", in: counts) { locale in
+            let style = FloatingPointFormatStyle<Double>(locale: locale).precision(.fractionLength(0...2))
+            return short ? style.notation(.compactName) : style.grouping(.automatic)
+        })
+    }
+
+    /// Money in `code`, spelled the way the app's language spells it.
+    public static func currency(_ value: Double, code: String) -> String {
+        value.formatted(memoized(code, in: currencies) { .init(code: code, locale: $0) })
+    }
+
     /// A percentage with `fractionDigits` decimals.
     public static func percent(_ fraction: Double, fractionDigits: Int = 0) -> String {
         fraction.formatted(
@@ -147,6 +163,23 @@ public enum AppLocale {
         }
     }
 
+    /// Format styles are kept per language like the formatters above: the
+    /// style is reused, the text it makes never is.
+    private static func memoized<Style>(
+        _ key: String, in box: FormatterBox<[String: Style]>, build: (Locale) -> Style
+    ) -> Style {
+        let code = AppLocalization.resolvedLanguageCode
+        return box.withLock { cache in
+            let full = "\(code)|\(key)"
+            if let cached = cache[full] { return cached }
+            let style = build(Locale(identifier: code))
+            cache[full] = style
+            return style
+        }
+    }
+
+    private static let counts = FormatterBox([String: FloatingPointFormatStyle<Double>]())
+    private static let currencies = FormatterBox([String: FloatingPointFormatStyle<Double>.Currency]())
     private static let dates = FormatterBox([String: DateFormatter]())
     private static let relatives = FormatterBox([String: RelativeDateTimeFormatter]())
 }

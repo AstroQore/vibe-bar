@@ -241,7 +241,8 @@ enum IFlyTekResponseParser {
             shortLabel: shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: windowSeconds
+            rawWindowSeconds: windowSeconds,
+            amount: QuotaAmount(used: used, limit: limit)
         )
     }
 

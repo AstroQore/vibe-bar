@@ -56,6 +56,7 @@ extension SyncViewer {
         let subjects: SyncUsageSummary.SubjectSelection
         let candidate: SyncUsageSummary.PublishedResult?
         let omittable: Set<String>
+        let inputOwners: [String: SyncUsageSummary.InputOwner]
         let handoffs: [String: UsageSummaryInput.HandoffRecord]
         let writerMarkers: [String: String]
     }
@@ -154,7 +155,7 @@ extension SyncViewer {
         if let candidate = scan.candidate {
             switch SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner, authority: scan.authority,
                                               days: candidate.days, states: candidate.states, previousInputs: previous?.manifest.inputs ?? [],
-                                              omittable: scan.omittable) {
+                                              omittable: scan.omittable, usageOwners: scan.inputOwners) {
             case .accepted:
                 if let continuity = try Self.continuityPins(candidate: candidate, previous: previous, pinned: pinned,
                                                            selection: scan.subjects, handoffs: scan.handoffs, closed: closed, writerMarkers: scan.writerMarkers) {
@@ -176,7 +177,7 @@ extension SyncViewer {
                 if case .current = status {
                     dropped = Set(previous?.manifest.inputs.map(\.owner) ?? []).subtracting(candidate.manifest.inputs.map(\.owner))
                 }
-            case .watermark, .checkpointFloor, .awaitingFloor, .inputHashConflict: status = .behind
+            case .watermark, .checkpointFloor, .awaitingFloor, .inputHashConflict, .missingInputOwner: status = .behind
             case .unsupportedVersion: status = .unsupportedVersion
             case .wrongAuthority, .resultMismatch: break
             }
@@ -274,6 +275,7 @@ extension SyncViewer {
             writerMarkers[entry.id] = via
         }
         return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: controls.omittable,
+                           inputOwners: controls.inputOwners,
                            handoffs: SyncUsageSummary.validHandoffs(input), writerMarkers: writerMarkers)
     }
 
@@ -325,7 +327,23 @@ extension SyncViewer {
         package let unavailableSummaryOwners: Set<String>
         package let unavailableUsageOwners: Set<String>
         package let omittable: Set<String>
+        package let inputOwners: [String: SyncUsageSummary.InputOwner]
         package let usageOwners: [String]
+
+        /// The planner and replay checker use the same validated decision set.
+        package func usagePublicationHandoffDigest(previous: SyncUsageSummary.PublishedResult?) throws -> String {
+            var input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), handoffs: handoffs,
+                validClaims: authority.validClaims,
+                reference: .init(states: try previous?.states.map(SyncUsageSummary.state) ?? []),
+                unavailableSummaryOwners: unavailableSummaryOwners)
+            input.bindingReceipts = bindingReceipts
+            return try Self.handoffDigest(SyncUsageSummary.validHandoffs(input).keys.sorted())
+        }
+
+        static func handoffDigest(_ decisions: [String]) throws -> String {
+            try SyncCrypto.b64(SyncCrypto.sha(SyncJSON.array(decisions.map(SyncJSON.string)).encoded()))
+        }
+
     }
 
     package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,
@@ -374,6 +392,15 @@ extension SyncViewer {
                 cursor = page.next
             } while !contributes && cursor != nil
             if !contributes { omittable.insert(owner) }
+        }
+        let readableUsage = Set(usageOwners.readable)
+        let inputOwners = roster.devices.mapValues { owner in
+            let unavailable = usageOwners.unavailable.contains(owner.id)
+            let visible = readableUsage.contains(owner.id) && mark.visibleUsage[owner.id] != nil
+            let emptyRevoked = !owner.active && owner.last?[SyncCollection.usage] == nil
+            return SyncUsageSummary.InputOwner(revoked: !owner.active,
+                verified: unavailable || visible || emptyRevoked, complete: !unavailable,
+                contributes: !omittable.contains(owner.id))
         }
         var claims: [SyncUsageSummary.Claim] = []
         var claimHeads: [String: [String: Int64]] = [:]
@@ -443,7 +470,8 @@ extension SyncViewer {
         }
         let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
             manifests: predecessors, roster: pin,
-            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory)
+            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory,
+            usageOwners: inputOwners)
         revisions.removeAll { root in
             guard root.origin == "writer", root.revision == 1 else { return false }
             return !SyncUsageSummary.writerRootAuthorized(root, head: root.streamHead ?? 0,
@@ -455,7 +483,7 @@ extension SyncViewer {
         }) else { return nil }
         return .init(authority: authority, bindingReceipts: receipts, consents: consents, claims: claims, checkpoints: checkpoints, revisions: revisions,
                      handoffs: handoffs, unavailableSummaryOwners: summaryOwners.unavailable,
-                     unavailableUsageOwners: usageOwners.unavailable, omittable: omittable, usageOwners: usageOwners.readable)
+                     unavailableUsageOwners: usageOwners.unavailable, omittable: omittable, inputOwners: inputOwners, usageOwners: usageOwners.readable)
     }
 
     private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data], visible: [String: Data]) throws

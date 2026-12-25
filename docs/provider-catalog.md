@@ -5,7 +5,7 @@
 Companies, products, SubProviders, harnesses, price families, shared pools and brand marks, as
 Vibe Bar's code states them today. The source is `Sources/VibeBarSyncKit/ProviderCatalog/`; the
 machine-readable copy is `docs/contracts/provider-catalog-v1.json` (schema `provider-catalog-v1`, version
-`1.0.0`). Regenerate both with
+`1.1.0`). Regenerate both with
 `VIBEBAR_WRITE_PROVIDER_CATALOG=1 swift test --filter ProviderCatalogContractTests`.
 
 ## Reading this document
@@ -32,6 +32,9 @@ Two axes, never mixed in one list:
 - **Marks** are named by a stable id; the asset file (`Resources/ProviderIcons/<resource>.svg`) is
   an attribute of it, and the contract lists each file's SHA-256. Draw scale, SF Symbol fallbacks
   and accent borrowing are Apple-client presentation and live only in the Swift API.
+
+Retired quota providers: `chatgptChat`.
+Their catalogue entries remain available to decode and name historical readings.
 
 Every cell states a fact or says which of four it is:
 

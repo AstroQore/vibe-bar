@@ -510,12 +510,21 @@ The small JSON files nothing can rebuild — `cost_history.json`,
 (`Sources/VibeBarCore/Storage/`): before each write the valid generation
 it replaces is kept as `<file>.bak` (a hard link, no byte copy), an
 invalid one is copied aside as `<file>.bad-<UTC yyyyMMddTHHmmssZ>` (the
-newest three are kept), a read of a damaged file returns the `.bak`, and
-when that is unusable too the store keeps working in memory but writes
-nothing over the file. A *missing* file is a legitimate empty start and
-never looks at the `.bak`. Caches a refresh rebuilds (`quotas/`,
-`cost_snapshots/`, `scan_cache/`, pricing, service status) do not use it:
-a damaged cache is simply rebuilt, and a write there costs nothing extra.
+newest three are kept). A failed quarantine copy or an existing primary
+that cannot be read within the size limit blocks replacement. A read of a
+damaged file can recover the `.bak`. Subscription history uses that backup
+in memory only when the primary exceeds the size limit, cannot be read,
+or has a newer schema. When neither generation decodes, the store keeps
+working in memory and leaves the primary in place. A *missing* file is a
+legitimate empty start and never looks at the `.bak`.
+Quota refreshes use the same quarantine helper for undecodable current
+and legacy caches, with a shared three-copy limit under the hashed name.
+A failed copy stops the refresh from replacing or removing the old files.
+Other rebuildable caches (`cost_snapshots/`, `scan_cache/`, pricing,
+service status) rebuild directly. The forecast timeline quarantines
+unusable SQLite databases and their sidecars in up to three sibling
+directories before rebuilding. A read-only probe leaves newer schemas
+in place, including their WAL, and disables the timeline for that run.
 A new store that holds unrebuildable state should read with
 `StateFileRead` and refuse to write on `.unreadable`; the shape to avoid
 is `(try? load()) ?? []` followed by a save. `settings.json` has its own
@@ -573,8 +582,10 @@ Keychain stores one Vibe Bar credential Vault
 (`com.astroqore.VibeBar.credential-vault` / `vault-v1`). Its versioned
 JSON payload keeps OpenAI / Claude / Gemini / Grok Web cookies logically
 split by source (`browser` vs `WebView`), plus the resolved Claude
-organization ID and misc-provider secrets. The single-item design is
-intentional: ad-hoc rebuilds change the app's Keychain ACL identity, so
+organization ID and misc-provider secrets. It also holds the version, mailbox and opaque subject ID for reading-bound
+quota identities. `quota_account_readings.json` holds the matching subject
+and reading IDs and sampling intervals without mailbox data.
+The single-item design is intentional: ad-hoc rebuilds change the app's Keychain ACL identity, so
 Vibe Bar performs one non-interactive Vault lookup instead of one lookup per
 secret. Do not add a password-assisted bulk-repair Settings page: it reopens
 stale per-secret items and recreates the prompt storm this Vault replaces.
@@ -698,7 +709,17 @@ Relay roster. A durable retirement marker allows deletion of the old
 vault entry after a locked vault becomes accessible or the process
 restarts. The sync directory is owner-only and its database and WAL
 sidecars are mode 0600. UI callers use `DeviceSyncControlling` and
-`SyncDeviceInfo`. Device timestamps are display metadata.
+`SyncDeviceInfo`. A disk restore leaves peer presence unknown while retaining
+revoked, conflict, and incomplete states. The first successful feed drain
+at startup or after wake or reconnect seeds peer freshness from the visible
+heartbeat's `at`. Freshness lasts twice the declared interval, with the
+interval capped at 3,600 seconds. Future skew through 60 seconds counts as age zero. Missing
+timestamps and larger future offsets leave presence unknown at the baseline.
+A usable sleep heartbeat reports asleep. Expired heads stay stale or asleep
+across presence resets in the same engine until the head advances. After the
+baseline, each advancing head uses the new payload's sleep flag and the
+local monotonic clock. Revoked, conflict, and incomplete states take
+precedence throughout.
 
 Tests use temporary homes, synthetic credentials, injected transport and
 clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set. With it,
@@ -1304,7 +1325,11 @@ Failures return 0 silently.
 tools (gated as described above; they write only into the bound vault, § 7).
 `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
-one forced refresh per 20 s. `skills.install` is gated on
+one forced refresh per 20 s. The optional Cursor account-events probe in
+`status.get` is also gated on `allowRefreshTools`. It may contact Cursor
+and display the macOS Keychain prompt. It allows one probe in flight and
+uses the same 20 s minimum between its own starts, including explicit retry
+requests. `skills.install` is gated on
 `AppSettings.mcpServer.allowSkillInstall` and is the only tool that
 writes: it parses its `source` into a `SkillInstallSource` (a
 `SkillRepoRef` or an absolute local directory — a github.com URL is
@@ -1337,10 +1362,18 @@ The misc-providers feature (see § 12 below) needs:
 - to read other browsers' cookie SQLite databases from
   `~/Library/Application Support/...` and decrypt them via the
   Keychain "Chrome Safe Storage" entry;
+- to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
+  in read-only mode for the explicit account-events diagnostic. Only
+  when SpaceXAI and agent refresh tools are enabled, Cost Privacy Mode
+  is off, and the envelope and macOS ciphertext are recognized does
+  the probe read the Keychain "Cursor Safe Storage" item. The password
+  and plaintext token stay in memory. The app opens Cursor files and
+  the Keychain item for reading. If the person chooses Always Allow,
+  macOS updates the Keychain item's access control;
 - to spawn `lsof -p <pid>` and parse another process's command line,
   so we can find the AntiGravity language-server port and CSRF token.
 
-Both capabilities are blocked by `com.apple.security.app-sandbox`
+These capabilities are blocked by `com.apple.security.app-sandbox`
 even with file-access exceptions; the Keychain is identity-scoped and
 the process introspection requires entitlements Apple does not
 publicly grant. Codexbar (the reference project) explicitly drops the
@@ -2638,7 +2671,6 @@ in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
 | L1 company | L2 SubProvider        | L3 quota / model groups                  |
 | ---------- | --------------------- | ---------------------------------------- |
 | OpenAI     | ChatGPT Agentic       | All Models, Codex Spark …                 |
-| OpenAI     | ChatGPT Chat          | Image Generation · Daily, Deep Research · Monthly, GPT-6 Astra Pro · Weekly, GPT-5.6 Sol Pro · Daily, Pro Models · Daily/Weekly |
 | Anthropic  | Claude                | All Models, Sonnet, Opus, Fable …         |
 | Google AI  | Gemini Web            | 5 Hours, Weekly                           |
 | Google AI  | AntiGravity           | Gemini Models, Claude & GPT Models        |
@@ -2673,10 +2705,32 @@ leaves it out unless `tools` names `cursor`; the Grok account answers
 `subProvider: "X Subscription"`. Its cached data and Keychain items stay.
 A Grok account that is not unified keeps the legacy behaviour, including
 the pairing with a unified Cursor seat by reset (`SharedPoolSummary.make(grok:cursor:)`).
-Cursor 3.32+ encrypts its stored token at rest; `CursorAppAuthStore`
-recognises the shape (`x:y:<base64>`) and the adapter reports
-`QuotaError.cursorSessionEncrypted` instead of "No account found". Vibe Bar
-does not decrypt it and never reads the "Cursor Safe Storage" Keychain item.
+Cursor can wrap its stored token as `cursor-safe-storage:v1:<base64>`.
+Quota refresh reports `QuotaError.cursorSessionEncrypted` when that is
+the only session. MCP `status.get` with `cursorAccountEvents: true`
+explicitly runs the account-events probe for the last seven days. With
+SpaceXAI and agent refresh tools enabled and Cost Privacy Mode off, a valid
+macOS `v10` blob can use the "Cursor Safe Storage" Keychain grant. The app
+reads the item. macOS can update its access control when the person chooses
+Always Allow. User cancellation and authentication failure are held for the
+app run or until an accepted `status.get` request with
+`cursorAccountEventsRetry: true` resets them. Network
+work is bounded to 90 s and 4 MiB per page. When a WAL exists without its
+shared-memory index, the SQLite reader can fall back to the last checkpoint.
+The probe reads `POST https://cursor.com/api/dashboard/get-filtered-usage-events`.
+When the legacy response is empty or cannot be decoded, the probe can also read
+`GET https://cursor.com/api/dashboard/v2/query-billing-items` for personal usage.
+Both requests share the 90 s deadline and the 20-page budget. Each page is
+limited to 4 MiB, and redirects are refused. Only a first-page empty JSON
+object is classified as a legacy omission. An empty object during pagination
+produces a typed decode error. Billing continuations are limited to 1–4096 ASCII
+bytes from the Base64 and Base64URL alphabets and checked for reflected
+credentials before they enter a request URL. Response shape reports known
+schema keys and counts unknown keys. A complete v2 run adds fixed enum
+buckets, cross-counts, timestamp format and frequency counts, and aggregate
+billing-ID, token and price checks. Billing IDs stay in memory and are used
+only to count repeats. Account events do not enter history, the usage ledger,
+or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on
@@ -2863,7 +2917,7 @@ name, and there is no per-provider proxy setting.
 
 Muse (`ToolType.museAgent`, stored as `museAgent`) is Meta AI's personal agent
 — muse.ai and the Muse Mac app, one account — and the company's second
-SubProvider, beside Muse Code the way ChatGPT Chat sits beside ChatGPT Agentic.
+SubProvider alongside Muse Code.
 Its one Weekly bucket comes from the web app's Next.js server action
 `fetchSubscriptionAction`: `POST https://muse.ai/` with `Next-Action: <id>`,
 `Accept: text/x-component` and the literal body `[]`, authorised by the muse.ai
@@ -2948,122 +3002,33 @@ tooltip where the surface has one). The ledger and the pricing tables
 keep whatever the provider wrote, because rates are matched on those
 upstream labels — canonicalize the display, never the stored value.
 
-### ChatGPT Chat allowances
+### ChatGPT Chat retirement
 
-`ToolType.chatgptChat` is an independent, quota-only source that appears
-with Codex under one ChatGPT product heading on the native Overview and
-OpenAI quota page. Overview's company and SubProvider views use a single
-card; model groups, forecasts, reset credits, and history still belong to
-the source account. It reads Image Generation and Deep Research remainders
-through the Codex CLI's OAuth bearer first (`ChatGPTChatOAuthTransport`: the
-same `~/.codex/auth.json` / Keychain credential and headers the Codex quota
-uses — chatgpt.com accepts it for `/backend-api/conversation/init`, verified
-live 2026-09-06), then the existing Cookie/WebView login. A Codex login is
-therefore a Chat login; the web session is only needed when there is no Codex
-credential. Plan identity comes from the same `/wham/usage` `plan_type` parser
-used by Agentic, through the Chat account's own transport. Every transport
-sends a browser user agent (`ChatGPTChatRequestPolicy.userAgent`): chatgpt.com's
-edge serves the saved-history endpoints only to one, and accepts it everywhere
-else (verified live 2026-09-07).
+Vibe Bar tracks OpenAI subscription quota through ChatGPT Agentic (Codex).
+ChatGPT Chat account detection, feature allowances, and conversation reads
+are retired. The app also stops refreshing the separate quota-limits table.
 
-The GPT-6 Pro and GPT-5.6 Sol Pro allowances have no service count.
-`conversation/init` names a model in `model_limits` only once it is exhausted
-(`model_slug`, `resets_after`, `using_default_model_slug` — the ChatGPT
-client's own schema), and `/backend-api/models` carries no allowance field.
-With `ChatGPTChatSettings.trackProModels` on (the default) and a usable verified
-allowance supplying a counting window, the client counts the account's saved
-conversations instead: `ChatGPTChatHistoryReader`
-walks `/backend-api/conversations` newest first inside a one-week window,
-skips Work rows and temporary chats, fetches only changed revisions (24 per
-refresh, 25 s), and `ChatGPTChatParser.conversation` charges each user turn
-to the model of its final answer, once. Every Chat bucket files under what it meters as its L3 group — Image
-Generation, Deep Research, GPT-6 Astra Pro, GPT-5.6 Sol Pro, Pro Models —
-with its window as the row (`ChatGPTChatWindow.label(seconds:)` names one
-from its length, tolerantly, because the service reports "now + window" on
-an untouched allowance). A feature with no known window keeps the feature
-name as its row and no group. A Pro bucket's reset is the oldest message
-still inside its window plus the window, or a whole window from now when
-nothing was spent — the rolling shape the service reports for the features
-it does time — so the Pro rows pace and forecast like every other row. Such
-a bucket sets `QuotaBucket.hasRollingReset`, which keeps
-`SubscriptionHistoryStore` out of it: a message ageing out returns one unit
-and moves the date, and reading that as a completed cycle would fill the
-reset history with cycles nothing ever reset. Every Chat field is
-`isBranchStyleField`, since each carries an L3 group; `shortLabel` stays the
-feature or model name, because the menu bar prints that one and "Daily"
-alone does not say daily what. OpenAI's help article 20001354 no longer
-publishes numeric Pro-model caps (re-verified 2026-09-30), and new and
-grandfathered Pro $200 subscriptions have different allowances while sharing
-the raw `pro` plan. Vibe Bar bundles no numeric Pro allowance.
-The remote totals live in the public repo `AstroQore/vibebar-quota-limits`
-(`limits.json`, with `schema.json`).
-`QuotaLimitsCatalog` fetches it on the pricing refresh loop
-(`AppEnvironment.refreshPricing`, ≤ 256 KiB, 15 s, HTTPS only), keeps the last
-valid copy in `~/.vibebar/quota_limits.json` (status beside it in
-`quota_limits_status.json`) and an in-memory snapshot loaded from that cache
-once; `ChatGPTChatProAllowances.allowances(plan:)` reads only the snapshot.
-Validation: `schemaVersion` 1 or the whole document is ignored; each row needs
-a valid `verifiedAt` date of 2026-09-30 or later. Rows with an unknown provider
-or any malformed field (`limit > 0`, `windowSeconds ≥ 3600`, `unit` "messages",
-slugs passing `ChatGPTChatParser.validModel`) are skipped alone. Freshness
-cannot identify a subscription cohort: Pro $200 rows and their known plan
-aliases are refused until both the schema and account lookup support a reliable
-cohort discriminator. Adding an unsupported cohort field cannot make a row
-usable. The same gate applies when consuming an in-memory table. Other plans
-may use their own verified rows; a plan with no usable rows has no assumed
-total or window. The bundled table stays empty, and cache reads apply the same
-validation. A valid document with no usable rows replaces the earlier table
-with an empty one.
-Counts against usable totals are trailing-window estimates with a rolling
-reset; a throttled model overrides its bucket with the service's exhausted
-state and reset. With no usable total, service-reported throttles still carry
-zero remaining and the reported reset, with unknown total, used count and
-window, no percentage and no forecast. Known Astra and Sol throttles reuse
-`gpt6_pro_weekly` and `sol_pro_daily` so existing field selections and grouping
-still match; those historical ID suffixes never supply a window duration.
-An empty `model_limits` list makes no full-quota claim. Partial coverage shows
-the count without a percentage. Only hashed ids, times and model slugs are cached, in
-`~/.vibebar/chatgpt_chat_history.json`. `ChatGPTChatRequestPolicy` admits the
-list with paging fields only and single conversations by UUID; nothing else.
-
-`ChatGPTChatAllowanceStore` shows an *estimated* total from the first read —
-the largest remainder ever reported for the account and plan — and
-*confirms* it after three consistent observed reset boundaries, which
-takes the estimate mark off. The provisional window is the longest distance
-seen to the *same* deadline (`ChatGPTChatWindowAnchor`, persisted), as the
-smallest standard window (1, 7, 30 days) that holds it, so a fixed monthly
-deadline stays "Monthly" as it approaches; a confirmed window snaps to the
-standard window it is within 15 minutes of (86 521 s → a day). An untouched
-allowance (remainder = known total) sets `hasRollingReset`, because its
-reset is "now + window" on every read; `SubscriptionHistoryStore` lets a
-rolling read *end* an open cycle (the refill of a spent allowance) but never
-begin or extend one, and drops Chat feature cycles that never saw usage at
-launch (`isUntouchedFeatureCycle`). A remainder above the total raises the estimate
-and withdraws the confirmation; an account/plan change starts over; a read
-that could not name the plan keeps what is known. No plan has a hardcoded
-feature total. The state lives under `~/.vibebar/chatgpt_chat_learning.json`.
-Both Chat switches default on (`ChatGPTChatSettings.defaultsVersion` applies
-new defaults once to older files); the Chat account is created only when a
-Codex OAuth login or a chatgpt.com web session exists
-(`AccountStore.hasChatGPTChatCredential`).
-
-`QuotaBucket.quantity` carries the count and learned total. Once the total and
-window are learned, the bucket enters the same percentage forecast, pace and
-history pipeline as other primary providers, including the Workbench fill and
-forecast timelines (`UsageFillTimelineStore` / `UsageForecastTimelineStore`
-take every `dedicatedCardProviders` member; buckets without a percentage are
-never stored as zero). Learning is a state of the standard
-quota row, not a separate Chat card implementation. Completed reset
-cycles retain `resetDetails` in `SubscriptionHistoryStore`. The shared reset
-journal is reachable from the strip and comparison card in both popover and
-Workbench.
+`RetiredQuotaProviders` in VibeBarSyncKit is the shared list for cache and
+sync consumers. The `chatgptChat` wire value and the `chatgpt-chat` catalogue
+ID still identify historical quota data. The Mac and iOS quota readers omit
+that account, even from an older publishing Mac. Mac publishers withdraw
+the account and keep its ID in `hidden_providers` while older clients are
+supported. Saved layout positions, field IDs, caches and historical samples
+remain available for compatibility. The settings writer explicitly persists
+`enabled: false` and `trackProModels: false` for downgrade compatibility.
 
 Subscription balances use `ProviderExtras.subscriptionCredits` and
 `SubscriptionCreditRows` once per quota source in Overview and provider pages.
 Codex `credits.balance` is in native credits, outside USD alerts. Claude
 `maple_sundial` (Duet weekly and nested 24-hour limit) and `iguana_necktie`
 (Cloud) are in dollars. The Web session's optional `/prepaid/credits` balance
-and `extra_usage` spend are in minor units. Only the typed balance and promotion
+and `extra_usage` spend are in minor units. `PrepaidCredits` keeps that wallet's
+three outcomes apart: a balance, an empty wallet (drawn as 0), and unread (no
+figure; a failed request shows its reason, an OAuth refresh never asked). An
+unread refresh keeps the last balance under its own read time
+(`ProviderExtras.keepingPrepaidReading`), 401, 403 and 404 draw no failure
+line, and MCP `quota.get` reports all three states as `prepaidCredits`.
+Only the typed balance and promotion
 snapshot enters the quota cache. Duet contributes two ordinary quota buckets,
 `duet_daily` and `duet_weekly`, in `claude.duet`. Their percentages drive the
 usual pace and history. Only their dollar captions come from the grant.
@@ -3098,7 +3063,7 @@ lies inside the interval the refill was observed in and the credit clears that
 bucket: any refill within 15 minutes, and within three hours only an early
 refill with exactly one credit inside — which is how cycles rebuilt from the
 retired hourly timeline, with no `resetDetails`, still get their receipt.
-See [docs/chatgpt-chat.md](docs/chatgpt-chat.md) for setup and review validation.
+See [docs/chatgpt-chat.md](docs/chatgpt-chat.md) for the behavior of older releases.
 
 **ChatGPT Agentic usage breakdown.** chatgpt.com's Usage › Analytics page reads
 `GET /backend-api/wham/usage/daily-token-usage-breakdown?start_date=…&end_date=…&group_by=day`

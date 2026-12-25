@@ -354,7 +354,8 @@ enum TencentTokenPlanResponseParser {
             usedPercent: percent,
             resetAt: resetAt,
             rawWindowSeconds: 30 * 86_400,
-            groupTitle: displayLabel
+            groupTitle: displayLabel,
+            amount: QuotaAmount(used: usedValue, limit: capacity)
         )
     }
 

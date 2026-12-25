@@ -727,6 +727,22 @@ public struct EInkSlide: Codable, Equatable, Identifiable, Sendable {
     /// The quota buckets this slide draws, in the order the editor put them.
     public var orderedQuotaFieldIDs: [String] { options.ordered(quotaFieldIDs) }
 
+    public var activeOrderedQuotaFieldIDs: [String] {
+        orderedQuotaFieldIDs.filter { fieldID in
+            guard let tool = EInkDataAssembler.selector(fieldID: fieldID)?.tool else { return true }
+            return !RetiredQuotaProviders.contains(tool)
+        }
+    }
+
+    public mutating func removeQuotaField(_ fieldID: String) {
+        let active = activeOrderedQuotaFieldIDs
+        guard active.count > 1, active.contains(fieldID) else { return }
+        quotaFieldIDs.removeAll { $0 == fieldID }
+        options.slotOrder.removeAll { $0 == fieldID }
+        options.customLabels[fieldID] = nil
+        options.labelStyles[fieldID] = nil
+    }
+
     /// The usage windows this slide draws, in the order the editor put them.
     public func orderedUsagePeriods(_ periods: [EInkUsagePeriod]) -> [EInkUsagePeriod] {
         let ordered = options.ordered(periods.map(\.rawValue))

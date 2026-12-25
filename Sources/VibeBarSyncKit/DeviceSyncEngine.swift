@@ -92,6 +92,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package var usageAuthorityReadsPaused = false
     #if DEBUG
     package var usageClaimRetry: (body: Data, validate: @Sendable () async throws -> Bool)?
+
+    var usagePublicationSuspended: Bool {
+        !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || sleeping
+    }
     #endif
     package var legacyUsageDebugScope: (workspace: String, owner: String)?
     package var legacyUsageEnabled: Bool {
@@ -112,6 +116,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         package var head: Int64?
         package var freshAt: Duration?
         package let since: Duration
+        var sleeping = false
     }
 
     private var operating = false
@@ -131,6 +136,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var awakeSince: Duration?
     private var connectedBefore: Duration = .zero
     private var observed: [String: Observation] = [:]
+    private var expiredHeads: [String: Int64] = [:]
     private var heartbeat: SyncJSON?
     private var lastHeartbeat: Duration?
     private var pendingCollectionChanges: Set<String> = []
@@ -354,11 +360,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// (`.keysUnavailable` is published and the error thrown). Only then are
     /// the device list and its states computed from verified, visible
     /// records — the reads `devices()` and `SyncViewer` serve — exactly as
-    /// `start()` does when its first network request cannot connect. Device
-    /// states read `.unknown` until a synchronization observes them, and
-    /// nothing read here counts as an observation: the first synchronization
-    /// after it sets the freshness baseline, exactly as after a plain
-    /// `start()`.
+    /// `start()` does when its first network request cannot connect. Peer
+    /// presence uses the heartbeat timestamp only after a successful feed drain.
     ///
     /// Safe to call before or after `start()`: once the device list is known
     /// it is left alone. A device still joining, or one with no stored
@@ -372,10 +375,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return .notConfigured
             }
             guard current.configuration.phase == .member, current.pin?.latest != nil else { return snapshot.local }
-            // The heads read here are not observations: the first real
-            // synchronization sets the freshness baseline, as after `start()`
-            // alone, so a backlog published while this device was offline
-            // never reads as current merely because the disk was read first.
+            // The first synchronization establishes its own baseline using
+            // the heartbeats available after draining the feed.
             if snapshot.details.isEmpty {
                 _ = try await refreshStates(current, revision: pollRevision, observing: false)
             }
@@ -406,7 +407,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if snapshot.details.isEmpty, let current = context, current.configuration.phase == .member,
                    let relay = error as? SyncRelayError,
                    relay == .unavailable || relay == .workspaceSuspended || relay.rateLimitDelay != nil {
-                    _ = try? await refreshStates(current, revision: pollRevision)
+                    _ = try? await refreshStates(current, revision: pollRevision, observing: false)
                 }
                 await report(error)
                 if (error as? SyncProtocolError)?.code == "keys_unavailable" {
@@ -454,6 +455,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         endPolling()
         context = nil
         disconnect()
+        expiredHeads.removeAll()
         heartbeat = nil
         lastHeartbeat = nil
         connectedBefore = .zero
@@ -751,8 +753,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let previous = current.pin!
         if !page.drained || !page.changes.isEmpty { await store.clearUsageSummaryDrain() }
         do {
-            current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
+            let applied = try await store.applyReportingChanges(page, workspace: current.workspace, device: current.device,
                 pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
+            current.pin = applied.pin
+            noteCollectionChanges(applied.removed)
         } catch let error as SyncProtocolError {
             if error.code == "roster_fork" {
                 stoppedWriting = true
@@ -786,8 +790,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     throw error
                 }
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
-                _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
+                let applied = try await store.applyReportingChanges(empty, workspace: current.workspace, device: current.device,
                     pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
+                noteCollectionChanges(applied.removed)
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) }))
                 let joinChanges = try await store.metadata(Self.joinDrainCollections)
@@ -824,11 +829,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     private func flushCollectionChanges() {
-        for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
-        for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
+        notifyCollectionChanges(pendingCollectionChanges)
+        pendingCollectionChanges.removeAll(keepingCapacity: true)
+    }
+
+    func notifyCollectionChanges(_ names: Set<String>) {
+        let known = names.filter(SyncRecord.known)
+        for name in known { collectionRevisions[name, default: 0] &+= 1 }
+        for observer in collectionObservers.values where !observer.names.isDisjoint(with: known) {
             observer.continuation.yield(())
         }
-        pendingCollectionChanges.removeAll(keepingCapacity: true)
     }
 
     private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {
@@ -882,29 +892,48 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// - Parameter observing: false computes the states from disk without
     ///   recording anything about them: no head is remembered and no
     ///   freshness baseline is set, so the next synchronization classifies
-    ///   every device exactly as if this call had not happened. Nothing is
-    ///   counted as fresh in this mode.
+    ///   every device exactly as if this call had not happened.
     private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
         if let hook = Self.beforePresenceRefresh { await hook() }
-        let baseline = awakeSince == nil || !observing
+        let baseline = observing && awakeSince == nil
         var nextObserved = observed
+        var nextExpiredHeads = expiredHeads
         let latest = current.pin!.latest!
         let streamStates = try await store.streamStates()
         let checkpoints = try await store.checkpoints()
         var states: [String: SyncDeviceState] = [:]
         var details: [SyncDeviceInfo] = []
         let now = timing.now()
+        let wallNow = baseline ? Duration.seconds(timing.wallSeconds()) : nil
         for owner in latest.devices.values.sorted(by: { $0.id < $1.id }) {
             let scope = SyncScope(workspace: current.workspace, collection: "device", owner: owner.id)
             let payload = try await store.visible(owner: owner.id, collection: "device").first
             let visibleHead = try await store.head(scope, phase: .visible)?.number
+            let maxAge = Duration.seconds(2 * min(payload?["interval"]?.number ?? 600, 3_600))
+            let sleep = payload?["sleep"] == .bool(true)
             var observation = nextObserved[owner.id] ?? Observation(head: nil, freshAt: nil, since: now)
-            if !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
+            if let wallNow, owner.id != current.device, let at = payload?["at"]?.number {
+                let wallAge = wallNow - .seconds(at)
+                if wallAge >= .seconds(-60) {
+                    // Spend the remaining freshness budget on the monotonic clock.
+                    observation.freshAt = now - max(.zero, wallAge)
+                    observation.sleeping = sleep
+                }
+            } else if observing, !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
                 observation.freshAt = now
+                observation.sleeping = sleep
             }
             observation.head = visibleHead
             nextObserved[owner.id] = observation
+
+            var expired = now - (observation.freshAt ?? observation.since) > maxAge
+            if observing, owner.id != current.device, let visibleHead {
+                // Keep the expired watermark across disconnects and wall-clock rollback.
+                let previous = nextExpiredHeads[owner.id] ?? 0
+                expired = expired || visibleHead <= previous
+                if expired { nextExpiredHeads[owner.id] = max(previous, visibleHead) }
+            }
 
             let stream = streamStates[owner.id]?.values.map { $0 } ?? []
             let claimed = payload?["heads"]?.dictionary ?? [:]
@@ -912,7 +941,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 latest.devices[current.device]?.reads(key.text) == true &&
                     (checkpoints[owner.id]?[key.text]?.number ?? 0) < (value.number ?? 0)
             }
-            let interval = Duration.seconds(2 * (payload?["interval"]?.number ?? 600))
             let state: SyncDeviceState
             if !owner.active {
                 state = .revoked
@@ -920,12 +948,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 state = .conflict
             } else if stream.contains("incomplete") || withheld {
                 state = .incomplete
-            } else if let fresh = observation.freshAt, now - fresh <= interval {
-                state = .current
-            } else if now - (observation.freshAt ?? observation.since) <= interval {
+            } else if !observing {
                 state = .unknown
+            } else if expired {
+                state = sleep ? .asleep : .stale
+            } else if observation.sleeping {
+                state = .asleep
             } else {
-                state = payload?["sleep"] == .bool(true) ? .asleep : .stale
+                state = observation.freshAt == nil ? .unknown : .current
             }
             states[owner.id] = state
             var sources: [String: SyncDeviceSourceState] = [:]
@@ -942,6 +972,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard revision == pollRevision, !sleeping else { return false }
         if observing {
             observed = nextObserved
+            expiredHeads = nextExpiredHeads
             if baseline { awakeSince = now }
         }
         let ownState = states[current.device] ?? .unknown
@@ -1144,7 +1175,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package func makeCommit(_ collection: String, work: SyncJSON,
                             stageRecord: (String) throws -> Void = { _ in },
                             authorizeUsageAuthority authorization: UsageAuthorityAuthorization? = nil,
-                            projectionEnvelope: SyncStore.UsageProjectionEnvelope? = nil) async throws -> SyncStore.Pending {
+                            projectionEnvelope: SyncStore.UsageProjectionEnvelope? = nil,
+                            publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws -> SyncStore.Pending {
         try syncRequire(!Self.requiresUsageAuthorityAuthorization(collection, work: work) || authorization != nil,
                         "usage_claim_requires_authorization")
         if case .legacyConsent = authorization { try syncRequire(collection == SyncCollection.usage, "legacy_scope") }
@@ -1198,7 +1230,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             "count": .int(Int64(digest.count)), "digest": .string(SyncCrypto.b64(digest.digest)),
             "roster": .int(roster.version), "roster_hash": .string(roster.hash)]))
         let projectionWitness: String?
-        if case .projector = authorization {
+        if case .projector = authorization, publicationMark == nil {
             projectionWitness = try await store.summaryRetryWitness(workspace: scope.workspace, owner: scope.owner)
         } else {
             projectionWitness = nil
@@ -1236,8 +1268,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         #endif
         case let .projector(key):
             let signed = try await store.withUsageEvidence { isolatedStore in
-                let witness = try isolatedStore.summaryRetryWitness(workspace: scope.workspace, owner: scope.owner)
-                try syncRequire(witness == projectionWitness, "usage_projector_evidence_changed")
+                let witness: String?
+                if let publicationMark {
+                    try syncRequire(isolatedStore.usageSummaryReadMark() == publicationMark, "usage_projector_evidence_changed")
+                    witness = nil
+                } else {
+                    witness = try isolatedStore.summaryRetryWitness(workspace: scope.workspace, owner: scope.owner)
+                    try syncRequire(witness == projectionWitness, "usage_projector_evidence_changed")
+                }
                 let closed = try isolatedStore.closedUsageGrants(workspace: scope.workspace)
                 if let projectionEnvelope {
                     try syncRequire(projectionEnvelope.claimDigest == key.claimDigest &&
@@ -1252,7 +1290,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let kind: SyncStore.UsageOperationKind = manifest ? .projectionManifest : .projectionBatch
             localWork = work.setting("operation_kind", .string(kind.rawValue))
                 .setting("operation_id", .string(key.claimDigest + "/" + String(number)))
-                .setting("retry_evidence", .string(signed.1)).setting("projection", projectionEnvelope?.wire)
+                .setting("retry_evidence", signed.1.map(SyncJSON.string)).setting("projection", projectionEnvelope?.wire)
+                .setting("publication_plan", publicationMark == nil ? nil : .bool(true))
         default:
             signature = try sign()
         }
@@ -1285,7 +1324,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     /// Reconcile transport outcome separately from permission to retry.
-    private func settleUsageAuthorityEnvelope(_ pending: SyncStore.Pending) async throws {
+    func settleUsageAuthorityEnvelope(_ pending: SyncStore.Pending, allowReplay: Bool = true) async throws {
         let body = try SyncJSON.parse(pending.body)
         let head = try SyncHead(body["head"]!)
         var current = try await member()
@@ -1307,28 +1346,28 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
             #endif
             let records = try body["records"]!.items!.map(SyncRecord.init)
-            let writer = try await store.head(head.scope, phase: .writer)
-            if (writer?.number ?? 0) < head.number {
-                try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
-            } else {
-                try await store.discardRefused(pending)
-            }
+            try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
             return
         }
         if outcome == .displaced {
-            try await store.discardRefused(pending)
+            try await store.discardRefused(pending, reason: .displaced(head))
             throw SyncProtocolError("usage_claim_restart_required")
         }
         if outcome == .waitingEvidence { throw SyncProtocolError("usage_authority_outcome_pending") }
-        guard legacyUsageEnabled, !usageAuthorityReadsPaused else {
+        #if DEBUG
+        if !allowReplay, try await store.discardUnattemptedRetiredPublication(pending, scope: head.scope) { return }
+        #endif
+        guard allowReplay, legacyUsageEnabled, !usageAuthorityReadsPaused else {
             throw SyncProtocolError("usage_authority_outcome_pending")
         }
         let work = try SyncJSON.parse(pending.plaintext)
         let operation = work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) ?? .claim
+        #if DEBUG
+        let link = try SyncStore.PublicationEnvelope(work, scope: head.scope)
         if work["retry_invalidated"] == .bool(true) || work["claim_retry_invalidated"] == .bool(true) {
+            if let link { try await store.invalidateUsagePublicationRetry(pending, link: link) }
             throw SyncStore.UsageSettlementError.retryInvalidated
         }
-        #if DEBUG
         guard allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
               !stoppedWriting, current.pin?.forked == false,
               (verified?.number ?? 0) == head.number - 1,
@@ -1347,27 +1386,34 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             valid = try await grant.validate()
         } else if let evidence = work["claim_retry_evidence"] {
             valid = try await store.validatePersistedClaim(evidence)
-        } else if let witness = work["retry_evidence"]?.text {
-            let unchanged = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
-            if unchanged, let projection = work["projection"] {
-                guard let matches = try await store.validatePersistedUsageProjection(projection) else {
-                    throw SyncProtocolError("usage_authority_outcome_pending")
-                }
-                valid = matches
-            } else {
-                valid = unchanged
+        } else if let link {
+            switch try await usagePublicationReplayVerdict(link, current: current, mark: mark) {
+            case .valid: valid = true
+            case .invalid: valid = false
+            case .waitingEvidence: throw SyncProtocolError("usage_authority_outcome_pending")
             }
+        } else if let projection = work["projection"] {
+            guard let matches = try await store.validatePersistedUsageProjection(projection) else {
+                throw SyncProtocolError("usage_authority_outcome_pending")
+            }
+            valid = matches
+        } else if let witness = work["retry_evidence"]?.text {
+            valid = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
         } else {
             valid = false
         }
         if outcome.mayRetry(operation: operation, evidenceValid: valid) {
-            try await send(pending, replaying: true)
+            try await send(pending, publicationMark: link == nil ? nil : mark)
             usageClaimRetry = nil
             try await catchUp()
             return
         }
         if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
-        try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+        if let link {
+            try await store.invalidateUsagePublicationRetry(pending, link: link)
+        } else {
+            try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+        }
         throw SyncStore.UsageSettlementError.retryInvalidated
         #else
         throw SyncProtocolError("usage_authority_outcome_pending")
@@ -1388,7 +1434,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return grant.generation == record.grant && grant.verifiedWithdrawals.isEmpty && closed.contains(record.grant)
     }
 
-    package func send(_ initial: SyncStore.Pending, replaying: Bool = false) async throws {
+    package func send(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws {
         var pending = initial
         for _ in 0..<3 {
             let current = try await member(writing: true)
@@ -1396,7 +1442,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let head = try SyncHead(body["head"]!)
             let records = try body["records"]!.items!.map(SyncRecord.init)
             let summary = pending.collection == SyncCollection.usageSummary
-            let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending) : false
+            let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending, publicationMark: publicationMark) : false
             do {
                 // Summary retries must re-enter settlement so a later refusal
                 // cannot hide an earlier request whose result is still unknown.
@@ -1412,8 +1458,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 switch error {
                 case .storagePressure where summary, .staleGeneration where summary, .rosterConflict where summary:
                     let outcome = SyncStore.UsageEnvelopeOutcome.reconcile(expected: head.checkpoint, verified: nil,
-                        successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt && !replaying)
-                    if outcome == .definitelyRefused { try await store.discardRefused(pending) }
+                        successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt)
+                    if outcome == .definitelyRefused {
+                        try await store.discardRefused(pending, reason: error == .storagePressure ? .storage(head) : .definite)
+                    }
                     throw error
                 case .storagePressure where Self.isLegacyUsagePublication(pending):
                     try await store.discardRefused(pending)
@@ -1424,7 +1472,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     if pending.collection == "usage",
                        work["changes"]?.items?.contains(where: { change in
                            guard let id = change["id"]?.text else { return false }
-                           return Self.legacyUsageVia(id) != nil
+                           return id.hasPrefix("v1/") || id.hasPrefix("v1cov/")
                        }) == true {
                         // A refused envelope may not be re-signed here. Any
                         // replacement must go through the Mac sharing gate.
@@ -1444,7 +1492,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                             return
                         }
                         if summary, conflicting.number == head.number {
-                            try await store.discardRefused(pending)
+                            try await store.discardRefused(pending, reason: .displaced(head))
                             throw SyncProtocolError("usage_claim_restart_required")
                         }
                         if summary { throw error }
@@ -1463,11 +1511,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         throw SyncRelayError.staleGeneration
     }
 
-    package static func legacyUsageVia(_ identifier: String) -> String? {
+    package static func legacyUsageSubject(_ identifier: String) -> String? {
         let path = identifier.split(separator: "/", omittingEmptySubsequences: false)
         guard (path.count == 5 && path[0] == "v1") || (path.count == 2 && path[0] == "v1cov") else { return nil }
-        let via = String(path[1])
-        return (try? SyncJSON.string(via).uuid()) == via ? via : nil
+        let subject = String(path[1])
+        return subject.hasPrefix("s-") && UsageSummaryInput.isSubjectID(subject) ? subject : nil
     }
 
     private static func requiresUsageAuthorityAuthorization(_ collection: String, work: SyncJSON) -> Bool {

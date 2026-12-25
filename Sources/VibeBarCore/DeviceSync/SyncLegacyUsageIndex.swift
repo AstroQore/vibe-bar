@@ -45,6 +45,13 @@ extension SyncStore {
     static func prepareLegacyTrust(_ db: SyncDatabase) throws {
         try db.exec(legacyTrustSchema)
         try db.exec(trustedFactsSchema)
+        let scopedKeys: [SyncDatabase.Value] = [.text("usage_legacy_subject_keys_v2")]
+        if try db.all("SELECT 1 FROM metadata WHERE key=?", scopedKeys).isEmpty {
+            try db.transaction {
+                try db.run("DELETE FROM usage_legacy_index_heads WHERE collection=?", [.text(SyncCollection.usage)])
+                try db.run("INSERT INTO metadata VALUES (?,?)", scopedKeys + [.bytes(SyncJSON.bool(true).encoded())])
+            }
+        }
         let marker: [SyncDatabase.Value] = [.text("usage_trusted_facts_v1")]
         guard try db.all("SELECT 1 FROM metadata WHERE key=?", marker).isEmpty else { return }
         try db.transaction {

@@ -124,6 +124,7 @@ public actor SyncStore {
               record_id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(workspace,device,claim,record_id)
             ) WITHOUT ROWID
             """)
+        try db.exec(Self.usagePublicationJournalSchema)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
@@ -315,6 +316,7 @@ public actor SyncStore {
                 DELETE FROM usage_projector_runs;
                 DELETE FROM usage_projector_publications;
                 DELETE FROM usage_projector_acknowledged;
+                DELETE FROM usage_publication_journal;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -356,9 +358,45 @@ public actor SyncStore {
         }
     }
 
-    package func persist(_ roster: SyncRoster) throws {
+    @discardableResult
+    package func persist(_ roster: SyncRoster) throws -> Set<String> {
         let db = try db()
-        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
+        return try db.transaction {
+            try Self.insertRoster(db, roster)
+            return try Self.clearRevokedIncompleteStreams(db, roster: roster)
+        }
+    }
+
+    private static func insertRoster(_ db: SyncDatabase, _ roster: SyncRoster) throws {
+        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
+                   [.int(roster.version), .bytes(roster.wire.encoded())])
+    }
+
+    /// Check signed last checkpoints using indexed stream lookups.
+    private static func clearRevokedIncompleteStreams(_ db: SyncDatabase, roster: SyncRoster) throws -> Set<String> {
+        var removed = Set<String>()
+        for owner in roster.devices.values where !owner.active {
+            for (collection, last) in owner.last ?? [:] {
+                let scope = SyncScope(workspace: roster.workspace, collection: collection, owner: owner.id)
+                guard let bytes = try db.all("""
+                    SELECT verified FROM streams WHERE collection=? AND owner=? AND visible IS NOT NULL
+                    """, Self.scope(scope)).first?.first?.bytes else { continue }
+                let verified = try SyncHead(SyncJSON.parse(bytes))
+                if !verified.complete, verified.checkpoint == last {
+                    try clearVisibleStream(db, scope: scope)
+                    removed.insert(collection)
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func clearVisibleStream(_ db: SyncDatabase, scope: SyncScope) throws {
+        let keys = Self.scope(scope)
+        let prefix = [.int(Phase.visible.rawValue)] + keys
+        try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+        try db.run("UPDATE streams SET visible=NULL WHERE collection=? AND owner=?", keys)
     }
 
     package func packets(recipient: String) throws -> [SyncKeyPacket] {
@@ -371,7 +409,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 5
+    package static let payloadReaderFormat = 6
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
@@ -389,10 +427,16 @@ public actor SyncStore {
             try db.transaction {
                 for collection in [SyncCollection.usage, SyncCollection.usageSummary, SyncCollection.session] {
                     let staged = collection == SyncCollection.session ? Phase.visible : .staged
+                    // Older readers cached new subject-keyed hours as rejected.
+                    // Select the local marker by its canonical JSON prefix.
+                    let marker = Data(#"{"kind":"local_legacy_part_rejected","#.utf8)
+                    let recheck = collection == SyncCollection.usage ? " OR substr(payload,1,?)=?" : ""
+                    let bindings: [Value] = [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)]
+                        + (recheck.isEmpty ? [] : [.int(Int64(marker.count)), .bytes(marker)])
                     let rows = try db.all("""
-                        SELECT owner,bucket,key,head,body,phase FROM records
-                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND payload IS NULL
-                        """, [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)])
+                        SELECT owner,bucket,key,head,body,phase,payload FROM records
+                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND (payload IS NULL\(recheck))
+                        """, bindings)
                     var owners = Set<String>()
                     let consentRoster: SyncRoster?
                     if collection == SyncCollection.usageSummary, !rows.isEmpty {
@@ -414,14 +458,14 @@ public actor SyncStore {
                         } catch {
                             continue
                         }
-                        guard let payload else { continue }
+                        guard let payload, payload != row[6].bytes else { continue }
                         // Session keeps its existing visible-led repair:
                         // update its corresponding staged copy as well.
                         let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
-                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
+                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS ?
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3], row[6]])
                         if row[5].int == Phase.visible.rawValue {
                             owners.insert(owner)
                             if consentRoster != nil, let subject = Self.consentControlSubject(payload) {
@@ -449,9 +493,17 @@ public actor SyncStore {
     package func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
                floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
+        try applyReportingChanges(page, workspace: workspace, device: device, pin: suppliedPin, floors: floors,
+                                  canRead: canRead, receivedAt: receivedAt, decode: decode).pin
+    }
+
+    package func applyReportingChanges(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
+               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
+               decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> (pin: SyncRosterPin, removed: Set<String>) {
         let db = try db()
         var pin = suppliedPin
         var rewinding = false
+        var removed = Set<String>()
         do {
             return try db.transaction {
                 for change in page.changes {
@@ -461,8 +513,8 @@ public actor SyncStore {
                         let roster = try SyncRoster(change.object)
                         try syncRequire(roster.workspace == workspace, "wrong_workspace")
                         if try pin.observe(change.object) == .pinned {
-                            try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
-                                       [.int(roster.version), .bytes(roster.wire.encoded())])
+                            try Self.insertRoster(db, roster)
+                            removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
                         }
                         if let before = previous?.devices[device], let after = pin.latest?.devices[device] {
                             rewinding = rewinding || after.grants.keys.contains { after.reads($0) && !before.reads($0) }
@@ -491,6 +543,13 @@ public actor SyncStore {
                     }
                 }
                 if page.drained && canRead {
+                    // Older readers may have pinned a revocation without
+                    // clearing the stream, even when the feed is now empty.
+                    let repair = "revoked_incomplete_visibility_v1"
+                    if let roster = pin.latest, try Self.metadata(db, repair) == nil {
+                        removed.formUnion(try Self.clearRevokedIncompleteStreams(db, roster: roster))
+                        try Self.setMetadata(db, repair, .bool(true))
+                    }
                     for (owner, scopes) in floors {
                         for collection in scopes.keys where pin.latest?.devices[device]?.reads(collection) == true {
                             try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)",
@@ -502,9 +561,11 @@ public actor SyncStore {
                     for row in dirty {
                         let scope = SyncScope(workspace: workspace, collection: row[0].text!, owner: row[1].text!)
                         guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
-                        try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
-                                       visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
-                                       pin: pin, decode: decode)
+                        if try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
+                                          visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
+                                          pin: pin, decode: decode) {
+                            removed.insert(scope.collection)
+                        }
                         if scope.collection == SyncCollection.usageSummary,
                            let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
                                .first?.first?.bytes, visible != row[4].bytes,
@@ -538,7 +599,7 @@ public actor SyncStore {
                     }
                 }
                 try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
-                return pin
+                return (pin, removed)
             }
         } catch let error as SyncProtocolError where error.code == "roster_fork" {
             try Self.setMetadata(db, "roster_fork", .bool(true))
@@ -589,7 +650,7 @@ public actor SyncStore {
 
     private static func drain(_ db: SyncDatabase, scope: SyncScope, candidate: Data?, verified: Data?, visible: Data?,
                               floor: SyncCheckpoint?, pin: SyncRosterPin,
-                              decode: (SyncRecord) throws -> SyncJSON?) throws {
+                              decode: (SyncRecord) throws -> SyncJSON?) throws -> Bool {
         let keys = Self.scope(scope)
         let staged: [Value] = [.int(Phase.staged.rawValue)] + keys
         let previous = try verified.map { try SyncHead(SyncJSON.parse($0)) }
@@ -662,7 +723,14 @@ public actor SyncStore {
             }
             try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
-            guard head.complete else { return }
+            guard head.complete else {
+                if visible != nil, let owner = pin.latest?.devices[scope.owner],
+                   !owner.active, owner.last?[scope.collection] == head.checkpoint {
+                    try clearVisibleStream(db, scope: scope)
+                    return true
+                }
+                return false
+            }
             if head.base > visibleBase {
                 try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
                            [.int(Phase.visible.rawValue)] + keys + [.int(head.base)])
@@ -678,11 +746,13 @@ public actor SyncStore {
                 WHERE phase=? AND collection=? AND owner=? AND dirty=1
                 """, staged)
             try db.run("UPDATE streams SET visible=? WHERE collection=? AND owner=?", [.bytes(candidate)] + keys)
+            return false
         } catch let error as SyncProtocolError {
-            if error.code == "keys_unavailable" { return }
+            if error.code == "keys_unavailable" { return false }
             let conflict = ["head_rollback", "head_fork", "roster_fork"].contains(error.code)
             try db.run("UPDATE streams SET state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.text(conflict ? "conflict" : "incomplete")] + keys)
+            return false
         }
     }
 
@@ -1094,6 +1164,108 @@ public actor SyncStore {
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
     }
 
+    #if DEBUG
+    func saveUsagePublicationEnvelope(_ pending: Pending, key: UsagePublicationKey,
+                                      mark: UsageSummaryReadMark) throws {
+        let runKey = UsageProjectorRunKey(workspace: key.workspace, device: key.device, claimDigest: key.claimDigest)
+        let scope = SyncScope(workspace: key.workspace, collection: SyncCollection.usageSummary, owner: key.device)
+        let db = try db()
+        try db.transaction {
+            try syncRequire(usageSummaryReadMark() == mark, "usage_projector_evidence_changed")
+            guard let progress = try usagePublicationProgress(for: runKey),
+                  let link = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: scope),
+                  progress.run.plan == key, link.key == key, progress.run.invalidationReason == nil,
+                  try usagePublicationStorageStop(for: key) == nil else {
+                throw UsagePublicationJournalError.invalidTransition
+            }
+            try requireUsagePublicationSendEvidence(progress.header)
+            let expectedIndex = link.operation == .manifest ? progress.header.batches.count : progress.receivedRecords
+            guard progress.run.phase == (link.operation == .manifest ? .manifestPending : .writingRecords),
+                  link.projection.batchIndex == expectedIndex,
+                  try usagePublicationReceipt(for: key, batch: expectedIndex) == nil else {
+                throw UsagePublicationJournalError.invalidTransition
+            }
+            try db.run("INSERT INTO outbox VALUES (?,?,?)",
+                       [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+        }
+    }
+
+    func requireUsagePublicationSendEvidence(_ header: UsagePublicationPlan.Header) throws {
+        try syncRequire(acceptedUsageSummary(workspace: header.key.workspace)?.manifest.digest ==
+            header.evidence.referenceManifestDigest && closedUsageGrants(workspace: header.key.workspace)
+                .isDisjoint(with: header.evidence.consentGenerations.values), "usage_projector_evidence_changed")
+    }
+
+    /// Repair a writer that fell behind while its outbox envelope was
+    /// displaced. Restore the full encrypted collection, including controls.
+    func restoreUsagePublicationWriter(for key: UsagePublicationKey, mark: UsageSummaryReadMark) throws {
+        let scope = SyncScope(workspace: key.workspace, collection: SyncCollection.usageSummary, owner: key.device)
+        let db = try db()
+        try db.transaction {
+            let writer = try head(scope, phase: .writer)
+            let verified = try head(scope, phase: .staged)
+            let visible = try head(scope, phase: .visible)
+            if writer?.checkpoint == verified?.checkpoint { return }
+            let keys = Self.scope(scope)
+            guard try usageSummaryReadMark() == mark, let verified, verified.checkpoint == visible?.checkpoint,
+                  verified.complete, verified.number > (writer?.number ?? 0),
+                  mark.summaryStates[key.device] == "current",
+                  try db.all("SELECT dirty FROM streams WHERE collection=? AND owner=?", keys).first?.first?.int == 0,
+                  try pending(scope.collection).isEmpty else {
+                throw SyncProtocolError("usage_publication_writer_unverified")
+            }
+            let prefix: [Value] = [.int(Phase.writer.rawValue)] + keys
+            try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+            try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+            try db.run("""
+                INSERT INTO records
+                SELECT ?,collection,owner,bucket,key,head,generation,digest_entry,body,NULL,0 FROM records
+                WHERE phase=? AND collection=? AND owner=?
+                """, [.int(Phase.writer.rawValue), .int(Phase.visible.rawValue)] + keys)
+            let buckets = try db.all("SELECT DISTINCT bucket FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+            let digest = try Self.digest(db, phase: .writer, scope: scope, dirty: Set(buckets.compactMap { $0[0].int.map(Int.init) }))
+            try digest.verify(verified)
+            try db.run("INSERT OR REPLACE INTO writers VALUES (?,?)", [.text(scope.collection), .bytes(verified.wire.encoded())])
+        }
+    }
+
+    func verifiedUsagePublicationMirror(for key: UsagePublicationKey, mark: UsageSummaryReadMark)
+        throws -> UsagePublicationOwnerMirror? {
+        try Task.checkCancellation()
+        let collection = SyncCollection.usageSummary
+        guard try usageSummaryReadMark() == mark, mark.summary[key.device] == mark.visibleSummary[key.device],
+              !["incomplete", "conflict"].contains(mark.summaryStates[key.device] ?? "") else { return nil }
+        let head = try mark.visibleSummary[key.device].map { try SyncHead(SyncJSON.parse($0)) }
+        guard head?.complete != false else { return nil }
+        let db = try db()
+        // Nondeleted unreadable records can conceal day or state IDs.
+        var unreadable = false
+        try db.rows("""
+            SELECT body FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NULL
+            """, [.int(Phase.visible.rawValue), .text(collection), .text(key.device)]) { row in
+            if let body = row[0].bytes, try SyncRecord(SyncJSON.parse(body)).deleted { return }
+            unreadable = true
+        }
+        guard !unreadable else { return nil }
+        var records: [UsagePublicationMirrorEntry] = []
+        var cursor: VisibleCursor?
+        repeat {
+            try Task.checkCancellation()
+            let page = try Self.visiblePage(db, owner: key.device, collection: collection,
+                kinds: ["usage_summary_day", "usage_summary_state"], maximumPayloadBytes: SyncCollection.usageDayPayloadLimit,
+                after: cursor, limit: 32)
+            for (wire, number) in zip(page.payloads, page.headNumbers) {
+                let record = try UsagePublicationRecord(wire)
+                records.append(.init(id: record.id, digest: record.digest, head: number))
+            }
+            cursor = page.next
+        } while cursor != nil
+        guard Set(records.map(\.id)).count == records.count else { throw UsagePublicationRecovery.damagedJournal }
+        return .init(verifiedHead: head?.number ?? 0, verifiedHash: head?.checkpoint.hash,
+                     records: records.sorted { SyncUsageSummary.less($0.id, $1.id) })
+    }
+    #endif
+
     package func recordUsageSummaryDrain(roster: SyncRoster) throws {
         lastUsageSummaryDrain = (roster.hash, try cursor())
     }
@@ -1122,9 +1294,70 @@ public actor SyncStore {
         try body(self)
     }
 
-    package func discardRefused(_ pending: Pending) throws {
-        try db().run("DELETE FROM outbox WHERE collection=? AND body=?",
-                     [.text(pending.collection), .bytes(pending.body)])
+    package enum PendingRefusal: Sendable {
+        case definite
+        case storage(SyncHead)
+        case displaced(SyncHead)
+    }
+
+    package func discardRefused(_ pending: Pending, reason: PendingRefusal = .definite) throws {
+        let db = try db()
+        try db.transaction {
+            guard try Self.contains(db, pending: pending) else { return }
+            switch reason {
+            case .definite: break
+            case let .storage(head):
+                if let plan = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: head.scope) {
+                    try Self.recordUsagePublicationStorageStop(.init(plan: plan.key,
+                        batchIndex: Int(plan.projection.batchIndex), operation: plan.operation,
+                        refusedHead: head.number, reason: "storage_pressure"), in: db)
+                }
+            case let .displaced(head):
+                if let plan = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: head.scope) {
+                    try Self.invalidatePublication(plan.key, reason: "displaced", in: db)
+                }
+            }
+            try Self.clear(db, pending: pending)
+        }
+    }
+
+    #if DEBUG
+    func invalidateUsagePublicationRetry(_ pending: Pending, link: PublicationEnvelope) throws {
+        let db = try db()
+        try db.transaction {
+            guard let stored = try self.pending(pending.collection).first, stored.body == pending.body else { return }
+            let work = try SyncJSON.parse(stored.plaintext)
+            try Self.invalidatePublication(link.key, reason: "retry_invalidated", in: db)
+            if work["transport_attempted"] == .bool(true) {
+                try updatePending(stored, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+            } else {
+                try Self.clear(db, pending: stored)
+            }
+        }
+    }
+
+    func discardUnattemptedRetiredPublication(_ envelope: Pending, scope: SyncScope) throws -> Bool {
+        let db = try db()
+        return try db.transaction {
+            guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else { return true }
+            let work = try SyncJSON.parse(stored.plaintext)
+            guard work["transport_attempted"] != .bool(true),
+                  let link = try PublicationEnvelope(work, scope: scope),
+                  try publicationOwner(link.key, current: nil) == .retiredPlan else { return false }
+            try Self.clear(db, pending: stored)
+            return true
+        }
+    }
+    #endif
+
+    private static func contains(_ db: SyncDatabase, pending: Pending) throws -> Bool {
+        try !db.all("SELECT 1 FROM outbox WHERE collection=? AND body=?",
+                    [.text(pending.collection), .bytes(pending.body)]).isEmpty
+    }
+
+    private static func clear(_ db: SyncDatabase, pending: Pending) throws {
+        try db.run("DELETE FROM outbox WHERE collection=? AND body=?",
+                   [.text(pending.collection), .bytes(pending.body)])
     }
 
     package func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
@@ -1179,6 +1412,21 @@ public actor SyncStore {
     package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
         let db = try db()
         try db.transaction {
+            if pending.collection == SyncCollection.usageSummary {
+                if let plan = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: head.scope) {
+                    guard try Self.contains(db, pending: pending) else { return }
+                    try Self.recordUsagePublicationReceipt(.init(plan: plan.key,
+                        batchIndex: Int(plan.projection.batchIndex), operation: plan.operation,
+                        targetManifestDigest: plan.projection.targetManifestDigest,
+                        confirmedHead: head.number, confirmedHash: head.checkpoint.hash), in: db)
+                }
+                if let writer = try self.head(head.scope, phase: .writer), writer.number >= head.number {
+                    try syncRequire(writer.number > head.number || writer.checkpoint == head.checkpoint, "usage_writer_conflict")
+                    try Self.clear(db, pending: pending)
+                    try Self.recordPublication(db, collection: pending.collection, at: at)
+                    return
+                }
+            }
             let prefix: [Value] = [.int(Phase.writer.rawValue)] + Self.scope(head.scope)
             if head.base == head.number {
                 try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
@@ -1209,7 +1457,7 @@ public actor SyncStore {
             let calculated = try Self.digest(db, phase: .writer, scope: head.scope, dirty: Set(records.map(\.bucket)))
             try calculated.verify(head)
             try db.run("INSERT OR REPLACE INTO writers VALUES (?,?)", [.text(head.scope.collection), .bytes(head.wire.encoded())])
-            try db.run("DELETE FROM outbox WHERE collection=? AND body=?", [.text(pending.collection), .bytes(pending.body)])
+            try Self.clear(db, pending: pending)
             try Self.recordPublication(db, collection: pending.collection, at: at)
         }
     }

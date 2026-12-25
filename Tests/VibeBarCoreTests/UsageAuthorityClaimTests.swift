@@ -134,6 +134,42 @@ final class UsageAuthorityClaimTests: XCTestCase {
         XCTAssertTrue(after)
     }
 
+    func testNewPublicationTermDiffRebuildsVerifiedOwnerBusinessRecords() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let first = try await claim(nodes[0])
+        let initial = try await nodes[0].debugRebuildUsagePublicationOwnerMirror(first)
+        XCTAssertEqual(initial.records.count, 0)
+        let state = UsageSummaryState(subject: first.device, requestDetail: "full").payload
+        try await publish(nodes[0], key: first, states: [state])
+        let second = try await claim(nodes[1])
+        try await publish(nodes[1], key: second)
+        let next = try await claim(nodes[0])
+        let stale = try await nodes[0].store.usagePublicationOwnerMirror(for: .init(run: next))
+        XCTAssertEqual(stale, initial)
+        let restored = try await nodes[0].debugRebuildUsagePublicationOwnerMirror(next)
+        XCTAssertGreaterThan(restored.verifiedHead, initial.verifiedHead)
+        let businessID = try XCTUnwrap(state["id"]?.text)
+        XCTAssertEqual(restored.records.map(\.id), [businessID])
+        let manifest: SyncJSON = .object([
+            "schema": .int(1), "kind": .string("usage_summary_manifest"), "id": .string("manifest"),
+            "authority_claim": .string(next.claimDigest), "projection_version": .int(1),
+            "pricing_revision": .string(price.revision), "pricing_digest": .string(price.digest),
+            "inputs": .array([]), "unrecoverable_through": .null, "generated_at": .int(now),
+            "day_count": .int(0), "state_count": .int(0),
+            "summary_digest": .string(try SyncUsageSummary.summaryDigest(days: [], states: []))
+        ])
+        let evidence = UsagePublicationEvidence(createdAt: now, snapshotNow: now, inputBases: [:],
+            requiredFloorDigest: price.digest, referenceManifestDigest: nil, configurationDigest: price.digest,
+            consentGenerations: [:], handoffDigest: price.digest, pricingGeneration: nil, priceConfirmationReference: nil)
+        let plan = try UsagePublicationPlan(key: .init(run: next), evidence: evidence, manifest: manifest,
+                                            days: [], states: [], mirror: restored)
+        XCTAssertEqual(plan.batches.flatMap { $0 }.map(\.id), [businessID])
+        XCTAssertNil(plan.batches.first?.first?.digest)
+        let persisted = try await nodes[0].store.usagePublicationOwnerMirror(for: plan.key)
+        XCTAssertEqual(persisted, restored)
+    }
+
     func testUnpublishedPredecessorNeedsRecoveryConfirmation() async throws {
         let (relay, nodes) = try await group()
         defer { relay.kill() }
@@ -486,6 +522,55 @@ extension UsageAuthorityClaimTests {
         try await expectProtocolError("usage_summary_incomplete_commit") {
             try await nodes[0].submit(collection: SyncCollection.usageSummary, changes: [], complete: false)
         }
+    }
+
+    func testTakeoverFallbackRejectsAdoptedManifestMissingVisibleInputOwner() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let parent = try await claim(nodes[0])
+        try await publish(nodes[0], key: parent)
+        try await nodes[1].pull()
+        let initial = try await SyncViewer(engine: nodes[1]).debugUsageSummary()
+        let accepted = try XCTUnwrap(initial?.accepted)
+        XCTAssertTrue(accepted.manifest.inputs.isEmpty)
+
+        // An empty reset is still a verified usage input. The candidate and
+        // saved fallback are the same manifest, which omits that owner.
+        try await nodes[0].submit(collection: "usage", changes: [], reset: true)
+        guard case let .needsRecovery(recovery) = try await preview(nodes[1]) else {
+            return XCTFail("Expected A8 to disqualify both copies of the manifest")
+        }
+        XCTAssertEqual(recovery.parentClaim, parent.claimDigest)
+    }
+
+    func testClosedGrantSurvivesRevocationPullThatClearsIncompleteSummary() async throws {
+        let (relay, nodes) = try await group(3)
+        defer { relay.kill() }
+        let (subject, _) = try await createSharedSubject(nodes[0])
+        try await nodes[1].pull()
+        let withdrawal = try await nodes[1].debugPrepareUsageDecision(.withdraw(subject: subject), now: now)
+        _ = try await nodes[1].debugCommitUsageDecision(withdrawal)
+        let grant = try XCTUnwrap(withdrawal.payload["grant"]?.text)
+        let publisher = try await owner(nodes[1])
+        let collection = SyncCollection.usageSummary
+        let scope = SyncScope(workspace: relay.workspace, collection: collection, owner: publisher)
+
+        try await nodes[2].pull()
+        let closedBefore = try await nodes[2].store.closedUsageGrants(workspace: relay.workspace)
+        XCTAssertTrue(closedBefore.contains(grant))
+        try await publishLegacyIncompleteSummary(nodes[1])
+        try await nodes[2].pull()
+        let verified = try await nodes[2].store.head(scope, phase: .staged)
+        let visibleBefore = try await nodes[2].store.head(scope, phase: .visible)
+        XCTAssertEqual(verified?.complete, false)
+        XCTAssertNotNil(visibleBefore)
+
+        try await nodes[0].revoke(device: publisher)
+        try await nodes[2].pull()
+        let visibleAfter = try await nodes[2].store.head(scope, phase: .visible)
+        let closedAfter = try await nodes[2].store.closedUsageGrants(workspace: relay.workspace)
+        XCTAssertNil(visibleAfter)
+        XCTAssertEqual(closedAfter, closedBefore)
     }
 
     func testTakeoverUsesAdoptedParentWhilePublicationIsUpdating() async throws {
@@ -1280,7 +1365,7 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(local.subjects.grants[subject]?.status, .waiting)
         let via = producer.uuidString.lowercased()
         let writer = try await importer.legacyForwardingWriter(now: now)
-        let recordID = "v1cov/\(via)"
+        let recordID = "v1cov/\(subject)"
         let payload: SyncJSON = .object(["id": .string(recordID), "kind": .string("usage_legacy_coverage"),
                                         "subject": .string(subject), "via": .string(via)])
         try await expectProtocolError("legacy_sharing_changed") {

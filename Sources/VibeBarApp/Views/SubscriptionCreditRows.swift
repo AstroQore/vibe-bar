@@ -38,7 +38,7 @@ struct SubscriptionCreditRows: View {
             switch (quota.tool, extras.subscriptionCredits) {
             case (.codex, .codex(let balance)):
                 CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
-                                value: balance.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current)),
+                                value: credits(balance),
                                 density: density)
             case (.claude, .claude(let prepaid, let promotions)):
                 if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }) {
@@ -50,8 +50,27 @@ struct SubscriptionCreditRows: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let prepaid {
-                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(prepaid), density: density)
+                switch prepaid {
+                case .available(let balance):
+                    prepaidRow(balance)
+                case .empty:
+                    prepaidRow(0)
+                case .unread(let reason, let last?):
+                    prepaidRow(last.usd)
+                    Text(L10n.Quota.Freshness.staleUpdatedAgo(
+                        age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(last.readAt)))))
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.secondary)
+                    if let failure = reason.failureText { failureLine(failure) }
+                case .unread(let reason, nil):
+                    if let failure = reason.failureText {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(L10n.Quota.Misc.creditBalance)
+                                .font(.system(size: density.bucketTitleFontSize - 1))
+                            Spacer(minLength: 8)
+                            failureLine(failure).multilineTextAlignment(.trailing)
+                        }
+                    }
                 }
             default:
                 EmptyView()
@@ -60,6 +79,45 @@ struct SubscriptionCreditRows: View {
                 let cap = extras.extraUsageLimitUSD.map { " / " + usd($0) } ?? ""
                 CreditAmountRow(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap, density: density)
             }
+        }
+    }
+}
+
+private extension SubscriptionCreditRows {
+    /// An empty wallet has no currency, so its 0 is drawn plain.
+    func prepaidRow(_ balance: Double) -> some View {
+        CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+                        value: balance > 0 ? usd(balance) : credits(0), density: density)
+    }
+
+    /// The usage windows did refresh, so the failure stays beside the one
+    /// figure it concerns, in the wording of the card's own error line.
+    func failureLine(_ reason: String) -> some View {
+        Text(L10n.Quota.Update.failed(reason: reason))
+            .font(.system(size: density.subtitleFontSize))
+            .foregroundStyle(.orange)
+    }
+}
+
+/// "Remaining / total" under a quota bar, for a bucket whose provider reports
+/// absolute figures; nothing for a percentage-only one. The sentence
+/// is derived on each draw (`QuotaAmountText`), so it follows the language.
+struct QuotaAmountCaption: View {
+    let bucket: QuotaBucket
+    let mode: DisplayMode
+    let fontSize: CGFloat
+    @EnvironmentObject private var settingsStore: SettingsStore
+
+    var body: some View {
+        if let caption = QuotaAmountText.caption(
+            for: bucket, mode: mode,
+            hidesMoney: settingsStore.settings.costData.privacyModeEnabled
+        ) {
+            Text(caption)
+                .font(.system(size: fontSize).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
     }
 }
@@ -76,15 +134,12 @@ struct QuotaCreditCaption: View {
 
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled, let accountId,
-           case let .claude(_, promotions) = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits,
-           let credit = SubscriptionCredits.currentPromotions(promotions, at: now)
-               .first(where: { $0.matches(bucket) }) {
-            let remaining = mode == .remaining
-            let figure = remaining ? credit.remainingUSD : credit.limitUSD - credit.remainingUSD
-            let label = remaining ? L10n.Quota.Mode.remaining : L10n.Quota.Mode.used
+           let credit = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits?
+               .promotion(for: bucket, at: now) {
             HStack(spacing: 4) {
-                Text(usd(figure) + " / " + usd(credit.limitUSD))
-                Text(label)
+                if let amount = credit.amount {
+                    Text(QuotaAmountText.text(amount, mode: mode))
+                }
                 if bucket.resetAt == nil, let expiry = credit.expiresAt {
                     Text(L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "MMMdHHmm")))
                 }
@@ -95,6 +150,10 @@ struct QuotaCreditCaption: View {
     }
 }
 
+private func credits(_ value: Double) -> String {
+    value.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current))
+}
+
 private func usd(_ value: Double) -> String {
-    value.formatted(.currency(code: "USD").locale(AppLocale.current))
+    AppLocale.currency(value, code: "USD")
 }

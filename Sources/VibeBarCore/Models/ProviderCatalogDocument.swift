@@ -32,7 +32,7 @@ public enum ProviderCatalogDocument {
     /// against by the contract file's SHA-256 or the source revision it was
     /// generated from — there is deliberately no hand-maintained revision
     /// counter.
-    public static let schemaVersion = "1.0.0"
+    public static let schemaVersion = "1.1.0"
 
     /// The evolution rules above, as the contract's note and the document
     /// state them.
@@ -65,6 +65,7 @@ public enum ProviderCatalogDocument {
         let companies: [CompanyRow]
         let products: [ProductRow]
         let subProviders: [SubProviderRow]
+        let retiredQuotaProviders: [String]
         let harnesses: [HarnessRow]
         let priceFamilies: [PriceFamilyRow]
         let unpricedModelProviders: [String]
@@ -99,6 +100,8 @@ public enum ProviderCatalogDocument {
                 tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the \
                 whole-tool source. `grouping` is `byNamingRules` (each bucket goes through \
                 quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). \
+                `retiredQuotaProviders` lists ToolType raw values retained for decoding and naming; \
+                clients omit those accounts and buckets from live quota surfaces. \
                 `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one \
                 ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for \
                 noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool \
@@ -115,6 +118,7 @@ public enum ProviderCatalogDocument {
                 companies: ProviderCatalog.companies.map(CompanyRow.init),
                 products: ProviderCatalog.products.map(ProductRow.init),
                 subProviders: ProviderCatalog.subProviders.map(SubProviderRow.init),
+                retiredQuotaProviders: RetiredQuotaProviders.tools.map(\.rawValue).sorted(),
                 harnesses: ProviderCatalog.harnesses.map(HarnessRow.init),
                 priceFamilies: ProviderCatalog.priceFamilies.map(PriceFamilyRow.init),
                 unpricedModelProviders: ProviderCatalog.unpricedModelProviders,
@@ -334,6 +338,10 @@ public enum ProviderCatalogDocument {
         line("- **Marks** are named by a stable id; the asset file (`Resources/ProviderIcons/<resource>.svg`) is")
         line("  an attribute of it, and the contract lists each file's SHA-256. Draw scale, SF Symbol fallbacks")
         line("  and accent borrowing are Apple-client presentation and live only in the Swift API.")
+        line()
+        let retired = RetiredQuotaProviders.tools.map(\.rawValue).sorted()
+        line("Retired quota providers: " + retired.map { "`\($0)`" }.joined(separator: ", ") + ".")
+        line("Their catalogue entries remain available to decode and name historical readings.")
         line()
         line("Every cell states a fact or says which of four it is:")
         line()

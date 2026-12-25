@@ -308,6 +308,7 @@ enum MiniMaxResponseParser {
             shortLabel: "5h",
             used: usage.used,
             total: total,
+            countsAreReported: row.currentIntervalUsageCount != nil || usage.usedPercent != nil,
             percent: nil,
             usedPercentOverride: usage.usedPercent,
             startTime: row.startTime,
@@ -359,6 +360,7 @@ enum MiniMaxResponseParser {
             shortLabel: "Wk",
             used: usage.used,
             total: total,
+            countsAreReported: row.currentWeeklyUsageCount != nil || usage.usedPercent != nil,
             percent: nil,
             usedPercentOverride: usage.usedPercent,
             startTime: row.weeklyStartTime,
@@ -383,6 +385,7 @@ enum MiniMaxResponseParser {
                 shortLabel: identity.shortLabel,
                 used: used ?? 0,
                 total: total ?? 0,
+                countsAreReported: used != nil,
                 percent: service.percent,
                 startTime: service.startTime,
                 endTime: service.endTime,
@@ -400,6 +403,7 @@ enum MiniMaxResponseParser {
         shortLabel: String,
         used: Int,
         total: Int,
+        countsAreReported: Bool,
         percent: Double?,
         usedPercentOverride: Double? = nil,
         startTime: Int?,
@@ -428,7 +432,10 @@ enum MiniMaxResponseParser {
             usedPercent: max(0, min(100, usedPercent)),
             resetAt: resetDate(endTime: endTime, remainsTime: remainsTime, now: now),
             rawWindowSeconds: windowSeconds ?? inferredWindowSeconds(startTime: startTime, endTime: endTime),
-            groupTitle: groupTitle
+            groupTitle: groupTitle,
+            // With a remaining percentage the count is worked back from it.
+            amount: countsAreReported
+                ? QuotaAmount(used: used, limit: total, isEstimated: usedPercentOverride != nil) : nil
         )
     }
 

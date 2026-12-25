@@ -6,7 +6,50 @@ import Foundation
 public enum SubscriptionCredits: Codable, Hashable, Sendable {
     /// Native Codex credits have no dollar conversion.
     case codex(balance: Double)
-    case claude(prepaidUSD: Double?, promotions: [Promotion])
+    case claude(prepaid: PrepaidCredits, promotions: [Promotion])
+
+    private enum CodingKeys: String, CodingKey { case codex, claude }
+    private enum CodexKeys: String, CodingKey { case balance }
+    private enum ClaudeKeys: String, CodingKey { case prepaid, prepaidUSD, promotions }
+
+    /// Caches written before the wallet had a state hold only `prepaidUSD`.
+    /// One that is there was read with that snapshot, zero included: the old
+    /// reader wrote zero only for a wallet the server reported as empty. Its
+    /// absence meant either a failed read or an empty wallet without a
+    /// currency, so it counts as unread. Neither ever costs the promotions
+    /// beside it.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.codex) {
+            let codex = try c.nestedContainer(keyedBy: CodexKeys.self, forKey: .codex)
+            self = .codex(balance: try codex.decode(Double.self, forKey: .balance))
+        } else {
+            let claude = try c.nestedContainer(keyedBy: ClaudeKeys.self, forKey: .claude)
+            var prepaid = PrepaidCredits.unread(.notRequested)
+            if claude.contains(.prepaid) {
+                prepaid = (try? claude.decode(PrepaidCredits.self, forKey: .prepaid)) ?? prepaid
+            } else if let usd = try? claude.decode(Double.self, forKey: .prepaidUSD), usd.isFinite, usd >= 0 {
+                prepaid = usd > 0 ? .available(usd: usd) : .empty
+            }
+            self = .claude(prepaid: prepaid,
+                           promotions: try claude.decode([Promotion].self, forKey: .promotions))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .codex(let balance):
+            var codex = c.nestedContainer(keyedBy: CodexKeys.self, forKey: .codex)
+            try codex.encode(balance, forKey: .balance)
+        case .claude(let prepaid, let promotions):
+            var claude = c.nestedContainer(keyedBy: ClaudeKeys.self, forKey: .claude)
+            try claude.encode(prepaid, forKey: .prepaid)
+            // Still read by builds from before the state existed.
+            if case .available(let usd) = prepaid { try claude.encode(usd, forKey: .prepaidUSD) }
+            try claude.encode(promotions, forKey: .promotions)
+        }
+    }
 
     /// When the weekly reading lapses, its nested constraint must not
     /// survive alone even if its own reset would have come later.
@@ -16,6 +59,14 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         return current.filter { $0.kind != .duetDaily }
     }
 
+    /// The grant whose dollars belong under `bucket`. None when the drawn
+    /// percentage is another device's reading: these are this Mac's dollars,
+    /// and an equal percentage does not make them the same.
+    public func promotion(for bucket: QuotaBucket, at now: Date) -> Promotion? {
+        guard case let .claude(_, promotions) = self, !bucket.showsAnotherDevicesReading else { return nil }
+        return Self.currentPromotions(promotions, at: now).first { $0.matches(bucket) }
+    }
+
     public struct Promotion: Codable, Hashable, Sendable {
         public enum Kind: String, Codable, Sendable { case duetWeekly, duetDaily, cloud }
         public let kind: Kind
@@ -23,6 +74,10 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         public let remainingUSD: Double
         public let resetsAt: Date?
         public let expiresAt: Date?
+
+        public var amount: QuotaAmount? {
+            QuotaAmount(remaining: remainingUSD, limit: limitUSD, currencyCode: "USD")
+        }
 
         public var bucketID: String? {
             switch kind {

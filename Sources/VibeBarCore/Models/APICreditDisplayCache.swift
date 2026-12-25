@@ -1,23 +1,18 @@
 import Foundation
 
-/// Shares formatted rows across card reconstructions. An entry is valid until
-/// the next grant state or warning transition for that observation.
+/// Shares projected rows and number styles across card reconstructions.
+/// A reading expires at its next grant state or warning transition.
 @MainActor
 package final class APICreditDisplayCache {
-    package struct Row: Identifiable {
-        package let id: String
-        package let label: String
-        package let value: String
-        package let warning: Bool
-    }
-
     package final class Reading {
-        package let rows: [Row]
+        package let rows: [APICreditCardProjection.Row]
         package let nextChangeAt: Date?
+        package let amountStyle: Decimal.FormatStyle
 
-        fileprivate init(rows: [Row], nextChangeAt: Date?) {
-            self.rows = rows
-            self.nextChangeAt = nextChangeAt
+        fileprivate init(projection: APICreditCardProjection, locale: Locale) {
+            rows = projection.rows
+            nextChangeAt = projection.nextChangeAt
+            amountStyle = .number.precision(.fractionLength(0...9)).locale(locale)
         }
     }
 
@@ -35,22 +30,7 @@ package final class APICreditDisplayCache {
             return cached
         }
         let projection = APICreditCardProjection(credits: credits, now: now)
-        let amountStyle = Decimal.FormatStyle.number.precision(.fractionLength(0...9)).locale(locale)
-        let rows = projection.rows.map { row in
-            let unit = row.unit == "credits" ? "" : " " + row.unit
-            var value = row.amount.formatted(amountStyle)
-            if let limit = row.grant?.limit {
-                value += " / " + limit.formatted(amountStyle)
-            }
-            value += unit
-            if row.isPending { value += " · " + L10n.Quota.Window.notStartedShort }
-            if let expiry = row.grant?.expiresAt {
-                value += " · " + L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "yMMMd"))
-            }
-            return Row(id: row.id, label: row.grant?.name ?? L10n.Quota.Misc.creditBalance,
-                              value: value, warning: row.expiresSoon)
-        }
-        let result = Reading(rows: rows, nextChangeAt: projection.nextChangeAt)
+        let result = Reading(projection: projection, locale: locale)
         if readings[key] == nil, readings.count >= 64 { readings.removeAll(keepingCapacity: true) }
         readings[key] = result
         return result

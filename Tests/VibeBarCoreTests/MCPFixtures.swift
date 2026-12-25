@@ -106,9 +106,14 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
         queriedAt: epoch
     )
 
+    var includeLegacyChat = false
+
     func quotaAccounts(tools: [ToolType]?, includeForecast: Bool) async throws -> [MCPQuotaAccountDTO] {
         let wanted = tools.map(Set.init)
-        return [Self.claudeQuota, Self.codexQuota]
+        let chat = AccountQuota(accountId: "old-chat", tool: .chatgptChat, buckets: [], queriedAt: Self.epoch,
+                                chatGPTChat: .init(transport: "fixture"))
+        let quotas = [Self.claudeQuota, Self.codexQuota] + (includeLegacyChat ? [chat] : [])
+        return quotas
             .filter { wanted?.contains($0.tool) ?? true }
             .map { quota in
                 MCPQuotaAccountDTO(
@@ -402,6 +407,10 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
     }
 
     // MARK: Status and pricing
+
+    func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        .init(retry ? .empty : .keychainDenied)
+    }
 
     func serviceStatus(tools: [ToolType]?) async throws -> MCPServiceStatusDTO {
         let wanted = tools.map { Set($0.compactMap { $0.coreProviderRepresentative }) }

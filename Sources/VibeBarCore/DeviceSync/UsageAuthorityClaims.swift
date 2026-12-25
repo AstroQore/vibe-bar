@@ -153,7 +153,7 @@ extension DeviceSyncEngine {
             !snapshot.controls.unavailableSummaryOwners.isEmpty)
         let candidateStatus = candidate.map {
             SyncUsageSummary.acceptance($0.manifest, owner: $0.owner, authority: authority,
-                days: $0.days, states: $0.states, omittable: omittable)
+                days: $0.days, states: $0.states, omittable: omittable, usageOwners: snapshot.controls.inputOwners)
         }
         if needsRestart {
             predecessor = snapshot.lastAccepted
@@ -162,7 +162,8 @@ extension DeviceSyncEngine {
         } else if let parent, let accepted = snapshot.lastAccepted,
                   accepted.owner == parent.publisher, accepted.manifest.claim == parent.digest,
                   SyncUsageSummary.acceptance(accepted.manifest, owner: accepted.owner, authority: authority,
-                    days: accepted.days, states: accepted.states, omittable: omittable) == .accepted {
+                    days: accepted.days, states: accepted.states, omittable: omittable,
+                    usageOwners: snapshot.controls.inputOwners) == .accepted {
             predecessor = accepted
         }
 

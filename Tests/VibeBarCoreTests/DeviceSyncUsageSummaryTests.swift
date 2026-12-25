@@ -101,7 +101,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
     }
 
     private func parts(_ collection: String, number: Int64, payloads: [SyncJSON],
-                       previous: SyncHead? = nil, retained: [SyncRecord] = [], complete: Bool = true,
+                       previous: SyncHead? = nil, retained: [SyncRecord] = [], complete: Bool = true, base: Int64 = 0,
                        pin: SyncRosterPin, identity: SyncIdentity, publishingOwner: String? = nil) throws -> (SyncHead, [SyncRecord]) {
         let owner = publishingOwner ?? self.owner
         let roster = try XCTUnwrap(pin.latest)
@@ -133,7 +133,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let replaced = Set(records.map(\.key))
         let digest = try SyncRecordState.digest(retained.filter { !replaced.contains($0.key) } + records)
         let unsigned = scope.fields.merging(.object([
-            "head": .int(number), "base": .int(0), "previous": previous.map { .string($0.checkpoint.hash) } ?? .null,
+            "head": .int(number), "base": .int(base), "previous": previous.map { .string($0.checkpoint.hash) } ?? .null,
             "complete": .bool(complete), "count": .int(Int64(digest.count)), "digest": .string(SyncCrypto.b64(digest.digest)),
             "roster": .int(roster.version), "roster_hash": .string(roster.hash)
         ]))
@@ -326,6 +326,38 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let adoptionAfterLeave = try await engine.store.metadata("usage_summary_adopted")
         XCTAssertNil(afterLeave)
         XCTAssertNil(adoptionAfterLeave)
+    }
+
+    func testViewerRequiresVerifiedActiveOwnerAfterEmptyReset() async throws {
+        let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
+        let receiver = try XCTUnwrap(viewer)
+        let relay = CommitRelay()
+        let engine = try await configured(pin, identity: receiver, as: reader, relay: relay)
+        let usage = try parts("usage", number: 1, payloads: [usageHour], pin: pin, identity: identity)
+        try await apply(usage, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
+        let reset = try parts("usage", number: 2, payloads: [], previous: usage.0, base: 2, pin: pin, identity: identity)
+        try await apply(reset, store: engine.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
+
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("day_count", .int(0)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [], states: [])))
+            .setting("inputs", .array([]))
+        let omitted = try parts(summary, number: 1, payloads: [claim, manifest], pin: pin, identity: identity)
+        try await apply(omitted, store: engine.store, pin: pin, sequence: 3) { try receiver.decrypt($0) }
+        let syncViewer = SyncViewer(engine: engine)
+        let rejected = try await syncViewer.debugUsageSummary()
+        XCTAssertEqual(rejected?.status, .behind)
+        XCTAssertNil(rejected?.accepted)
+        let inputs: SyncJSON = .array([.object(["owner": .string(owner), "head": .int(2),
+                                                "head_hash": .string(reset.0.checkpoint.hash), "observed_through": .null])])
+        let included = try parts(summary, number: 2, payloads: [manifest.setting("inputs", inputs)],
+                                 previous: omitted.0, retained: omitted.1, pin: pin, identity: identity)
+        try await apply(included, store: engine.store, pin: pin, sequence: 4) { try receiver.decrypt($0) }
+        let accepted = try await syncViewer.debugUsageSummary()
+        XCTAssertEqual(accepted?.status, .current)
+        XCTAssertEqual(accepted?.accepted?.manifest.inputs.map(\.owner), [owner])
+        let routes = await relay.routes
+        XCTAssertTrue(routes.isEmpty)
     }
 
     func testViewerAdoptsDespiteHeartbeatDuringScan() async throws {
