@@ -63,14 +63,15 @@ public actor ExitRegionGuard {
     private static let maximumTraceBytes = 4096
 
     private struct Pass {
-        let country: String
-        let startedAt: Date
+        let lookup: Lookup
         let generation: UInt64
     }
 
     private struct Lookup: Sendable {
         let country: String?
         let startedAt: Date
+        /// Which answer is newer. Not the time: the clock can be set back.
+        let order: UInt64
     }
 
     private struct Inflight {
@@ -86,6 +87,7 @@ public actor ExitRegionGuard {
     private var passes: [String: Pass] = [:]
     private var inflight: [String: Inflight] = [:]
     private var lastLookups: [String: Lookup] = [:]
+    private var lastOrder: UInt64 = 0
 
     public init(
         rules: ExitRegionSettings = .default,
@@ -122,9 +124,9 @@ public actor ExitRegionGuard {
             for (host, found) in zip(hosts, lookups) {
                 // "Check now" may have heard something newer meanwhile.
                 let last = lastLookups[host.name]
-                let lookup = if let last, last.startedAt > found.startedAt { last } else { found }
-                if let country = lookup.country, allowed.contains(country) {
-                    passes[host.name] = Pass(country: country, startedAt: lookup.startedAt, generation: generation)
+                let lookup = if let last, last.order > found.order { last } else { found }
+                if lookup.country.map(allowed.contains) == true {
+                    passes[host.name] = Pass(lookup: lookup, generation: generation)
                 } else {
                     passes.removeValue(forKey: host.name)
                     refused.append(lookup)
@@ -176,31 +178,33 @@ public actor ExitRegionGuard {
             }
             var found = [Lookup?](repeating: nil, count: hosts.count)
             for await (index, lookup) in group { found[index] = lookup }
-            return found.map { $0 ?? Lookup(country: nil, startedAt: .distantPast) }
+            return found.map { $0 ?? Lookup(country: nil, startedAt: .distantPast, order: 0) }
         }
     }
 
     private func lookup(_ host: ExitRegionHost, generation: UInt64, usingPasses: Bool) async -> Lookup {
         if usingPasses, let pass = passes[host.name], pass.generation == generation {
-            let age = now().timeIntervalSince(pass.startedAt)
+            let age = now().timeIntervalSince(pass.lookup.startedAt)
             // Only passes are kept, and a clock set back ends one.
-            if age >= 0, age < Self.passLifetime { return Lookup(country: pass.country, startedAt: pass.startedAt) }
+            if age >= 0, age < Self.passLifetime { return pass.lookup }
         }
         if let running = inflight[host.name], running.generation == generation { return await running.task.value }
 
         let startedAt = now()
+        lastOrder += 1
+        let order = lastOrder
         let transport = transport, timeout = timeout
         let request = Inflight(generation: generation, task: Task {
             let outcome = await AsyncTimeout.run(seconds: timeout) {
                 await Self.country(of: host, transport: transport)
             }
-            if case let .completed(country) = outcome { return Lookup(country: country, startedAt: startedAt) }
-            return Lookup(country: nil, startedAt: startedAt)
+            if case let .completed(country) = outcome { return Lookup(country: country, startedAt: startedAt, order: order) }
+            return Lookup(country: nil, startedAt: startedAt, order: order)
         })
         inflight[host.name] = request
         let lookup = await request.task.value
         if inflight[host.name]?.id == request.id { inflight.removeValue(forKey: host.name) }
-        if startedAt >= lastLookups[host.name]?.startedAt ?? .distantPast {
+        if order >= lastLookups[host.name]?.order ?? 0 {
             lastLookups[host.name] = lookup
             // Whoever asked, a new answer replaces the pass before it.
             passes.removeValue(forKey: host.name)

@@ -193,6 +193,17 @@ final class ExitRegionGuardTests: XCTestCase {
         XCTAssertEqual(second, .blocked(country: "HK", allowed: ["JP"]))
     }
 
+    func testAClockSetBackDoesNotReviveAnOlderAnswer() async {
+        let country = Locked("JP")
+        let clock = ExitRegionTestClock()
+        let sut = Self.make(Self.claude, TraceStub { _ in (200, country.value) }, clock)
+        _ = await sut.evaluate(.tool(.claude))
+        clock.advance(-3600)
+        country.value = "HK"
+        let decision = await sut.evaluate(.tool(.claude))
+        XCTAssertEqual(decision, .blocked(country: "HK", allowed: ["JP"]))
+    }
+
     // MARK: - The request
 
     func testTheTraceRequestCarriesNoCredentialAndKeepsTheSystemProxy() async throws {
