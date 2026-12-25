@@ -852,6 +852,121 @@ final class QuotaAccountSubjectTests: XCTestCase {
         XCTAssertEqual(backing.writeCount, 1)
     }
 
+    func testClearWaitsForDurableDeletionMarkerBeforeTouchingVault() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let backing = QuotaSubjectTestVault()
+        let underlying = backing.store()
+        final class DeleteCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var attempts = 0
+            var count: Int { lock.withLock { attempts } }
+            func record() { lock.withLock { attempts += 1 } }
+        }
+        let deleted = DeleteCounter()
+        let vault = QuotaAccountSubjectStore(read: underlying.read, write: underlying.write, delete: { _ in
+            deleted.record()
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        let quota = service(home, vault)
+        quota.storeReading(snapshot("user@example.com", 15, Date()))
+        await quota.finishPersistence()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let url = VibeBarLocalStore.QuotaPaths(base: base).quotaAccountReadingStateURL
+        let original = try Data(contentsOf: url)
+        let torn = Data("{".utf8)
+        try torn.write(to: url, options: .atomic)
+
+        quota.clear(accountId: identity.id)
+        await quota.finishPersistence()
+        XCTAssertEqual(deleted.count, 0)
+        XCTAssertEqual(try Data(contentsOf: url), torn)
+        XCTAssertNil(quota.localCachedQuota(for: identity.id))
+
+        try original.write(to: url, options: .atomic)
+        await quota.resolveQuotaSubjectContinuity { _, _ in false }
+        XCTAssertEqual(deleted.count, 1)
+        let stored = try VibeBarLocalStore.readJSON(QuotaAccountReadingStore.States.self, from: url)
+        XCTAssertEqual(stored[QuotaAccountReadingStore.key(identity.id)]?.pendingDeletion, true)
+    }
+
+    func testRecoveredStateRestoresStableLoginEvidenceWithoutRestart() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        try VibeBarLocalStore.ensureDirectory(base)
+        let url = VibeBarLocalStore.QuotaPaths(base: base).quotaAccountReadingStateURL
+        try Data("{".utf8).write(to: url)
+        let quota = service(home, QuotaSubjectTestVault().store())
+        await quota.finishPersistence()
+        var login = identity
+        login.email = "login@example.com"
+
+        try Data("{}".utf8).write(to: url, options: .atomic)
+        let at = Date().addingTimeInterval(-120)
+        quota.storeReading(snapshot("login@example.com", 32, at), identity: login, now: at)
+        await quota.finishPersistence()
+        XCTAssertEqual(quota.localQuotaForSync(login).trustedEvidence(for: bucketID)?.observations.map(\.usedPercent),
+                       [32])
+    }
+
+    func testFirstReadableSnapshotRestoresSameVaultSubjectAndIntervals() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        let first = service(home, vault.store())
+        let start = Date().addingTimeInterval(-900)
+        let email = "user@example.com"
+        first.storeReading(snapshot(email, 10, start), now: start)
+        await first.finishPersistence()
+        let originalSubject = try XCTUnwrap(vault.namedEntries[identity.id])
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let url = VibeBarLocalStore.QuotaPaths(base: base).quotaAccountReadingStateURL
+        let originalState = try Data(contentsOf: url)
+        try Data("{".utf8).write(to: url, options: .atomic)
+
+        let restarted = service(home, vault.store())
+        await restarted.finishPersistence()
+        XCTAssertNil(restarted.localQuotaForSync(identity).portableEmail)
+        let unavailableAt = start.addingTimeInterval(300)
+        restarted.storeReading(snapshot(email, 99, unavailableAt), now: unavailableAt)
+        await restarted.finishPersistence()
+        try originalState.write(to: url, options: .atomic)
+        let at = start.addingTimeInterval(600)
+        restarted.storeReading(snapshot(email, 20, at), now: at)
+        await restarted.finishPersistence()
+
+        XCTAssertEqual(vault.namedEntries[identity.id], originalSubject)
+        XCTAssertEqual(vault.writeCount, 1)
+        XCTAssertEqual(restarted.localQuotaForSync(identity).portableEmail, email)
+        XCTAssertEqual(restarted.localQuotaForSync(identity).trustedEvidence(for: bucketID)?.observations.map(\.usedPercent),
+                       [10, 20])
+    }
+
+    func testRoutinePatchPreservesProviderObservationInSameSlot() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let quota = service(home, QuotaSubjectTestVault().store())
+        let account = AccountIdentity(id: identity.id, tool: .claude, source: .webCookie)
+        let now = Date()
+        // Keep the fixture away from both edges of a five-minute slot.
+        let remainder = now.timeIntervalSince1970.truncatingRemainder(dividingBy: 300)
+        if remainder < 1 || remainder > 298 {
+            try await Task.sleep(for: .seconds(remainder < 1 ? 1 : 301 - remainder))
+        }
+        let at = QuotaService.quantizedForecastClock(Date())
+        var reading = snapshot("user@example.com", 24, at)
+        reading.tool = .claude
+        let routine = QuotaBucket(id: "daily_routines", title: "Routines", shortLabel: "Day", usedPercent: 30)
+        reading.buckets.append(routine)
+        let raw = quota.storeReading(reading, identity: account, now: at)
+        await quota.finishPersistence()
+
+        var patch = routine
+        patch.usedPercent = 40
+        XCTAssertTrue(quota.replaceBucket(patch, for: account.id, readingID: raw.readingID))
+        await quota.finishPersistence()
+        let updated = quota.localQuotaForSync(account)
+        XCTAssertEqual(updated.snapshot?.buckets.first { $0.id == patch.id }?.usedPercent, 40)
+        XCTAssertEqual(updated.trustedEvidence(for: bucketID)?.observations.map(\.sampledAt), [at])
+    }
+
     func testLegacyStableIdentityTagsAndReadingEmailPrecedence() {
         let claude = AccountIdentity(id: "claude-web", tool: .claude, email: " USER@example.com ", source: .webCookie)
         let cursor = AccountIdentity(id: "cursor-web", tool: .cursor, email: "cursor@example.com",

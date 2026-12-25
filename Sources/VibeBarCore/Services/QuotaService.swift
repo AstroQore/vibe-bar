@@ -81,9 +81,11 @@ public final class QuotaService: ObservableObject {
     private var readingStateUnavailable = false
     private var subjects: [String: QuotaAccountSubject] = [:]
     private var readingStates: [String: QuotaAccountReadingState] = [:]
-    private var didStartSubjectLoad = false
+    private var didLoadSubjectState = false
+    private var subjectLoadAccountIDs: Set<String> = []
+    private var subjectLoadReadingIDs: [String: UUID]?
     private var subjectLoadTask: Task<Void, Never>?
-    private var sampledReadings: [String: UUID] = [:]
+    private var deferredSubjectClears: Set<String> = []
     private var readingTaskIDs: [String: UUID] = [:]
     private var readingTasks: [String: Task<Void, Never>] = [:]
     private var subjectPersistenceGeneration: UInt64 = 0
@@ -545,25 +547,17 @@ public final class QuotaService: ObservableObject {
             await pendingSubject?.value
             guard let self else { return }
             await (self.isolatedPersistence?.cache ?? .shared).delete(accountId: accountId)
-            self.sampledReadings.removeValue(forKey: accountId)
             defer { self.pendingSubjectClears.remove(accountId) }
             let subject = self.subjects.removeValue(forKey: accountId)
             let key = QuotaAccountReadingStore.key(accountId)
-            let existing = await self.readingStore.snapshot()?[key]
+            let stored = await self.readingStore.snapshot()
+            let existing = stored?[key]
             self.readingStates.removeValue(forKey: accountId)
             self.unresolvedVaultSubjects.remove(accountId)
             self.retrySubjectWriteAt.removeValue(forKey: accountId)
-            guard subject != nil || existing?.subjectID != nil || existing?.pendingDeletion == true else { return }
-            // Sign-out removes previously stored identity even when quota sync
-            // is off. Only the opaque deletion marker remains if vault I/O fails.
-            var state = QuotaAccountReadingState(migrationDecided: true)
-            state.pendingDeletion = true
-            try? await self.readingStore.save(state, for: key)
-            if await self.subjectStore?.save(nil, for: accountId) == true {
-                state.pendingDeletion = nil
-                try? await self.readingStore.save(state, for: key)
-            }
-            self.readingStates[accountId] = state
+            guard stored == nil || subject != nil || existing?.subjectID != nil
+                || existing?.pendingDeletion == true || self.deferredSubjectClears.contains(accountId) else { return }
+            _ = await self.persistSubjectClear(for: accountId)
         }
         lastSuccessByAccount.removeValue(forKey: accountId)
         if selectedSyncSnapshot(for: accountId) != nil { updateVisibleSyncQuota() }
@@ -574,9 +568,31 @@ public final class QuotaService: ObservableObject {
 
     }
 
+    private func persistSubjectClear(for id: String) async -> Bool {
+        guard let subjectStore else { return true }
+        let key = QuotaAccountReadingStore.key(id)
+        var state = QuotaAccountReadingState(migrationDecided: true)
+        state.pendingDeletion = true
+        readingStates[id] = state
+        do {
+            try await readingStore.save(state, for: key)
+        } catch {
+            // Keep the intent in memory until a later operation can make
+            // the tombstone durable. The vault has not been touched.
+            deferredSubjectClears.insert(id)
+            return false
+        }
+        deferredSubjectClears.remove(id)
+        guard await subjectStore.save(nil, for: id) else { return false }
+        state.pendingDeletion = nil
+        try? await readingStore.save(state, for: key)
+        readingStates[id] = state
+        return true
+    }
+
     public func quotaSubjectPersistenceChanged(enabled: Bool, accountIDs: [String]) {
         if enabled {
-            if !didStartSubjectLoad { loadSubjects(accountIDs: accountIDs) }
+            if !didLoadSubjectState { loadSubjects(accountIDs: accountIDs) }
         } else {
             subjectPersistenceGeneration &+= 1
             for id in accountIDs where !readingsWhileDisabled.contains(id) {
@@ -602,9 +618,9 @@ public final class QuotaService: ObservableObject {
         quota.buckets.removeAll { $0.id == bucket.id }
         quota.buckets.append(bucket)
         quota.queriedAt = Date()
-        store(success: quota, persistBeforeSampling: { [weak self] in
-            readingID == nil || self?.sampledReadings[accountId] == readingID
-        })
+        // This is an enrichment of an existing provider reading. A new
+        // sample would overwrite the raw point in the same slot.
+        store(success: quota, recordSamples: false)
         return true
     }
 
@@ -809,9 +825,13 @@ public final class QuotaService: ObservableObject {
     // MARK: - Reading identity
 
     private func loadSubjects(accountIDs: [String]) {
-        guard let subjectStore, !accountIDs.isEmpty else { return }
-        didStartSubjectLoad = true
-        let cachedReadingIDs = lastSuccessByAccount.compactMapValues(\.readingID)
+        subjectLoadAccountIDs.formUnion(accountIDs)
+        guard let subjectStore, subjectLoadTask == nil, !subjectLoadAccountIDs.isEmpty else { return }
+        let accountIDs = subjectLoadAccountIDs
+        // While startup state is unreadable, a provider refresh may update
+        // the live display. Keep the disk identities from the initial load.
+        let cachedReadingIDs = subjectLoadReadingIDs ?? lastSuccessByAccount.compactMapValues(\.readingID)
+        subjectLoadReadingIDs = cachedReadingIDs
         let generation = subjectPersistenceGeneration
         subjectLoadTask = Task { [weak self, readingStore, subjectLoadTimeout] in
             defer { self?.subjectLoadTask = nil }
@@ -839,7 +859,7 @@ public final class QuotaService: ObservableObject {
                 self.readingStateUnavailable = true
                 return
             }
-            for id in accountIDs where !self.pendingSubjectClears.contains(id) {
+            for id in accountIDs where !self.pendingSubjectClears.contains(id) && !self.deferredSubjectClears.contains(id) {
                 guard var state = currentStates[QuotaAccountReadingStore.key(id)], state.pendingDeletion != true else { continue }
                 if loaded == nil, state.subjectID != nil {
                     self.unresolvedVaultSubjects.insert(id)
@@ -865,7 +885,22 @@ public final class QuotaService: ObservableObject {
                 self.readingStates[id] = state
                 self.subjects[id] = state.subjectID == nil ? nil : loaded?[id]
             }
+            self.readingStateUnavailable = false
+            self.didLoadSubjectState = true
+            self.subjectLoadReadingIDs = nil
         }
+    }
+
+    private func recoverReadingState() async -> Bool {
+        guard readingStateUnavailable else { return true }
+        if !didLoadSubjectState {
+            loadSubjects(accountIDs: [])
+            await subjectLoadTask?.value
+            return !readingStateUnavailable
+        }
+        guard await readingStore.snapshot() != nil else { return false }
+        readingStateUnavailable = false
+        return true
     }
 
     @discardableResult
@@ -878,6 +913,7 @@ public final class QuotaService: ObservableObject {
         let id = quota.accountId
         let canBind = quota.tool != .gemini && (identity?.accountId ?? "").isEmpty
         let enabled = persistQuotaSubjects()
+        if canBind && enabled { subjectLoadAccountIDs.insert(id) }
         let generation = subjectPersistenceGeneration
         let login = QuotaAccountSubject.normalizedEmail(identity?.email)
         let email = isMock || !quota.emailCoversAllBuckets ? nil : QuotaAccountSubject.normalizedEmail(quota.email)
@@ -888,10 +924,11 @@ public final class QuotaService: ObservableObject {
         let precedingReadingID = lastSuccessByAccount[id]?.readingID
         restoredQuotaIDs.remove(id)
         let reading = quota
-        store(success: quota, now: sampledAt, isRawReading: true, skipCacheWrite: canBind,
+        store(success: quota, now: sampledAt, skipCacheWrite: canBind,
               persistBeforeSampling: { [weak self] in
             await pendingLoad?.value
             guard let self else { return false }
+            if self.deferredSubjectClears.contains(id), !(await self.persistSubjectClear(for: id)) { return false }
             guard canBind else {
                 guard self.readingStates[id] != nil else { return true }
                 return await (self.isolatedPersistence?.cache ?? .shared).saveImmediately(reading)
@@ -902,6 +939,8 @@ public final class QuotaService: ObservableObject {
                 disabledReading.breaksSubjectContinuity = true
                 return await (self.isolatedPersistence?.cache ?? .shared).saveImmediately(disabledReading)
             }
+            guard await self.recoverReadingState(),
+                  generation == self.subjectPersistenceGeneration, self.persistQuotaSubjects() else { return false }
             let cache = self.isolatedPersistence?.cache ?? .shared
             let offGap = self.readingsWhileDisabled.contains(id)
             if let login, email == login, self.readingStates[id] == nil, !offGap {
@@ -1048,7 +1087,12 @@ public final class QuotaService: ObservableObject {
     public func resolveQuotaSubjectContinuity(
         _ hasPublishedLane: @escaping (ToolType, String) async -> Bool?
     ) async {
-        guard quotaAccountSubjectsReady, persistQuotaSubjects() else { return }
+        guard quotaAccountSubjectsReady, await recoverReadingState(), persistQuotaSubjects() else { return }
+        for id in deferredSubjectClears where readingTasks[id] == nil {
+            await enqueueReading(for: id) { [weak self] in
+                _ = await self?.persistSubjectClear(for: id)
+            }.value
+        }
         // The writer snapshots legacy lanes before any forecast mutation.
         // An in-flight reading can finish its check on a subsequent pass.
         for (id, state) in readingStates where state.migrationSample != nil && readingTasks[id] == nil {
@@ -1081,7 +1125,7 @@ public final class QuotaService: ObservableObject {
 
     // MARK: - Private
 
-    private func store(success: AccountQuota, now: Date = Date(), isRawReading: Bool = false,
+    private func store(success: AccountQuota, now: Date = Date(), recordSamples: Bool = true,
                        skipCacheWrite: Bool = false,
                        persistBeforeSampling: @escaping @MainActor () async -> Bool = { true }) {
         let restored = clearedSyncAccounts.remove(success.accountId) != nil
@@ -1119,8 +1163,7 @@ public final class QuotaService: ObservableObject {
             // work: the cache write is an encode plus an atomic file write, and
             // the two stores parse and prune their whole file.
             if !skipCacheWrite { await (isolatedPersistence?.cache ?? .shared).save(quota) }
-            guard await persistBeforeSampling() else { return }
-            if isRawReading { self?.sampledReadings[quota.accountId] = quota.readingID }
+            guard recordSamples, await persistBeforeSampling() else { return }
             await (isolatedPersistence?.fill ?? .shared).observe(quota, now: now, retentionDays: retention)
             await (isolatedPersistence?.history ?? .shared).observe(quota, now: now, retentionDays: retention)
             await self?.refreshObservations(for: quota)
