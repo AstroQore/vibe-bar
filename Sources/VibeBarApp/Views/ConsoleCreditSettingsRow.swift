@@ -179,6 +179,7 @@ private func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> Str
     case .noCredential: L10n.Error.noAccountFound
     case .requiresConsoleSession: L10n.Error.credentialRejected + " · " + consoleSessionLabel
     case .vaultUnavailable: L10n.Settings.Models.Reason.credentialUnavailable
+    case .browserUnavailable: L10n.Settings.Browsers.cookieStoreUnavailable
     case .sessionExpired: L10n.Error.needsReLogin
     case .denied: L10n.Error.credentialRejected
     case .decodingFailed: L10n.Error.parseFailure

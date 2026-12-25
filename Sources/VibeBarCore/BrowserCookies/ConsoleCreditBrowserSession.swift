@@ -17,7 +17,7 @@ struct ConsoleCreditBrowserSession: Sendable {
     )
 
     /// Load one browser at a time so a valid session avoids later imports.
-    typealias CandidateBatch = @Sendable () -> [String]
+    typealias CandidateBatch = @Sendable () throws -> [String]
 
     func candidates(allowKeychainPrompt: Bool) -> [CandidateBatch] {
         let detection = BrowserDetection()
@@ -34,27 +34,43 @@ struct ConsoleCreditBrowserSession: Sendable {
             recordInteractionCooldown: false
         )
         let browsers = interactive + silent.filter { !interactive.contains($0) }
-        return browsers.map { browser in
+        var batches: [CandidateBatch] = browsers.map { browser in
             let mayPrompt = interactive.contains(browser)
-            return { loadHeaders(in: browser, mayPrompt: mayPrompt) }
+            return {
+                try loadHeaders(in: browser, mayPrompt: mayPrompt) { query in
+                    try BrowserCookieClient().records(matching: query, in: browser, logger: nil)
+                }
+            }
         }
+        // A source that can only be accessed interactively or is in a
+        // cooldown has not been checked for a session on this refresh.
+        if preferred.contains(where: { !browsers.contains($0) && detection.isCookieSourceAvailable($0) }) {
+            batches.append { throw APICreditReadFailure.browserUnavailable }
+        }
+        return batches
     }
 
-    private func loadHeaders(in browser: Browser, mayPrompt: Bool) -> [String] {
+    func loadHeaders(
+        in browser: Browser,
+        mayPrompt: Bool,
+        readRecords: (BrowserCookieQuery) throws -> [BrowserCookieStoreRecords]
+    ) throws -> [String] {
         let query = BrowserCookieQuery(domains: [host, parentDomain], domainMatch: .exact)
         let stores: [BrowserCookieStoreRecords]
         do {
             // Candidate selection already checked access without installing
             // a shared cooldown during silent preflight.
-            stores = try BrowserCookieClient().records(matching: query, in: browser, logger: nil)
+            stores = try readRecords(query)
+        } catch BrowserCookieError.notFound {
+            return []
         } catch {
             if mayPrompt { BrowserCookieAccessGate.recordIfNeeded(error) }
             MiscCookieResolver.clearKeychainWarmth(browser)
-            return []
+            throw error
         }
-        let headers = stores.flatMap { headers(from: $0.records, now: query.referenceDate) }
-        if !headers.isEmpty { MiscCookieResolver.markKeychainWarm(browser) }
-        return headers
+        let matchingHeaders = stores.flatMap { headers(from: $0.records, now: query.referenceDate) }
+        if !matchingHeaders.isEmpty { MiscCookieResolver.markKeychainWarm(browser) }
+        return matchingHeaders
     }
 
     func headers(from records: [BrowserCookieRecord], now: Date) -> [String] {

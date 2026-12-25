@@ -20,7 +20,7 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
                 email: account.email, queriedAt: observedAt,
                 providerExtras: ProviderExtras(tool: tool, updatedAt: observedAt, apiCredits: credits)
             )
-        case .failure(.noCredential), .failure(.vaultUnavailable):
+        case .failure(.noCredential), .failure(.vaultUnavailable), .failure(.browserUnavailable):
             throw QuotaError.noCredential
         case .failure(.denied), .failure(.sessionExpired), .failure(.requiresConsoleSession):
             throw QuotaError.credentialRejected("")

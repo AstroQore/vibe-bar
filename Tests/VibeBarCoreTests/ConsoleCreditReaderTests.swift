@@ -355,6 +355,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
                 throw URLError(.unsupportedURL)
             }
         }, resolve: { _ in [
+            { throw BrowserCookieError.loadFailed(browser: .firefox, details: "synthetic") },
             { ["session=expired"] },
             { ["session=valid"] },
             { XCTFail("Successful reading must stop further imports"); return [] }
@@ -366,15 +367,102 @@ final class ConsoleCreditReaderTests: XCTestCase {
     func testFailedRefreshRetainsOnlyTheSameSessionReading() {
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 2)], source: .consoleSession)
         var reading = ConsoleCreditReading()
-        reading.record(.init(result: .success(credits), sessionIdentity: 1))
-        reading.record(.init(result: .failure(.rateLimited), sessionIdentity: 1))
+        reading.record(.init(result: .success(credits), session: .identified(1)))
+        reading.record(.init(result: .failure(.rateLimited), session: .identified(1)))
         XCTAssertEqual(reading.credits?.wallets.first?.observedAt, Self.now)
         XCTAssertEqual(reading.failure, .rateLimited)
-        reading.record(.init(result: .failure(.temporarilyUnavailable), sessionIdentity: 2))
+        reading.record(.init(result: .failure(.temporarilyUnavailable), session: .identified(2)))
         XCTAssertNil(reading.credits)
-        reading.record(.init(result: .success(credits), sessionIdentity: 2))
-        reading.record(.init(result: .failure(.noCredential), sessionIdentity: nil))
+        reading.record(.init(result: .success(credits), session: .identified(2)))
+        reading.record(.init(result: .failure(.noCredential), session: .removed))
         XCTAssertNil(reading.credits)
+    }
+
+    func testVaultReadFailureKeepsLastOpenAIBalanceAndIdentity() async {
+        let reader = OpenAIConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            (Data(#"{"total_available":2}"#.utf8), Self.response(request, 200))
+        })
+        let credential = "sess-fixture"
+        let success = await reader.readStoredObservation { credential }
+        var reading = ConsoleCreditReading()
+        reading.record(success)
+        let unavailable = await reader.readStoredObservation {
+            throw KeychainStore.KeychainError.unhandledStatus(-25308)
+        }
+        reading.record(unavailable)
+        XCTAssertEqual(reading.credits?.wallets.first?.total, 2)
+        XCTAssertEqual(reading.failure, .vaultUnavailable)
+        reading.record(.init(result: .failure(.rateLimited), session: .identified(credential.hashValue)))
+        XCTAssertEqual(reading.credits?.wallets.first?.total, 2)
+        let removed = await reader.readStoredObservation { throw KeychainStore.KeychainError.itemNotFound }
+        reading.record(removed)
+        XCTAssertEqual(reading.failure, .noCredential)
+        XCTAssertNil(reading.credits)
+    }
+
+    func testUnreadableBrowserStoreKeepsLastConsoleBalance() async {
+        for provider in [ConsoleCreditProvider.anthropic, .typeSafe] {
+            let session = provider == .anthropic ? ConsoleCreditBrowserSession.anthropic : .typeSafe
+            let http = ConsoleCreditHTTP { _ in
+                XCTFail("An unreadable store must not send a request")
+                throw URLError(.unsupportedURL)
+            }
+            let candidates: [ConsoleCreditBrowserSession.CandidateBatch] = [
+                { try session.loadHeaders(in: .firefox, mayPrompt: false) { _ in throw CocoaError(.fileReadNoPermission) } }
+            ]
+            let observation = if provider == .anthropic {
+                await AnthropicConsoleCreditReader(http: http, resolve: { _ in candidates }).readObservation(using: .init())
+            } else {
+                await TypeSafeConsoleCreditReader(http: http, resolve: { _ in candidates }).readObservation(using: .init())
+            }
+            let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 3)], source: .consoleSession)
+            var reading = ConsoleCreditReading()
+            reading.record(.init(result: .success(credits), session: .identified(1)))
+            reading.record(observation)
+            XCTAssertEqual(reading.credits?.wallets.first?.total, 3)
+            XCTAssertEqual(reading.failure, .browserUnavailable)
+        }
+    }
+
+    func testMissingBrowserStoreReportsNoCredential() async {
+        let session = ConsoleCreditBrowserSession.typeSafe
+        let reader = TypeSafeConsoleCreditReader(http: ConsoleCreditHTTP { _ in
+            XCTFail("A missing store must not send a request")
+            throw URLError(.unsupportedURL)
+        }, resolve: { _ in [
+            {
+                try session.loadHeaders(in: .firefox, mayPrompt: false) { _ in
+                    throw BrowserCookieError.notFound(browser: .firefox, details: "synthetic")
+                }
+            }
+        ] })
+        let observation = await reader.readObservation(using: .init())
+        guard case .failure(.noCredential) = observation.result else {
+            return XCTFail("Expected a missing credential")
+        }
+    }
+
+    func testAutomaticConsoleRefreshThrottlesAndBacksOffPerReading() {
+        var reading = ConsoleCreditReading()
+        let interval = 600
+        let success = ConsoleCreditObservation(
+            result: .success(APICredits(wallets: [], source: .consoleSession)),
+            session: .identified(1)
+        )
+        let failure = ConsoleCreditObservation(result: .failure(.rateLimited), session: .identified(1))
+        XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now))
+        reading.record(success, startedAt: Self.now)
+        XCTAssertFalse(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(569)))
+        XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(570)))
+
+        for delay in [1_200.0, 2_400, 4_800, 4_800] {
+            reading.record(failure, startedAt: Self.now)
+            XCTAssertFalse(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(delay - 1)))
+            XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(delay)))
+            XCTAssertTrue(ConsoleCreditReading().isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now))
+        }
+        reading.record(success, startedAt: Self.now)
+        XCTAssertTrue(reading.isDueForAutomaticRefresh(intervalSeconds: interval, now: Self.now.addingTimeInterval(600)))
     }
 
     private static func response(_ request: URLRequest, _ status: Int) -> HTTPURLResponse {

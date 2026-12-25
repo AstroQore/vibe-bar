@@ -15,23 +15,35 @@ private func readBrowserCredits(
     read: (String) async throws(APICreditReadFailure) -> APICredits
 ) async -> ConsoleCreditObservation {
     var attempted: Set<String> = []
+    var storeUnavailable = false
     for load in candidates {
         if Task.isCancelled { break }
-        for header in load() where attempted.insert(header).inserted {
+        let headers: [String]
+        do {
+            headers = try load()
+        } catch {
+            storeUnavailable = true
+            continue
+        }
+        for header in headers where attempted.insert(header).inserted {
             if Task.isCancelled { break }
             do {
                 let credits = try await read(header)
-                return ConsoleCreditObservation(result: .success(credits), sessionIdentity: header.hashValue)
+                return ConsoleCreditObservation(result: .success(credits), session: .identified(header.hashValue))
             } catch .sessionExpired {
                 continue
             } catch {
-                return ConsoleCreditObservation(result: .failure(error), sessionIdentity: header.hashValue)
+                return ConsoleCreditObservation(result: .failure(error), session: .identified(header.hashValue))
             }
         }
     }
-    return ConsoleCreditObservation(
-        result: .failure(attempted.isEmpty ? .noCredential : .sessionExpired), sessionIdentity: nil
-    )
+    let failure: APICreditReadFailure
+    if storeUnavailable {
+        failure = .browserUnavailable
+    } else {
+        failure = attempted.isEmpty ? .noCredential : .sessionExpired
+    }
+    return ConsoleCreditObservation(result: .failure(failure), session: .unknown)
 }
 
 public struct AnthropicConsoleCreditReader: APICreditReader {
@@ -240,15 +252,17 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
         }
     }
 
-    package func readStoredObservation() async -> ConsoleCreditObservation {
+    package func readStoredObservation(
+        readCredential: () throws -> String = OpenAIConsoleCredentialStore.read
+    ) async -> ConsoleCreditObservation {
         do {
-            let token = try OpenAIConsoleCredentialStore.read()
+            let token = try readCredential()
             let result = await readCredits(using: token)
-            return ConsoleCreditObservation(result: result, sessionIdentity: token.hashValue)
+            return ConsoleCreditObservation(result: result, session: .identified(token.hashValue))
         } catch KeychainStore.KeychainError.itemNotFound {
-            return ConsoleCreditObservation(result: .failure(.noCredential), sessionIdentity: nil)
+            return ConsoleCreditObservation(result: .failure(.noCredential), session: .removed)
         } catch {
-            return ConsoleCreditObservation(result: .failure(.vaultUnavailable), sessionIdentity: nil)
+            return ConsoleCreditObservation(result: .failure(.vaultUnavailable), session: .unknown)
         }
     }
 
