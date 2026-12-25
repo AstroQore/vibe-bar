@@ -41,6 +41,7 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         "ollama": ("Ollama", "Ollama", "Ollama"),
         "openRouter": ("OpenRouter", "OpenRouter", "OpenRouter"),
         "warp": ("Warp", "Warp", "Warp"),
+        "deepSeek": ("DeepSeek", "DeepSeek", "DeepSeek"),
         "noQuotaHarness": ("Other harnesses", "Other harnesses", "Other harnesses"),
     ]
 
@@ -78,6 +79,7 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         "ollama": ("ProviderIcon-ollama", 1.36, "cloud"),
         "openRouter": ("ProviderIcon-openrouter", 1.36, "point.3.connected.trianglepath.dotted"),
         "warp": ("ProviderIcon-warp", 1.36, "terminal.fill"),
+        "deepSeek": ("ProviderIcon-deepseek", 1.36, "fish"),
         "noQuotaHarness": ("", 1.36, "terminal"),
     ]
 

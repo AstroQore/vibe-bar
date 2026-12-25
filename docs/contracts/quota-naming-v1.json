@@ -217,6 +217,10 @@
       "company": "SpaceXSI",
       "subProvider": "Cursor"
     },
+    "deepSeek": {
+      "company": "DeepSeek",
+      "subProvider": "DeepSeek"
+    },
     "devin": {
       "company": "Cognition",
       "subProvider": "Devin"

@@ -207,9 +207,9 @@ final class AppEnvironment: ObservableObject {
                 settings?.settings.costData.retentionDays ?? CostDataSettings.defaultRetentionDays
             },
             initialAccountIds: accounts.accounts.compactMap { account in
-                // An old OpenCode Go cookie cache must not hide setup when
-                // this instance has no API key.
-                if (account.tool == .openCodeGo || account.tool == .vercelTokenPass), account.source == .notConfigured, !DemoMode.isEnabled {
+                // API-key providers need their setup state when the instance
+                // has no key, even if a previous reading is on disk.
+                if (account.tool == .openCodeGo || account.tool == .vercelTokenPass || account.tool == .deepSeek), account.source == .notConfigured, !DemoMode.isEnabled {
                     return nil
                 }
                 return account.id

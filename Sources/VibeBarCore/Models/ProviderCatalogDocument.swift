@@ -794,7 +794,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Harnesses with no tracked quota.",
             status: .unknown,
-            state: "OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek has no ToolType and no mark. The catalogue records a company and the ledger tool `noQuotaHarness`, with no SubProvider, for each.",
+            state: "OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek Harness is filed under DeepSeek and uses its own placeholder. The catalogue records the ledger tool `noQuotaHarness`, with no SubProvider, for each. The DeepSeek API wallet is a separate quota source.",
             candidates: [
                 "For each: \"same company, no billing relation\" (today), or a relation to a named SubProvider.",
                 "Give DeepSeek a company mark, or keep the harness placeholder.",

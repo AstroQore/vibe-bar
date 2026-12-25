@@ -18,6 +18,7 @@ final class MiscCookieSpecCatalogTests: XCTestCase {
         .kilo,               // API key / ~/.local/share/kilo/auth.json
         .kiro,               // local `kiro-cli` probe
         .openRouter,         // API key
+        .deepSeek,           // API key
         .warp,               // API key
         .antigravity         // local language-server probe
     ]

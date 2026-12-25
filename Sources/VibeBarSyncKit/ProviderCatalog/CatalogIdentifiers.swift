@@ -189,6 +189,7 @@ extension SubProviderID {
     public static let kiro = SubProviderID(rawValue: "kiro")
     public static let ollama = SubProviderID(rawValue: "ollama")
     public static let openRouter = SubProviderID(rawValue: "openrouter")
+    public static let deepSeek = SubProviderID(rawValue: "deepseek")
     public static let warp = SubProviderID(rawValue: "warp")
 }
 
@@ -305,6 +306,7 @@ extension BrandMarkID {
     public static let kiro = BrandMarkID(rawValue: "kiro")
     public static let ollama = BrandMarkID(rawValue: "ollama")
     public static let openRouter = BrandMarkID(rawValue: "openrouter")
+    public static let deepSeek = BrandMarkID(rawValue: "deepseek")
     public static let warp = BrandMarkID(rawValue: "warp")
 }
 
