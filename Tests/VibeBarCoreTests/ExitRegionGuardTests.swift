@@ -180,6 +180,19 @@ final class ExitRegionGuardTests: XCTestCase {
         XCTAssertFalse(String(reflecting: results).contains("192.0.2.1"))
     }
 
+    func testCheckNowReplacesAnEarlierPass() async {
+        let country = Locked("JP")
+        let clock = ExitRegionTestClock()
+        let sut = Self.make(Self.claude, TraceStub { _ in (200, country.value) }, clock)
+        let first = await sut.evaluate(.tool(.claude))
+        XCTAssertEqual(first, .allowed)
+        clock.advance(5)
+        country.value = "HK"
+        _ = await sut.check(ExitRegionHosts.hosts(for: .tool(.claude)))
+        let second = await sut.evaluate(.tool(.claude))
+        XCTAssertEqual(second, .blocked(country: "HK", allowed: ["JP"]))
+    }
+
     // MARK: - The request
 
     func testTheTraceRequestCarriesNoCredentialAndKeepsTheSystemProxy() async throws {

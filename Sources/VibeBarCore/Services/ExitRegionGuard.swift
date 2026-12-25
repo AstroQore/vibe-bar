@@ -119,7 +119,10 @@ public actor ExitRegionGuard {
             guard state.current.generation == generation else { continue }
 
             var refused: [Lookup] = []
-            for (host, lookup) in zip(hosts, lookups) {
+            for (host, found) in zip(hosts, lookups) {
+                // "Check now" may have heard something newer meanwhile.
+                let last = lastLookups[host.name]
+                let lookup = if let last, last.startedAt > found.startedAt { last } else { found }
                 if let country = lookup.country, allowed.contains(country) {
                     passes[host.name] = Pass(country: country, startedAt: lookup.startedAt, generation: generation)
                 } else {
@@ -197,7 +200,11 @@ public actor ExitRegionGuard {
         inflight[host.name] = request
         let lookup = await request.task.value
         if inflight[host.name]?.id == request.id { inflight.removeValue(forKey: host.name) }
-        if startedAt >= lastLookups[host.name]?.startedAt ?? .distantPast { lastLookups[host.name] = lookup }
+        if startedAt >= lastLookups[host.name]?.startedAt ?? .distantPast {
+            lastLookups[host.name] = lookup
+            // Whoever asked, a new answer replaces the pass before it.
+            passes.removeValue(forKey: host.name)
+        }
         return lookup
     }
 
