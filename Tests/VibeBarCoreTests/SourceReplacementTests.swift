@@ -239,6 +239,21 @@ final class SourceReplacementTests: XCTestCase {
             try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
             [["1000"], ["300000"]]
         )
+
+        // Simulate the old detail floor surviving migration. Only the
+        // rebuilt day has a share; the other must keep its opaque total.
+        try execute(directory, "INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('grok_share_floor','2099-01-01')")
+        for size in 3...4 {
+            try await upgraded.ingest(batch(.grok, path: path, size: Int64(size), sourceKey: "grok-s1", [
+                event(covered, input: 1_200, model: "grok-build", messageId: "t1"),
+                event(uncovered, input: 80, model: "grok-build", messageId: "old"),
+                event(recent, input: 60, model: "grok-build", messageId: "t2")
+            ]))
+            XCTAssertEqual(
+                try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
+                [["1200"], ["300000"]]
+            )
+        }
     }
 
     /// A pass in which one of the tool's batches failed to ingest does not

@@ -1487,6 +1487,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         // old CLI rows on top of those totals when a session changes.
         let legacyFloor = batch.tool == .grok && !batch.desktopQueue && tracksFoldedShare && floor != nil
             ? try scalarText("SELECT value FROM ledger_meta WHERE key = 'grok_share_floor'", []) ?? floor : nil
+        var attributedDays: [String: Set<String>] = [:]
         let unifiedCLI = !metadataOnly && batch.tool == .grok && batch.filePath.hasSuffix("/usage.json")
         func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String) throws {
             guard unifiedCLI, event.requestStatus != .failed,
@@ -1545,7 +1546,19 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // into `usage_daily_rollups`; re-inserting them would double
                 // count every historical day on the next full re-scan.
                 if let floor, day <= floor {
-                    if let legacyFloor, day <= legacyFloor { continue }
+                    if let legacyFloor, day <= legacyFloor {
+                        // An upgrade may have reconstructed this source below
+                        // the old floor. Only its own attributed days are safe
+                        // to restage; skipping them would withdraw the share.
+                        guard let sourceKey else { continue }
+                        if attributedDays[sourceKey] == nil {
+                            attributedDays[sourceKey] = try dayColumn(
+                                "SELECT DISTINCT day FROM usage_source_rollups WHERE tool = ? AND source_key = ?",
+                                [.text(batch.tool.rawValue), .text(sourceKey)]
+                            )
+                        }
+                        guard attributedDays[sourceKey]?.contains(day) == true else { continue }
+                    }
                     if stagesRollups || tracksFoldedShare, let sourceKey, event.requestStatus != .failed {
                         let key = StagedRollupKey(
                             source: sourceKey, day: day,
