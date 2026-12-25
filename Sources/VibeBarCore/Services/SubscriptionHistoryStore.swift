@@ -12,6 +12,9 @@ public actor SubscriptionHistoryStore {
 
     private struct Storage: Codable {
         var checkpoints: [SubscriptionHistoryKey: Checkpoint]?
+        // A reading ID can be shared by several buckets. Keep acknowledgements
+        // per lane, independent of checkpoints lost with a partial journal.
+        var appliedClockCorrections: [SubscriptionHistoryKey: Set<UUID>]? = [:]
         var boundaryRepairVersion: Int?
         // Also fences stale lanes if the process stops between JSON and SQLite commits.
         var retentionCutoff: Date?
@@ -172,6 +175,7 @@ public actor SubscriptionHistoryStore {
             _ = attachResetCredits(receipts, accountId: quota.accountId, storage: &storage, index: index)
             keys.formUnion(journal.rows.keys.filter { $0.accountId == quota.accountId })
         }
+        storage.retentionCutoff = Self.cutoff(retentionDays: retentionDays, now: now)
         replay(keys, in: &storage, now: now)
         pruneInPlace(&storage, retentionDays: retentionDays, now: now)
         save(storage, immediately: dirty)
@@ -203,17 +207,26 @@ public actor SubscriptionHistoryStore {
             var checkpoint = storage.checkpoints?[key] ?? Checkpoint(
                 through: active?.lastSeenAt ?? positions.compactMap { storage.samples[$0].derivedAt }.max() ?? .distantPast,
                 open: active)
-            // A clock reset can predate the compacted seed. Only a correction
-            // committed in this lane can invalidate a newer saved projection.
-            // A merely truncated or copied journal must preserve the JSON.
+            if let cutoff = storage.retentionCutoff, newestRow.at < cutoff { continue }
+            let corrections = rows.filter { $0.clockCorrected == true }
+            let applied = storage.appliedClockCorrections?[key] ?? []
             let projectionEnd = max(checkpoint.through, active?.lastSeenAt ?? .distantPast)
-            let rewind = projectionEnd.timeIntervalSince(newestRow.at) > 3600
-                ? rows.last(where: { $0.clockCorrected == true }) : nil
-            if let rewind, rewind.at <= checkpoint.through {
-                let before = Date(timeIntervalSinceReferenceDate: rewind.at.timeIntervalSinceReferenceDate.nextDown)
-                checkpoint = Checkpoint(through: before, open: nil)
+            if newestRow.at < projectionEnd {
+                // A stale prefix must not replace the saved tail, even on the
+                // next append. Resume at the JSON projection in that case.
+                guard projectionEnd.timeIntervalSince(newestRow.at) > 3600,
+                      let rewind = corrections.last(where: { !applied.contains($0.id) }) else {
+                    storage.checkpoints?[key] = Checkpoint(through: projectionEnd, open: active)
+                    continue
+                }
+                if rewind.at <= checkpoint.through {
+                    let before = Date(timeIntervalSinceReferenceDate: rewind.at.timeIntervalSinceReferenceDate.nextDown)
+                    checkpoint = Checkpoint(through: before, open: nil)
+                }
             }
-            if now == nil, rewind == nil, let cutoff = storage.retentionCutoff, newestRow.at < cutoff { continue }
+            if !corrections.isEmpty {
+                storage.appliedClockCorrections?[key] = applied.union(corrections.map(\.id))
+            }
             if let last = rows.last, last.at > ceiling {
                 var ignored = checkpoint.ignoredFuture ?? []
                 ignored.formUnion(rows.reversed().prefix { $0.at > ceiling }.map(\.id))
@@ -240,7 +253,7 @@ public actor SubscriptionHistoryStore {
             // A retained open cycle may still depend on rows older than the
             // cutoff. Filter only the recovered output, keeping the full
             // evidence for checkpoint comparisons and later corrections.
-            if now == nil, rewind == nil, let cutoff = storage.retentionCutoff {
+            if let cutoff = storage.retentionCutoff {
                 additions += cycles.filter { ($0.completedAt ?? $0.lastSeenAt) >= cutoff }
             } else {
                 additions += cycles
@@ -1476,6 +1489,14 @@ public actor SubscriptionHistoryStore {
                 guard let id = checkpoint.firstTailID else { return !rows.isEmpty }
                 return rows.contains { $0.id == id }
             }
+            // Older projections have no acknowledgement ledger. A retained
+            // marker alone cannot prove that such a projection needs repair.
+            if storage.appliedClockCorrections == nil {
+                storage.appliedClockCorrections = journal.rows.compactMapValues { rows in
+                    let ids = Set(rows.filter { $0.clockCorrected == true }.map(\.id))
+                    return ids.isEmpty ? nil : ids
+                }
+            }
             if !isFileUnreadable { replay(Set(journal.rows.keys), in: &storage) }
             cachedStorage = storage
             cachedIndex = nil
@@ -1602,16 +1623,23 @@ public actor SubscriptionHistoryStore {
         }
     }
 
+    private static func cutoff(retentionDays: Int, now: Date) -> Date? {
+        CostDataSettings.isUnlimitedRetention(retentionDays) ? nil
+            : now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+    }
+
     /// Returns true when samples were dropped, which invalidates every
     /// position an index is holding.
     @discardableResult
     private func pruneInPlace(_ storage: inout Storage, retentionDays: Int, now: Date) -> Bool {
-        guard !CostDataSettings.isUnlimitedRetention(retentionDays) else {
-            storage.retentionCutoff = nil
-            return false
+        storage.retentionCutoff = Self.cutoff(retentionDays: retentionDays, now: now)
+        guard let cutoff = storage.retentionCutoff else { return false }
+        if storage.appliedClockCorrections?.isEmpty == false {
+            storage.appliedClockCorrections = storage.appliedClockCorrections?.filter { key, _ in
+                guard let last = journal.rows[key]?.last else { return true }
+                return last.at >= cutoff
+            }
         }
-        let cutoff = now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
-        storage.retentionCutoff = cutoff
         let before = storage.samples.count
         let receiptCount = storage.redemptions?.count ?? 0
         let grantCount = storage.resetCreditGrants?.count ?? 0

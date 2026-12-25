@@ -810,3 +810,59 @@ extension ResetDerivationTests {
         XCTAssertEqual(recovered, retained)
     }
 }
+
+extension ResetDerivationTests {
+    func testSavedCorrectionInTruncatedJournalPreservesCycles() async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        var prefix = [ResetReading]()
+        for value: Observation in [(10000, 40, a), (0, 55, a), (a, 5, a + week), (a + 600, 10, a + week)] {
+            let r = row(value, window: week, tool: .codex)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            await store.flushPendingWrites()
+            if value.0 == 0 {
+                let snapshot = ResetReadingJournal(history: file)
+                snapshot.load()
+                prefix = try XCTUnwrap(snapshot.rows[r.key])
+                XCTAssertEqual(prefix.last?.clockCorrected, true)
+                snapshot.closeDatabase()
+            }
+        }
+        let saved = await store.allSamples()
+        XCTAssertTrue(saved.contains(where: \.isCompleted))
+        await store.closeReadingJournal()
+        let copy = file.deletingLastPathComponent().appendingPathComponent("copy.json")
+        try FileManager.default.copyItem(at: file, to: copy)
+        let journal = ResetReadingJournal(history: copy)
+        journal.append(prefix)
+        journal.closeDatabase()
+        let reopened = SubscriptionHistoryStore(fileURL: copy)
+        let recovered = await reopened.allSamples()
+        XCTAssertEqual(recovered, saved)
+        let next = row((a + 900, 15, a + week), window: week, tool: .codex)
+        await reopened.observe(quota(next, credits: []), now: next.at)
+        let resumed = await reopened.allSamples()
+        XCTAssertEqual(resumed.filter(\.isCompleted), saved.filter(\.isCompleted))
+        XCTAssertEqual(resumed.last?.lastSeenAt, next.at)
+    }
+
+    func testUnflushedCorrectionRespectsRetentionAndExpiredLane() async throws {
+        let day = 86400
+        for correctedDay in [9, 7] {
+            let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+            let store = SubscriptionHistoryStore(fileURL: file)
+            for i in 0...10 {
+                let r = row((i * day, i < 8 ? 60 : 10, (i < 8 ? 8 : 16) * day), window: 8 * day, tool: .codex)
+                await store.observe(quota(r, credits: []), now: r.at, retentionDays: 30)
+            }
+            await store.prune(retentionDays: 30, now: at(39 * day))
+            await store.flushPendingWrites()
+            await store.closeReadingJournal()
+            let journal = ResetReadingJournal(history: file)
+            journal.append([row((correctedDay * day + 300, 25, 16 * day), window: 8 * day, tool: .codex)])
+            journal.closeDatabase()
+            let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+            XCTAssertEqual(recovered.map(\.lastSeenAt), [at(correctedDay == 9 ? 9 * day + 300 : 10 * day)])
+        }
+    }
+}
