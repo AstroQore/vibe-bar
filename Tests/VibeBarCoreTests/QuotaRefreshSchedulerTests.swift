@@ -20,6 +20,22 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(supplementalRefreshCount, 1)
     }
 
+    func testStartRefreshesSupplementalSourcesWithoutQuotaAccounts() throws {
+        var supplementalRefreshCount = 0
+        let scheduler = QuotaRefreshScheduler(
+            service: try makeQuotaService(adapters: [:], mockProvider: { false }),
+            accountsProvider: { [] },
+            intervalProvider: { 600 },
+            onRefreshTriggered: { supplementalRefreshCount += 1 }
+        )
+        scheduler.start()
+        defer { scheduler.stop() }
+        XCTAssertEqual(supplementalRefreshCount, 1)
+
+        scheduler.triggerRefresh()
+        XCTAssertEqual(supplementalRefreshCount, 2)
+    }
+
     func testPopoverOpenRefreshHonorsToggleAndCooldown() throws {
         var refreshCount = 0
         let service = try makeQuotaService(adapters: [:], mockProvider: { false })

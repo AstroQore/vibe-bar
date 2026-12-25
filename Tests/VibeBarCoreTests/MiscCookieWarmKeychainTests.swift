@@ -46,6 +46,21 @@ final class MiscCookieWarmKeychainTests: XCTestCase {
         XCTAssertEqual(candidates, [.chrome])
     }
 
+    func testConsoleSilentPreflightSkipsColdBrowserWithoutSharingCooldown() {
+        let originalPreflight = BrowserCookieAccessGate.preflight
+        defer { BrowserCookieAccessGate.preflight = originalPreflight }
+        BrowserCookieAccessGate.preflight = { _, _ in .interactionRequired }
+        let order: [Browser] = [.chrome, .brave]
+        MiscCookieResolver.markKeychainWarm(.chrome)
+
+        let candidates = order.cookieImportCandidates(
+            using: fakeDetection(), allowKeychainPrompt: false,
+            warmKeychainBrowsers: MiscCookieResolver.warmKeychainBrowserIDs, recordInteractionCooldown: false
+        )
+        XCTAssertEqual(candidates, [.chrome])
+        XCTAssertNil(BrowserCookieAccessGate.blockedUntil(.brave))
+    }
+
     func testWarmthOnlyTracksBrowsersThatNeedKeychainDecryption() {
         MiscCookieResolver.markKeychainWarm(.safari)
         MiscCookieResolver.markKeychainWarm(.firefox)

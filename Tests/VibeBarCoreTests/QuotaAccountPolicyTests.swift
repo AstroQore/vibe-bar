@@ -84,7 +84,7 @@ final class QuotaAccountPolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testPartialBucketReplacementRenewsTheSnapshotIncludingUntouchedBuckets() throws {
+    func testPartialBucketReplacementKeepsReadingIDAndUpdatesSnapshotClock() throws {
         let home = try makeTemporaryVibeBarHome()
         let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
         let identity = AccountIdentity(id: "synthetic-partial", tool: .codex, source: .oauthCLI)
@@ -96,9 +96,16 @@ final class QuotaAccountPolicyTests: XCTestCase {
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
                                            homeDirectory: home)
         XCTAssertNil(entry(service.localQuotaForSync(identity), at: try XCTUnwrap(SyncQuota.seconds(Date()))))
-        service.replaceBucket(bucket, for: identity.id, readingID: service.readingID(for: identity.id))
+        let readingID = service.readingID(for: identity.id)
+        var replacement = bucket
+        replacement.usedPercent = 42
+        XCTAssertTrue(service.replaceBucket(replacement, for: identity.id, readingID: readingID))
         let updated = service.localQuotaForSync(identity)
         let time = try XCTUnwrap(SyncQuota.seconds(Date()))
+        XCTAssertGreaterThan(try XCTUnwrap(updated.snapshot?.queriedAt), old)
+        XCTAssertEqual(updated.snapshot?.readingID, readingID)
+        XCTAssertEqual(updated.snapshot?.buckets.first(where: { $0.id == "untouched" }), untouched)
+        XCTAssertEqual(updated.snapshot?.buckets.first(where: { $0.id == "weekly" })?.usedPercent, 42)
         XCTAssertEqual(entry(updated, at: time)?.buckets.map(\.id).sorted(), ["untouched", "weekly"])
     }
 

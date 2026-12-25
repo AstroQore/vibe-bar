@@ -260,6 +260,9 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
+            if module.showsProviderHeader {
+                ProviderConsoleCreditRows(tool: module.pageTool, density: density)
+            }
             if module.showsSourceMetadata, let remote = environment.syncedQuota(accountID: module.accountId) {
                 PageClock(interval: 30) { now in
                     Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
@@ -661,11 +664,11 @@ struct QuotaGroupCard: View {
                                    fontSize: density.subtitleFontSize)
             }
             if let capacity = capacityText(for: item) {
-                Text(capacity)
+                Text(capacity.text)
                     .font(.system(size: max(9, density.subtitleFontSize - 1)))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .help(L10n.Quota.Capacity.help)
+                    .help(capacity.help)
             }
             if let forecast {
                 QuotaForecastRow(
@@ -775,8 +778,8 @@ struct QuotaGroupCard: View {
         return out
     }
 
-    private func capacityText(for item: QuotaGroupModule.Row) -> String? {
-        QuotaCapacityCaption.text(environment: environment, accountId: item.accountId, bucketId: item.bucket.id)
+    private func capacityText(for item: QuotaGroupModule.Row) -> QuotaCapacityCaption.Caption? {
+        QuotaCapacityCaption.text(environment: environment, accountId: item.accountId, bucket: item.bucket)
     }
 
     private func paceForecast(for item: QuotaGroupModule.Row) -> QuotaPaceForecast? {

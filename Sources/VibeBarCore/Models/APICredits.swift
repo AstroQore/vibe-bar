@@ -12,10 +12,24 @@ public struct APICredits: Codable, Hashable, Sendable {
     public let source: Source
     public let topupURL: URL?
 
+    package struct OrganizationCoverage: Codable, Hashable, Sendable {
+        package let total: Int
+        package let walletNumbers: [Int]
+        package let denied: Int
+        package let failed: Int
+    }
+
+    package let organizations: OrganizationCoverage?
+
     public init(wallets: [APICreditWallet], source: Source, topupURL: URL? = nil) {
+        self.init(wallets: wallets, source: source, topupURL: topupURL, organizations: nil)
+    }
+
+    init(wallets: [APICreditWallet], source: Source, topupURL: URL? = nil, organizations: OrganizationCoverage?) {
         self.wallets = wallets
         self.source = source
         self.topupURL = topupURL
+        self.organizations = organizations
     }
 
     public var hasAmounts: Bool { hasAmounts(at: Date()) }
@@ -44,11 +58,13 @@ public struct APICreditWallet: Codable, Hashable, Sendable {
     public let grants: [APICreditGrant]
     public let reportedNextExpiry: Date?
     public let spend: APICreditSpend?
+    /// Usage across the reported grant history, when the provider supplies it.
+    public let used: Decimal?
 
     public init(
         unit: String, observedAt: Date, total: Decimal? = nil, toppedUp: Decimal? = nil,
         granted: Decimal? = nil, grants: [APICreditGrant] = [], reportedNextExpiry: Date? = nil,
-        spend: APICreditSpend? = nil
+        spend: APICreditSpend? = nil, used: Decimal? = nil
     ) {
         self.unit = unit
         self.observedAt = observedAt
@@ -58,6 +74,7 @@ public struct APICreditWallet: Codable, Hashable, Sendable {
         self.grants = grants
         self.reportedNextExpiry = reportedNextExpiry
         self.spend = spend
+        self.used = used
     }
 
     /// Future wire writers also apply their own bounds.
@@ -99,7 +116,19 @@ public struct APICreditGrant: Codable, Hashable, Identifiable, Sendable {
         name: String? = nil, remaining: Decimal, limit: Decimal? = nil,
         issuedAt: Date? = nil, startsAt: Date? = nil, expiresAt: Date? = nil, scope: String? = nil
     ) {
-        self.id = SHA256.hash(data: Data((provider.rawValue + ":" + providerID).utf8))
+        self.init(
+            namespace: provider.rawValue, providerID: providerID, kind: kind, state: state,
+            name: name, remaining: remaining, limit: limit, issuedAt: issuedAt,
+            startsAt: startsAt, expiresAt: expiresAt, scope: scope
+        )
+    }
+
+    init(
+        namespace: String, providerID: String, kind: Kind, state: State,
+        name: String? = nil, remaining: Decimal, limit: Decimal? = nil,
+        issuedAt: Date? = nil, startsAt: Date? = nil, expiresAt: Date? = nil, scope: String? = nil
+    ) {
+        self.id = SHA256.hash(data: Data((namespace + ":" + providerID).utf8))
             .map { String(format: "%02x", $0) }.joined()
         self.kind = kind
         self.state = state

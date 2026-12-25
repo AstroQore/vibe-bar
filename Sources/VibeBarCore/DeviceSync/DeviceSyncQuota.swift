@@ -156,6 +156,20 @@ public struct DeviceSyncQuotaSelection: Equatable, Sendable {
         return selection
     }
 
+    private var capacityByAccount: [String: QuotaCapacitySources] = [:]
+
+    func bindingCapacitySources(_ sources: [String: QuotaCapacitySources]) -> Self {
+        var copy = self
+        copy.capacityByAccount = sources
+        return copy
+    }
+
+    public func capacitySources(for quota: AccountQuota) -> QuotaCapacitySources? {
+        guard let sources = capacityByAccount[quota.accountId],
+              sources.reading == QuotaCapacityReading(quota) else { return nil }
+        return sources
+    }
+
     public init(localDevice: DeviceSyncOrigin? = nil,
                 preferredRemoteByLocalAccountID: [String: DeviceSyncQuotaSnapshot] = [:],
                 remoteOnly: [DeviceSyncQuotaSnapshot] = [],
