@@ -4,22 +4,22 @@
         <title>Vibe Bar</title>
         <item>
             <title>1.12.1</title>
-            <pubDate>Fri, 25 Dec 2026 14:02:57 +0000</pubDate>
-            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.12.1-dev.127</link>
+            <pubDate>Fri, 25 Dec 2026 23:13:55 +0000</pubDate>
+            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.12.1-dev.128</link>
             <sparkle:channel>dev</sparkle:channel>
-            <sparkle:version>127</sparkle:version>
+            <sparkle:version>128</sparkle:version>
             <sparkle:shortVersionString>1.12.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.12.1 (dev)
 
-See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.12.1-dev.127).
+See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.12.1-dev.128).
 ]]></description>
-            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.12.1-dev.127/Vibe-Bar-1.12.1-dev.127-macOS-arm64.zip" length="34000428" type="application/octet-stream" sparkle:edSignature="oqlNOI3Izv5kLbCvcUaxoOwX8jweqnq4JPmm7qr8tHJnGXHmpHMk2NCX377HoN8ZRmQ/3/sVjOdGbB7iKMbGDQ=="/>
+            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.12.1-dev.128/Vibe-Bar-1.12.1-dev.128-macOS-arm64.zip" length="34791384" type="application/octet-stream" sparkle:edSignature="R/w6qxhb7fD3xzfITYXczjDPQGCDYZbjducPpnKtv4cwx1xV9NGljtaJGBDYBdgWRUYaVUfRYl+pwRSXWqaWAA=="/>
         </item>
         <item>
             <title>1.12.0</title>
-            <pubDate>Fri, 25 Dec 2026 14:02:55 +0000</pubDate>
+            <pubDate>Fri, 25 Dec 2026 23:13:53 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.12.0</link>
             <sparkle:version>120</sparkle:version>
             <sparkle:shortVersionString>1.12.0</sparkle:shortVersionString>
