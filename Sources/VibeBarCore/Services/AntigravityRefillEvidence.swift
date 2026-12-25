@@ -1,13 +1,17 @@
+import Foundation
+
 enum AntigravityRefillEvidence {
-    /// A stationary clock and a partial usage drop can describe ordinary
-    /// Antigravity readings. A standalone usage signal must clear at least
-    /// 80% of the previous reading and either leave at most half a point
-    /// after dropping half a point, or drop at least 20 points. The latter
-    /// allows a refill followed by new usage between polls.
+    /// A large drop can be a refill followed by new usage between polls.
+    /// A smaller drop to near empty must still exceed low-usage jitter.
     static func isDecisiveDrop(previous: Double, current: Double) -> Bool {
-        guard previous.isFinite, current >= 0, current <= previous * 0.2 else { return false }
+        guard previous.isFinite, current.isFinite, current >= 0 else { return false }
         let drop = previous - current
-        return drop >= 20 || (current <= 0.5 && drop >= 0.5)
+        return drop >= 20 || (current <= 0.5 && drop >= 5)
+    }
+
+    static func isSameNominalBoundary(_ lhs: Date?, _ rhs: Date?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return abs(lhs.timeIntervalSince(rhs)) <= 60
     }
 
     /// Older builds kept both deadlines and readings when closing a cycle.
@@ -17,8 +21,19 @@ enum AntigravityRefillEvidence {
               sample.completionReason == .refillDetected,
               sample.creditRedemptionDate == nil,
               let details = sample.resetDetails,
-              let deadline = details.previousResetAt, details.nextResetAt == deadline
+              isSameNominalBoundary(details.previousResetAt, details.nextResetAt)
         else { return false }
         return !isDecisiveDrop(previous: details.previousUsedPercent, current: details.nextUsedPercent)
+    }
+
+    /// Without before-and-after readings, the successor must corroborate
+    /// that this low-usage boundary belongs to the same window.
+    static func isLowUsageLegacyRefill(_ sample: SubscriptionWindowSample) -> Bool {
+        sample.tool == .antigravity
+            && sample.completionReason == .refillDetected
+            && sample.creditRedemptionDate == nil
+            && sample.resetKind == .earlyClockUnchanged
+            && sample.resetDetails == nil
+            && sample.lastUsedPercent < 5
     }
 }

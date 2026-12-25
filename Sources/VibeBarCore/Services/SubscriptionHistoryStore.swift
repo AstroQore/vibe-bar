@@ -278,9 +278,8 @@ public actor SubscriptionHistoryStore {
         let needsClassification = storage.samples.contains {
             $0.isCompleted && $0.resetKind == nil && !RetiredQuotaProviders.contains($0.tool)
         }
-        guard needsLegacyImport || needsResetSignalRepair
-                || needsPromotedBackfill || needsClassification || needsAntigravityRefillRepair
-        else { return }
+        let needsTimelineWork = needsLegacyImport || needsResetSignalRepair
+            || needsPromotedBackfill || needsClassification
 
         if needsLegacyImport {
             storage.legacyTimelineImported = true
@@ -336,53 +335,70 @@ public actor SubscriptionHistoryStore {
         // re-run a migration that had already finished — and a pass that knows
         // from its own data whether there is anything to do needs no version
         // at all.
-        if needsLegacyImport || needsResetSignalRepair || needsPromotedBackfill || needsClassification {
+        if needsTimelineWork {
             classifyStoredResets(points, in: &storage)
         }
+        // Version 1 can also come from a development build. Recheck the
+        // remaining evidence and write only if the repair changed a sample.
+        let repaired = !isFileUnreadable && Self.repairAntigravityRefills(in: &storage.samples)
         if needsAntigravityRefillRepair && !isFileUnreadable {
-            Self.repairAntigravityRefills(in: &storage.samples)
             storage.antigravityRefillRepairVersion = Self.currentAntigravityRefillRepairVersion
         }
+        guard needsTimelineWork || needsAntigravityRefillRepair || repaired else { return }
         pruneInPlace(&storage, retentionDays: retentionDays, now: Date())
         save(storage)
     }
 
-    private static func repairAntigravityRefills(in samples: inout [SubscriptionWindowSample]) {
+    private static func repairAntigravityRefills(in samples: inout [SubscriptionWindowSample]) -> Bool {
+        guard samples.contains(where: {
+            AntigravityRefillEvidence.isUncorroboratedStoredRefill($0)
+                || AntigravityRefillEvidence.isLowUsageLegacyRefill($0)
+        }) else { return false }
+
         let lanes = Dictionary(grouping: samples.indices.filter { samples[$0].tool == .antigravity }) { index in
             SubscriptionHistoryKey(accountId: samples[index].accountId, bucketId: samples[index].bucketId)
         }
         var removed: Set<Int> = []
+        var changed = false
         for lane in lanes.values {
             let ordered = lane.sorted { samples[$0].firstSeenAt < samples[$1].firstSeenAt }
+            var nextSurvivor: Int?
+            // Compare with the surviving window so a merge cannot leave a
+            // newly eligible pair for the next repair pass.
+            for index in ordered.reversed() {
+                let sample = samples[index]
+                if let nextIndex = nextSurvivor, canMergeAntigravityFragment(sample, into: samples[nextIndex]) {
+                    var next = samples[nextIndex]
+                    next.firstSeenAt = sample.firstSeenAt
+                    if sample.lastSeenAt > next.lastSeenAt {
+                        next.lastSeenAt = sample.lastSeenAt
+                        next.lastUsedPercent = sample.lastUsedPercent
+                    }
+                    next.peakUsedPercent = max(sample.peakUsedPercent, next.peakUsedPercent)
+                    next.observationCount += sample.observationCount
+                    samples[nextIndex] = next
+                    removed.insert(index)
+                    changed = true
+                } else {
+                    nextSurvivor = index
+                }
+            }
+
             var lastCompletion: Date?
             var repairInterval = false
-            for (offset, index) in ordered.enumerated() {
+            for index in ordered {
                 let sample = samples[index]
                 guard let completedAt = sample.completedAt else { continue }
-                if offset + 1 < ordered.count,
-                   AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
-                    let nextIndex = ordered[offset + 1]
-                    var next = samples[nextIndex]
-                    let nextDeadline = next.isCompleted ? next.resetDetails?.previousResetAt : next.windowEnd
-                    if let start = sample.windowStart, start == next.windowStart,
-                       sample.rawWindowSeconds == next.rawWindowSeconds,
-                       sample.resetDetails?.nextResetAt == nextDeadline,
-                       completedAt <= next.firstSeenAt {
-                        next.firstSeenAt = sample.firstSeenAt
-                        if sample.lastSeenAt > next.lastSeenAt {
-                            next.lastSeenAt = sample.lastSeenAt
-                            next.lastUsedPercent = sample.lastUsedPercent
-                        }
-                        next.peakUsedPercent = max(sample.peakUsedPercent, next.peakUsedPercent)
-                        next.observationCount += sample.observationCount
-                        samples[nextIndex] = next
-                        removed.insert(index)
-                        repairInterval = true
-                        continue
-                    }
+                if removed.contains(index) || AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
+                    repairInterval = true
+                    continue
                 }
                 if repairInterval {
-                    samples[index].intervalSeconds = lastCompletion.map { completedAt.timeIntervalSince($0) }
+                    let interval = lastCompletion.map { completedAt.timeIntervalSince($0) }
+                    if sample.intervalSeconds != interval {
+                        samples[index].intervalSeconds = interval
+                        changed = true
+                    }
                     repairInterval = false
                 }
                 lastCompletion = completedAt
@@ -391,6 +407,30 @@ public actor SubscriptionHistoryStore {
         if !removed.isEmpty {
             samples = samples.enumerated().compactMap { removed.contains($0.offset) ? nil : $0.element }
         }
+        return changed
+    }
+
+    private static func canMergeAntigravityFragment(
+        _ sample: SubscriptionWindowSample, into next: SubscriptionWindowSample
+    ) -> Bool {
+        guard let completedAt = sample.completedAt, completedAt <= next.firstSeenAt,
+              let seconds = sample.rawWindowSeconds, seconds == next.rawWindowSeconds, seconds > 0,
+              let start = sample.windowStart, let nextStart = next.windowStart,
+              AntigravityRefillEvidence.isSameNominalBoundary(start, nextStart)
+        else { return false }
+
+        let deadline: Date?
+        if AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
+            deadline = sample.resetDetails?.nextResetAt
+        } else if AntigravityRefillEvidence.isLowUsageLegacyRefill(sample) {
+            deadline = start.addingTimeInterval(TimeInterval(seconds))
+        } else {
+            return false
+        }
+        let nextDeadline = next.isCompleted
+            ? (next.resetDetails?.previousResetAt ?? nextStart.addingTimeInterval(TimeInterval(seconds)))
+            : next.windowEnd
+        return AntigravityRefillEvidence.isSameNominalBoundary(deadline, nextDeadline)
     }
 
     /// A ChatGPT Chat feature-allowance cycle whose usage never rose above
@@ -959,6 +999,9 @@ public actor SubscriptionHistoryStore {
             return .scheduledReset
         }
 
+        // A qualifying Antigravity drop has already returned above.
+        // Jitter must not strengthen a weak advance of the reset clock.
+        guard current.tool != .antigravity else { return nil }
         let usageDrop = max(0, current.lastUsedPercent - newUsedPercent)
         let usageThreshold = Self.materialRefillThreshold(previous: current.lastUsedPercent)
         if usageDrop >= Self.minimumWeakUsageDrop,
@@ -1049,7 +1092,10 @@ public actor SubscriptionHistoryStore {
     ) -> Date? {
         positions.lazy
             .map { samples[$0] }
-            .filter { $0.isCompleted && $0.windowEnd < before }
+            .filter {
+                $0.isCompleted && $0.windowEnd < before
+                    && !AntigravityRefillEvidence.isUncorroboratedStoredRefill($0)
+            }
             .map(\.windowEnd)
             .max()
     }
