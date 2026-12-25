@@ -27,6 +27,22 @@ final class AntigravityCLIQuotaFetcherTests: XCTestCase {
         XCTAssertNil(snapshot.buckets[3].resetAt)
     }
 
+    func testPrintModeUsageChoosesHighestUtilizationAcrossDuplicateSlots() throws {
+        let low = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.97,"reset_time":"2026-11-26T08:05:33Z"}"#
+        let high = #"{"id":"gemini-5h","window":"5h","remaining_fraction":0.93,"reset_time":"2026-11-26T09:05:33Z"}"#
+        for rows in [[low, high], [high, low]] {
+            let output = """
+            {"status":"SUCCESS","command":{"data":{"groups":[
+             {"name":"Gemini Models","buckets":[\(rows.joined(separator: ","))]}]}}}
+            """
+            let snapshot = try AntigravityResponseParser.parseCLIUsage(data: Data(output.utf8))
+            let bucket = try XCTUnwrap(snapshot.buckets.first)
+            XCTAssertEqual(snapshot.buckets.count, 1)
+            XCTAssertEqual(bucket.usedPercent, 7, accuracy: 0.001)
+            XCTAssertEqual(bucket.resetAt, ISO8601DateFormatter().date(from: "2026-11-26T09:05:33Z"))
+        }
+    }
+
     func testPrintModeUsageSurfacesFailureInsteadOfEmptyQuota() {
         XCTAssertThrowsError(try AntigravityResponseParser.parseCLIUsage(
             data: Data(#"{"status":"ERROR","error":"You are not signed in."}"#.utf8)

@@ -24,6 +24,8 @@ public actor SubscriptionHistoryStore {
         /// because they required a five-point usage drop. Optional keeps
         /// schema-v2 files backward compatible.
         var resetSignalRepairVersion: Int?
+        /// Coalesce Antigravity cycles split by same-deadline usage jitter.
+        var antigravityRefillRepairVersion: Int?
         /// One-time backfill for lanes that only became eligible once
         /// `supportedTools` grew. Separate from the two flags above because
         /// those record work that has already run to completion; this one
@@ -87,6 +89,7 @@ public actor SubscriptionHistoryStore {
     private static let saveThrottleInterval: TimeInterval = 30
     private static let maxFileBytes = 16 * 1024 * 1024
     private static let currentResetSignalRepairVersion = 1
+    private static let currentAntigravityRefillRepairVersion = 1
     /// Bump when a provider joins `supportedTools` after users already have
     /// history on disk, and list its tools under the new version below.
     private static let currentPromotedProviderBackfillVersion = 1
@@ -174,12 +177,15 @@ public actor SubscriptionHistoryStore {
             }
 
             var current = storage.samples[currentIndex]
-            if let reason = completionReason(
-                for: current,
-                newUsedPercent: used,
-                newResetAt: resetAt,
-                now: now
-            ) {
+            let receipts = quota.tool == .antigravity ? quota.resetCredits?.redemptions : nil
+            let receipt = receipts?.lazy.filter { event in
+                !event.isInferred && event.occurredAt > current.lastSeenAt && event.occurredAt <= now
+                    && (event.clears?.contains(bucket.id) ?? true)
+            }.max { $0.occurredAt < $1.occurredAt }
+            let inferredReason = completionReason(
+                for: current, newUsedPercent: used, newResetAt: resetAt, now: now
+            )
+            if let reason = receipt == nil ? inferredReason : .refillDetected {
                 current.resetDetails = QuotaResetDetails(
                     previousResetAt: current.windowEnd, nextResetAt: resetAt,
                     previousUsedPercent: current.lastUsedPercent, nextUsedPercent: used,
@@ -188,6 +194,7 @@ public actor SubscriptionHistoryStore {
                 )
                 current.completedAt = now
                 current.completionReason = reason
+                if let receipt { Self.markCreditReset(receipt, on: &current) }
                 // Classified before `windowEnd` is overwritten below: the reset
                 // this cycle was still carrying is one of the two inputs, and
                 // that is the last moment it exists.
@@ -266,11 +273,13 @@ public actor SubscriptionHistoryStore {
         )
         let needsPromotedBackfill = (storage.promotedProviderBackfillVersion ?? 0)
             < Self.currentPromotedProviderBackfillVersion
+        let needsAntigravityRefillRepair = (storage.antigravityRefillRepairVersion ?? 0)
+            < Self.currentAntigravityRefillRepairVersion
         let needsClassification = storage.samples.contains {
             $0.isCompleted && $0.resetKind == nil && !RetiredQuotaProviders.contains($0.tool)
         }
         guard needsLegacyImport || needsResetSignalRepair
-                || needsPromotedBackfill || needsClassification
+                || needsPromotedBackfill || needsClassification || needsAntigravityRefillRepair
         else { return }
 
         if needsLegacyImport {
@@ -327,9 +336,61 @@ public actor SubscriptionHistoryStore {
         // re-run a migration that had already finished — and a pass that knows
         // from its own data whether there is anything to do needs no version
         // at all.
-        classifyStoredResets(points, in: &storage)
+        if needsLegacyImport || needsResetSignalRepair || needsPromotedBackfill || needsClassification {
+            classifyStoredResets(points, in: &storage)
+        }
+        if needsAntigravityRefillRepair && !isFileUnreadable {
+            Self.repairAntigravityRefills(in: &storage.samples)
+            storage.antigravityRefillRepairVersion = Self.currentAntigravityRefillRepairVersion
+        }
         pruneInPlace(&storage, retentionDays: retentionDays, now: Date())
         save(storage)
+    }
+
+    private static func repairAntigravityRefills(in samples: inout [SubscriptionWindowSample]) {
+        let lanes = Dictionary(grouping: samples.indices.filter { samples[$0].tool == .antigravity }) { index in
+            SubscriptionHistoryKey(accountId: samples[index].accountId, bucketId: samples[index].bucketId)
+        }
+        var removed: Set<Int> = []
+        for lane in lanes.values {
+            let ordered = lane.sorted { samples[$0].firstSeenAt < samples[$1].firstSeenAt }
+            var lastCompletion: Date?
+            var repairInterval = false
+            for (offset, index) in ordered.enumerated() {
+                let sample = samples[index]
+                guard let completedAt = sample.completedAt else { continue }
+                if offset + 1 < ordered.count,
+                   AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
+                    let nextIndex = ordered[offset + 1]
+                    var next = samples[nextIndex]
+                    let nextDeadline = next.isCompleted ? next.resetDetails?.previousResetAt : next.windowEnd
+                    if let start = sample.windowStart, start == next.windowStart,
+                       sample.rawWindowSeconds == next.rawWindowSeconds,
+                       sample.resetDetails?.nextResetAt == nextDeadline,
+                       completedAt <= next.firstSeenAt {
+                        next.firstSeenAt = sample.firstSeenAt
+                        if sample.lastSeenAt > next.lastSeenAt {
+                            next.lastSeenAt = sample.lastSeenAt
+                            next.lastUsedPercent = sample.lastUsedPercent
+                        }
+                        next.peakUsedPercent = max(sample.peakUsedPercent, next.peakUsedPercent)
+                        next.observationCount += sample.observationCount
+                        samples[nextIndex] = next
+                        removed.insert(index)
+                        repairInterval = true
+                        continue
+                    }
+                }
+                if repairInterval {
+                    samples[index].intervalSeconds = lastCompletion.map { completedAt.timeIntervalSince($0) }
+                    repairInterval = false
+                }
+                lastCompletion = completedAt
+            }
+        }
+        if !removed.isEmpty {
+            samples = samples.enumerated().compactMap { removed.contains($0.offset) ? nil : $0.element }
+        }
     }
 
     /// A ChatGPT Chat feature-allowance cycle whose usage never rose above
@@ -381,7 +442,9 @@ public actor SubscriptionHistoryStore {
             var segmentStart = first.sampledAt
             for point in sorted.dropFirst() {
                 let currentUsed = clamp(point.usedPercent)
-                if Self.isMaterialRefill(previous: previous.usedPercent, peak: peak, current: currentUsed) {
+                if Self.isMaterialRefill(
+                    tool: first.tool, previous: previous.usedPercent, peak: peak, current: currentUsed
+                ) {
                     // The boundary is a boundary either way; only the record
                     // of it is skipped when one is already there.
                     if !skippingExisting || !hasNearbyCompletedSample(
@@ -872,6 +935,7 @@ public actor SubscriptionHistoryStore {
         now: Date
     ) -> SubscriptionWindowSample.CompletionReason? {
         if Self.isMaterialRefill(
+            tool: current.tool,
             previous: current.lastUsedPercent,
             peak: current.peakUsedPercent,
             current: newUsedPercent
@@ -990,10 +1054,13 @@ public actor SubscriptionHistoryStore {
             .max()
     }
 
-    private static func isMaterialRefill(previous: Double, peak: Double, current: Double) -> Bool {
+    private static func isMaterialRefill(tool: ToolType, previous: Double, peak: Double, current: Double) -> Bool {
         let normalizedPrevious = min(100, max(0, previous))
         let normalizedPeak = min(100, max(0, peak))
         let normalizedCurrent = min(100, max(0, current))
+        if tool == .antigravity {
+            return AntigravityRefillEvidence.isDecisiveDrop(previous: normalizedPrevious, current: normalizedCurrent)
+        }
         let threshold = materialRefillThreshold(previous: normalizedPrevious)
         return normalizedPrevious - normalizedCurrent >= threshold
             && normalizedPeak - normalizedCurrent >= threshold

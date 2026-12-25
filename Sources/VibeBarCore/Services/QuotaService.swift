@@ -1393,9 +1393,16 @@ public final class QuotaService: ObservableObject {
         observationsByAccountBucket = updated
     }
 
+    private static func isPublishableHistorySample(_ sample: SubscriptionWindowSample) -> Bool {
+        // A proven false boundary can outlive its neighbour on disk. Keep
+        // that fragment recoverable without publishing it as a reset.
+        !RetiredQuotaProviders.contains(sample.tool)
+            && !AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample)
+    }
+
     private func applyInitialSubscriptionHistory(_ samples: [SubscriptionWindowSample]) {
         var grouped: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:]
-        for sample in samples where !RetiredQuotaProviders.contains(sample.tool) {
+        for sample in samples where Self.isPublishableHistorySample(sample) {
             let key = SubscriptionHistoryKey(accountId: sample.accountId, bucketId: sample.bucketId)
             grouped[key, default: []].append(sample)
         }
@@ -1437,7 +1444,7 @@ public final class QuotaService: ObservableObject {
         featureResetHistory = await historyStore.allFeatureResets().filter { !RetiredQuotaProviders.contains($0.tool) }
         var grouped: [String: [SubscriptionWindowSample]] = [:]
         for sample in all
-        where !RetiredQuotaProviders.contains(sample.tool) && sample.accountId == quota.accountId && bucketIds.contains(sample.bucketId) {
+        where sample.accountId == quota.accountId && bucketIds.contains(sample.bucketId) && Self.isPublishableHistorySample(sample) {
             grouped[sample.bucketId, default: []].append(sample)
         }
         for bucketId in grouped.keys {

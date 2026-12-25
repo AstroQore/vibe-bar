@@ -345,7 +345,12 @@ enum AntigravityResponseParser {
                 let resetAt = bucket.resetTime.flatMap(parseDate).flatMap {
                     $0.timeIntervalSince1970 > 0 ? $0 : nil
                 }
-                bucketsBySlot[slot] = quotaBucket(slot: slot, remainingFraction: remainingFraction, resetAt: resetAt)
+                let candidate = quotaBucket(slot: slot, remainingFraction: remainingFraction, resetAt: resetAt)
+                // Match the desktop summary when multiple rows map to this slot.
+                if let current = bucketsBySlot[slot], current.usedPercent >= candidate.usedPercent {
+                    continue
+                }
+                bucketsBySlot[slot] = candidate
             }
         }
         let buckets = QuotaSummarySlot.displayOrder.compactMap { bucketsBySlot[$0] }

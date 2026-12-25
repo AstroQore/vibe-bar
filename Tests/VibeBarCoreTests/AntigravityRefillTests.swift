@@ -1,0 +1,192 @@
+import XCTest
+@testable import VibeBarCore
+
+final class AntigravityRefillTests: XCTestCase {
+    private let account = "synthetic-antigravity"
+    private let bucketID = "gemini_five_hour"
+    private let window = 18_000
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private var reset: Date { at(window) }
+
+    private func at(_ seconds: Int) -> Date { start.addingTimeInterval(TimeInterval(seconds)) }
+
+    private func point(_ seconds: Int, _ used: Double) -> FillTimelinePoint {
+        FillTimelinePoint(accountId: account, tool: .antigravity, bucketId: bucketID,
+                          slotStart: at(seconds), usedPercent: used, sampledAt: at(seconds),
+                          resetAt: reset, rawWindowSeconds: window)
+    }
+
+    private func observe(
+        _ store: SubscriptionHistoryStore, _ point: FillTimelinePoint, receipt: ResetCreditEvent? = nil
+    ) async {
+        var quota = AccountQuota(accountId: point.accountId, tool: point.tool, buckets: [
+            QuotaBucket(id: point.bucketId, title: "", shortLabel: "", usedPercent: point.usedPercent,
+                        resetAt: point.resetAt, rawWindowSeconds: point.rawWindowSeconds)
+        ], queriedAt: point.sampledAt)
+        quota.resetCredits = receipt.map { ResetCredits(availableCount: 0, redemptions: [$0]) }
+        await store.observe(quota, now: point.sampledAt)
+    }
+
+    private func fragment(
+        from first: Int, to last: Int, previous: Double, next: Double,
+        peak: Double, count: Int, nextReset: Date? = nil
+    ) -> SubscriptionWindowSample {
+        SubscriptionWindowSample(
+            accountId: account, tool: .antigravity, bucketId: bucketID, windowEnd: at(last),
+            windowStart: start, rawWindowSeconds: window, peakUsedPercent: peak, lastUsedPercent: previous,
+            observationCount: count, firstSeenAt: at(first), lastSeenAt: at(last - 300),
+            completedAt: at(last), completionReason: .refillDetected,
+            resetKind: nextReset == nil ? .earlyClockUnchanged : .onSchedule, intervalSeconds: 600,
+            resetDetails: QuotaResetDetails(previousResetAt: reset, nextResetAt: nextReset ?? reset,
+                previousUsedPercent: previous, nextUsedPercent: next,
+                observedAfter: at(last - 300), observedBefore: at(last))
+        )
+    }
+
+    private func writeLegacy(_ samples: [SubscriptionWindowSample], to url: URL) throws {
+        let rows = try JSONSerialization.jsonObject(with: JSONEncoder().encode(samples))
+        let file: [String: Any] = [
+            "schemaVersion": 2, "legacyTimelineImported": true, "resetSignalRepairVersion": 1,
+            "promotedProviderBackfillVersion": 1, "samples": rows
+        ]
+        try JSONSerialization.data(withJSONObject: file).write(to: url)
+    }
+
+    func testAntigravityJitterStaysInOneCycleInLiveHistoryAndReplay() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let live = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("live.json"))
+        let replay = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("replay.json"))
+        let weekly = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("weekly.json"))
+        let jitter = [4.07, 3.92, 3.15, 4.10, 4.10, 5.60, 7.08, 6.72, 6.86, 7.08, 5.43,
+                      5.43, 5.17, 4.84, 5.04, 4.57, 4.37, 3.98, 5.70, 4.98, 3.004, 1.49, 3.004]
+        let reads = jitter.enumerated().map { point($0.offset * 300, $0.element) }
+        for read in reads { await observe(live, read) }
+        let current = await live.allSamples()
+        XCTAssertEqual(current.count, 1)
+        XCTAssertEqual(current.first?.observationCount, jitter.count)
+        XCTAssertEqual(current.first?.peakUsedPercent, 7.08)
+
+        let timedReset = FillTimelinePoint(
+            accountId: account, tool: .antigravity, bucketId: bucketID,
+            slotStart: reset, usedPercent: 5, sampledAt: reset, resetAt: at(window * 2), rawWindowSeconds: window
+        )
+        await observe(live, timedReset)
+        await replay.importLegacyTimeline(reads + [timedReset], retentionDays: 3_650)
+        for store in [live, replay] {
+            let cycles = await store.allSamples().filter(\.isCompleted)
+            XCTAssertEqual(cycles.count, 1)
+            XCTAssertEqual(cycles.first?.resetKind, .onSchedule)
+            XCTAssertEqual(cycles.first?.observationCount, jitter.count)
+            XCTAssertEqual(cycles.filter(\.refilledEarly).count, 0)
+        }
+
+        for (index, used) in [4.39, 1.49, 1.65].enumerated() {
+            let time = at(index * 300)
+            await observe(weekly, FillTimelinePoint(
+                accountId: account, tool: .antigravity, bucketId: "gemini_weekly",
+                slotStart: time, usedPercent: used, sampledAt: time, resetAt: at(604_800), rawWindowSeconds: 604_800
+            ))
+        }
+        let weeklyCycles = await weekly.allSamples()
+        XCTAssertEqual(weeklyCycles.count, 1)
+        XCTAssertEqual(weeklyCycles.first?.isCompleted, false)
+    }
+
+    func testAntigravityRecordsNearEmptyDropAndExplicitReceiptOnSameClock() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let store = SubscriptionHistoryStore(fileURL: directory.appendingPathComponent("history.json"))
+        await observe(store, point(0, 75))
+        await observe(store, point(300, 0))
+        await observe(store, point(600, 4.39))
+        let receipt = ResetCreditEvent(id: "synthetic", occurredAt: at(750), clears: [bucketID])
+        await observe(store, point(900, 1.49), receipt: receipt)
+        await observe(store, point(1200, 1.65), receipt: receipt)
+        let cycles = await store.allSamples().filter(\.isCompleted)
+        XCTAssertEqual(cycles.map(\.resetKind), [.earlyClockUnchanged, .earlyClockUnchanged])
+        XCTAssertEqual(cycles.map(\.creditRedemptionDate), [nil, at(750)])
+    }
+
+    func testAntigravityRepairMergesChainsAndRetainsRealBoundariesAfterReopen() async throws {
+        let directory = try makeTemporaryVibeBarHome()
+        let url = directory.appendingPathComponent("legacy.json")
+        let real = fragment(from: 0, to: 600, previous: 75, next: 0, peak: 75, count: 2)
+        var redeemed = fragment(from: 3_000, to: 3_600, previous: 7, next: 5, peak: 7, count: 2)
+        redeemed.creditResetAt = at(3_500)
+        let falseA = fragment(from: 600, to: 1_200, previous: 4.39, next: 1.49, peak: 4.39, count: 2)
+        let falseB = fragment(from: 1_200, to: 2_100, previous: 5.6, next: 3, peak: 7.08, count: 3)
+        let falseC = fragment(from: 2_100, to: 3_000, previous: 3.15, next: 2.15, peak: 4.1, count: 3)
+        let activeJitter = fragment(from: 3_600, to: 4_200, previous: 4.39, next: 1.49, peak: 4.39, count: 2)
+        let active = SubscriptionWindowSample(
+            accountId: account, tool: .antigravity, bucketId: bucketID, windowEnd: reset,
+            windowStart: start, rawWindowSeconds: window, peakUsedPercent: 1.65, lastUsedPercent: 1.65,
+            observationCount: 2, firstSeenAt: at(4_200), lastSeenAt: at(4_500)
+        )
+        var otherLane = falseA
+        otherLane.accountId = "other-account"
+        try writeLegacy([falseB, real, active, falseA, otherLane, redeemed, falseC, activeJitter], to: url)
+        let store = SubscriptionHistoryStore(fileURL: url)
+        await store.importLegacyTimeline([], retentionDays: 3_650)
+        let all = await store.allSamples()
+        XCTAssertTrue(all.contains(otherLane))
+        let samples = all.filter { $0.accountId == account }.sorted { $0.firstSeenAt < $1.firstSeenAt }
+        XCTAssertEqual(samples.count, 3)
+        XCTAssertEqual(samples.filter(\.refilledEarly).count, 2)
+        XCTAssertEqual(samples.first, real)
+        let merged = try XCTUnwrap(samples.first { $0.creditRedemptionDate != nil })
+        XCTAssertEqual(merged.firstSeenAt, at(600))
+        XCTAssertEqual(merged.lastSeenAt, redeemed.lastSeenAt)
+        XCTAssertEqual(merged.peakUsedPercent, 7.08)
+        XCTAssertEqual(merged.lastUsedPercent, redeemed.lastUsedPercent)
+        XCTAssertEqual(merged.observationCount, 10)
+        XCTAssertEqual(merged.intervalSeconds, 3_000)
+        XCTAssertEqual(merged.resetDetails, redeemed.resetDetails)
+        XCTAssertEqual(samples.last?.firstSeenAt, at(3_600))
+        XCTAssertEqual(samples.last?.lastSeenAt, at(4_500))
+        XCTAssertEqual(samples.last?.observationCount, 4)
+        XCTAssertEqual(samples.last?.peakUsedPercent, 4.39)
+        XCTAssertEqual(samples.last?.isCompleted, false)
+
+        let persisted = try Data(contentsOf: url)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: persisted) as? [String: Any])
+        XCTAssertEqual(object["antigravityRefillRepairVersion"] as? Int, 1)
+        let reopened = SubscriptionHistoryStore(fileURL: url)
+        await reopened.importLegacyTimeline([], retentionDays: 3_650)
+        let reloaded = await reopened.allSamples()
+        XCTAssertEqual(reloaded, all)
+        XCTAssertEqual(try Data(contentsOf: url), persisted)
+    }
+
+    @MainActor
+    func testAntigravityHistoryPublishesOnlySupportedEarlyRefills() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let base = home.appendingPathComponent(".vibebar")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        let historyURL = base.appendingPathComponent("subscription_history.json")
+        let real = fragment(from: 0, to: 600, previous: 60, next: 0, peak: 60, count: 2)
+        let orphan = fragment(from: 600, to: 1200, previous: 4.39, next: 1.49, peak: 4.39, count: 2)
+        try writeLegacy([real, orphan], to: historyURL)
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: home)
+        await service.finishPersistence()
+        let key = SubscriptionHistoryKey(accountId: account, bucketId: bucketID)
+        XCTAssertEqual(service.historyByAccountBucket[key], [real])
+        let stored = await SubscriptionHistoryStore(fileURL: historyURL).allSamples()
+        XCTAssertEqual(stored, [real, orphan], "keep the observations when there is no neighbour to merge into")
+    }
+
+    func testAntigravityCapacityIgnoresJitterInRawReadsAndInOldCycles() {
+        let reads = [point(0, 4.39), point(300, 1.49), point(600, 1.65), point(900, 7.08), point(1200, 4.98)]
+        let staleCycle = fragment(from: 0, to: 300, previous: 4.39, next: 1.49, peak: 4.39, count: 1)
+        func count(from observations: [FillTimelinePoint], cycles: [SubscriptionWindowSample] = [],
+                   credits: [ResetCreditEvent] = []) -> QuotaCapacityEstimator.CountingStart {
+            QuotaCapacityEstimator.countingStart(accountId: account, bucketId: bucketID, windowStart: start,
+                now: at(1_800), observations: observations, cycles: cycles, redemptions: credits)
+        }
+        XCTAssertEqual(count(from: reads), .from(start))
+        XCTAssertEqual(count(from: reads, cycles: [staleCycle]), .from(start))
+        XCTAssertEqual(count(from: reads + [point(1500, 0)]), .from(at(1500)))
+        XCTAssertEqual(count(from: [point(0, 70), point(300, 55)]), .from(start))
+        XCTAssertEqual(count(from: [point(0, 70), point(300, 10)]), .from(at(300), baselineUsedPercent: 10))
+        let receipt = ResetCreditEvent(id: "synthetic", occurredAt: at(750), clears: [bucketID])
+        XCTAssertEqual(count(from: reads, cycles: [staleCycle], credits: [receipt]), .from(at(750)))
+    }
+}
