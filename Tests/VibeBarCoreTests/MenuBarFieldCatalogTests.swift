@@ -2,6 +2,17 @@ import XCTest
 @testable import VibeBarCore
 
 final class MenuBarFieldCatalogTests: XCTestCase {
+    func testKimiWeeklyRemainsSelectableWithTheExistingBucketID() {
+        let field = MenuBarFieldCatalog.field(
+            id: MenuBarFieldCatalog.fieldId(tool: .kimi, bucketId: "kimi.weekly"),
+            registry: .empty
+        )
+
+        XCTAssertEqual(field?.tool, .kimi)
+        XCTAssertEqual(field?.bucketId, "kimi.weekly")
+        XCTAssertTrue(MenuBarFieldCatalog.fieldProviderTools.contains(.kimi))
+    }
+
     func testDedicatedProviderMiniFieldsAreCatalogued() {
         // Gemini Web (jSf9Qc parser) only emits 5-hour and weekly
         // buckets — the per-model CLI ids the catalog used to carry
@@ -93,6 +104,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             + MenuBarFieldCatalog.grokFields + MenuBarFieldCatalog.cursorFields
             + MenuBarFieldCatalog.grokBotFields + MenuBarFieldCatalog.museFields
             + MenuBarFieldCatalog.museAgentFields + MenuBarFieldCatalog.devinFields + MenuBarFieldCatalog.mistralVibeFields
+            + MenuBarFieldCatalog.kimiFields
         XCTAssertEqual(sliced.map(\.id), all)
     }
 
