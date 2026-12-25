@@ -1183,7 +1183,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
                 if writable {
                     try await quota.publish(local: input.accounts, enabled: enabled, presentation: quotaPresentation(),
-                                            sharedPool: input.sharedPool, identityReady: ready, includeAmounts: false)
+                                            sharedPool: input.sharedPool, identityReady: ready)
                     try Task.checkCancellation()
                     try await quota.publishForecast(local: input.accounts, enabled: enabled, identityReady: ready)
                 }
