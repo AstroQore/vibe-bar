@@ -116,7 +116,7 @@ a successful update.
 ## More coding plans
 
 The Misc page keeps provider-specific quota semantics simple and scannable.
-Supported integrations include Copilot, OpenCode Go, Ollama Cloud, OpenRouter,
+Supported integrations include Copilot, OpenCode Go, Ollama Cloud, OpenRouter, DeepSeek,
 Kilo, Kiro, Zhipu GLM, Xiaomi MiMo, Kimi, MiniMax, iFlytek Spark, Alibaba
 Bailian, Volcengine Coding and Agent Plans, Tencent Hunyuan, Baidu Qianfan and
 Warp. Sign in through the app's own WebView, import a browser cookie, or paste

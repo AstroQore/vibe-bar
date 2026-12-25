@@ -173,6 +173,13 @@ public enum MockDataProvider {
                 extraUsageEnabled: true,
                 updatedAt: now
             )
+        case .deepSeek:
+            let wallets = [
+                APICreditWallet(unit: "CNY", observedAt: now, total: 60, toppedUp: 50, granted: 10),
+                APICreditWallet(unit: "USD", observedAt: now, total: 0, toppedUp: 0, granted: 0),
+            ]
+            return ProviderExtras(tool: .deepSeek, updatedAt: now,
+                                  apiCredits: APICredits(wallets: wallets, source: .officialAPI))
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             // Misc / partial-primary providers don't carry credits or
             // overage extras in the mock. The Cursor card surfaces
@@ -330,6 +337,8 @@ public enum MockDataProvider {
                 QuotaBucket(id: "monthly", title: "Monthly", shortLabel: "Monthly",
                             usedPercent: 14, resetAt: now.addingTimeInterval(14 * 24 * 3600), rawWindowSeconds: 2_592_000)
             ]
+        case .deepSeek:
+            buckets = []
         case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             // Misc providers' mock data lands in subsequent phases as
             // each adapter is wired up. For now return a single
@@ -354,7 +363,8 @@ public enum MockDataProvider {
             plan: account.plan,
             email: account.email,
             queriedAt: now,
-            error: nil
+            error: nil,
+            providerExtras: account.tool == .deepSeek ? sampleExtras(for: account.tool, now: now) : nil
         )
     }
 }

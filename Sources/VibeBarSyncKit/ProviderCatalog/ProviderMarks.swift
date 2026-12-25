@@ -167,6 +167,7 @@ extension ToolType {
         case .ollama:      return .ollama
         case .openRouter:  return .openRouter
         case .warp:        return .warp
+        case .deepSeek:    return .deepSeek
         case .noQuotaHarness: return nil
         }
     }
@@ -190,7 +191,7 @@ extension ToolType {
         switch self {
         case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .copilot, .cursor, .muse, .museAgent, .devin, .mistralVibe:
             return 1.25
-        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .deepSeek, .warp, .noQuotaHarness:
             return 1.36
         case .vercelTokenPass:
             return 1.0
@@ -233,6 +234,7 @@ extension ToolType {
         case .kiro:        return "command"
         case .ollama:      return "cloud"
         case .openRouter:  return "point.3.connected.trianglepath.dotted"
+        case .deepSeek:    return "fish"
         case .warp:        return "terminal.fill"
         case .noQuotaHarness: return "terminal"
         }

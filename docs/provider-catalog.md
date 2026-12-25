@@ -112,7 +112,7 @@ quota; another client may lay companies out however its surfaces need.
 | Ollama | `ollama` | misc | *not applicable* | *not applicable* |
 | OpenRouter | `openrouter` | misc | *not applicable* | *not applicable* |
 | Warp | `warp` | misc | *not applicable* | *not applicable* |
-| DeepSeek | `deepseek` | none (harnesses only) | *not applicable* | *unknown* (Q12) |
+| DeepSeek | `deepseek` | misc | *not applicable* | *not applicable* |
 
 ## OpenAI
 
@@ -278,6 +278,7 @@ last three columns are other names the code gives the same provider (`ToolType.d
 | Ollama | Ollama | `ollama` | *not applicable* | `ollama` | Ollama | `ollama` | Ollama | Ollama | Ollama |
 | OpenRouter | OpenRouter | `openrouter` | *not applicable* | `openRouter` | OpenRouter | `openrouter` | OpenRouter | OpenRouter | OpenRouter |
 | Warp | Warp | `warp` | *not applicable* | `warp` | Warp | `warp` | Warp | Warp | Warp |
+| DeepSeek | DeepSeek | `deepseek` | *not applicable* | `deepSeek` | DeepSeek | `deepseek` | DeepSeek | DeepSeek | DeepSeek |
 
 ## Harnesses with no tracked quota
 
@@ -372,6 +373,7 @@ another family's model is priced from that family's table at scan time
 | `ollama` | `ProviderIcon-ollama` | SubProvider Ollama | SubProvider Ollama |
 | `openrouter` | `ProviderIcon-openrouter` | SubProvider OpenRouter | SubProvider OpenRouter |
 | `warp` | `ProviderIcon-warp` | SubProvider Warp | SubProvider Warp |
+| `deepseek` | `ProviderIcon-deepseek` | SubProvider DeepSeek | SubProvider DeepSeek |
 
 ## Open questions
 
@@ -461,7 +463,7 @@ Codex's share labels (Desktop app, CLI, Exec, IDE extensions, Web, Mobile, ChatG
 
 **Q12. Harnesses with no tracked quota.** Status: *unknown*.
 
-OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek has no ToolType and no mark. The catalogue records a company and the ledger tool `noQuotaHarness`, with no SubProvider, for each.
+OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek Harness is filed under DeepSeek and uses its own placeholder. The catalogue records the ledger tool `noQuotaHarness`, with no SubProvider, for each. The DeepSeek API wallet is a separate quota source.
 
 - For each: "same company, no billing relation" (today), or a relation to a named SubProvider.
 - Give DeepSeek a company mark, or keep the harness placeholder.

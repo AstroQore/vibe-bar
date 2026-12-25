@@ -39,7 +39,7 @@ public enum MiscCookieSpecCatalog {
         // families, which carry their own dedicated credential paths.
         case .chatgptChat, .codex, .claude, .gemini, .antigravity, .grok, .muse,
              .copilot, .zai, .minimax, .volcengineAgentPlan,
-             .openCodeGo, .vercelTokenPass, .kilo, .kiro, .openRouter, .warp, .noQuotaHarness:
+             .openCodeGo, .vercelTokenPass, .kilo, .kiro, .openRouter, .deepSeek, .warp, .noQuotaHarness:
             return nil
         }
     }

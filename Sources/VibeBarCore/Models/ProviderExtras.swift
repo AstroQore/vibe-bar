@@ -5,6 +5,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let tool: ToolType
     public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
     public internal(set) var subscriptionCredits: SubscriptionCredits?
+    public let apiCredits: APICredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
     public let extraUsageLimitUSD: Double?      // overage cap
@@ -23,7 +24,8 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         updatedAt: Date = Date(),
         ollamaCredits: OllamaCreditUsage? = nil,
         tokenPass: TokenPassCredit? = nil,
-        subscriptionCredits: SubscriptionCredits? = nil
+        subscriptionCredits: SubscriptionCredits? = nil,
+        apiCredits: APICredits? = nil
     ) {
         self.tool = tool
         self.creditsRemainingUSD = creditsRemainingUSD
@@ -35,11 +37,33 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         self.ollamaCredits = ollamaCredits
         self.tokenPass = tokenPass
         self.subscriptionCredits = subscriptionCredits
+        self.apiCredits = apiCredits
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tool, creditsRemainingUSD, subscriptionCredits, apiCredits, creditsTopupURL
+        case extraUsageSpendUSD, extraUsageLimitUSD, extraUsageEnabled, updatedAt, ollamaCredits, tokenPass
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tool = try container.decode(ToolType.self, forKey: .tool)
+        creditsRemainingUSD = try container.decodeIfPresent(Double.self, forKey: .creditsRemainingUSD)
+        subscriptionCredits = try container.decodeIfPresent(SubscriptionCredits.self, forKey: .subscriptionCredits)
+        creditsTopupURL = try container.decodeIfPresent(URL.self, forKey: .creditsTopupURL)
+        extraUsageSpendUSD = try container.decodeIfPresent(Double.self, forKey: .extraUsageSpendUSD)
+        extraUsageLimitUSD = try container.decodeIfPresent(Double.self, forKey: .extraUsageLimitUSD)
+        extraUsageEnabled = try container.decode(Bool.self, forKey: .extraUsageEnabled)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        ollamaCredits = try container.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
+        tokenPass = try container.decodeIfPresent(TokenPassCredit.self, forKey: .tokenPass)
+        // An unsupported future wallet must not invalidate the cached quota.
+        apiCredits = try? container.decodeIfPresent(APICredits.self, forKey: .apiCredits)
     }
 
     public var hasAnyData: Bool {
         creditsRemainingUSD != nil || extraUsageSpendUSD != nil || subscriptionCredits != nil
-            || ollamaCredits?.hasReportedAmounts == true || tokenPass != nil
+            || ollamaCredits?.hasReportedAmounts == true || tokenPass != nil || apiCredits?.hasAmounts == true
     }
 }
 
