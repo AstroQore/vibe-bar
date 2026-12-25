@@ -240,6 +240,8 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     /// path that assembles the input from the in-memory stores.
     func trustedEvidence(for bucket: String, since cutoff: Int64? = nil) -> DeviceSyncQuotaEvidence? {
         guard var evidence = evidence[bucket] else { return nil }
+        evidence = .init(observations: evidence.observations,
+                         cycles: evidence.cycles.filter { !$0.isCompleted || $0.isStableCycle })
         if let cutoff, cutoff > 0 {
             let boundary = Date(timeIntervalSince1970: Double(cutoff))
             evidence = .init(observations: evidence.observations.filter { $0.sampledAt >= boundary },
@@ -251,10 +253,12 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
             observations: evidence.observations.filter { point in intervals.contains { $0.contains(point.sampledAt) } },
             cycles: evidence.cycles.filter { cycle in
                 intervals.contains { interval in
-                    // The refill is read separately from lastSeenAt and
-                    // contributes the cycle's end to the forecast lane.
+                    // The cycle, transition and confirmation must all
+                    // belong to one continuous trusted reading interval.
                     interval.contains(cycle.firstSeenAt) && interval.contains(cycle.lastSeenAt)
                         && (cycle.completedAt.map { interval.contains($0) } ?? true)
+                        && (cycle.resetDetails.map { interval.contains($0.observedBefore) } ?? true)
+                        && (cycle.resetConfirmedAt.map { interval.contains($0) } ?? true)
                 }
             }
         )

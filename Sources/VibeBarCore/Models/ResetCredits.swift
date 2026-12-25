@@ -189,7 +189,8 @@ public extension ResetCredits {
         previous: [ResetCreditToken],
         previousObservedAt: Date,
         current: [ResetCreditToken],
-        now: Date
+        now: Date,
+        replenishable: Bool = false
     ) -> [ResetCreditEvent] {
         guard now > previousObservedAt else { return [] }
         let currentByID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { lhs, _ in lhs })
@@ -199,12 +200,14 @@ public extension ResetCredits {
             let after = currentByID[token.id]?.remaining ?? 0
             let spent = token.remaining - after
             guard spent > 0 else { continue }
+            // Claude can report the same remaining count again after a rise.
+            // Group nearby inventory oscillations, preserving single-use token IDs.
+            let epoch = replenishable ? ":" + String(Int(floor(now.timeIntervalSince1970 / 2700))) : ""
             for index in 0..<spent {
                 events.append(ResetCreditEvent(
                     id: PrivacyPreservingHash.fileComponent(
                         prefix: "reset-inferred",
-                        rawValue: token.id + ":" + String(token.remaining - index) + ":"
-                            + String(Int(now.timeIntervalSince1970))),
+                        rawValue: token.id + ":" + String(token.remaining - index) + epoch),
                     occurredAt: now, inferred: true, observedAfter: previousObservedAt,
                     clears: token.clears))
             }

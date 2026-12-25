@@ -24,19 +24,13 @@ struct FillTimelineChart: View {
     @EnvironmentObject var quotaService: QuotaService
     @State private var hoveredIndex: Int?
 
-    /// The visible window memoized on the samples it was built from. Hovering
-    /// the strip writes `hoveredIndex`, which re-runs `body`, which used to
-    /// re-sort the bucket's whole retained history on every mouse move. A
-    /// reference box on purpose: filling it during `body` must not dirty view
-    /// state.
-    private final class CycleCache {
-        var key: SubscriptionHistoryKey?
-        var samples: [SubscriptionWindowSample] = []
-        var limit = 0
-        var visible: [SubscriptionWindowSample] = []
+    private struct StripInput: Equatable {
+        let key: SubscriptionHistoryKey
+        let revision: Int
+        let limit: Int
     }
-
-    @State private var cycleCache = CycleCache()
+    @State private var cycles: [SubscriptionWindowSample] = []
+    @State private var earlyCount = 0
     /// Strip width, updated only when it changes. The number of cycles worth
     /// drawing is a function of it.
     @State private var stripWidth: CGFloat = 0
@@ -89,7 +83,8 @@ struct FillTimelineChart: View {
     }
 
     var body: some View {
-        let cycles = visibleCycles(series: series, limit: maxCycles(forWidth: stripWidth))
+        let input = StripInput(key: .init(accountId: series.accountId, bucketId: series.bucket.id),
+                               revision: quotaService.resetJournalRevision, limit: maxCycles(forWidth: stripWidth))
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(L10n.ResetHistory.cardTitle)
@@ -104,30 +99,16 @@ struct FillTimelineChart: View {
                 .font(.system(size: max(8, density.subtitleFontSize - 3), design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            earlyRefillNote(cycles)
+            earlyRefillNote(earlyCount)
             axis(cycles)
         }
         .padding(.top, 4)
-    }
-
-    private func visibleCycles(
-        series: FillTimelineSeries,
-        limit: Int
-    ) -> [SubscriptionWindowSample] {
-        let key = SubscriptionHistoryKey(accountId: series.accountId, bucketId: series.bucket.id)
-        let samples = quotaService.historyByAccountBucket[key] ?? []
-        // An equality check over the retained samples is far cheaper than the
-        // sort plus the per-element date resolution it drives. The limit is
-        // part of the key: it moves with the strip's width.
-        if cycleCache.key == key, cycleCache.limit == limit, cycleCache.samples == samples {
-            return cycleCache.visible
+        .onChange(of: input, initial: true) { _, input in
+            let samples = quotaService.historyByAccountBucket[input.key] ?? []
+            let visible = Array(samples.sorted { cycleDate($0) < cycleDate($1) }.suffix(input.limit))
+            cycles = visible
+            earlyCount = visible.count { $0.countsAsEarlyRefill }
         }
-        let visible = Array(samples.sorted { cycleDate($0) < cycleDate($1) }.suffix(limit))
-        cycleCache.key = key
-        cycleCache.samples = samples
-        cycleCache.limit = limit
-        cycleCache.visible = visible
-        return visible
     }
 
     /// The strip: one bar per cycle, the early-refill dots above them and the
@@ -197,7 +178,9 @@ struct FillTimelineChart: View {
                     // its quota fills its track to the top, where a marker
                     // would be the same colour as the fill under it. Shrinks
                     // with the bar so it never overlaps its neighbour.
-                    if cycle.isCompleted && (cycle.refilledEarly || cycle.creditRedemptionDate != nil) {
+                    if cycle.hasObservationGap == true {
+                        context.draw(Image(systemName: "questionmark"), at: CGPoint(x: rect.midX, y: 6))
+                    } else if cycle.resetPresentation.showsMarker {
                         let kind = ResetJournalKind(cycle)
                         let diameter = min(12, barWidth)
                         let bounds = CGRect(x: rect.midX - diameter / 2, y: 0, width: diameter, height: diameter)
@@ -254,24 +237,11 @@ struct FillTimelineChart: View {
     }
 
     @ViewBuilder
-    private func earlyRefillNote(_ cycles: [SubscriptionWindowSample]) -> some View {
-        let early = cycles.filter(\.refilledEarly).count
+    private func earlyRefillNote(_ early: Int) -> some View {
         if early > 0 {
             Text(L10n.ResetHistory.earlyRefillCount(count: early))
             .font(.system(size: max(7.5, density.subtitleFontSize - 4), design: .rounded))
             .foregroundStyle(.quaternary)
-        }
-    }
-
-    /// What the provider did to the clock, when it did anything unusual. The
-    /// two early shapes mean opposite things, so the caption says which.
-    private func resetDescription(_ cycle: SubscriptionWindowSample) -> String? {
-        if cycle.creditRedemptionDate != nil { return L10n.ResetJournal.credit }
-        return switch cycle.resetKind {
-        case .earlyClockRestarted: L10n.ResetHistory.Reset.earlyClockRestarted
-        case .earlyClockUnchanged: L10n.ResetHistory.Reset.earlyClockUnchanged
-        case .earlyUnclear: L10n.ResetHistory.Reset.earlyUnclear
-        case .onSchedule, .unobserved, nil: nil
         }
     }
 
@@ -295,7 +265,7 @@ struct FillTimelineChart: View {
                 left: left
             )
         ]
-        if let note = resetDescription(cycle) { parts.append(note) }
+        if let note = cycle.resetPresentation.descriptionText { parts.append(note) }
         let samplingGap = completedAt.timeIntervalSince(cycle.lastSeenAt)
         if samplingGap >= 60,
            let duration = ResetCountdownFormatter.string(from: completedAt, now: cycle.lastSeenAt) {

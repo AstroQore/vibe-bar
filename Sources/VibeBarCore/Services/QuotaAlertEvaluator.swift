@@ -7,6 +7,8 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
     /// What the notification calls the account when the tool has several —
     /// already masked (`EmailMasker`). Nil names the provider alone.
     public var accountLabel: String?
+    public var redemptionStarts: [String: Date] = [:]
+    public var alertEpochs: [String: Date]
     public var buckets: [QuotaBucket]
     public var resetCredits: ResetCredits?
     /// A dollar balance, for providers that report one.
@@ -21,6 +23,8 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         tool: ToolType,
         accountLabel: String? = nil,
         buckets: [QuotaBucket],
+        alertEpochs: [String: Date] = [:],
+        redemptionStarts: [String: Date] = [:],
         resetCredits: ResetCredits? = nil,
         balanceUSD: Double? = nil,
         queriedAt: Date,
@@ -30,6 +34,8 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         self.tool = tool
         self.accountLabel = accountLabel
         self.buckets = buckets
+        self.redemptionStarts = redemptionStarts
+        self.alertEpochs = alertEpochs
         self.resetCredits = resetCredits
         self.balanceUSD = balanceUSD
         self.queriedAt = queriedAt
@@ -75,8 +81,11 @@ public struct QuotaAlertState: Codable, Equatable, Sendable {
         /// When the alert was recorded (sent, or silently baselined).
         public var at: Date
         /// The window's reset (or the credit's expiry) it was said for. Nil
-        /// for a balance, and for a window whose reset moves on its own.
+        /// for a balance or a pool without a fixed deadline.
         public var cycle: Date?
+        var lowCount: Int?
+        var lastLow: Date?
+        var firedUsage: Double?
 
         public init(at: Date, cycle: Date?) {
             self.at = at
@@ -122,8 +131,8 @@ public struct QuotaAlertEvaluation: Sendable, Equatable {
 ///    and (for thresholds) the threshold, and remembers the reset it was said
 ///    for. The same reset read again — within `sameCycleTolerance`, because
 ///    Codex quotes its reset from the read time — says nothing; a new reset
-///    is a new cycle. A window whose use falls back under a threshold is
-///    re-armed for it too, which covers a provider that reports no reset.
+///    is a new cycle. A same-clock redemption starts a new segment.
+///    Undated marks last until usage falls below the threshold.
 /// 3. **The first look is silent.** The first evaluation of an (account,
 ///    kind) pair after the feature or the kind is switched on only records
 ///    what is already true: enabling alerts at 90% used does not send "80%"
@@ -233,18 +242,60 @@ public enum QuotaAlertEvaluator {
             // The numbers of a window that already ended belong to that
             // window; the next read will show the new one.
             if let resetAt = bucket.resetAt, resetAt <= now { continue }
-            // A trailing-window reset moves on its own and is no cycle.
+            // Neither midnight nor a rolling window edge proves a refill.
             let cycle = bucket.hasRollingReset ? nil : bucket.resetAt
+            let start = snapshot.redemptionStarts[bucket.id]
             var crossed: [(threshold: Int, key: String)] = []
             for threshold in settings.usageThresholds {
-                let key = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
+                let base = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
                     .joined(separator: "|")
+                // Keep both groups through A→B→A. Existing marks use the
+                // unsuffixed key. A group keeps its first anchor despite drift.
+                let prefix = base + "|"
+                // Two tolerance bands can overlap. Prefer the nearest
+                // original deadline, breaking ties by the persisted key.
+                let match = marks.filter { key, mark in
+                    (key == base || key.hasPrefix(prefix)) && sameCycle(mark.cycle, cycle)
+                }.min { lhs, rhs in
+                    guard let cycle else { return lhs.key < rhs.key }
+                    let left = abs(lhs.value.cycle?.timeIntervalSince(cycle) ?? 0)
+                    let right = abs(rhs.value.cycle?.timeIntervalSince(cycle) ?? 0)
+                    return (left, lhs.key) < (right, rhs.key)
+                }
                 if bucket.usedPercent < Double(threshold) {
-                    marks.removeValue(forKey: key)
+                    guard let (key, mark) = match else { continue }
+                    if cycle == nil {
+                        marks[key] = nil
+                    } else if snapshot.queriedAt > (mark.lastLow ?? mark.at) {
+                        // Count distinct observations, never repeated evaluations
+                        // of the same cached snapshot. Ignore brief provider dips.
+                        let previous = mark.firedUsage ?? Double(threshold)
+                        let material = SubscriptionHistoryStore.isMaterialRefill(
+                            tool: snapshot.tool, previous: previous, peak: previous, current: bucket.usedPercent)
+                        if material {
+                            let count = (mark.lowCount ?? 0) + 1
+                            if count >= 3 {
+                                marks[key] = nil
+                            } else {
+                                marks[key]?.lowCount = count
+                                marks[key]?.lastLow = snapshot.queriedAt
+                            }
+                        } else {
+                            marks[key]?.lowCount = nil
+                            marks[key]?.lastLow = nil
+                        }
+                    }
                     continue
                 }
-                if let mark = marks[key], sameCycle(mark.cycle, cycle) { continue }
-                marks[key] = .init(at: now, cycle: cycle)
+                if let match, start.map({ $0 <= match.value.at }) ?? true {
+                    marks[match.key]?.lowCount = nil
+                    marks[match.key]?.lastLow = nil
+                    continue
+                }
+                let suffix = cycle.map { String($0.timeIntervalSince1970) } ?? "undated"
+                let key = match?.key ?? (marks[base] == nil ? base : prefix + suffix)
+                marks[key] = .init(at: now, cycle: match?.value.cycle ?? cycle)
+                marks[key]?.firedUsage = bucket.usedPercent
                 crossed.append((threshold, key))
             }
             // One read past two thresholds is one piece of news: the higher.

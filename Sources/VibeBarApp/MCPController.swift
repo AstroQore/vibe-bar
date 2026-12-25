@@ -202,6 +202,10 @@ final class MCPController: ObservableObject, MCPDataSource {
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
                 capacityByBucketID: capacity,
+                boundaries: selected == nil ? quota.buckets.reduce(into: [:]) { result, bucket in
+                    let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+                    result[bucket.id] = quotaService.historyByAccountBucket[key]?.first(where: \.isCompleted)
+                } : [:],
                 includeCreditAmounts: !environment.settingsStore.settings.costData.privacyModeEnabled,
                 capacityPrivacyMode: includeForecast && environment.settingsStore.settings.costData.privacyModeEnabled,
                 source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }

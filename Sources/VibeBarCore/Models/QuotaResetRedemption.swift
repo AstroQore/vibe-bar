@@ -28,7 +28,7 @@ public struct ResetCreditInventory: Codable, Hashable, Sendable {
 /// expose subscription-history samples to SwiftUI views as one
 /// dictionary. Bucket ids are stable across refreshes; account ids
 /// are already privacy-preserving hashes.
-public struct SubscriptionHistoryKey: Hashable, Sendable {
+public struct SubscriptionHistoryKey: Codable, Hashable, Sendable {
     public var accountId: String
     public var bucketId: String
 

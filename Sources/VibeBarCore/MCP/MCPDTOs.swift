@@ -67,6 +67,8 @@ public struct MCPQuotaForecastDTO: Codable, Equatable, Sendable {
 }
 
 public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
+    public var resetConfidence: String?
+    public var resetObservationGap: Bool?
     public let id: String
     public let title: String
     public let shortLabel: String
@@ -451,6 +453,7 @@ extension MCPQuotaAccountDTO {
         error: QuotaError?,
         forecastsByBucketID: [String: QuotaPaceForecast] = [:],
         capacityByBucketID: [String: QuotaCapacityEstimate] = [:],
+        boundaries: [String: SubscriptionWindowSample] = [:],
         includeCreditAmounts: Bool = true,
         capacityPrivacyMode: Bool = false,
         source: MCPQuotaSourceDTO? = nil
@@ -470,7 +473,12 @@ extension MCPQuotaAccountDTO {
                 } else {
                     capacity = capacityByBucketID[bucket.id]
                 }
-                return MCPQuotaBucketDTO(bucket: bucket, forecast: forecastsByBucketID[bucket.id], capacity: capacity)
+                var dto = MCPQuotaBucketDTO(bucket: bucket, forecast: forecastsByBucketID[bucket.id], capacity: capacity)
+                if let boundary = boundaries[bucket.id] {
+                    dto.resetConfidence = boundary.isStableCycle ? "stable" : "tentative"
+                    dto.resetObservationGap = boundary.hasObservationGap
+                }
+                return dto
             },
             queriedAt: quota.queriedAt,
             lastUpdated: lastUpdated,

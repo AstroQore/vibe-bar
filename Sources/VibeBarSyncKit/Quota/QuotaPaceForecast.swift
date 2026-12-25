@@ -164,7 +164,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
         let windowStart = resetAt.addingTimeInterval(-duration)
         let actual = clamp(bucket.usedPercent, 0, 100)
         let profile = ActivityProfile(heatmap: activityHeatmap, calendar: calendar)
-        let completed = cycles.filter(\.isCompleted)
+        let completed = cycles.filter(\.isStableCycle)
         // Build the hour table once, covering everything this pass will ask
         // about. `weight(from:to:)` grows the table on demand, and the store
         // hands completed cycles over newest-first, so the previous shape

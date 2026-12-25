@@ -60,7 +60,7 @@ package enum SyncQuotaForecast {
                 return [sampled, used, point.resetAt.flatMap(SyncQuotaWire.seconds) ?? 0, Int64(point.rawWindowSeconds ?? 0)]
             }
             let cycles = evidence.cycles.compactMap { cycle -> [Int64]? in
-                guard cycle.tool == tool, cycle.bucketId == bucket,
+                guard cycle.isStableCycle, cycle.tool == tool, cycle.bucketId == bucket,
                       let completed = cycle.completedAt.flatMap(SyncQuotaWire.seconds),
                       let first = SyncQuotaWire.seconds(cycle.firstSeenAt), let last = SyncQuotaWire.seconds(cycle.lastSeenAt),
                       let end = SyncQuotaWire.seconds(cycle.windowEnd), let peak = percent(cycle.peakUsedPercent) else { return nil }
