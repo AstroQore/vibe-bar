@@ -4386,9 +4386,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Cost: one range scan of `usage_events_tool_ts_idx` (`tool = ? AND ts
     /// BETWEEN ? AND ?`), filtered by harness and — for a model-scoped pool —
     /// a case-insensitive substring of the model, so the work is the rows of
-    /// one tool inside one window (a week at most) rather than the table. The
-    /// coverage half is two `MIN` lookups (the same index, and the rollup
-    /// primary key's day prefix) and one meta read. Request rows only: a
+    /// one tool inside one window (a week at most) rather than the table.
+    /// Local coverage uses two `MIN` lookups and the detail floor. Peers
+    /// establish coverage with eligible indexed detail in the same window.
+    /// Request rows only: a
     /// window start inside a folded day is reported through `detailFloorDay`
     /// and judged unreliable by the estimator rather than half counted.
     public func quotaWindowUsage(
@@ -4401,12 +4402,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         capacitySources: QuotaCapacitySources? = nil,
         windowStart: Date? = nil
     ) throws -> QuotaWindowLedgerUsage {
+        let startSecond = Int64(from.timeIntervalSince1970.rounded(.down))
+        let endSecond = Int64(to.timeIntervalSince1970.rounded(.down))
         var clauses = ["tool = ?", "ts >= ?", "ts < ?"]
-        var bindings: [Binding] = [
-            .text(tool.rawValue),
-            .integer(Int64(from.timeIntervalSince1970.rounded(.down))),
-            .integer(Int64(to.timeIntervalSince1970.rounded(.down)))
-        ]
+        var bindings: [Binding] = [.text(tool.rawValue), .integer(startSecond), .integer(endSecond)]
         if !harnesses.isEmpty {
             clauses.append("harness IN (\(placeholders(harnesses.count)))")
             bindings.append(contentsOf: harnesses.map { .text($0.rawValue) })
@@ -4435,7 +4434,6 @@ public actor UsageEventLedger: CostUsageEventSink {
         let peers = selectedPeers(attribution.devices).filter { $0 != scope?.localDevice && scope?.excludedDevices.contains($0) != true }
         var indexedDevices = peers
         if let scope, scope.published, !peers.isEmpty { indexedDevices.append(scope.localDevice) }
-        let endSecond = Int64(to.timeIntervalSince1970.rounded(.down))
         let nextLocal = try scalarText(
             "SELECT MIN(ts) FROM main.usage_events WHERE tool = ? AND ts >= ?",
             [.text(tool.rawValue), .integer(endSecond)]
@@ -4469,25 +4467,40 @@ public actor UsageEventLedger: CostUsageEventSink {
         // Mac's published copy when its original row is no longer present.
         // Raw rows can still supply unpublished detail and local-only IDs.
         var ids: Set<String> = []
+        var indexedStarts: [String: Date] = [:]
         func readIndexed() throws {
             guard !indexedDevices.isEmpty else { return }
+            // Rows before a refill can establish coverage inside the quota
+            // window. They contribute neither usage nor deduplication IDs.
+            var indexedBindings = bindings
+            indexedBindings[1] = .integer(Int64(min(windowStart ?? from, from).timeIntervalSince1970.rounded(.down)))
             let remote = try prepare(
                 """
-                SELECT native_id, fresh_input + output + cache_read + cache_creation, cost_micros, device
+                SELECT native_id, fresh_input + output + cache_read + cache_creation, cost_micros, device, ts
                   FROM device_usage.usage_remote_events
                  WHERE \(predicate) AND winner=1 AND native_id IS NOT NULL
                    AND device IN (\(placeholders(indexedDevices.count)))
                 """
             )
             defer { sqlite3_finalize(remote) }
-            bindAll(bindings + indexedDevices.map { .text($0) }, to: remote)
+            bindAll(indexedBindings + indexedDevices.map { .text($0) }, to: remote)
             while true {
                 let step = sqlite3_step(remote)
                 if step == SQLITE_DONE { return }
                 guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
-                guard let id = columnText(remote, 0), ids.insert(id).inserted else { continue }
-                add(sqlite3_column_int64(remote, 1), cost(remote, 2))
-                if let owner = columnText(remote, 3), owner != scope?.localDevice {
+                let second = sqlite3_column_int64(remote, 4)
+                let counted = second >= startSecond
+                if counted {
+                    guard let id = columnText(remote, 0), ids.insert(id).inserted else { continue }
+                    add(sqlite3_column_int64(remote, 1), cost(remote, 2))
+                }
+                guard let owner = columnText(remote, 3) else { continue }
+                let isPeer = owner != scope?.localDevice
+                if isPeer || counted {
+                    let date = Date(timeIntervalSince1970: TimeInterval(second))
+                    indexedStarts[owner] = min(indexedStarts[owner] ?? date, date)
+                }
+                if isPeer && counted {
                     usage.syncedRequests += 1
                     usage.contributingDevices.insert(owner)
                 }
@@ -4515,6 +4528,16 @@ public actor UsageEventLedger: CostUsageEventSink {
             add(sqlite3_column_int64(local, 2), cost(local, 3))
         }
         if scope?.published != true { try readIndexed() }
+        if usage.syncedRequests > 0 {
+            let starts = usage.contributingDevices.compactMap { indexedStarts[$0] }
+            let publishedLocalStart = scope.flatMap { indexedStarts[$0.localDevice] }
+            usage.earliestUsageAt = [usage.earliestUsageAt, publishedLocalStart, starts.min()].compactMap { $0 }.min()
+            let deadline = from.addingTimeInterval(QuotaCapacityEstimator.coverageSlackSeconds)
+            usage.syncedCoverageIsComplete = try quotaCapacityReady(for: tool)
+                && quotaCapacityScanIsComplete(for: tool)
+                && starts.count == usage.contributingDevices.count
+                && starts.allSatisfy { $0 <= deadline }
+        }
         usage.includesUnverifiedWriterUsage = !usage.contributingDevices.isDisjoint(with: attribution.writers)
         return usage
     }

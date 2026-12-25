@@ -93,6 +93,74 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(total.costMicros, 500_000)
     }
 
+    func testSyncedQuotaEstimateRequiresCoverageFromEachContributingPeer() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("SyncedCapacityCoverage")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let secondPeer = "00000000-0000-4000-8000-000000000012"
+        let windowStart = Date(timeIntervalSince1970: 1_767_225_600)
+        let start = windowStart.addingTimeInterval(600)
+        let end = start.addingTimeInterval(1_200)
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 20,
+                                 resetAt: windowStart.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+        let reading = AccountQuota(accountId: "synthetic", tool: .codex, buckets: [bucket], queriedAt: end)
+        let receipt = SyncQuotaReceipt(receivedAt: Int64(windowStart.timeIntervalSince1970),
+                                       accounts: ["codex": "portable"])
+        let sources = QuotaCapacitySources(reading: .init(reading), provider: "codex", tag: "portable",
+            fullDevices: [peer, secondPeer], receipts: [peer: [receipt], secondPeer: [receipt]],
+            writerDevices: [], writersMatchCurrentAccounts: false)
+        try await ledger.attachSyncedUsage(.init(url: url, localDevice: local,
+                                                devices: [peer, secondPeer], published: true))
+
+        func insert(_ owner: String, id: String, offset: TimeInterval, tokens: Int64,
+                    model: String = "gpt-5", winner: Int64 = 1) throws {
+            try db.run("""
+                INSERT INTO usage_remote_events (
+                    device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,day,model,
+                    fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+                ) VALUES (?,X'A1','fixture',0,1,0,?,'codex','codex',?,'2026-01-01',?,?,0,0,0,0,50,?)
+                """, [.text(owner), .text(id), .int(Int64(start.addingTimeInterval(offset).timeIntervalSince1970)),
+                       .text(model), .int(tokens), .int(winner)])
+        }
+        func estimate(synced: Bool = true) async throws -> QuotaCapacityEstimate {
+            let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex],
+                modelSubstrings: ["gpt"], from: start, to: end,
+                capacitySources: synced ? sources : nil, windowStart: windowStart)
+            return QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
+                privacyMode: false, countingStart: .from(start))
+        }
+
+        try insert(peer, id: "before-counting-start", offset: -60, tokens: 1_000)
+        try insert(peer, id: "counted", offset: 300, tokens: 60)
+        let beforeScan = try await estimate()
+        XCTAssertEqual(beforeScan.unreliableReason, .ledgerCoverage)
+
+        await ledger.scanPassFinished(tool: .codex, complete: true)
+        let peerOnly = try await estimate()
+        XCTAssertEqual(peerOnly.tokens, 300)
+        XCTAssertTrue(peerOnly.includesSyncedUsage)
+
+        let late = UsageLedgerFixtures.event(date: start.addingTimeInterval(400), model: "gpt-5",
+                                             input: 40, output: 0, harness: .codex)
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: [UsageLedgerFixtures.priced(late)]))
+        let combined = try await estimate()
+        XCTAssertEqual(combined.tokens, 500)
+        let localOnly = try await estimate(synced: false)
+        XCTAssertEqual(localOnly.unreliableReason, .ledgerCoverage)
+
+        try insert(secondPeer, id: "late-peer", offset: 500, tokens: 20)
+        try insert(secondPeer, id: "wrong-model", offset: 0, tokens: 2, model: "other")
+        try insert(secondPeer, id: "counted", offset: 0, tokens: 2, winner: 0)
+        let uncoveredPeer = try await estimate()
+        XCTAssertEqual(uncoveredPeer.unreliableReason, .ledgerCoverage)
+
+        try insert(secondPeer, id: "covered-peer", offset: 30, tokens: 20)
+        let coveredPeers = try await estimate()
+        XCTAssertEqual(coveredPeers.tokens, 700)
+    }
+
     func testQuotaWindowFallsBackWhenAnyProviderContributorIsUnattributed() async throws {
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("QuotaAttribution")
         defer { try? FileManager.default.removeItem(at: root) }

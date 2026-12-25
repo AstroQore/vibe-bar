@@ -75,9 +75,11 @@ public struct QuotaWindowLedgerUsage: Sendable, Equatable {
     public var unpricedRequests: Int
     public var tokens: Int64
     public var costMicros: Int64
-    /// Earliest usage the ledger has for the attributed tool and harnesses
-    /// (request rows or daily rollups), nil when it has none at all.
+    /// Earliest local evidence for the tool and harnesses, or earlier
+    /// request evidence from a contributing peer.
     public var earliestUsageAt: Date?
+    /// The local scan is ready and each contributing peer reaches the counting start.
+    var syncedCoverageIsComplete = false
     /// The oldest local day that still has request-level rows for the tool,
     /// as `yyyy-MM-dd`; nil when nothing was ever rolled up.
     public var detailFloorDay: String?
@@ -185,7 +187,7 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
 /// whether the query is worth running at all.
 public enum QuotaCapacityEstimator {
     public static let minimumUsedPercent = 5.0
-    /// A first local request within this of the window start still counts as
+    /// A first request this close to the counting start still counts as
     /// covering it: a window that starts on first use starts at that request.
     public static let coverageSlackSeconds: TimeInterval = 120
 
@@ -441,7 +443,8 @@ public enum QuotaCapacityEstimator {
         }
         let used = bucket.usedPercent
         guard let usage else { return .unreliable(.ledgerUnavailable, usedPercent: used, windowStart: windowStart) }
-        guard let earliest = usage.earliestUsageAt,
+        guard usage.syncedRequests == 0 || usage.syncedCoverageIsComplete,
+              let earliest = usage.earliestUsageAt,
               earliest <= start.addingTimeInterval(coverageSlackSeconds)
         else { return .unreliable(.ledgerCoverage, usedPercent: used, windowStart: windowStart) }
         // Request rows on and after the floor day only; a window starting on
