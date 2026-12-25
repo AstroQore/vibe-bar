@@ -7,6 +7,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
     /// What the notification calls the account when the tool has several —
     /// already masked (`EmailMasker`). Nil names the provider alone.
     public var accountLabel: String?
+    public var redemptionStarts: [String: Date] = [:]
     public var alertEpochs: [String: Date]
     public var buckets: [QuotaBucket]
     public var resetCredits: ResetCredits?
@@ -23,6 +24,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         accountLabel: String? = nil,
         buckets: [QuotaBucket],
         alertEpochs: [String: Date] = [:],
+        redemptionStarts: [String: Date] = [:],
         resetCredits: ResetCredits? = nil,
         balanceUSD: Double? = nil,
         queriedAt: Date,
@@ -32,6 +34,7 @@ public struct QuotaAlertSnapshot: Sendable, Equatable {
         self.tool = tool
         self.accountLabel = accountLabel
         self.buckets = buckets
+        self.redemptionStarts = redemptionStarts
         self.alertEpochs = alertEpochs
         self.resetCredits = resetCredits
         self.balanceUSD = balanceUSD
@@ -78,7 +81,7 @@ public struct QuotaAlertState: Codable, Equatable, Sendable {
         /// When the alert was recorded (sent, or silently baselined).
         public var at: Date
         /// The window's reset (or the credit's expiry) it was said for. Nil
-        /// for a balance, and for a window whose reset moves on its own.
+        /// for a balance. Undated windows use the end of the reading segment.
         public var cycle: Date?
 
         public init(at: Date, cycle: Date?) {
@@ -125,8 +128,8 @@ public struct QuotaAlertEvaluation: Sendable, Equatable {
 ///    and (for thresholds) the threshold, and remembers the reset it was said
 ///    for. The same reset read again — within `sameCycleTolerance`, because
 ///    Codex quotes its reset from the read time — says nothing; a new reset
-///    is a new cycle. A window whose use falls back under a threshold is
-///    re-armed for it too, which covers a provider that reports no reset.
+///    is a new cycle. A same-clock redemption starts a new segment.
+///    Without a fixed deadline, use the reading time and window length.
 /// 3. **The first look is silent.** The first evaluation of an (account,
 ///    kind) pair after the feature or the kind is switched on only records
 ///    what is already true: enabling alerts at 90% used does not send "80%"
@@ -227,20 +230,25 @@ public enum QuotaAlertEvaluator {
             // The numbers of a window that already ended belong to that
             // window; the next read will show the new one.
             if let resetAt = bucket.resetAt, resetAt <= now { continue }
-            // A trailing-window reset moves on its own and is no cycle.
-            let cycle = bucket.hasRollingReset ? nil : (snapshot.alertEpochs[bucket.id] ?? bucket.resetAt)
+            let span = TimeInterval(max(1, bucket.rawWindowSeconds ?? 86400))
+            let segment = floor(snapshot.queriedAt.timeIntervalSince1970 / span) + 1
+            let cycle = (bucket.hasRollingReset ? nil : bucket.resetAt)
+                ?? Date(timeIntervalSince1970: segment * span)
+            let start = snapshot.redemptionStarts[bucket.id]
             var crossed: [(threshold: Int, key: String)] = []
             for threshold in settings.usageThresholds {
-                let key = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
+                guard bucket.usedPercent >= Double(threshold) else { continue }
+                let base = [QuotaAlert.Kind.usageThreshold.rawValue, snapshot.accountId, bucket.id, String(threshold)]
                     .joined(separator: "|")
-                if bucket.usedPercent < Double(threshold) {
-                    if snapshot.alertEpochs[bucket.id] == nil || !sameCycle(marks[key]?.cycle, cycle) {
-                        marks.removeValue(forKey: key)
-                    }
-                    continue
+                // Keep both groups through A→B→A. Existing marks use the
+                // unsuffixed key. A group keeps its first anchor despite drift.
+                let prefix = base + "|"
+                let match = marks.first { key, mark in
+                    (key == base || key.hasPrefix(prefix)) && sameCycle(mark.cycle, cycle)
                 }
-                if let mark = marks[key], sameCycle(mark.cycle, cycle) { continue }
-                marks[key] = .init(at: now, cycle: cycle)
+                if let match, start.map({ $0 <= match.value.at }) ?? true { continue }
+                let key = match?.key ?? (marks[base] == nil ? base : prefix + String(cycle.timeIntervalSince1970))
+                marks[key] = .init(at: now, cycle: match?.value.cycle ?? cycle)
                 crossed.append((threshold, key))
             }
             // One read past two thresholds is one piece of news: the higher.
@@ -271,9 +279,8 @@ public enum QuotaAlertEvaluator {
                   bucket.remainingPercent >= minimumRemaining
             else { continue }
             let key = [QuotaAlert.Kind.unusedBeforeReset.rawValue, snapshot.accountId, bucket.id].joined(separator: "|")
-            let epoch = snapshot.alertEpochs[bucket.id] ?? resetAt
-            if let mark = marks[key], sameCycle(mark.cycle, epoch) { continue }
-            marks[key] = .init(at: now, cycle: epoch)
+            if let mark = marks[key], sameCycle(mark.cycle, resetAt) { continue }
+            marks[key] = .init(at: now, cycle: resetAt)
             out.append(QuotaAlert(
                 kind: .unusedBeforeReset, accountId: snapshot.accountId, tool: snapshot.tool,
                 accountLabel: snapshot.accountLabel, bucketId: bucket.id, bucketTitle: bucket.title,

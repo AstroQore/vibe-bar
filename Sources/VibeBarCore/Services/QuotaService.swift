@@ -62,14 +62,23 @@ public final class QuotaService: ObservableObject {
     /// Deduplication only. Thresholds and expiry always use the actual reading.
     public func alertEpochs(_ quota: AccountQuota) -> [String: Date] {
         var epochs: [String: Date] = [:]
+        for bucket in quota.buckets where !bucket.hasRollingReset { epochs[bucket.id] = bucket.resetAt }
+        return epochs
+    }
+
+    public func redemptionStarts(_ quota: AccountQuota) -> [String: Date] {
+        var starts: [String: Date] = [:]
         for bucket in quota.buckets {
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-            guard bucket.supportsForecast, !bucket.hasRollingReset,
-                  let cycles = historyByAccountBucket[key],
-                  let open = cycles.first(where: { !$0.isCompleted }) else { continue }
-            epochs[bucket.id] = open.alertDeadline ?? open.windowEnd
+            guard let end = bucket.resetAt, let cycles = historyByAccountBucket[key] else { continue }
+            starts[bucket.id] = cycles.compactMap { cycle -> Date? in
+                guard let details = cycle.resetDetails, cycle.creditRedemptionDate != nil,
+                      SubscriptionHistoryStore.deadlinesMatch(end, details.previousResetAt),
+                      SubscriptionHistoryStore.deadlinesMatch(end, details.nextResetAt) else { return nil }
+                return cycle.completedAt
+            }.max()
         }
-        return epochs
+        return starts
     }
 
     public func capacityCountingStart(for quota: AccountQuota, bucket: QuotaBucket,
@@ -190,6 +199,7 @@ public final class QuotaService: ObservableObject {
 
     private let adapters: [ToolType: any QuotaAdapter]
     private let mockProvider: () -> Bool
+    private let pollInterval: () -> Int
     private let retentionProvider: () -> Int
     private let refreshTimeoutSeconds: Double
     /// A timed-out adapter may ignore cancellation and keep running. Do not
@@ -202,6 +212,7 @@ public final class QuotaService: ObservableObject {
     public convenience init(
         adapters: [ToolType: any QuotaAdapter],
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -209,7 +220,7 @@ public final class QuotaService: ObservableObject {
         homeDirectory: String? = nil,
         persistQuotaSubjects: @escaping () -> Bool = { false }
     ) {
-        self.init(adapters: adapters, mockProvider: mockProvider, retentionProvider: retentionProvider,
+        self.init(adapters: adapters, mockProvider: mockProvider, pollInterval: pollInterval, retentionProvider: retentionProvider,
                   initialAccountIds: initialAccountIds, initialSubjectAccountIDs: initialSubjectAccountIDs,
                   refreshTimeoutSeconds: refreshTimeoutSeconds,
                   homeDirectory: homeDirectory, subjectStore: homeDirectory == nil ? .vault : nil,
@@ -219,6 +230,7 @@ public final class QuotaService: ObservableObject {
     init(
         adapters: [ToolType: any QuotaAdapter],
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -238,6 +250,7 @@ public final class QuotaService: ObservableObject {
         self.subjectWriteUptime = subjectWriteUptime
         self.adapters = adapters
         self.mockProvider = mockProvider
+        self.pollInterval = pollInterval
         self.retentionProvider = retentionProvider
         self.refreshTimeoutSeconds = max(0.01, refreshTimeoutSeconds)
         let base = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory ?? RealHomeDirectory.path)
@@ -306,6 +319,7 @@ public final class QuotaService: ObservableObject {
 
     public static func makeDefault(
         mockProvider: @escaping () -> Bool,
+        pollInterval: @escaping () -> Int = { 300 },
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
@@ -348,7 +362,7 @@ public final class QuotaService: ObservableObject {
                 .warp: WarpQuotaAdapter()
             ],
             mockProvider: mockProvider,
-            retentionProvider: retentionProvider,
+            pollInterval: pollInterval, retentionProvider: retentionProvider,
             initialAccountIds: initialAccountIds,
             initialSubjectAccountIDs: initialSubjectAccountIDs,
             persistQuotaSubjects: persistQuotaSubjects
@@ -1239,6 +1253,7 @@ public final class QuotaService: ObservableObject {
         // the inferred completed cycles used by reset history. Both paths
         // retain every bucket, including model-scoped limits.
         let retention = retentionProvider()
+        let poll = pollInterval()
         let quota = success
         enqueueReading(for: quota.accountId) { [weak self, isolatedPersistence] in
             // Every step below is deliberately actor work rather than main-actor
@@ -1262,7 +1277,7 @@ public final class QuotaService: ObservableObject {
                 sampledAt = now
             }
             await (isolatedPersistence?.fill ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
-            await (isolatedPersistence?.history ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention)
+            await (isolatedPersistence?.history ?? .shared).observe(sampledQuota, now: sampledAt, retentionDays: retention, pollSeconds: poll)
             if patchedBucket == nil {
                 self.sampledReadings[quota.accountId] = quota.readingID.map { ($0, sampledAt) }
             }

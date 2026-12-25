@@ -520,12 +520,16 @@ The subscription history actor serializes the percentage journal next to
 since the Foundation reference date. Each payload holds the reading UUID,
 account and bucket keys, provider, acceptance and query times, percentage,
 optional deadline and window length, idle and rolling flags and optional
-plan. A refresh appends in one transaction. A future, unreadable or damaged
-journal is left in place. No history writes go through AppSettings.
+plan and poll interval. A refresh appends in one transaction. A writable
+open recovers interrupted commits. A corrupt journal and its sidecars are
+quarantined together before rebuilding. Future schemas stay in place.
+Missing evidence freezes the saved projection and JSON writes continue. No history writes go through AppSettings.
 
 `ResetDerivation.swift` replays a lane from its open-cycle summary. The
 initial horizon is 72 hours with a day of overlap. Keep transitions that
-straddle the cut together. A successful JSON checkpoint precedes deletion
+straddle the cut together. Verify split replay against full replay before
+advancing a checkpoint, including when capacity is paused. Each lane
+retains all readings after its checkpoint. A successful JSON save precedes deletion
 and incremental vacuum. Explicit erase also removes the journal and the
 one-time migration backup. After quitting, rollback is possible by restoring
 the original JSON from the backup and setting the journal aside.
@@ -542,7 +546,8 @@ omit committed rows. Then run this binary directly, offline, from the checkout.
 The command previews the migration in memory and opens SQLite immutable
 and read-only. CSV bucket numbers are local to the report. Seconds are
 relative to the first history sample in each lane. Missing values stay
-blank. The audit cannot recover readings overwritten within a fill slot.
+blank. Append `--bucket-hint` to include the provider enum and a coarse
+window class without account or bucket identifiers. The audit cannot recover readings overwritten within a fill slot.
 
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,

@@ -110,14 +110,17 @@ final class QuotaAlertEvaluatorTests: XCTestCase {
         XCTAssertTrue(drifted.alerts.isEmpty)
     }
 
-    func testFallingBackUnderRearmsWithoutAReset() {
+    func testFallingBackUnderDoesNotRepeatWithinUndatedSegment() {
         let state = baselined([snapshot([bucket(used: 10, resetIn: nil)])])
         let first = run([snapshot([bucket(used: 85, resetIn: nil)])], state: state)
         XCTAssertEqual(first.alerts.count, 1)
         let low = run([snapshot([bucket(used: 5, resetIn: nil)])], state: first.state)
         XCTAssertTrue(low.alerts.isEmpty)
         let again = run([snapshot([bucket(used: 82, resetIn: nil)])], state: low.state)
-        XCTAssertEqual(again.alerts.count, 1)
+        XCTAssertTrue(again.alerts.isEmpty)
+        var later = snapshot([bucket(used: 85, resetIn: nil)])
+        later.queriedAt = now.addingTimeInterval(604800)
+        XCTAssertEqual(run([later], state: again.state, at: later.queriedAt).alerts.count, 1)
     }
 
     func testRetainedAndStaleReadingsNeitherAlertNorClear() {

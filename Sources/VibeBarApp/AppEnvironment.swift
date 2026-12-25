@@ -219,6 +219,7 @@ final class AppEnvironment: ObservableObject {
             mockProvider: { [weak settings] in
                 settings?.mockEnabled ?? false
             },
+            pollInterval: { [weak settings] in settings?.settings.refreshIntervalSeconds ?? 300 },
             retentionProvider: { [weak settings] in
                 settings?.settings.costData.retentionDays ?? CostDataSettings.defaultRetentionDays
             },
@@ -709,6 +710,7 @@ final class AppEnvironment: ObservableObject {
                     }
                     self.scheduleClaudeRoutineBudgetPatchIfNeeded(for: quota)
                 }
+                self.scheduleQuotaAlertEvaluation()
                 // Window estimates wait for `capacityEvidenceRevision`: this
                 // publish lands before the refresh's observations, cycles and
                 // credits do, and an estimate from them would still count the
@@ -730,8 +732,14 @@ final class AppEnvironment: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.scheduleCapacityEstimates()
-                self?.scheduleQuotaAlertEvaluation()
             }
+            .store(in: &cancellables)
+
+        // A delayed same-clock receipt can re-arm a threshold independently
+        // of the capacity estimator or the confidence of the preceding cycle.
+        service.$historyByAccountBucket
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleQuotaAlertEvaluation() }
             .store(in: &cancellables)
     }
 
@@ -1854,8 +1862,7 @@ extension AppEnvironment {
         let accounts = XSubscriptionPolicy.presentedAccounts(accountStore.accounts, grok: grokQuotaForXSubscription)
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
-            guard let quota = quotaService.localCachedQuota(for: account.id),
-                  quotaService.capacityEvidenceIsSettled(for: quota) else { return nil }
+            guard let quota = quotaService.localCachedQuota(for: account.id) else { return nil }
             let label: String? = (countsByTool[account.tool] ?? 0) > 1
                 ? account.email.map(EmailMasker.mask)
                 : nil
@@ -1864,7 +1871,7 @@ extension AppEnvironment {
                 tool: account.tool,
                 accountLabel: label,
                 buckets: quota.buckets,
-                alertEpochs: quotaService.alertEpochs(quota),
+                redemptionStarts: quotaService.redemptionStarts(quota),
                 resetCredits: quota.resetCredits,
                 balanceUSD: quota.providerExtras?.creditsRemainingUSD ?? quota.ollamaCredits?.balanceUSD,
                 queriedAt: quota.queriedAt,

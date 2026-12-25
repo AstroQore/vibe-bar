@@ -108,7 +108,11 @@ final class ResetRecoveryTests: XCTestCase {
             let json = try String(decoding: JSONEncoder().encode(rows), as: UTF8.self)
             try Data("{\"schemaVersion\":2,\"legacyTimelineImported\":true,\"samples\":\(json)}".utf8).write(to: file)
             let store = SubscriptionHistoryStore(fileURL: file)
-            await store.importLegacyTimeline([], retentionDays: 3_650)
+            let points = [repeatTime, repeatTime + 3600].map { t in
+                FillTimelinePoint(accountId: account, tool: tool, bucketId: bucket, slotStart: at(t),
+                    usedPercent: 0, sampledAt: at(t), resetAt: at(week + repeatTime), rawWindowSeconds: week)
+            }
+            await store.importLegacyTimeline(repeats ? points : [], retentionDays: 3_650)
             let samples = await store.allSamples()
             XCTAssertEqual(samples.count, 2)
             XCTAssertEqual(samples.first?.observationCount, repeats ? 28 : 25)
@@ -135,4 +139,44 @@ final class ResetRecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: quarantined), bad)
     }
 
+
+    func testRepeatedTargetKeepsFirstWithTimelineAndScheduledFragments() async throws {
+        for kind in [SubscriptionWindowSample.ResetKind.earlyClockRestarted, .onSchedule] {
+            let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+            let old = week - 212400
+            func closed(_ t: Int, _ before: Double, _ after: Double) -> SubscriptionWindowSample {
+                let drift = t == 0 ? 0.0 : 0.3
+                return SubscriptionWindowSample(accountId: account, tool: .antigravity, bucketId: bucket,
+                    windowEnd: at(t), rawWindowSeconds: week, peakUsedPercent: before, lastUsedPercent: before,
+                    observationCount: t == 0 ? 300 : 2, firstSeenAt: at(t == 0 ? -3600 : 300),
+                    lastSeenAt: at(t - 10), completedAt: at(t), completionReason: .refillDetected, resetKind: kind,
+                    resetDetails: .init(previousResetAt: at(old), nextResetAt: at(week).addingTimeInterval(drift),
+                        previousUsedPercent: before, nextUsedPercent: after, observedAfter: at(t-10), observedBefore: at(t)))
+            }
+            let next = SubscriptionWindowSample(accountId: account, tool: .antigravity, bucketId: bucket,
+                windowEnd: at(week), rawWindowSeconds: week, peakUsedPercent: 4, lastUsedPercent: 4,
+                observationCount: 500, firstSeenAt: at(600), lastSeenAt: at(250000))
+            let rows = [closed(0,6.95,0.29), closed(600,6.93,0.32), next]
+            let json = String(decoding: try JSONEncoder().encode(rows), as: UTF8.self)
+            try Data("{\"schemaVersion\":2,\"legacyTimelineImported\":true,\"samples\":\(json)}".utf8).write(to: file)
+            let points = [600,4200].map { t in
+                FillTimelinePoint(accountId: account, tool: .antigravity, bucketId: bucket, slotStart: at(t),
+                    usedPercent: 0.32, sampledAt: at(t), resetAt: at(week), rawWindowSeconds: week)
+            }
+            var saved: Data?
+            for _ in 0..<2 {
+                let store = SubscriptionHistoryStore(fileURL: file)
+                await store.importLegacyTimeline(points, retentionDays: 3650)
+                let result = await store.allSamples()
+                XCTAssertEqual(result.filter(\.isStableCycle).map(\.completedAt), [at(0)])
+                XCTAssertEqual(result.count,2)
+                XCTAssertEqual(result.first?.observationCount,302)
+                XCTAssertEqual(result.last?.peakUsedPercent,4)
+                if let confirmed = result.first?.resetConfirmedAt { XCTAssertLessThanOrEqual(confirmed,at(4200)) }
+                let bytes = try Data(contentsOf: file)
+                if let saved { XCTAssertEqual(bytes, saved) }
+                saved = bytes
+            }
+        }
+    }
 }

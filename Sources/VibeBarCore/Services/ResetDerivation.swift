@@ -15,6 +15,7 @@ struct ResetReading: Codable, Equatable, Sendable {
     let notStarted: Bool
     let rolling: Bool
     var plan: String? = nil
+    var pollSeconds: Int? = nil
 
     var key: SubscriptionHistoryKey { .init(accountId: account, bucketId: bucket) }
     var idle: Bool {
@@ -46,18 +47,29 @@ extension SubscriptionHistoryStore {
         var credits = receipts.sorted { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }
         var excluded = Set<Int>()
         var prior = previous
+        var missedCandidate = false
         for (i, r) in readings.enumerated() where !r.rolling && !excluded.contains(i) {
             guard var old = current else {
                 if let end = r.deadline { current = r.open(end) }
                 continue
             }
             guard r.at > old.lastSeenAt else { continue }
+            if old.awaitingAnchor == true {
+                if let end = r.deadline {
+                    anchor(&old, to: end, seconds: r.seconds)
+                    old.awaitingAnchor = nil
+                }
+                accumulate(r.used, now: r.at, in: &old)
+                current = old
+                continue
+            }
             let moved = r.deadline != nil && !deadlinesMatch(old.windowEnd, r.deadline)
-            let expired = r.at >= old.windowEnd && (moved || r.deadline == nil)
-                && old.peakUsedPercent > idle
             let drop = old.lastUsedPercent - r.used
             let material = isMaterialRefill(tool: r.tool, previous: old.lastUsedPercent,
                                              peak: old.peakUsedPercent, current: r.used)
+            let advanced = moved && (r.deadline ?? old.windowEnd) > old.windowEnd
+            let due = r.at >= old.windowEnd || (advanced && material && deadlinesMatch(r.at, old.windowEnd))
+            let expired = due && (advanced || r.deadline == nil) && old.peakUsedPercent > idle
             var details = QuotaResetDetails(previousResetAt: old.windowEnd, nextResetAt: r.deadline,
                 previousUsedPercent: old.lastUsedPercent, nextUsedPercent: r.used,
                 observedAfter: old.lastSeenAt, observedBefore: r.at, plan: r.plan)
@@ -88,22 +100,27 @@ extension SubscriptionHistoryStore {
                     // A→B→A. Keep the precursor intact for a later real drop.
                     continue
                 }
-                if !expired && proof.crossedAgain { continue }
-                if expired || (proof.second != nil && (proof.newAnchor != nil || credit != nil)) {
+                if !expired && proof.crossedAgain && credit == nil {
+                    missedCandidate = true
+                    continue
+                }
+                let empty = r.deadline == nil && r.used <= idle && proof.stable != nil
+                if expired || credit != nil || (proof.second != nil && (proof.newAnchor != nil || empty)) {
                     excluded.formUnion(proof.conflicts)
-                    let boundary = expired ? old.windowEnd : r.at
+                    let boundary = r.at
                     details.nextResetAt = r.deadline ?? proof.newAnchor
-                    let end = proof.newAnchor ?? r.deadline ?? old.windowEnd
-                    let gap = old.rawWindowSeconds.map {
+                    let end = proof.newAnchor ?? r.deadline ?? r.at
+                    let gap = missedCandidate || (old.rawWindowSeconds.map {
                         r.at.timeIntervalSince(old.windowEnd) >= Double($0)
-                    } ?? proof.crossedAgain
-                    let alertEnd = old.alertDeadline ?? old.windowEnd
+                    } ?? proof.crossedAgain)
+                    missedCandidate = false
+                    let confirmation = expired || credit != nil ? r.at : proof.stable
                     close(&old, details: details, at: boundary,
                           reason: expired ? .scheduledReset : .refillDetected, credit: credit,
-                          confirmedAt: gap ? nil : proof.stable)
+                          confirmedAt: gap ? nil : confirmation)
                     old.derivedAt = r.at
                     old.hasObservationGap = gap ? true : nil
-                    old.resetConfidence = gap || proof.stable == nil ? .tentative : .stable
+                    old.resetConfidence = gap || confirmation == nil ? .tentative : .stable
                     old.intervalSeconds = gap ? nil : prior.map { boundary.timeIntervalSince($0) }
                     old.alertDeadline = nil
                     old.estimatePaused = nil
@@ -114,8 +131,12 @@ extension SubscriptionHistoryStore {
                     prior = boundary
                     if let credit { credits.removeAll { $0.id == credit.id } }
                     var next = r.open(end)
-                    if !old.isStableCycle { next.alertDeadline = alertEnd }
-                    next.estimatePaused = gap || proof.second == nil ? true : nil
+                    if proof.newAnchor == nil {
+                        next.awaitingAnchor = true
+                        next.windowStart = nil
+                    }
+                    let nearStart = next.windowStart.map { abs(r.at.timeIntervalSince($0)) <= maximumPollGap } ?? false
+                    next.estimatePaused = gap && !nearStart ? true : nil
                     current = next
                     continue
                 }
@@ -128,7 +149,7 @@ extension SubscriptionHistoryStore {
             // A material fall on the same clock, without a receipt, gives
             // no defensible starting value for a whole-window projection.
             // A late receipt will replay this exact pair.
-            if material && !moved { old.estimatePaused = true }
+            if material && !moved && drop > 1 { old.estimatePaused = true }
             if moved, let end = r.deadline {
                 anchor(&old, to: end, seconds: r.seconds)
             }
@@ -162,11 +183,17 @@ extension SubscriptionHistoryStore {
         for j in rows.indices.dropFirst(i + 1) {
             let r = rows[j]
             if r.rolling { continue }
-            let returned = !r.idle && r.deadline != nil &&
-                deadlinesMatch(old.windowEnd, r.deadline) &&
-                (!same || (abs(r.used - old.lastUsedPercent) < abs(r.used - first.used) &&
-                    rows[(j + 1)...].prefix { $0.at.timeIntervalSince(r.at) <= rollbackGrace }
-                        .contains { abs($0.used - first.used) < abs($0.used - old.lastUsedPercent) }))
+            // Ignore only an isolated jump to the old value bracketed
+            // by low readings. A monotonic burn is real usage.
+            if same, j + 1 < rows.count,
+               abs(r.used - old.lastUsedPercent) <= idle,
+               abs(rows[j-1].used - first.used) <= idle,
+               abs(rows[j+1].used - first.used) <= idle,
+               rows[j+1].at.timeIntervalSince(rows[j-1].at) <= rollbackGrace {
+                proof.conflicts.append(j)
+                continue
+            }
+            let returned = !same && !r.idle && r.deadline != nil && deadlinesMatch(old.windowEnd, r.deadline)
             if returned {
                 proof.conflicts.append(j)
                 if scheduled { since = r.at; last = r.at; continue }
@@ -177,7 +204,10 @@ extension SubscriptionHistoryStore {
                 if r.at.timeIntervalSince(first.at) > rollbackGrace { break }
                 continue
             }
-            if !scheduled && first.deadline == nil && r.at >= old.windowEnd && proof.second == nil {
+            let continuingEmpty = first.used <= idle && r.used <= idle && r.deadline == nil &&
+                r.at.timeIntervalSince(last) <= max(maximumPollGap, 2 * TimeInterval(r.pollSeconds ?? 300))
+            if !scheduled && first.deadline == nil && r.at >= old.windowEnd &&
+                proof.second == nil && !continuingEmpty {
                 proof.crossedAgain = true
                 break
             }
@@ -196,7 +226,8 @@ extension SubscriptionHistoryStore {
                 same = deadlinesMatch(old.windowEnd, d)
                 if same && !scheduled && first.deadline == nil { proof.reverted = true; break }
             }
-            if r.at.timeIntervalSince(last) > maximumPollGap { since = r.at }
+            let gapLimit = max(maximumPollGap, 2 * TimeInterval(r.pollSeconds ?? 300))
+            if r.at.timeIntervalSince(last) > gapLimit { since = r.at }
             last = r.at
             if r.at.timeIntervalSince(first.at) >= confirmationDelay, proof.second == nil {
                 proof.second = r.at

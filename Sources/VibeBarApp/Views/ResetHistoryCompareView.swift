@@ -304,6 +304,7 @@ struct ResetHistoryCompareCard: View {
     /// Workbench page, and only one of those is a function of the popover.
     @State private var cardWidth: CGFloat = 0
     private struct ComparisonInput: Equatable {
+        let language = LanguageStamp.current
         let history: Int
         let readings: UInt64
         let sync: UInt64

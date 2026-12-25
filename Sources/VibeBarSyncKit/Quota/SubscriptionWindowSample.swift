@@ -70,6 +70,8 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
     public var derivedAt: Date?
     public var alertDeadline: Date?
     public var estimatePaused: Bool?
+    /// A local empty pool has no anchor until first use.
+    package var awaitingAnchor: Bool?
     public var isStableCycle: Bool {
         isCompleted && hasObservationGap != true && resetConfidence != .tentative
             && (!refilledEarly || resetConfirmedAt != nil || creditRedemptionDate != nil)

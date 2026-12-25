@@ -70,7 +70,6 @@ public actor SubscriptionHistoryStore {
     private var isFileUnreadable = false
     private var cachedStorage: Storage?
     private var needsOriginalBackup = false
-    private var lastSweep: Date?
     /// Positions in `cachedStorage.samples`, keyed by account + bucket.
     ///
     /// Retention is commonly unlimited, so the array only ever grows — a
@@ -88,7 +87,7 @@ public actor SubscriptionHistoryStore {
     static let rollbackGrace: TimeInterval = 45 * 60
     static let confirmationDelay: TimeInterval = 60
     static let idle = 0.5
-    private static let currentBoundaryRepairVersion = 3
+    private static let currentBoundaryRepairVersion = 4
 
     private static let storageSchemaVersion = 2
     private static let saveThrottleInterval: TimeInterval = 30
@@ -144,7 +143,8 @@ public actor SubscriptionHistoryStore {
     public func observe(
         _ quota: AccountQuota,
         now: Date = Date(),
-        retentionDays: Int = CostDataSettings.defaultRetentionDays
+        retentionDays: Int = CostDataSettings.defaultRetentionDays,
+        pollSeconds: Int = 300
     ) {
         guard Self.supportedTools.contains(quota.tool) else { return }
 
@@ -159,25 +159,18 @@ public actor SubscriptionHistoryStore {
             return ResetReading(id: id, account: quota.accountId, tool: quota.tool, bucket: bucket.id,
                                 at: now, queried: quota.queriedAt, used: clamp(bucket.usedPercent),
                                 deadline: bucket.resetAt, seconds: bucket.rawWindowSeconds,
-                                notStarted: bucket.notStarted, rolling: bucket.hasRollingReset, plan: quota.plan)
+                                notStarted: bucket.notStarted, rolling: bucket.hasRollingReset, plan: quota.plan, pollSeconds: pollSeconds)
         }
         guard dirty || !batch.isEmpty else { return }
         journal.append(batch)
         var keys = Set(batch.map(\.key))
-        // Advance inactive lanes too, before a global retention sweep can
-        // remove evidence still needed to reconstruct their open cycle.
-        if lastSweep.map({ now.timeIntervalSince($0) >= 3600 }) ?? true {
-            keys.formUnion(journal.rows.keys)
-            lastSweep = now
-        }
         if priorReceipts != storage.redemptions {
-            // Late receipts can also explain pre-upgrade rows. Derived
-            // boundaries are matched only by replay, never edited in place.
+            // Match frozen cycles in place. Replay owns the recent tail.
             let receipts = (storage.redemptions ?? []).filter { $0.accountId == quota.accountId }.map(\.credit)
             _ = attachResetCredits(receipts, accountId: quota.accountId, storage: &storage, index: index)
             keys.formUnion(journal.rows.keys.filter { $0.accountId == quota.accountId })
         }
-        replay(keys, in: &storage)
+        replay(keys, in: &storage, now: now)
         pruneInPlace(&storage, retentionDays: retentionDays, now: now)
         save(storage, immediately: dirty)
     }
@@ -185,22 +178,35 @@ public actor SubscriptionHistoryStore {
     private struct Checkpoint: Codable {
         var through: Date
         var open: SubscriptionWindowSample?
+        var firstTailID: UUID?
+        var ignoredFuture: Set<UUID>?
     }
 
-    private func replay(_ keys: Set<SubscriptionHistoryKey>, in storage: inout Storage) {
+    private func replay(_ keys: Set<SubscriptionHistoryKey>, in storage: inout Storage, now: Date? = nil) {
         let index = Self.buildIndex(storage.samples)
-        let newest = journal.rows.values.compactMap { $0.last?.at }.max()
+        // A corrected clock only invalidates future rows in the lane
+        // receiving the correction. Never impose a saved upper bound on
+        // recovery: a later commit can legitimately follow a long sleep.
+        let ceiling = now?.addingTimeInterval(3600) ?? .distantFuture
         var replaced = Set<Int>()
         var additions: [SubscriptionWindowSample] = []
         if storage.checkpoints == nil { storage.checkpoints = [:] }
         for key in keys.sorted(by: { ($0.accountId, $0.bucketId) < ($1.accountId, $1.bucketId) }) {
-            guard let rows = journal.rows[key], let latest = rows.last else { continue }
+            guard let rows = journal.rows[key], !rows.isEmpty else { continue }
             let positions = index[key] ?? []
             let active = positions.first { !storage.samples[$0].isCompleted }.map { storage.samples[$0] }
+            // Only derived rows came from this journal. A legacy completion
+            // may coincide with the first observation of the next window.
             var checkpoint = storage.checkpoints?[key] ?? Checkpoint(
-                through: active?.lastSeenAt ?? .distantPast, open: active)
-            let tail = rows.filter { $0.at > checkpoint.through }
-            guard !tail.isEmpty else { continue }
+                through: active?.lastSeenAt ?? positions.compactMap { storage.samples[$0].derivedAt }.max() ?? .distantPast,
+                open: active)
+            if let last = rows.last, last.at > ceiling {
+                var ignored = checkpoint.ignoredFuture ?? []
+                ignored.formUnion(rows.reversed().prefix { $0.at > ceiling }.map(\.id))
+                checkpoint.ignoredFuture = ignored
+            }
+            let tail = rows.filter { $0.at > checkpoint.through && checkpoint.ignoredFuture?.contains($0.id) != true }
+            guard let latest = tail.last else { continue }
             let frozen = positions.filter {
                 let s = storage.samples[$0]
                 return s.isCompleted && (s.derivedAt.map { $0 <= checkpoint.through } ?? true)
@@ -214,25 +220,41 @@ public actor SubscriptionHistoryStore {
                 .map(\.credit), samples: storage.samples, positions: frozen)
             let cycles = Self.derive(seed: checkpoint.open, readings: tail, receipts: events, previous: previous)
             additions += cycles
-            // Advance only at a safe cut. If the cut falls in an alternating
-            // run, retain the whole transition (including its first drop).
-            var cut = (newest ?? latest.at).addingTimeInterval(-Self.replayWindow)
-            if tail[0].at < cut && cut.timeIntervalSince(checkpoint.through) >= 3600 {
-                for cycle in cycles {
-                    guard let time = cycle.derivedAt, time <= cut else { continue }
-                    if (cycle.resetConfirmedAt ?? time.addingTimeInterval(Self.rollbackGrace)) > cut {
-                        cut = min(cut, cycle.resetDetails?.observedAfter ?? time.addingTimeInterval(-1))
-                    }
+            // Compare the split replay with the unsplit one. A rejected
+            // flip can disappear completely from the final boundaries.
+            // A single forward clock jump cannot checkpoint itself.
+            let newest = latest.at
+            var cut = min(newest.addingTimeInterval(-Self.replayWindow),
+                          tail.dropLast().last?.at ?? .distantPast)
+            // A tentative early boundary may still gather continuous proof
+            // after sleep. Keep its predecessor until the candidate expires.
+            for cycle in cycles where cycle.refilledEarly && cycle.resetConfidence == .tentative &&
+                cycle.hasObservationGap != true {
+                if let d = cycle.resetDetails, (d.nextResetAt ?? .distantFuture) >= newest {
+                    cut = min(cut, d.observedAfter)
                 }
+            }
+            if tail[0].at < cut && cut.timeIntervalSince(checkpoint.through) >= 3600 {
                 let prefix = tail.prefix { $0.at <= cut }
-                if let last = prefix.last {
-                    let summary = Self.derive(seed: checkpoint.open, readings: Array(prefix),
-                                              receipts: events, previous: previous).last
-                    if summary?.estimatePaused != true || last.at < cut.addingTimeInterval(-86400) {
-                        checkpoint = Checkpoint(through: last.at, open: summary)
+                let head = Self.derive(seed: checkpoint.open, readings: Array(prefix),
+                                       receipts: events, previous: previous)
+                if let last = prefix.last, let summary = head.last, summary.lastSeenAt == last.at,
+                   cycles.starts(with: head.dropLast()) {
+                    let spent = Set(head.compactMap(\.creditResetID))
+                    let rest = Self.derive(seed: summary, readings: Array(tail.dropFirst(prefix.count)),
+                                           receipts: events.filter { !spent.contains($0.id) },
+                                           previous: head.dropLast().last?.completedAt ?? previous)
+                    if cycles.dropFirst(head.count - 1).elementsEqual(rest) {
+                        checkpoint.through = last.at
+                        checkpoint.open = summary
+                        if checkpoint.ignoredFuture != nil {
+                            let remaining = Set(rows.lazy.filter { $0.at > last.at }.map(\.id))
+                            checkpoint.ignoredFuture = checkpoint.ignoredFuture?.intersection(remaining)
+                        }
                     }
                 }
             }
+            checkpoint.firstTailID = tail.first { $0.at > checkpoint.through }?.id
             storage.checkpoints?[key] = checkpoint
         }
         if !replaced.isEmpty {
@@ -347,7 +369,7 @@ public actor SubscriptionHistoryStore {
             Self.corroborate(points, in: &storage.samples)
             Self.repairRepeatedBoundaries(in: &storage.samples)
             for i in storage.samples.indices where storage.samples[i].derivedAt == nil &&
-                storage.samples[i].resetConfirmedAt != nil {
+                storage.samples[i].refilledEarly && storage.samples[i].resetConfirmedAt != nil {
                 storage.samples[i].resetConfidence = .stable
             }
             storage.boundaryRepairVersion = Self.currentBoundaryRepairVersion
@@ -378,6 +400,12 @@ public actor SubscriptionHistoryStore {
             for (pos, index) in ordered.enumerated() {
                 var s = samples[index]
                 guard let time = s.completedAt, s.derivedAt == nil else { continue }
+                guard s.refilledEarly else {
+                    if s.resetKind == .onSchedule && s.resetConfidence == .tentative && s.hasObservationGap != true {
+                        samples[index].resetConfidence = nil
+                    }
+                    continue
+                }
                 let slot = UsageTimelineSlotPolicy.slotSeconds(windowSeconds: s.rawWindowSeconds)
                 let limit = slot * 2
                 let after = series.firstIndex { $0.sampledAt >= time.addingTimeInterval(-1) }
@@ -433,9 +461,9 @@ public actor SubscriptionHistoryStore {
             var originalSuccessors: [SubscriptionWindowSample] = []
             for (offset, index) in ordered.enumerated() {
                 let sample = samples[index]
-                let early = sample.completionReason == .refillDetected && sample.refilledEarly
-                if sample.derivedAt == nil, early, sample.creditRedemptionDate == nil, sample.resetConfirmedAt == nil,
-                   offset + 1 < ordered.count, let details = sample.resetDetails {
+                let canRepeat = sample.derivedAt == nil && (sample.refilledEarly ||
+                    (sample.resetKind == .onSchedule && sample.completionReason == .refillDetected))
+                if canRepeat, sample.creditRedemptionDate == nil, let details = sample.resetDetails {
                     if let firstBoundary, let first = samples[firstBoundary].resetDetails,
                        let firstTime = samples[firstBoundary].completedAt, let time = sample.completedAt,
                        time >= firstTime, time.timeIntervalSince(firstTime) <= rollbackGrace {
@@ -447,19 +475,24 @@ public actor SubscriptionHistoryStore {
                             && !deadlinesMatch(details.previousResetAt, first.nextResetAt)
                             && abs(first.previousUsedPercent - details.previousUsedPercent) <= idle
                         let separateOldAnchor = !deadlinesMatch(first.previousResetAt, first.nextResetAt)
-                        if separateOldAnchor && (sparseOldAnchor || (sameOldAnchor &&
+                        let sameTarget = first.nextResetAt != nil && deadlinesMatch(first.nextResetAt, details.nextResetAt)
+                        if separateOldAnchor && (sameTarget || sparseOldAnchor || (sameOldAnchor &&
                             matchesOldState(first, used: details.previousUsedPercent, deadline: details.previousResetAt))) {
                             // The fragment contains old-state usage observed
                             // after the boundary. Preserve the predecessor's
                             // transition timestamps and last pre-reset read.
                             samples[firstBoundary].peakUsedPercent = max(samples[firstBoundary].peakUsedPercent, sample.peakUsedPercent)
                             samples[firstBoundary].observationCount += sample.observationCount
+                            if samples[firstBoundary].refilledEarly, samples[firstBoundary].resetConfirmedAt == nil {
+                                samples[firstBoundary].resetConfirmedAt = sample.resetConfirmedAt
+                            }
                             removed.insert(index)
                             repaired = true
                             continue
                         }
                     }
-                    if sample.resetKind == .earlyClockUnchanged, sample.peakUsedPercent <= 1,
+                    if offset + 1 < ordered.count, sample.resetConfirmedAt == nil,
+                       sample.resetKind == .earlyClockUnchanged, sample.peakUsedPercent <= 1,
                        deadlinesMatch(details.previousResetAt, details.nextResetAt),
                        details.previousUsedPercent <= 1, details.nextUsedPercent <= idle {
                         tinyFragments.append(index)
@@ -474,7 +507,7 @@ public actor SubscriptionHistoryStore {
                 tinyFragments.removeAll()
                 survivors.append(index)
                 originalSuccessors.append(sample)
-                firstBoundary = early ? index : nil
+                firstBoundary = canRepeat ? index : nil
                 if let completedAt = sample.completedAt,
                    !AntigravityRefillEvidence.isUncorroboratedStoredRefill(sample) {
                     if repaired && sample.hasObservationGap != true {
@@ -501,7 +534,7 @@ public actor SubscriptionHistoryStore {
                     let dropped = sample.resetDetails.map { $0.previousUsedPercent > $0.nextUsedPercent } ?? false
                     if dropped, !returnedToOldAnchor, next.observationCount >= 2,
                        next.lastSeenAt.timeIntervalSince(max(boundary, next.firstSeenAt)) >= rollbackGrace {
-                        samples[index].resetConfirmedAt = next.lastSeenAt
+                        samples[index].resetConfirmedAt = max(boundary, next.firstSeenAt).addingTimeInterval(rollbackGrace)
                     }
                 }
             }
@@ -1062,7 +1095,8 @@ public actor SubscriptionHistoryStore {
             var available = Self.unusedCredits(receipts, samples: storage.samples, positions: positions)
             for position in positions.reversed() {
                 let sample = storage.samples[position]
-                guard sample.derivedAt == nil, sample.completionReason != .scheduledReset,
+                let through = storage.checkpoints?[key]?.through ?? .distantPast
+                guard sample.derivedAt.map({ $0 <= through }) ?? true, sample.completionReason != .scheduledReset,
                       sample.resetKind != .onSchedule,
                       sample.resetDetails.map({ $0.nextUsedPercent < $0.previousUsedPercent }) ?? true,
                       let event = Self.creditMatch(for: sample, events: available) else { continue }
@@ -1153,7 +1187,6 @@ public actor SubscriptionHistoryStore {
         isFileUnreadable = false
         journal.erase()
         needsOriginalBackup = false
-        lastSweep = nil
         try? FileManager.default.removeItem(at: migrationBackup)
         stateFile.removeAll()
     }
@@ -1389,14 +1422,14 @@ public actor SubscriptionHistoryStore {
             isFileUnreadable = true
         case .recovered(var storage), .loaded(var storage):
             needsOriginalBackup = (storage.boundaryRepairVersion ?? 0) < Self.currentBoundaryRepairVersion
-            if !journal.isReadable {
-                // An incomplete tail cannot replace the last saved cycles.
-                // Continue from the last good projection in memory only.
-                storage.checkpoints = nil
-                isFileUnreadable = true
-            } else if !isFileUnreadable {
-                replay(Set(journal.rows.keys), in: &storage)
+            // A copied JSON or a rebuilt journal may lack part of the
+            // replay horizon. Freeze that lane at the saved projection.
+            storage.checkpoints = storage.checkpoints?.filter { key, checkpoint in
+                guard let rows = journal.rows[key], journal.isReadable else { return false }
+                guard let id = checkpoint.firstTailID else { return !rows.isEmpty }
+                return rows.contains { $0.id == id }
             }
+            if !isFileUnreadable { replay(Set(journal.rows.keys), in: &storage) }
             cachedStorage = storage
             cachedIndex = nil
             return storage
@@ -1464,6 +1497,8 @@ public actor SubscriptionHistoryStore {
 
     private func persist(_ storage: Storage) {
         guard !isFileUnreadable else { return }
+        var storage = storage
+        if !journal.isReadable { storage.checkpoints = nil }
         guard let data = try? JSONEncoder().encode(storage), data.count <= Self.maxFileBytes else { return }
         do {
             if needsOriginalBackup,
@@ -1492,8 +1527,12 @@ public actor SubscriptionHistoryStore {
                     return false
                 }
             }
-            if let latest = journal.rows.values.compactMap({ $0.last?.at }).max() {
-                journal.trim(before: latest.addingTimeInterval(-Self.replayWindow - 86400))
+            if let latest = journal.rows.compactMap({ key, rows in
+                let ignored = storage.checkpoints?[key]?.ignoredFuture
+                return rows.last { ignored?.contains($0.id) != true }?.at
+            }).max() {
+                journal.trim(before: latest.addingTimeInterval(-Self.replayWindow - 86400),
+                             through: storage.checkpoints?.mapValues(\.through) ?? [:])
             }
         } catch StorageError.newerSchema {
             isFileUnreadable = true

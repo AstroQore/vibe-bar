@@ -282,7 +282,7 @@ final class AntigravityRefillTests: XCTestCase {
 
             let samples = await SubscriptionHistoryStore(fileURL: url).allSamples()
             if kind == .onSchedule || kind == .earlyClockRestarted {
-                jitter.resetConfidence = .tentative
+                if kind == .earlyClockRestarted { jitter.resetConfidence = .tentative }
                 XCTAssertEqual(samples, [jitter, successor], "reset kind: \(String(describing: kind))")
             } else {
                 XCTAssertEqual(samples.count, 1, "reset kind: \(String(describing: kind))")
