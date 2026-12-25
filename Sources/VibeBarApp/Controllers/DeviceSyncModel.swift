@@ -124,6 +124,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     let transcripts: DeviceSyncTranscriptService?
     private let localSessionIndex: () -> (SessionIndexStore?, UInt64)
     private let localQuota: () -> DeviceSyncQuotaInput
+    private let quotaIdentityReady: () -> Bool
+    private let resolveQuotaSubjects: (DeviceSyncQuotaService) async -> Void
     /// How this Mac arranges its quota surfaces, published for viewers.
     private let quotaPresentation: () -> SyncQuotaPresentation?
     private let library: DeviceSyncLibraryService?
@@ -187,6 +189,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)? = nil,
          previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
          localQuota: @escaping () -> DeviceSyncQuotaInput = { .init() },
+         quotaIdentityReady: @escaping () -> Bool = { true },
+         resolveQuotaSubjects: @escaping (DeviceSyncQuotaService) async -> Void = { _ in },
          quotaPresentation: @escaping () -> SyncQuotaPresentation? = { nil },
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
@@ -204,6 +208,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.transcripts = transcripts
         self.localSessionIndex = localSessionIndex
         self.localQuota = localQuota
+        self.quotaIdentityReady = quotaIdentityReady
+        self.resolveQuotaSubjects = resolveQuotaSubjects
         self.quotaPresentation = quotaPresentation
         self.library = library
         self.libraryPreview = libraryPreview
@@ -235,6 +241,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }()
 
     var isRunning: Bool { startup != nil || refreshLoop != nil || operationTask != nil }
+
+    func hasQuotaWorkspaceMembership() async -> Bool {
+        await engine?.hasQuotaWorkspaceMembership == true
+    }
 
     func startWhenConfigured() {
         guard let engine, !privacyMode, !stopped, startup == nil, refreshLoop == nil else { return }
@@ -1068,6 +1078,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if let quota {
             try await runRange(.quota) {
                 let enabled = presentation.preferences.syncQuota
+                let ready = !enabled || quotaIdentityReady()
+                if enabled, ready, writable {
+                    await resolveQuotaSubjects(quota)
+                    try Task.checkCancellation()
+                    guard !privacyMode, !stopped, presentation.preferences.syncQuota == enabled else { return }
+                }
                 let input = enabled ? localQuota() : .init()
                 let selection = try await quota.read(local: input.accounts, enabled: enabled)
                 try Task.checkCancellation()
@@ -1076,9 +1092,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
                 if writable {
                     try await quota.publish(local: input.accounts, enabled: enabled, presentation: quotaPresentation(),
-                                            sharedPool: input.sharedPool)
+                                            sharedPool: input.sharedPool, identityReady: ready)
                     try Task.checkCancellation()
-                    try await quota.publishForecast(local: input.accounts, enabled: enabled)
+                    try await quota.publishForecast(local: input.accounts, enabled: enabled, identityReady: ready)
                 }
             }
         }

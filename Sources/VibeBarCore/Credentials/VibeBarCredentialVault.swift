@@ -134,6 +134,12 @@ public enum VibeBarCredentialVault {
         cached = nil
     }
 
+    /// Read a logical service in one vault lookup. New services have no
+    /// legacy per-secret Keychain items to query or migrate.
+    static func entries(service: String) throws -> [Entry] {
+        try lock.withLock { try currentPayload().entries.filter { $0.service == service } }
+    }
+
     public static func readData(service: String, account: String) throws -> Data {
         lock.lock()
         defer { lock.unlock() }

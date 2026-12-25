@@ -588,8 +588,10 @@ Keychain stores one Vibe Bar credential Vault
 (`com.astroqore.VibeBar.credential-vault` / `vault-v1`). Its versioned
 JSON payload keeps OpenAI / Claude / Gemini / Grok Web cookies logically
 split by source (`browser` vs `WebView`), plus the resolved Claude
-organization ID and misc-provider secrets. The single-item design is
-intentional: ad-hoc rebuilds change the app's Keychain ACL identity, so
+organization ID and misc-provider secrets. It also holds the version, mailbox and opaque subject ID for reading-bound
+quota identities. `quota_account_readings.json` holds the matching subject
+and reading IDs and sampling intervals without mailbox data.
+The single-item design is intentional: ad-hoc rebuilds change the app's Keychain ACL identity, so
 Vibe Bar performs one non-interactive Vault lookup instead of one lookup per
 secret. Do not add a password-assisted bulk-repair Settings page: it reopens
 stale per-secret items and recreates the prompt storm this Vault replaces.

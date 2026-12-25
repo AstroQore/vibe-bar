@@ -96,7 +96,7 @@ public struct AntigravityQuotaAdapter: QuotaAdapter {
 
         do {
             let cli = try await AntigravityCLIQuotaFetcher.fetch()
-            return accountQuota(snapshot: desktop?.merging(cli) ?? cli, account: account)
+            return accountQuota(snapshot: Self.mergingCLI(cli, into: desktop), account: account)
         } catch let cliError {
             if let desktop { return accountQuota(snapshot: desktop, account: account) }
             throw Self.preferredLocalSourceError(
@@ -121,6 +121,15 @@ public struct AntigravityQuotaAdapter: QuotaAdapter {
         return desktopError
     }
 
+    static func mergingCLI(_ cli: AntigravityResponseParser.Snapshot,
+                           into desktop: AntigravityResponseParser.Snapshot?) -> AntigravityResponseParser.Snapshot {
+        guard let desktop else { return cli }
+        var merged = desktop.merging(cli)
+        let desktopIDs = Set(desktop.buckets.map(\.id))
+        merged.emailCoversAllBuckets = !merged.buckets.contains { !desktopIDs.contains($0.id) }
+        return merged
+    }
+
     private func accountQuota(
         snapshot: AntigravityResponseParser.Snapshot,
         account: AccountIdentity
@@ -128,7 +137,7 @@ public struct AntigravityQuotaAdapter: QuotaAdapter {
         // Keep the id → label map fresh so the cost scanner can resolve
         // placeholder model ids to real names and rates.
         AntigravityModelLabelStore.merge(snapshot.modelLabels)
-        return AccountQuota(
+        var quota = AccountQuota(
             accountId: account.id,
             tool: .antigravity,
             buckets: snapshot.buckets,
@@ -137,6 +146,8 @@ public struct AntigravityQuotaAdapter: QuotaAdapter {
             queriedAt: now(),
             error: nil
         )
+        quota.emailCoversAllBuckets = snapshot.emailCoversAllBuckets
+        return quota
     }
 
     static func hasCompleteSharedQuota(_ buckets: [QuotaBucket]) -> Bool {
@@ -215,6 +226,7 @@ enum AntigravityResponseParser {
         /// `AntigravityModelLabelStore` so the cost scanner can resolve
         /// real model names and rates.
         var modelLabels: [String: String] = [:]
+        var emailCoversAllBuckets = true
 
         /// The one merge policy for this provider, used both to fold
         /// `GetUserStatus` into the quota summary and to fold the `agy` CLI's

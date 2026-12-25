@@ -273,16 +273,26 @@ length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of
 (`provider-id`, provider's account identifier), (`email`, trimmed and
 lowercased mailbox), or (`device-local`, device UUID, local account ID).
 Generation 1 keeps correlation stable across a key rotation. Devices that
-lack a portable identity do not merge their accounts. Neither the input
-identity nor provider credentials are sent. Labels with email addresses,
+lack a portable identity do not merge their accounts. A mailbox obtained
+from a quota reading belongs to that reading alone. It is recovered after
+restart only when the cache agrees with the bound reading ID in
+`quota_account_readings.json` and that file agrees with the subject ID in
+the credential vault. The vault holds the mailbox, version and subject ID.
+A workspace member with quota sync enabled persists sampling state before
+recording new samples. A vault write failure closes the interval and keeps
+local sampling after the state write succeeds. Mixed-source readings use a
+device-local key unless the login already supplies a provider account ID. A reading without a trusted mailbox or portable login identity
+is device-local. Neither the input identity nor provider credentials are sent. Labels with email addresses,
 UUIDs or recognizable credentials are dropped. Provider extras and error
 strings stay local. Plaintext is capped at 400 KiB.
 
 The newest fetch time wins within a matching provider and account. The
 lexically lower device UUID breaks ties at wire-second resolution. A
 new fetch time is a change even if the percentages are unchanged.
-Ordinary updates wait at least 60 seconds since publication. Removed
-accounts bypass that wait. Disabling quota publishing deletes its record.
+Ordinary updates wait at least 60 seconds since publication. A tag change
+replaces the old entry and adds the new one together. A confirmed switch
+between portable tags and an ordinary account removal bypass the wait.
+Disabling quota publishing deletes its record.
 
 ## `quota-forecast`
 
@@ -292,6 +302,16 @@ provider, quota account HMAC and bucket ID. The separate collection allows
 older clients to keep reading the single-record `quota` collection.
 It uses the existing quota scope for publication, reads, status and removal.
 Accounts without a portable provider ID or email do not publish lanes.
+When a reading's mailbox supplies the tag and differs from the login
+mailbox (or no login mailbox exists), local evidence used for publication
+and merging is scoped to consecutive readings with that mailbox.
+Only observations inside a trusted sampling interval participate. A cycle's
+first and last observations and its closing refill must lie in one interval. A mailbox-free
+reading closes the interval. Switching mailboxes discards the prior
+intervals and withdraws the old lane from this writer. On upgrade, the
+first binding can retain earlier evidence if an acknowledged local writer
+lane already used that provider and tag. A read recorded while quota sync
+was off breaks this continuity. A failed lookup leaves the decision pending.
 
 | Field | Shape |
 | --- | --- |
