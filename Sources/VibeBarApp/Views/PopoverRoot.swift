@@ -2531,8 +2531,7 @@ struct ProviderQuotaCard: View {
                 if let liveError = resolvedLiveError {
                     messageRow(text: L10n.Quota.Update.failed(reason: liveError.userFacingMessage), color: .orange)
                 }
-            } else if showsResetCreditInventory, let credits = resolvedQuota?.apiCredits,
-                      !settingsStore.settings.costData.privacyModeEnabled {
+            } else if showsResetCreditInventory, let credits = resolvedQuota?.apiCredits {
                 let actionError = resolvedActionRequiredError
                 if let actionError {
                     messageRow(text: actionError.userFacingMessage, color: .red)
