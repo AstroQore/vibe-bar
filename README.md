@@ -228,7 +228,10 @@ audit metadata only. Derived state stays under:
   its Relay. Quota records identify accounts by a workspace-keyed hash.
   An excluded directory hides the project field in usage records and
   withholds the entire session from session sync. Transcript sharing and
-  pre-push are separate opt-ins. Shared excerpts contain redacted text and
+  pre-push are separate opt-ins. Balances, grants, spend, reset credits and
+  money-based quotas are a further opt-in inside quota sync, off until you
+  agree; turning it off publishes a record without them at once, also while
+  sync is paused. Shared excerpts contain redacted text and
   brief tool previews and expire after 90 days. Provider credentials,
   recovery keys and raw logs stay local. Separate opt-ins allow eligible skills,
   shared global instruction sections and allowlisted display preferences.

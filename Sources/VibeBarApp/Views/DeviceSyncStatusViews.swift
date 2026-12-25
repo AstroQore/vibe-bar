@@ -136,9 +136,19 @@ struct DeviceSyncIndicator: View {
 struct DeviceSyncScopesCard: View {
     let density: Theme.Density
     @ObservedObject var model: DeviceSyncModel
+    /// Another sheet of this page is up, such as joining or adding a device.
+    var isBusy = false
 
     @State private var turningOff: DeviceSyncRange?
     @State private var asksForAmounts = false
+    /// An agreement that waits for an earlier withdrawal to finish.
+    @State private var agreeing = false
+
+    /// An installation that was already syncing quota is asked once. The
+    /// question waits for any other sheet of the page.
+    private var shouldAsk: Bool {
+        model.shouldPromptForQuotaAmounts && !isBusy && !model.showsAttention && !agreeing
+    }
 
     /// Every kind of data's notice opens the same list of pending items.
     private var review: () -> Void { { [model] in model.showsAttention = true } }
@@ -154,7 +164,8 @@ struct DeviceSyncScopesCard: View {
                             if enabled { model.setRange(row.range, enabled: true) } else { turningOff = row.range }
                         },
                         setPrepush: { model.setPrepushTranscripts($0) },
-                        amounts: model.quotaAmountsConsent == .agreed,
+                        amounts: agreeing || model.quotaAmountsConsent == .agreed,
+                        amountsPending: agreeing,
                         // Turning it on is the consent itself, so it always
                         // goes through the sheet that states the scope.
                         setAmounts: { enabled in
@@ -184,15 +195,20 @@ struct DeviceSyncScopesCard: View {
         }
         .sheet(isPresented: $asksForAmounts) {
             DeviceSyncAmountsConsentSheet(
-                agree: { Task { await model.agreeToQuotaAmounts() } },
+                agree: {
+                    agreeing = true
+                    Task {
+                        await model.agreeToQuotaAmounts()
+                        agreeing = false
+                    }
+                },
                 decline: { model.declineQuotaAmounts() }
             )
             .vibeBarNoInitialFocus()
             .vibeBarSystemControlFocus()
         }
-        // An installation that was already syncing quota is asked once, the
-        // first time this page is open after the feature arrived.
-        .onAppear { if model.shouldPromptForQuotaAmounts { asksForAmounts = true } }
+        .onAppear { if shouldAsk { asksForAmounts = true } }
+        .onChange(of: shouldAsk) { _, ask in if ask { asksForAmounts = true } }
     }
 }
 
@@ -272,13 +288,14 @@ private struct DeviceSyncScopeRow: View, Equatable {
     let setEnabled: (Bool) -> Void
     let setPrepush: (Bool) -> Void
     var amounts = false
+    var amountsPending = false
     var setAmounts: (Bool) -> Void = { _ in }
     /// Opens the page where its pending items are decided.
     var review: (() -> Void)?
     private let language = LanguageStamp.current
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row && lhs.prepush == rhs.prepush && lhs.amounts == rhs.amounts && lhs.language == rhs.language
+        lhs.row == rhs.row && lhs.prepush == rhs.prepush && lhs.amounts == rhs.amounts && lhs.amountsPending == rhs.amountsPending && lhs.language == rhs.language
     }
 
     private var isTranscripts: Bool { row.range == .transcripts }
@@ -342,6 +359,7 @@ private struct DeviceSyncScopeRow: View, Equatable {
                     .font(.caption)
             }
             .toggleStyle(.checkbox)
+            .disabled(amountsPending)
             Text(L10n.Settings.DeviceSync.Amounts.Toggle.detail)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
