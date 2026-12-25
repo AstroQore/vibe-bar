@@ -41,6 +41,29 @@ final class SettingsStoreMergeTests: XCTestCase {
         SettingsStore(userDefaults: try scratchDefaults(), settingsURL: settingsURL)
     }
 
+    func testQuotaConsentIsLocalDefaultsToUnaskedAndSurvivesTogglingQuota() throws {
+        try writeFile(#"{"deviceSync":{"syncQuota":true},"futureSetting":{"enabled":true}}"#)
+        let store = try makeStore()
+        XCTAssertEqual(store.settings.deviceSync.quotaAmountsConsent, .unasked)
+        XCTAssertTrue(store.settings.deviceSync.shouldPromptForQuotaAmounts(isSyncingQuota: true, privacyMode: false))
+        XCTAssertFalse(store.settings.deviceSync.shouldPromptForQuotaAmounts(isSyncingQuota: false, privacyMode: false))
+        XCTAssertFalse(store.settings.deviceSync.shouldPromptForQuotaAmounts(isSyncingQuota: true, privacyMode: true))
+
+        store.settings.deviceSync.quotaAmountsConsent = .agreed
+        store.settings.deviceSync.setEnabled(false, for: .quota)
+        store.flush()
+        XCTAssertFalse(DeviceSyncPreferences.publicationPolicy(from: settingsURL).includesAmounts)
+        store.settings.deviceSync.setEnabled(true, for: .quota)
+        store.flush()
+        XCTAssertTrue(DeviceSyncPreferences.publicationPolicy(from: settingsURL).includesAmounts)
+        XCTAssertEqual(try makeStore().settings.deviceSync.quotaAmountsConsent, .agreed)
+        XCTAssertNotNil(try fileObject()["futureSetting"])
+
+        try writeFile(#"{"deviceSync":{"syncQuota":true}}"#)
+        XCTAssertFalse(DeviceSyncPreferences.publicationPolicy(from: settingsURL).includesAmounts)
+        XCTAssertEqual(try makeStore().settings.deviceSync.quotaAmountsConsent, .unasked)
+    }
+
     /// The case the whole change exists for: a key written by another client
     /// or a newer build, which `AppSettings` drops on decode, is still in the
     /// file after this build saves.

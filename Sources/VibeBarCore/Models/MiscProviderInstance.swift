@@ -41,6 +41,10 @@ public struct MiscProviderInstance: Codable, Equatable, Identifiable, Sendable {
         )
     }
 
+    public var tokenPlanVariant: TencentTokenPlanVariant? {
+        tool == .tencentTokenPlan ? .from(settingsRegion: settings.region) : nil
+    }
+
     public var isDefault: Bool {
         id == tool.rawValue
     }
@@ -56,5 +60,21 @@ public struct MiscProviderInstance: Codable, Equatable, Identifiable, Sendable {
     public static func normalizedDisplayName(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+// Both editions belong to the same catalogue SubProvider. Use the edition
+// only on surfaces that can identify the individual instance or bucket.
+extension TencentTokenPlanVariant {
+    public var iconResourceName: String {
+        switch self {
+        case .generic: "ProviderIcon-genericToken"
+        case .hunyuan: "ProviderIcon-tencentCloud"
+        }
+    }
+
+    public static func from(bucketID: String?) -> Self? {
+        guard let bucketID else { return nil }
+        return allCases.first { bucketID.hasPrefix("tencentTokenPlan.\($0.rawValue).") }
     }
 }

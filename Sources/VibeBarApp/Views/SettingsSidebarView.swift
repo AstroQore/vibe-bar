@@ -267,9 +267,11 @@ struct SettingsSidebarView: View {
             title: instance.displayTitle(fallback: instance.tool.displayName),
             isSelected: selection == destination,
             isDimmed: !enabled,
+            // The disabled row already dims its contents together.
+            dimsMarkSeparately: false,
             action: { selection = destination }
         ) {
-            ToolBrandIconView(tool: instance.tool, size: 16)
+            ToolBrandIconView(tool: instance.tool, size: 16, tokenPlanVariant: instance.tokenPlanVariant)
         } accessory: {
             providerAccessory(enabled: enabled)
         }

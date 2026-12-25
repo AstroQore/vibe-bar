@@ -136,8 +136,19 @@ struct DeviceSyncIndicator: View {
 struct DeviceSyncScopesCard: View {
     let density: Theme.Density
     @ObservedObject var model: DeviceSyncModel
+    /// Another sheet of this page is up, such as joining or adding a device.
+    var isBusy = false
 
     @State private var turningOff: DeviceSyncRange?
+    @State private var asksForAmounts = false
+    /// An agreement that waits for an earlier withdrawal to finish.
+    @State private var agreeing = false
+
+    /// An installation that was already syncing quota is asked once. The
+    /// question waits for any other sheet of the page.
+    private var shouldAsk: Bool {
+        model.shouldPromptForQuotaAmounts && !isBusy && !model.showsAttention && !agreeing
+    }
 
     /// Every kind of data's notice opens the same list of pending items.
     private var review: () -> Void { { [model] in model.showsAttention = true } }
@@ -153,6 +164,13 @@ struct DeviceSyncScopesCard: View {
                             if enabled { model.setRange(row.range, enabled: true) } else { turningOff = row.range }
                         },
                         setPrepush: { model.setPrepushTranscripts($0) },
+                        amounts: agreeing || model.quotaAmountsConsent == .agreed,
+                        amountsPending: agreeing,
+                        // Turning it on is the consent itself, so it always
+                        // goes through the sheet that states the scope.
+                        setAmounts: { enabled in
+                            if enabled { asksForAmounts = true } else { model.declineQuotaAmounts() }
+                        },
                         review: review
                     )
                     .equatable()
@@ -175,6 +193,92 @@ struct DeviceSyncScopesCard: View {
         } message: { _ in
             Text(L10n.Settings.DeviceSync.Range.Off.detail)
         }
+        .sheet(isPresented: $asksForAmounts) {
+            DeviceSyncAmountsConsentSheet(
+                agree: {
+                    agreeing = true
+                    Task {
+                        await model.agreeToQuotaAmounts()
+                        agreeing = false
+                    }
+                },
+                decline: { model.declineQuotaAmounts() }
+            )
+            .vibeBarNoInitialFocus()
+            .vibeBarSystemControlFocus()
+        }
+        .onAppear { if shouldAsk { asksForAmounts = true } }
+        .onChange(of: shouldAsk) { _, ask in if ask { asksForAmounts = true } }
+    }
+}
+
+/// States what syncing amounts sends before this Mac sends any of it.
+struct DeviceSyncAmountsConsentSheet: View {
+    let agree: () -> Void
+    let decline: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var items: [String] {
+        [
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.balances,
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.grants,
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.spend,
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.resets,
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.bucketMoney,
+            L10n.Settings.DeviceSync.Amounts.Consent.Item.estimate,
+        ]
+    }
+
+    private var notes: [String] {
+        [
+            L10n.Settings.DeviceSync.Amounts.Consent.relay,
+            L10n.Settings.DeviceSync.Amounts.Consent.hidden,
+            L10n.Settings.DeviceSync.Amounts.Consent.withdraw,
+        ]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.Settings.DeviceSync.Amounts.Consent.title)
+                .font(.headline)
+            Text(L10n.Settings.DeviceSync.Amounts.Consent.intro)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(items, id: \.self) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(verbatim: "•").foregroundStyle(.secondary)
+                        Text(item).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.callout)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(notes, id: \.self) { note in
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack {
+                Spacer()
+                Button(L10n.Settings.DeviceSync.Library.Choice.notNow) {
+                    decline()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(L10n.Settings.DeviceSync.Amounts.Consent.confirm) {
+                    agree()
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }
 
@@ -183,12 +287,15 @@ private struct DeviceSyncScopeRow: View, Equatable {
     let prepush: Bool
     let setEnabled: (Bool) -> Void
     let setPrepush: (Bool) -> Void
+    var amounts = false
+    var amountsPending = false
+    var setAmounts: (Bool) -> Void = { _ in }
     /// Opens the page where its pending items are decided.
     var review: (() -> Void)?
     private let language = LanguageStamp.current
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row && lhs.prepush == rhs.prepush && lhs.language == rhs.language
+        lhs.row == rhs.row && lhs.prepush == rhs.prepush && lhs.amounts == rhs.amounts && lhs.amountsPending == rhs.amountsPending && lhs.language == rhs.language
     }
 
     private var isTranscripts: Bool { row.range == .transcripts }
@@ -238,8 +345,29 @@ private struct DeviceSyncScopeRow: View, Equatable {
             if isTranscripts, row.isEnabled {
                 prepushOption
             }
+            if row.range == .quota, row.isEnabled {
+                amountsOption
+            }
         }
         .padding(.vertical, 7)
+    }
+
+    private var amountsOption: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(isOn: Binding(get: { amounts }, set: setAmounts)) {
+                Text(L10n.Settings.DeviceSync.Amounts.Toggle.title)
+                    .font(.caption)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(amountsPending)
+            Text(L10n.Settings.DeviceSync.Amounts.Toggle.detail)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .padding(.leading, 20)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, 2)
+        .padding(.top, 2)
     }
 
     private var prepushOption: some View {

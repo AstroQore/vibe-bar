@@ -47,8 +47,7 @@ struct SkillAppGlyph: View {
         }
     }
 
-    /// Official Hermes mark from NousResearch's hermes-agent site:
-    /// https://github.com/NousResearch/hermes-agent/blob/main/website/static/img/favicon.svg
+    /// Monochrome Hermes Agent artwork from Lobe Icons. See the SVG for provenance.
     private var hermesImage: NSImage? {
         let filename = "ProviderIcon-hermes.svg"
         let bundled = Bundle.main.url(

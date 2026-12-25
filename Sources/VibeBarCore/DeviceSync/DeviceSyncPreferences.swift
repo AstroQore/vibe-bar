@@ -1,5 +1,9 @@
 import Foundation
 
+public enum QuotaAmountsConsent: String, Codable, Sendable {
+    case unasked, declined, agreed
+}
+
 public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
     public static let `default` = Self()
 
@@ -7,6 +11,24 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
     public var excludedCostDevices: Set<String>
     public var excludedLegacyDevices: Set<String>
     public var syncUsage: Bool
+    public var quotaAmountsConsent: QuotaAmountsConsent
+    public var includeQuotaAmounts: Bool { quotaAmountsConsent == .agreed }
+
+    public func shouldPromptForQuotaAmounts(isSyncingQuota: Bool, privacyMode: Bool) -> Bool {
+        isSyncingQuota && syncQuota && quotaAmountsConsent == .unasked && !privacyMode
+    }
+
+    /// Check the atomically replaced settings document at the transport
+    /// boundary, including before the file watcher has adopted an edit.
+    static func publicationPolicy(from url: URL) -> SyncQuotaPublicationPolicy {
+        guard VibeBarLocalStore.allowsStoreAccess(url),
+              let data = try? Data(contentsOf: url), data.count <= SettingsDocument.maximumBytes else { return .init() }
+        struct QuotaSettings: Decodable { var deviceSync: DeviceSyncPreferences? }
+        let preferences = (try? JSONDecoder().decode(QuotaSettings.self, from: data))?.deviceSync
+        return .init(quotaEnabled: preferences?.syncQuota ?? true,
+                     includesAmounts: preferences?.includeQuotaAmounts ?? false)
+    }
+
     public var syncQuota: Bool
     public var syncSessions: Bool
     public var shareTranscripts: Bool
@@ -23,12 +45,14 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = [], syncQuota: Bool = true, syncSessions: Bool = true,
                 shareTranscripts: Bool = false, prepushTranscripts: Bool = false,
-                syncUsage: Bool = true, excludedLegacyDevices: Set<String> = [], additionalRanges: [String: Bool] = [:], library: DeviceSyncLibraryPreferences = .init()) {
+                syncUsage: Bool = true, excludedLegacyDevices: Set<String> = [], additionalRanges: [String: Bool] = [:], library: DeviceSyncLibraryPreferences = .init(),
+                quotaAmountsConsent: QuotaAmountsConsent = .unasked) {
         self.excludedDirectories = excludedDirectories
         self.excludedCostDevices = excludedCostDevices
         self.excludedLegacyDevices = excludedLegacyDevices
         self.syncUsage = syncUsage
         self.syncQuota = syncQuota
+        self.quotaAmountsConsent = quotaAmountsConsent
         self.syncSessions = syncSessions
         self.shareTranscripts = shareTranscripts
         self.prepushTranscripts = prepushTranscripts
@@ -38,7 +62,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case excludedDirectories, excludedCostDevices, syncUsage, syncQuota, syncSessions, shareTranscripts, prepushTranscripts
-        case additionalRanges, library, excludedLegacyDevices, controlPlane
+        case additionalRanges, library, excludedLegacyDevices, controlPlane, quotaAmountsConsent
     }
 
     public init(from decoder: Decoder) throws {
@@ -50,6 +74,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         syncUsage = try values.decodeIfPresent(Bool.self, forKey: .syncUsage) ?? true
         library = try values.decodeIfPresent(DeviceSyncLibraryPreferences.self, forKey: .library) ?? .init()
         additionalRanges = try values.decodeIfPresent([String: Bool].self, forKey: .additionalRanges) ?? [:]
+        quotaAmountsConsent = (try? values.decode(QuotaAmountsConsent.self, forKey: .quotaAmountsConsent)) ?? .unasked
         syncQuota = try values.decodeIfPresent(Bool.self, forKey: .syncQuota) ?? true
         excludedCostDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedCostDevices) ?? [])
         excludedLegacyDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedLegacyDevices) ?? [])
@@ -65,6 +90,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         try values.encode(syncUsage, forKey: .syncUsage)
         try values.encode(additionalRanges, forKey: .additionalRanges)
         try values.encode(syncQuota, forKey: .syncQuota)
+        try values.encode(quotaAmountsConsent, forKey: .quotaAmountsConsent)
         try values.encode(syncSessions, forKey: .syncSessions)
         try values.encode(shareTranscripts, forKey: .shareTranscripts)
         try values.encode(prepushTranscripts, forKey: .prepushTranscripts)

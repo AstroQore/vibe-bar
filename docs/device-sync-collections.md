@@ -81,7 +81,7 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].not_started` | Boolean |
 | `buckets[].rolling_reset` | Optional boolean, defaults to false |
 | `buckets[].shares` | Optional product split of the used part, omitted when there is none or `used_ppm` is null; see below |
-| `accounts[].plan_label` | Optional plan badge the writer draws (its per-provider override, else `plan` in the user's subscription-name format); plan-label rule (below), 1–96 UTF-8 bytes |
+| `accounts[].plan_label` | Optional stable plan badge, projected from the writer's settings and reading; 1–96 UTF-8 bytes |
 | `accounts[].state` | Optional refresh state: `ok`, `stale`, `refresh_failed` or `needs_sign_in` |
 | `accounts[].last_attempt_at` | Optional time of the writer's last refresh attempt, successful or not |
 | `accounts[].device_local` | Optional `true` when the account HMAC is `device-local` (see below); omitted otherwise |
@@ -124,18 +124,81 @@ The publisher checks the final integer percentage after rounding.
 Amount content changes qualify for publication under the usual 60-second
 throttle. When content is identical, its observation time qualifies only
 when it advances by more than six hours from the last acknowledged payload.
+The Mac projects and reconciles eligible readings before selecting the newest
+256 distinct account tags by effective `fetched_at`. The amount-bearing
+record and its amount-free fallback use that same selection. Withdrawal
+strips amount fields and refits the saved selection. Turning quota sync off
+takes the deletion path.
+
 Changing account tags breaks amount continuity, even through an intermediate
 device-local tag. The quota record removes the old tag and adds the new one
 together. An unambiguous Codex account switch also commits the replacement
 atomically when automatic discovery changes the local slot ID.
 
-The Mac uses one tag resolver for quota publication, peer matching, forecast
-lanes, and shared-pool rows. The production percentage path uses the legacy
-tag derivation for wire compatibility. The internal amount mode uses Unicode
-default mailbox case mapping and prefers the organization ID reported by a
-Claude web reading. A restored reading can reuse an organization tag only
-when the stored organization fingerprint matches. Devices with different
-identity evidence or different tag modes can publish separate rows.
+The Mac derives the tag from the generation-1 quota key and the available
+identity evidence. A provider account ID takes precedence over a trusted
+email. Email uses Unicode whitespace trimming and default lowercase mapping.
+A reading without trusted portable evidence uses the device ID and local
+account ID. Claude subscription readings use the normalized trusted
+mailbox, or a device-local tag when no trusted mailbox is available. Web
+and OAuth/CLI readings of the same mailbox use the same tag. As on the
+current main branch, this can merge readings from different Claude
+organizations that share one mailbox. Organization tags remain supported
+by the protocol and can be enabled once the OAuth/CLI sources also provide
+an organization ID. Publication, peer matching, forecast lanes,
+shared-pool rows and capacity receipts share the same identity rule.
+
+From the previous shipped percentage publisher, eligible email tags can
+change where the previous normalization differed. The complete snapshot replaces
+the old tag and updates the new tag, shares and pool references together. Peers
+using different evidence may temporarily show separate rows. Forecast lanes
+are incremental and reconcile in their own collection. History stays under
+the local account and bucket IDs. The publisher collects new trusted evidence
+for a changed tag before publishing forecast evidence under it. Usage records
+keep their own attribution keys, and capacity attribution compares the new
+quota tag with each peer's current receipt.
+
+### Consent and withdrawal
+
+`deviceSync.quotaAmountsConsent` is per installation. It is `unasked`,
+`declined` or `agreed`. Missing values read as `unasked`. Only `agreed`
+allows the publisher to include amounts while quota sync is enabled. Turning
+quota sync off deletes its snapshot and preserves this choice. An older
+client rewriting the preference object without the key withdraws consent.
+Amounts can be read by every device holding the quota key. Logs, diagnostics
+and remote MCP quota output carry no amount fields.
+
+A withdrawal bypasses the usual publication delay and has priority over
+new publications in every collection. An unsent amount-bearing envelope is
+atomically replaced at its reserved head. If a request may have reached the
+Relay, retry its exact bytes first. A stale generation, roster conflict or
+a Relay response of 507 with `storage_pressure` allows the writer to discard
+the rejected envelope and build a replacement. Other 507 responses leave
+the outcome unknown. An identity conflict stops writing.
+
+The outbox records whether a transport attempt was made. A missing attempt
+marker is treated as unknown. The sync store records potential exposure before
+transport. It records explicit withdrawal or deletion before restoring the
+sync identity. A deletion intent stays pending until a deletion is
+acknowledged, even if an older amount-free update is acknowledged first. The replacement
+fits the complete amount-free candidate independently. If that candidate
+cannot be published, the writer sends a deletion. A publisher resumes the work
+after reconnect or restart. A confirmed storage rejection of a withdrawal retries with fewer shares, then a
+deletion if needed. Entering Privacy Mode pauses normal sync and defers
+label migration. An owed withdrawal can open the engine for a single
+attempt and release the store between attempts. These attempts back off
+while privacy remains enabled. Turning quota sync off also withdraws the
+published record during the pause.
+
+### Publication labels
+
+Plan and bucket labels carry stable plan, model and window information.
+OpenRouter key labels and OpenRouter, Kiro and Kilo usage figures are removed.
+Kilo preserves its tier and top-up state. MiniMax keeps window labels and
+model IDs. Claude Daily Routines keeps the window name. Warp keeps its
+unlimited and no-active-plan states. Muse Agent keeps the tier and drops the
+top-up row. Empty `plan` and `group_title` fields are null. An empty
+`plan_label` is omitted. This projection applies to both consent states.
 
 Codex publishes amounts only when the bearer reading's account matches the
 provider ID used in the tag. Cookie usage and reset responses lack that

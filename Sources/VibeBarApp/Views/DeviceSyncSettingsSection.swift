@@ -115,7 +115,7 @@ struct DeviceSyncSettingsSection: View {
                                           onReview: model.attentionCount > 0 ? { model.showsAttention = true } : nil)
                 }
                 thisMacCard
-                DeviceSyncScopesCard(density: density, model: model)
+                DeviceSyncScopesCard(density: density, model: model, isBusy: sheet != nil)
                     .id("scopes")
                 if !model.devices.isEmpty { devicesCard.id("devices") }
                 if presentation.preferences.library.settings {

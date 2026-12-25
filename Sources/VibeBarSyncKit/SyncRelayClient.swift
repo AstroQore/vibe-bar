@@ -125,6 +125,7 @@ public struct SyncRelayClient: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> Response
     private let transport: Transport
     private let attempts: Int
+    private let mayTransport: @Sendable () -> Bool
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
         public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -134,6 +135,11 @@ public struct SyncRelayClient: Sendable {
     }
 
     public init(origin: SyncRelayOrigin, attempts: Int = 5, transport: Transport? = nil) {
+        self.init(origin: origin, attempts: attempts, transport: transport, mayTransport: { true })
+    }
+
+    init(origin: SyncRelayOrigin, attempts: Int, transport: Transport?, mayTransport: @escaping @Sendable () -> Bool) {
+        self.mayTransport = mayTransport
         self.origin = origin
         self.attempts = max(1, attempts)
         if let transport {
@@ -165,8 +171,9 @@ public struct SyncRelayClient: Sendable {
         try await commits(workspace, token: token, bytes: bytes, retry: true)
     }
 
-    package func commits(_ workspace: String, token: Data, bytes: Data, retry: Bool) async throws -> SyncJSON {
-        try await workspaceRequest(workspace, "commits", token: token, body: bytes, retry: retry)
+    package func commits(_ workspace: String, token: Data, bytes: Data, retry: Bool,
+                         beforeTransport: (() async throws -> Void)? = nil) async throws -> SyncJSON {
+        try await workspaceRequest(workspace, "commits", token: token, body: bytes, retry: retry, beforeTransport: beforeTransport)
     }
 
     public func roster(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
@@ -226,13 +233,15 @@ public struct SyncRelayClient: Sendable {
     }
 
     private func workspaceRequest(_ workspace: String, _ route: String, method: String = "POST", token: Data,
-                                  query: [URLQueryItem] = [], body: Data? = nil, retry: Bool = true) async throws -> SyncJSON {
+                                  query: [URLQueryItem] = [], body: Data? = nil, retry: Bool = true,
+                                  beforeTransport: (() async throws -> Void)? = nil) async throws -> SyncJSON {
         let validated = try SyncJSON.string(workspace).uuid()
-        return try await send("/v2/workspaces/\(validated)/\(route)", method: method, token: token, query: query, body: body, retry: retry)
+        return try await send("/v2/workspaces/\(validated)/\(route)", method: method, token: token, query: query, body: body, retry: retry, beforeTransport: beforeTransport)
     }
 
     private func send(_ path: String, method: String = "POST", token: Data? = nil, adminBearer: String? = nil,
-                      query: [URLQueryItem] = [], body: Data? = nil, status: Int = 200, retry: Bool = true) async throws -> SyncJSON {
+                      query: [URLQueryItem] = [], body: Data? = nil, status: Int = 200, retry: Bool = true,
+                      beforeTransport: (() async throws -> Void)? = nil) async throws -> SyncJSON {
         var components = URLComponents(url: origin.url, resolvingAgainstBaseURL: false)!
         components.path = path
         if !query.isEmpty {
@@ -264,6 +273,10 @@ public struct SyncRelayClient: Sendable {
         let requestAttempts = retry ? attempts : 1
         for attempt in 0..<requestAttempts {
             try Task.checkCancellation()
+            guard mayTransport() else { throw CancellationError() }
+            // The hook journals the attempt and makes its final cancellation
+            // check. After it returns, enter transport without a second gate.
+            try await beforeTransport?()
             var retryAfter: Duration?
             var receivedResponse = false
             do {

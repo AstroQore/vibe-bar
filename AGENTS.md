@@ -768,7 +768,11 @@ Quota snapshots share percentages, reset and fetch times, plan and bucket
 labels, the flags needed by the estimator, and an optional per-bucket product
 split (`shares`) whose labels are limited to `QuotaShareVocabulary.syncLabels`
 with everything else summed into `Other` by publisher and reader alike. A workspace-keyed HMAC
-identifies an account. Refresh, alerts and capacity attribution use the
+identifies an account independently of amount consent. Published labels keep
+stable plan, model and window descriptions. Only explicit per-installation
+consent includes structured quota amounts. Withdrawal replaces or deletes
+the snapshot before other collections publish, including after restart.
+Refresh, alerts and capacity attribution use the
 local cache. The menu bar, popover, mini windows, E-ink assembly and
 `quota.get` share the latest matching display snapshot. Accounts without
 a portable provider ID or email remain scoped to their reporting device.
@@ -2094,7 +2098,8 @@ capture against § 8 before committing it — a screenshot is source content.
   the main actor.
 - **Device sync sends encrypted device presence and enabled data ranges to the workspace Relay.**
   Membership is off by default. The encrypted records can carry usage,
-  quota snapshots keyed by a workspace HMAC, recent session metadata,
+  quota snapshots keyed by a workspace HMAC, opt-in balance, grant, spend,
+  reset-credit and bucket amounts, recent session metadata,
   opt-in transcript excerpts and fetch requests, and eligible skill
   bundles, shared global instruction sections and allowlisted preferences.
   An excluded session directory withholds the whole session. Provider
@@ -2102,7 +2107,9 @@ capture against § 8 before committing it — a screenshot is source content.
   sees transport metadata and authenticates devices with scoped bearers.
   Received library changes use the existing Skills manager, Agent Library
   and shared settings write contracts. Library state lives under
-  `~/.vibebar/sync/`. Privacy Mode and demo mode pause syncing.
+  `~/.vibebar/sync/`. Privacy Mode and demo mode pause syncing. A quota
+  amounts withdrawal can run once during a privacy pause. Amounts stay out
+  of sync logs, diagnostics and remote MCP quota output.
 - **Creating a group on the Vibe Bar relay talks to its control plane.**
   It is the one device sync path that reaches a server other than the
   workspace Relay, so its terms are as narrow as the model layer's and none
@@ -3149,7 +3156,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.37.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.38.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
@@ -4089,6 +4096,11 @@ because each one passed its first round of tests.
   file has the mirror problem: the write that creates it happens before
   there is anything to watch, so a successful re-open after a failed one
   *is* the change.
+- **Quota amount consent is local.** `deviceSync.quotaAmountsConsent`
+  defaults to `unasked` and uses the enclosing `deviceSync` merge unit.
+  An older writer can drop the key, which withdraws consent. The macOS model
+  flushes explicit consent changes via SettingsStore. The engine reads the
+  persisted choice before transport and journals withdrawal in its sync store.
 - **Testing the merge function is not testing the merge.** Replacing the
   store's merged write with a whole-file one left every test of the pure
   helper green. If a change claims the file survives a save, a test has
