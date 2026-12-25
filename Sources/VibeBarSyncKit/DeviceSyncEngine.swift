@@ -1592,11 +1592,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package func send(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws {
         let policy = quotaPublicationPolicy()
         try await settleQuotaWithdrawal()
-        guard try await store.pending(initial.collection).first?.body == initial.body else {
-            if initial.collection == SyncQuotaPublication.collection {
-                throw SyncProtocolError("quota_consent_changed")
-            }
-            return
+        if initial.collection == SyncQuotaPublication.collection,
+           try await store.pending(initial.collection).first?.body != initial.body {
+            throw SyncProtocolError("quota_consent_changed")
         }
         try await sendTransport(initial, publicationMark: publicationMark, checkedPolicy: policy)
     }
