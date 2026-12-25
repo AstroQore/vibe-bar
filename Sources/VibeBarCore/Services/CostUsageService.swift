@@ -308,6 +308,18 @@ public final class CostUsageService: ObservableObject {
         return CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: parts, now: now)
     }
 
+    public func drainGrokDesktopBeforeDisabling() async -> Bool {
+        let settings = costDataSettingsProvider()
+        if settings.privacyModeEnabled {
+            GrokDesktopHook.erase(home: homeDirectory)
+            return true
+        }
+        guard !mockProvider(), !DemoMode.isEnabled, let usageLedger,
+              GrokDesktopHook.drainPending(home: homeDirectory) else { return false }
+        return await CostUsageScanner.drainBeforeDisabling(home: homeDirectory, ledger: usageLedger,
+                                                    retentionDays: settings.retentionDays)
+    }
+
     public func refreshAll() async {
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -643,6 +655,7 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func eraseLocalCostData() async {
+        GrokDesktopHook.erase(home: homeDirectory)
         await CostHistoryStore.shared.eraseAll()
         await CostSnapshotCache.shared.eraseAll()
         CostUsageScanCache.eraseAll(homeDirectory: homeDirectory)

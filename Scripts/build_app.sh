@@ -112,6 +112,7 @@ mkdir -p "$APP_DIR/Contents/Resources"
 mkdir -p "$APP_DIR/Contents/Frameworks"
 
 cp "$EXEC_PATH" "$APP_DIR/Contents/MacOS/VibeBar"
+cp "$BIN_DIR/VibeBarHook" "$APP_DIR/Contents/MacOS/VibeBarHook"
 # A signed macOS app may only contain its conventional Contents tree. Core's
 # pricing resolver explicitly discovers this SwiftPM bundle under Resources
 # before falling back to Bundle.module for source builds and tests.
@@ -314,6 +315,7 @@ else
 fi
 
 echo "==> signing Sparkle helper components"
+codesign "${SPARKLE_SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/VibeBarHook"
 codesign "${SPARKLE_SIGN_ARGS[@]}" "$SPARKLE_VERSION_DIR/XPCServices/Installer.xpc"
 codesign \
     "${SPARKLE_SIGN_ARGS[@]}" \
@@ -353,6 +355,16 @@ codesign --verify --deep --strict "$APP_DIR"
 # So hide that directory and require the app to start without it, with a
 # surface rendered so the localized paths are actually exercised. A launch that
 # proves nothing is worse than no launch at all.
+hook_output="$(printf '{}' | "$APP_DIR/Contents/MacOS/VibeBarHook" --cursor-hook)" || {
+    echo "Packaged VibeBarHook exited unsuccessfully" >&2
+    exit 1
+}
+if [[ "$hook_output" != '{}' ]]; then
+    echo "Unexpected VibeBarHook response" >&2
+    exit 1
+fi
+echo "==> VibeBarHook smoke passed"
+
 smoke_home="$(mktemp -d)"
 mkdir -p "$smoke_home/.vibebar"
 : > "$smoke_home/VIBEBAR_DEMO_HOME.txt"

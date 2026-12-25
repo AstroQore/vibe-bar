@@ -154,6 +154,20 @@ if grep -q 'com.apple.security.app-sandbox' <<<"$ENTITLEMENTS"; then
 fi
 
 ARCH_LIST="$(lipo -archs "$APP_DIR/Contents/MacOS/VibeBar")"
+HOOK="$APP_DIR/Contents/MacOS/VibeBarHook"
+HOOK_ARCHS="$(lipo -archs "$HOOK")"
+if [[ -z "$HOOK_ARCHS" || "$(printf '%s\n' $HOOK_ARCHS | sort)" != "$(printf '%s\n' $ARCH_LIST | sort)" ]]; then
+    echo "VibeBarHook must match the app architectures." >&2
+    exit 1
+fi
+for arch in $HOOK_ARCHS; do
+    codesign -d --arch "$arch" --entitlements - "$HOOK" | python3 -c '
+import plistlib, sys
+data = sys.stdin.buffer.read()
+if data and plistlib.loads(data) != {}:
+    sys.exit("VibeBarHook must have empty entitlements and no app sandbox.")
+'
+done
 if [[ " $ARCH_LIST " == *" arm64 "* && " $ARCH_LIST " == *" x86_64 "* ]]; then
     ARCH_LABEL="universal"
 elif [[ " $ARCH_LIST " == *" arm64 "* ]]; then

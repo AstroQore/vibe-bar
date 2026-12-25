@@ -417,6 +417,10 @@ public actor DeviceSyncQuotaService {
                 changed = true
             }
         }
+        let eligibleEntries = entries
+        entries = SyncQuota.cappedPublicationEntries(entries)
+        let previousKeys = Set(previous.map(\.key))
+        let added = entries.keys.contains { !previousKeys.contains($0) }
         func withRetiredProviders(_ presentation: SyncQuotaPresentation?) -> SyncQuotaPresentation {
             var result = presentation ?? SyncQuotaPresentation()
             result.hiddenBuckets = nil
@@ -433,7 +437,7 @@ public actor DeviceSyncQuotaService {
                                                   scalar: group.scalar, device: group.local.id, tags: tags) : nil
         // Only a record that will exist carries the arrangement.
         if !entries.isEmpty, arrangement != publication?.presentation || pool != publication?.sharedPool { changed = true }
-        pending = changed || removed || !retagged.isEmpty || entries.count > previous.count
+        pending = changed || removed || !retagged.isEmpty || added
         guard pending else { return }
         var deferred = false
         // Account removal has no throttle. For a mixed update, publish the
@@ -452,10 +456,10 @@ public actor DeviceSyncQuotaService {
             guard removed else { return }
             let desired = entries
             let retained = previous.filter {
-                (desired[$0.key] != nil || (!includeAmounts && retagged[$0.key] != nil))
+                (eligibleEntries[$0.key] != nil || (!includeAmounts && retagged[$0.key] != nil))
                     && SyncQuota.isRecent($0.fetchedAt, now: time)
             }
-            deferred = changed || !retagged.isEmpty || entries.count > retained.count
+            deferred = changed || !retagged.isEmpty || added
             entries = Dictionary(uniqueKeysWithValues: retained.map { old in
                 guard includeAmounts else { return (old.key, old) }
                 let localHash = knownAccounts[old.accountHash] ?? old.accountHash
@@ -464,16 +468,21 @@ public actor DeviceSyncQuotaService {
             })
             // A mixed removal cannot split a tag replacement across commits.
             if includeAmounts {
-                for replacement in retagged.values { entries[replacement] = desired[replacement] }
+                for replacement in retagged.values {
+                    if let entry = desired[replacement] { entries[replacement] = entry }
+                }
+                entries = SyncQuota.cappedPublicationEntries(entries)
             }
             arrangement = enabled ? withRetiredProviders(publication.presentation) : nil
             // Keep the previous pool when all its rows survive. When Cursor
             // leaves a unified pool, derive the current Grok-only decision
             // from the retained entries before deferring the other changes.
-            let kept = Set(entries.keys.map { $0.tool.rawValue + "/" + $0.accountHash })
             pool = publication.sharedPool.flatMap { pool in
                 guard localGrok?.xSubscription != false || pool.row.tool != .grok else { return nil as SyncQuotaSharedPool? }
-                return ([pool.row, pool.percentFrom].compactMap { $0 } + pool.members).allSatisfy { kept.contains($0.accountID) }
+                return ([pool.row, pool.percentFrom].compactMap { $0 } + pool.members).allSatisfy { row in
+                    guard let entry = entries[.init(tool: row.tool, accountHash: row.account)] else { return false }
+                    return row.bucket.map { id in entry.buckets.contains { $0.id.utf8.elementsEqual(id.utf8) } } ?? true
+                }
                     ? pool : nil
             } ?? SyncQuota.sharedPool(decision, local: local, entries: entries,
                                      scalar: group.scalar, device: group.local.id, tags: tags)

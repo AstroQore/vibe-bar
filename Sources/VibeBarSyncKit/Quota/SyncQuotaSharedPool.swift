@@ -29,6 +29,17 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
 
         /// `SyncViewQuotaAccount.id` of the account the row belongs to.
         public var accountID: String { tool.rawValue + "/" + account }
+        package var bucketKey: SyncJSONKey? { bucket.map { SyncJSONKey($0) } }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.tool == rhs.tool && lhs.account == rhs.account && lhs.bucketKey == rhs.bucketKey
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(tool)
+            hasher.combine(account)
+            hasher.combine(bucketKey)
+        }
     }
 
     /// The product row's name on the Mac's card, from a closed vocabulary
@@ -92,6 +103,10 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
     /// is ignored whole, as is anything over the bounds or outside the
     /// vocabulary.
     public init?(wire: SyncJSON?, accounts: [String: Set<String>]) {
+        self.init(wire: wire, bucketKeysByAccount: accounts.mapValues { Set($0.map { SyncJSONKey($0) }) })
+    }
+
+    package init?(wire: SyncJSON?, bucketKeysByAccount: [String: Set<SyncJSONKey>]) {
         guard let wire, case .object = wire, let bytes = try? wire.encoded().count, bytes <= Self.maximumBytes,
               let items = wire["members"]?.items, items.count <= Self.maximumMembers else { return nil }
         func decode(_ value: SyncJSON?) -> Row?? {
@@ -103,11 +118,11 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
             switch value["bucket"] {
             case nil: bucket = nil
             case .some(let raw):
-                guard let label = SyncQuotaWire.safeLabel(raw.text, limit: 160) else { return nil }
+                guard let label = SyncQuotaWire.label(raw.text, limit: 160) else { return nil }
                 bucket = label
             }
             let row = Row(tool: tool, account: hash, bucket: bucket)
-            guard let carried = accounts[row.accountID], bucket.map(carried.contains) ?? true else { return nil }
+            guard let carried = bucketKeysByAccount[row.accountID], row.bucketKey.map(carried.contains) ?? true else { return nil }
             return .some(row)
         }
         guard case .some(.some(let row)) = decode(wire["row"]), case .some(let percentFrom) = decode(wire["percent_from"])

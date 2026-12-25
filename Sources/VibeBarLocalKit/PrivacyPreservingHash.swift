@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-enum PrivacyPreservingHash {
+package enum PrivacyPreservingHash {
     /// Lowercase hex digits, indexed by nibble.
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
@@ -13,7 +13,7 @@ enum PrivacyPreservingHash {
     /// revision), and the formatter round-trips dominated it. Output is
     /// byte-identical — the cache keys it produces are persisted, so it has
     /// to be.
-    static func fileComponent(prefix: String, rawValue: String) -> String {
+    package static func fileComponent(prefix: String, rawValue: String) -> String {
         let digest = SHA256.hash(data: Data(rawValue.utf8))
         var bytes: [UInt8] = []
         bytes.reserveCapacity(prefix.utf8.count + 1 + SHA256.byteCount * 2)

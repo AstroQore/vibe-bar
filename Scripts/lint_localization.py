@@ -154,6 +154,7 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/MiniWindowsSettingsSection.swift",
     "Sources/VibeBarApp/Views/LayoutStudioView.swift",
     "Sources/VibeBarApp/Views/ScaledPreview.swift",
+    "Sources/VibeBarApp/Controllers/GrokDesktopHookController.swift",
     "Sources/VibeBarApp/Controllers/LayoutStudioWindowController.swift",
     "Sources/VibeBarApp/Views/PricingSettingsSection.swift",
     "Sources/VibeBarApp/Views/RemoteSettingsSection.swift",
