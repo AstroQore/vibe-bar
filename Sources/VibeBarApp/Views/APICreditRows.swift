@@ -27,8 +27,13 @@ struct APICreditRows: View {
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled {
             VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - 2)) {
+                if reading.rows.isEmpty, credits.source == .consoleSession {
+                    Text(L10n.Common.noData)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(reading.rows) { row in
-                    CreditAmountRow(label: row.grant?.name ?? L10n.Quota.Misc.creditBalance,
+                    CreditAmountRow(label: rowLabel(for: row),
                                     value: amountText(for: row), density: density,
                                     isCompact: isCompact, isWarning: row.expiresSoon)
                     if let expiry = row.grant?.expiresAt {
@@ -39,6 +44,19 @@ struct APICreditRows: View {
                 }
             }
             .task(id: RefreshKey(credits: credits, locale: locale)) { await updateRows() }
+        }
+    }
+
+    private func rowLabel(for row: APICreditCardProjection.Row) -> String {
+        if let name = row.grant?.name { return name }
+        guard credits.source == .consoleSession, let kind = row.grant?.kind else {
+            return L10n.Quota.Misc.creditBalance
+        }
+        switch kind {
+        case .promotional, .subscriptionGrant: return L10n.ResetJournal.creditGranted
+        case .purchased: return L10n.Quota.Misc.creditBalance + " · " + L10n.Quota.Mode.remaining
+        case .monthly: return L10n.Quota.Group.monthly
+        case .other: return L10n.Quota.Group.other
         }
     }
 

@@ -1007,6 +1007,9 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             identity: .init(id: "second-local", tool: .codex, accountId: "synthetic-portable-account", source: .oauthCLI),
             snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
         let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
+        // The peer published Codex, so its record cannot authorize Claude.
+        XCTAssertNil(selection.capacitySources(for: .init(accountId: "unknown-claude", tool: .claude,
+                                                          buckets: [bucket], queriedAt: now)))
         XCTAssertNotNil(selection.sharedSnapshots["second-local"])
         XCTAssertTrue(selection.remoteOnly.isEmpty)
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: root)
@@ -1646,6 +1649,67 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await body(writer, reader, try XCTUnwrap(writerContext).device)
         await writer.stop()
         await reader.stop()
+    }
+
+    func testCapacityAttributionReadsQuotaVersionsThroughRelay() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date()
+            let beforeReceipt = now.addingTimeInterval(-1)
+            let nextWindow = now.addingTimeInterval(3_600)
+            let firstUsage = Int64(nextWindow.timeIntervalSince1970) + 120
+            let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 20,
+                                     resetAt: nextWindow.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+            func quota(_ tool: ToolType, _ account: String, when: Date) -> DeviceSyncLocalQuota {
+                let identity = AccountIdentity(id: tool.rawValue + account, tool: tool,
+                                               accountId: account, source: .oauthCLI)
+                let snapshot = AccountQuota(accountId: identity.id, tool: tool, buckets: [bucket], queriedAt: when)
+                return .init(identity: identity, snapshot: snapshot)
+            }
+            let publishing = DeviceSyncQuotaService(engine: writer)
+            let local = quota(.claude, "synthetic-portable", when: now)
+            let snapshot = try XCTUnwrap(local.snapshot)
+
+            let probe = engine(try temporaryRoot(), "probe", vault: DeviceSyncTestVault())
+            let probeInvite = try await writer.announcePairing()
+            let probeCheck = try await probe.join(code: probeInvite, name: "Probe", kind: .source)
+            let probeID = try await writer.approvePairing(code: probeInvite, matchingCheck: probeCheck)
+            try await probe.completeJoin()
+            defer { Task { await probe.stop() } }
+            let usage = [writerID: firstUsage, probeID: firstUsage]
+
+            func sources(at time: Date) async throws -> QuotaCapacitySources {
+                // A new service instance must see the receipts accumulated by
+                // the feed transaction, even if no quota screen was open.
+                let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [local], enabled: true, now: time)
+                return try XCTUnwrap(selection.capacitySources(for: snapshot))
+            }
+
+            let empty = try await sources(at: now)
+            XCTAssertEqual(empty.selection(for: [probeID: firstUsage], countedFrom: beforeReceipt).devices, .local)
+            let peer = quota(.claude, "synthetic-portable", when: now)
+            try await publishing.publish(local: [peer], enabled: true, now: now)
+            try await reader.pull()
+            let matched = try await sources(at: now)
+            let synced = matched.selection(for: usage, countedFrom: beforeReceipt)
+            XCTAssertEqual(synced.devices, .devices([writerID, probeID]))
+            XCTAssertEqual(synced.writers, [probeID])
+
+            let later = now.addingTimeInterval(180)
+            let foreign = quota(.claude, "synthetic-other", when: later)
+            try await publishing.publish(local: [peer, foreign], enabled: true, now: later)
+            try await reader.pull()
+            let ambiguous = try await sources(at: later)
+            XCTAssertEqual(ambiguous.selection(for: usage, countedFrom: beforeReceipt).devices, .local)
+            try await writer.revoke(device: probeID)
+            try await reader.pull()
+            let latest = later.addingTimeInterval(180)
+            try await publishing.publish(local: [peer], enabled: true, now: latest)
+            try await reader.pull()
+            let restored = try await sources(at: latest)
+            XCTAssertEqual(restored.selection(for: [writerID: firstUsage], countedFrom: beforeReceipt).devices, .local)
+            XCTAssertEqual(restored.selection(for: [writerID: firstUsage], countedFrom: nextWindow).devices, .devices([writerID]))
+            XCTAssertFalse(restored.writerDevices.contains(probeID))
+        }
     }
 
     func testQuotaForecastConvergesThroughLoopbackRelay() async throws {

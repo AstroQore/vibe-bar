@@ -77,8 +77,38 @@ public actor UsageEventLedger: CostUsageEventSink {
     private var database: OpaquePointer?
     /// In-process change token for cheap view-model cache invalidation. It
     /// advances only after a batch mutation or erase commits successfully.
-    private var contentRevisionValue: UInt64 = 0
-    private var syncRevision: UInt64 = 0
+    private var contentRevisionValue: UInt64 = 0 {
+        didSet { capacityUsageUpdates?.yield(()) }
+    }
+    private var syncRevision: UInt64 = 0 {
+        didSet { capacityUsageUpdates?.yield(()) }
+    }
+    private var capacityIdentityRevision: UInt64 = 0
+    private var capacityUsageUpdates: AsyncStream<Void>.Continuation?
+    private var completedCapacityScans: Set<ToolType> = []
+    private var incompleteCapacityScans: Set<ToolType> = []
+
+    /// One subscriber, the capacity cache. Coalesce bursts of ingested files.
+    public func capacityUsageChanges() -> AsyncStream<Void> {
+        capacityUsageUpdates?.finish()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        capacityUsageUpdates = continuation
+        continuation.yield(())
+        return stream
+    }
+
+    public func quotaCapacityRevision() -> UInt64 {
+        contentRevision() &+ capacityIdentityRevision
+    }
+
+    public func quotaCapacityReady(for tool: ToolType) throws -> Bool {
+        guard completedCapacityScans.contains(tool) else { return false }
+        return try !isRollupRebuildPending(tool)
+    }
+    public func quotaCapacityScanIsComplete(for tool: ToolType) -> Bool {
+        !incompleteCapacityScans.contains(tool)
+    }
+
     private var trackingSyncHours = false
     private var repricingForSync = false
     private var legacyPublication: (revision: Int64, retention: Int64, hours: [Int64: Int64],
@@ -1044,8 +1074,17 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// pending rollup rebuild; see `finishRollupRebuildIfPending`.
     public func scanPassFinished(tool: ToolType, complete: Bool) async {
         let failed = passIngestFailures.remove(tool) != nil
-        guard complete, !failed else { return }
-        try? finishRollupRebuildIfPending(tool)
+        guard complete, !failed else {
+            incompleteCapacityScans.insert(tool)
+            return
+        }
+        do {
+            try finishRollupRebuildIfPending(tool)
+            let recovered = incompleteCapacityScans.remove(tool) != nil
+            if completedCapacityScans.insert(tool).inserted || recovered { capacityUsageUpdates?.yield(()) }
+        } catch {
+            if completedCapacityScans.remove(tool) != nil { capacityUsageUpdates?.yield(()) }
+        }
     }
 
     public func contentRevision() -> UInt64 {
@@ -1357,6 +1396,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let stagesRollups = try !metadataOnly && replacesSourceRows && isRollupRebuildPending(batch.tool)
         var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
         var writtenKeys: Set<String> = []
+        var changedIdentityMetadata = false
         var staged: [StagedRollupKey: StagedRollup] = [:]
         // A source of a tool whose sources still change after their day was
         // folded (`foldedSourceTools`) re-applies its folded share instead.
@@ -1482,6 +1522,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                         harness.map { .text($0.rawValue) } ?? .null
                     ], to: metadataUpdate)
                     guard sqlite3_step(metadataUpdate) == SQLITE_DONE else { throw UsageLedgerError.statement }
+                    changedIdentityMetadata = changedIdentityMetadata || sqlite3_changes(database) > 0
                 }
             }
             if !metadataOnly, replacesSourceRows {
@@ -1522,7 +1563,12 @@ public actor UsageEventLedger: CostUsageEventSink {
                 ]
             )
             try execute("COMMIT")
-            if !metadataOnly { contentRevisionValue &+= 1 }
+            if !metadataOnly {
+                contentRevisionValue &+= 1
+            } else if changedIdentityMetadata {
+                capacityIdentityRevision &+= 1
+                capacityUsageUpdates?.yield(())
+            }
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -2838,6 +2884,8 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_source_rollups")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
             try execute("COMMIT")
+            completedCapacityScans.removeAll()
+            incompleteCapacityScans.removeAll()
             contentRevisionValue &+= 1
         } catch {
             try? execute("ROLLBACK")
@@ -4338,9 +4386,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Cost: one range scan of `usage_events_tool_ts_idx` (`tool = ? AND ts
     /// BETWEEN ? AND ?`), filtered by harness and — for a model-scoped pool —
     /// a case-insensitive substring of the model, so the work is the rows of
-    /// one tool inside one window (a week at most) rather than the table. The
-    /// coverage half is two `MIN` lookups (the same index, and the rollup
-    /// primary key's day prefix) and one meta read. Request rows only: a
+    /// one tool inside one window (a week at most) rather than the table.
+    /// Local coverage uses two `MIN` lookups and the detail floor. Peers
+    /// establish coverage with eligible indexed detail in the same window.
+    /// Request rows only: a
     /// window start inside a folded day is reported through `detailFloorDay`
     /// and judged unreliable by the estimator rather than half counted.
     public func quotaWindowUsage(
@@ -4348,14 +4397,15 @@ public actor UsageEventLedger: CostUsageEventSink {
         harnesses: [Harness],
         modelSubstrings: [String]?,
         from: Date,
-        to: Date
+        to: Date,
+        devices: UsageDeviceSelection = .local,
+        capacitySources: QuotaCapacitySources? = nil,
+        windowStart: Date? = nil
     ) throws -> QuotaWindowLedgerUsage {
+        let startSecond = Int64(from.timeIntervalSince1970.rounded(.down))
+        let endSecond = Int64(to.timeIntervalSince1970.rounded(.down))
         var clauses = ["tool = ?", "ts >= ?", "ts < ?"]
-        var bindings: [Binding] = [
-            .text(tool.rawValue),
-            .integer(Int64(from.timeIntervalSince1970.rounded(.down))),
-            .integer(Int64(to.timeIntervalSince1970.rounded(.up)))
-        ]
+        var bindings: [Binding] = [.text(tool.rawValue), .integer(startSecond), .integer(endSecond)]
         if !harnesses.isEmpty {
             clauses.append("harness IN (\(placeholders(harnesses.count)))")
             bindings.append(contentsOf: harnesses.map { .text($0.rawValue) })
@@ -4365,36 +4415,160 @@ public actor UsageEventLedger: CostUsageEventSink {
             clauses.append("(" + patterns.map { _ in "lower(model) LIKE ?" }.joined(separator: " OR ") + ")")
             bindings.append(contentsOf: patterns.map { .text("%" + $0 + "%") })
         }
-        let statement = try prepare(
-            """
-            SELECT COUNT(*),
-                   COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
-                   COALESCE(SUM(cost_micros), 0),
-                   COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0)
-              FROM usage_events WHERE \(clauses.joined(separator: " AND ")) AND \(Self.succeededOrUnknownSQL)
-            """
+        clauses.append(Self.succeededOrUnknownSQL)
+        let predicate = clauses.joined(separator: " AND ")
+        var usage = QuotaWindowLedgerUsage(
+            requests: 0, unpricedRequests: 0, tokens: 0, costMicros: 0,
+            earliestUsageAt: try earliestUsageDate(tools: [tool], harnesses: harnesses.isEmpty ? nil : harnesses,
+                                                   devices: .local),
+            detailFloorDay: try detailFloorDay(for: tool), windowStartDay: dayString(for: from)
         )
-        defer { sqlite3_finalize(statement) }
-        bindAll(bindings, to: statement)
-        var requests = 0
-        var tokens: Int64 = 0
-        var cost: Int64 = 0
-        var unpriced = 0
-        if sqlite3_step(statement) == SQLITE_ROW {
-            requests = Int(sqlite3_column_int64(statement, 0))
-            tokens = sqlite3_column_int64(statement, 1)
-            cost = sqlite3_column_int64(statement, 2)
-            unpriced = Int(sqlite3_column_int64(statement, 3))
+        let scope = syncAttachment
+        let attribution: (devices: UsageDeviceSelection, writers: Set<String>)
+        if let capacitySources, let windowStart {
+            let first = try firstPeerQuotaUsage(tool: tool, windowStart: windowStart, countedFrom: from, to: to)
+            attribution = capacitySources.selection(for: first, countedFrom: from)
+        } else {
+            attribution = (devices, [])
         }
-        return QuotaWindowLedgerUsage(
-            requests: requests,
-            unpricedRequests: unpriced,
-            tokens: tokens,
-            costMicros: cost,
-            earliestUsageAt: try earliestUsageDate(tools: [tool], harnesses: harnesses.isEmpty ? nil : harnesses),
-            detailFloorDay: try detailFloorDay(for: tool),
-            windowStartDay: dayString(for: from)
+        let peers = selectedPeers(attribution.devices).filter { $0 != scope?.localDevice && scope?.excludedDevices.contains($0) != true }
+        var indexedDevices = peers
+        if let scope, scope.published, !peers.isEmpty { indexedDevices.append(scope.localDevice) }
+        let nextLocal = try scalarText(
+            "SELECT MIN(ts) FROM main.usage_events WHERE tool = ? AND ts >= ?",
+            [.text(tool.rawValue), .integer(endSecond)]
+        ).flatMap(Int64.init)
+        let nextRemote: Int64?
+        if indexedDevices.isEmpty {
+            nextRemote = nil
+        } else {
+            nextRemote = try scalarText(
+                """
+                SELECT MIN(ts) FROM device_usage.usage_remote_events
+                 WHERE ts >= ? AND tool = ? AND winner=1 AND device IN (\(placeholders(indexedDevices.count)))
+                """,
+                [.integer(endSecond), .text(tool.rawValue)] + indexedDevices.map { .text($0) }
+            ).flatMap(Int64.init)
+        }
+        if let next = [nextLocal, nextRemote].compactMap({ $0 }).min() {
+            usage.nextEventAt = Date(timeIntervalSince1970: TimeInterval(next))
+        }
+
+        func add(_ tokens: Int64, _ micros: Int64?) {
+            usage.requests += 1
+            usage.tokens += tokens
+            if let micros { usage.costMicros += micros } else { usage.unpricedRequests += 1 }
+        }
+        func cost(_ row: OpaquePointer, _ index: Int32) -> Int64? {
+            sqlite3_column_type(row, index) == SQLITE_NULL ? nil : sqlite3_column_int64(row, index)
+        }
+
+        // The published view uses the index's actual winner, including this
+        // Mac's published copy when its original row is no longer present.
+        // Raw rows can still supply unpublished detail and local-only IDs.
+        var ids: Set<String> = []
+        var indexedStarts: [String: Date] = [:]
+        func readIndexed() throws {
+            guard !indexedDevices.isEmpty else { return }
+            // Rows before a refill can establish coverage inside the quota
+            // window. They contribute neither usage nor deduplication IDs.
+            var indexedBindings = bindings
+            indexedBindings[1] = .integer(Int64(min(windowStart ?? from, from).timeIntervalSince1970.rounded(.down)))
+            let remote = try prepare(
+                """
+                SELECT native_id, fresh_input + output + cache_read + cache_creation, cost_micros, device, ts
+                  FROM device_usage.usage_remote_events
+                 WHERE \(predicate) AND winner=1 AND native_id IS NOT NULL
+                   AND device IN (\(placeholders(indexedDevices.count)))
+                """
+            )
+            defer { sqlite3_finalize(remote) }
+            bindAll(indexedBindings + indexedDevices.map { .text($0) }, to: remote)
+            while true {
+                let step = sqlite3_step(remote)
+                if step == SQLITE_DONE { return }
+                guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+                let second = sqlite3_column_int64(remote, 4)
+                let counted = second >= startSecond
+                if counted {
+                    guard let id = columnText(remote, 0), ids.insert(id).inserted else { continue }
+                    add(sqlite3_column_int64(remote, 1), cost(remote, 2))
+                }
+                guard let owner = columnText(remote, 3) else { continue }
+                let isPeer = owner != scope?.localDevice
+                if isPeer || counted {
+                    let date = Date(timeIntervalSince1970: TimeInterval(second))
+                    indexedStarts[owner] = min(indexedStarts[owner] ?? date, date)
+                }
+                if isPeer && counted {
+                    usage.syncedRequests += 1
+                    usage.contributingDevices.insert(owner)
+                }
+            }
+        }
+        if scope?.published == true { try readIndexed() }
+        let local = try prepare(
+            """
+            SELECT harness, native_identity, fresh_input + output + cache_read + cache_creation, cost_micros
+              FROM main.usage_events WHERE \(predicate)
+             ORDER BY usage_parser_version DESC, id DESC
+            """
         )
+        defer { sqlite3_finalize(local) }
+        bindAll(bindings, to: local)
+        let decoder = JSONDecoder()
+        while true {
+            let step = sqlite3_step(local)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+            if let harness = columnText(local, 0), let json = columnText(local, 1),
+               let native = try? decoder.decode(UsageNativeIdentity.self, from: Data(json.utf8)),
+               let id = SyncUsage.id(harness: harness, native: native),
+               !ids.insert(id).inserted { continue }
+            add(sqlite3_column_int64(local, 2), cost(local, 3))
+        }
+        if scope?.published != true { try readIndexed() }
+        if usage.syncedRequests > 0 {
+            let starts = usage.contributingDevices.compactMap { indexedStarts[$0] }
+            let publishedLocalStart = scope.flatMap { indexedStarts[$0.localDevice] }
+            usage.earliestUsageAt = [usage.earliestUsageAt, publishedLocalStart, starts.min()].compactMap { $0 }.min()
+            let deadline = from.addingTimeInterval(QuotaCapacityEstimator.coverageSlackSeconds)
+            usage.syncedCoverageIsComplete = try quotaCapacityReady(for: tool)
+                && quotaCapacityScanIsComplete(for: tool)
+                && starts.count == usage.contributingDevices.count
+                && starts.allSatisfy { $0 <= deadline }
+        }
+        usage.includesUnverifiedWriterUsage = !usage.contributingDevices.isDisjoint(with: attribution.writers)
+        return usage
+    }
+
+    /// §7.4 is provider-wide and applies even to a peer whose rows lost
+    /// deduplication or whose model does not draw on the selected quota bucket.
+    private func firstPeerQuotaUsage(tool: ToolType, windowStart: Date, countedFrom: Date, to: Date)
+        throws -> [String: Int64] {
+        guard let scope = syncAttachment else { return [:] }
+        // Revoked devices can still have retained usage for general reports.
+        // Only active peers participate in account attribution for capacity.
+        let peers = selectedPeers(.all).filter { $0 != scope.localDevice && !scope.revokedDevices.contains($0) }
+        guard !peers.isEmpty else { return [:] }
+        let statement = try prepare("""
+            SELECT device, MIN(ts)
+              FROM device_usage.usage_remote_events
+             WHERE tool=? AND ts>=? AND ts<? AND device IN (\(placeholders(peers.count)))
+             GROUP BY device HAVING MAX(ts)>=?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bindAll([.text(tool.rawValue), .integer(Int64(windowStart.timeIntervalSince1970.rounded(.down))),
+                 .integer(Int64(to.timeIntervalSince1970.rounded(.down)))]
+                + peers.map(Binding.text) + [.integer(Int64(countedFrom.timeIntervalSince1970.rounded(.down)))],
+                to: statement)
+        var first: [String: Int64] = [:]
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { return first }
+            guard step == SQLITE_ROW, let owner = columnText(statement, 0) else { throw UsageLedgerError.statement }
+            first[owner] = sqlite3_column_int64(statement, 1)
+        }
     }
 
     public func earliestUsageDate(

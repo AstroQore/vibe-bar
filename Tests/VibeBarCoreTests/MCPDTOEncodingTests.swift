@@ -91,6 +91,19 @@ final class MCPDTOEncodingTests: XCTestCase {
         )
     }
 
+    func testPrivacyModeKeepsRedactedCapacityInQuotaSnapshot() throws {
+        let stale = QuotaCapacityEstimate(tokens: 1_000, costUSD: 1, usedPercent: 7,
+                                          windowStart: FakeMCPDataSource.epoch, unreliableReason: nil)
+        let dto = MCPQuotaAccountDTO(quota: FakeMCPDataSource.codexQuota, lastUpdated: nil,
+            lastAttempted: nil, inFlight: false, error: nil, capacityByBucketID: ["five_hour": stale],
+            includeCreditAmounts: false, capacityPrivacyMode: true)
+        let json = try encoded(dto)
+        let capacity = try XCTUnwrap(json["buckets"]?.arrayValue?.first?["capacityEstimate"]?.objectValue)
+        XCTAssertEqual(capacity["unreliableReason"]?.stringValue, "privacyMode")
+        XCTAssertNil(capacity["tokens"])
+        XCTAssertNil(capacity["costUSD"])
+    }
+
     func testQuotaBucketKeysArePinned() throws {
         XCTAssertEqual(
             try keys(MCPQuotaBucketDTO(bucket: FakeMCPDataSource.claudeQuota.buckets[0], forecast: nil)),

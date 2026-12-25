@@ -5,6 +5,7 @@ public actor DeviceSyncQuotaService {
     private struct Peer: Sendable {
         var head: Data
         let payload: SyncJSON?
+        var accountTags: [String: String]?
     }
 
     private struct ForecastPeer {
@@ -31,7 +32,11 @@ public actor DeviceSyncQuotaService {
     private var nextReadChange = Int64.max
     private var peers: [String: Peer] = [:]
     private var readRevision: UInt64?
-    private var readMembers: [DeviceSyncOrigin] = []
+    private struct QuotaMember: Equatable {
+        let origin: DeviceSyncOrigin
+        let role: SyncDeviceRole?
+    }
+    private var readMembers: [QuotaMember] = []
     private var readLocal: [DeviceSyncLocalQuota] = []
     private var previousSelection = DeviceSyncQuotaSelection()
     private var pending = false
@@ -76,7 +81,9 @@ public actor DeviceSyncQuotaService {
     public func read(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date()) async throws -> DeviceSyncQuotaSelection {
         guard enabled, let group = await group(), let time = SyncQuota.seconds(now) else { return .init() }
         let revision = await engine.collectionRevision(SyncQuota.collection)
-        let members = ([group.local] + group.peers).map(DeviceSyncOrigin.init)
+        let members = ([group.local] + group.peers).map {
+            QuotaMember(origin: DeviceSyncOrigin($0), role: $0.role)
+        }
         let forecastRevision = await engine.collectionRevision(SyncQuotaForecast.collection)
         let day = time / SyncQuotaForecast.day
         if readRevision == revision, readForecastRevision == forecastRevision,
@@ -92,7 +99,9 @@ public actor DeviceSyncQuotaService {
             // encrypted record key from another device.
             let rows = try await engine.store.visible(owner: device.id, collection: SyncQuota.collection,
                                                       limit: 2, maximumPayloadBytes: SyncQuota.limit)
-            peers[device.id] = Peer(head: head, payload: rows.count == 1 ? rows.first : nil)
+            let payload = rows.count == 1 ? rows.first : nil
+            peers[device.id] = Peer(head: head, payload: payload,
+                                    accountTags: payload.flatMap(SyncQuotaReceipt.accountTags))
         }
 
         var nextChange = Int64.max
@@ -150,6 +159,7 @@ public actor DeviceSyncQuotaService {
                     SyncQuotaForecast.Lane.merged(lanes, accountID: account.identity.id, now: time)
             }
         }
+        let capacitySources = try await capacitySources(local: local, group: group, heads: heads, time: time)
         readForecastRevision = forecastRevision
         readDay = day
         readAt = time
@@ -159,8 +169,37 @@ public actor DeviceSyncQuotaService {
         readLocal = local
         previousSelection = .init(localDevice: DeviceSyncOrigin(group.local), preferredRemoteByLocalAccountID: matches,
             remoteOnly: winners.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) },
-            sharedSnapshots: shared, forecastEvidence: evidence).bindingReadings(boundReadingIDs)
+            sharedSnapshots: shared, forecastEvidence: evidence).bindingReadings(boundReadingIDs).bindingCapacitySources(capacitySources)
         return previousSelection
+    }
+
+    private func capacitySources(
+        local: [DeviceSyncLocalQuota], group: (local: SyncDeviceInfo, peers: [SyncDeviceInfo], scalar: Data),
+        heads: [String: Data], time: Int64
+    ) async throws -> [String: QuotaCapacitySources] {
+        let full = Set(group.peers.filter { $0.role == .full }.map(\.id))
+        let writers = Set(group.peers.filter { $0.role == .writer }.map(\.id))
+        let received = try await engine.store.quotaReceipts(owners: full, matchingHeads: heads)
+        let localEntries = local.compactMap {
+            SyncQuota.publishableEntry($0, scalar: group.scalar, device: group.local.id, now: time)
+        }
+        var sources: [String: QuotaCapacitySources] = [:]
+        for account in local {
+            guard let snapshot = account.snapshot, SyncQuota.portableAccountFields(account) != nil else { continue }
+            let tool = account.identity.tool
+            let tag = SyncQuota.accountHash(account, scalar: group.scalar, device: group.local.id)
+            let own = localEntries.filter { $0.tool == tool }
+            let provider = tool.rawValue
+            let writerMatch = own.count == 1 && own[0].accountHash == tag && !own[0].extras.deviceLocal
+                && full.isSubset(of: received.completeOwners)
+                && full.allSatisfy { device in
+                    guard let current = peers[device]?.accountTags else { return false }
+                    return current[provider].map { $0 == tag } ?? true
+                }
+            sources[account.identity.id] = .init(reading: .init(snapshot), provider: provider, tag: tag,
+                fullDevices: full, receipts: received.versions, writerDevices: writers, writersMatchCurrentAccounts: writerMatch)
+        }
+        return sources
     }
 
     /// `presentation` is how this Mac arranges its quota surfaces and

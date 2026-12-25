@@ -309,7 +309,7 @@ struct SettingsSidebarView: View {
         case .codex: "OpenAI"
         case .claude: "Anthropic"
         case .gemini: "Google AI"
-        case .grok: "SpaceXAI"
+        case .grok: ToolType.grok.vendorName
         case .muse: "Meta AI"
         case .devin: "Cognition"
         case .mistralVibe: "Mistral AI"

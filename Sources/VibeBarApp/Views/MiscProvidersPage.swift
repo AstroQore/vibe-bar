@@ -24,6 +24,9 @@ struct MiscProvidersPage: View {
                         MiscProviderGroupCard(group: group, density: density, now: now)
                     }
                 }
+                if settingsStore.settings.enabledConsoleCredits.contains(.typeSafe) {
+                    TypeSafeConsoleCreditCard(density: density)
+                }
             }
         }
     }
@@ -38,6 +41,26 @@ struct MiscProvidersPage: View {
             }
         }
         return groups
+    }
+}
+
+private struct TypeSafeConsoleCreditCard: View {
+    let density: Theme.Density
+    @EnvironmentObject private var environment: AppEnvironment
+
+    var body: some View {
+        MiscProviderCardShell(density: density) {
+            HStack {
+                Text(DecisionProviderKind.typeSafe.displayName)
+                    .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
+                Spacer(minLength: 4)
+                BorderlessIconButton(systemImage: "arrow.clockwise", help: L10n.Common.refresh) {
+                    environment.refreshConsoleCredits(.typeSafe, allowKeychainPrompt: true)
+                }
+                .disabled(environment.consoleCreditTasks[.typeSafe] != nil)
+            }
+            ConsoleCreditResultRows(provider: .typeSafe, density: density)
+        }
     }
 }
 
