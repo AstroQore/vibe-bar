@@ -5,11 +5,16 @@ import SweetCookieKit
 /// value lives only for the request and never enters the credential vault.
 struct ConsoleCreditBrowserSession: Sendable {
     let host: String
+    let parentDomain: String
     let name: String
     let requestPath: String
 
-    static let anthropic = Self(host: "platform.claude.com", name: "sessionKey", requestPath: "/api/organizations")
-    static let typeSafe = Self(host: "console.typesafe.ai", name: "session", requestPath: "/api/billing/overview")
+    static let anthropic = Self(
+        host: "platform.claude.com", parentDomain: "claude.com", name: "sessionKey", requestPath: "/api/organizations"
+    )
+    static let typeSafe = Self(
+        host: "console.typesafe.ai", parentDomain: "typesafe.ai", name: "session", requestPath: "/api/billing/overview"
+    )
 
     /// Load one browser at a time so a valid session avoids later imports.
     typealias CandidateBatch = @Sendable () -> [String]
@@ -36,7 +41,7 @@ struct ConsoleCreditBrowserSession: Sendable {
     }
 
     private func loadHeaders(in browser: Browser, mayPrompt: Bool) -> [String] {
-        let query = BrowserCookieQuery(domains: [host], domainMatch: .exact)
+        let query = BrowserCookieQuery(domains: [host, parentDomain], domainMatch: .exact)
         let stores: [BrowserCookieStoreRecords]
         do {
             // Candidate selection already checked access without installing
@@ -54,7 +59,10 @@ struct ConsoleCreditBrowserSession: Sendable {
 
     func headers(from records: [BrowserCookieRecord], now: Date) -> [String] {
         records.filter { record in
-            record.domain.lowercased() == host && record.name == name
+            let domain = String(record.domain.drop(while: { $0 == "." })).lowercased()
+            let matchesHost = domain == host
+                || (record.scope == .domain && domain == parentDomain && host.hasSuffix("." + domain))
+            return matchesHost && record.name == name
                 && (record.expires.map { $0 > now } ?? true)
                 && record.path.hasPrefix("/")
                 && (requestPath == record.path

@@ -226,6 +226,25 @@ final class ConsoleCreditReaderTests: XCTestCase {
         )
     }
 
+    func testConsoleCookieDomainsNormalizeAndRespectLabelBoundaries() {
+        let anthropic = [
+            Self.cookie(".PLATFORM.CLAUDE.COM", "sessionKey", "console-domain"),
+            Self.cookie(".claude.com", "sessionKey", "parent-domain"),
+            Self.cookie(".latform.claude.com", "sessionKey", "partial-label"),
+            Self.cookie("evilplatform.claude.com.example.org", "sessionKey", "lookalike"),
+            Self.cookie(".other.platform.claude.com", "sessionKey", "child-domain")
+        ]
+        XCTAssertEqual(
+            Set(ConsoleCreditBrowserSession.anthropic.headers(from: anthropic, now: Self.now)),
+            ["sessionKey=console-domain", "sessionKey=parent-domain"]
+        )
+        let typeSafe = [Self.cookie(".console.typesafe.ai", "session", "console-domain")]
+        XCTAssertEqual(
+            ConsoleCreditBrowserSession.typeSafe.headers(from: typeSafe, now: Self.now),
+            ["session=console-domain"]
+        )
+    }
+
     func testConsoleReadersDefaultOffAndOptInsRoundTripIndependently() throws {
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()

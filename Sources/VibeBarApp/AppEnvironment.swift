@@ -1001,6 +1001,7 @@ final class AppEnvironment: ObservableObject {
     func refresh(tools: [ToolType]) {
         let tools = tools.filter { !RetiredQuotaProviders.contains($0) }
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
+        if tools.contains(.codex) { refreshConsoleCredits(.openAI) }
         if tools.contains(.claude) { refreshConsoleCredits(.anthropic) }
         refreshWebCookiePresence()
         for tool in tools {
