@@ -345,7 +345,13 @@ enum AntigravityResponseParser {
                 let resetAt = bucket.resetTime.flatMap(parseDate).flatMap {
                     $0.timeIntervalSince1970 > 0 ? $0 : nil
                 }
-                bucketsBySlot[slot] = quotaBucket(slot: slot, remainingFraction: remainingFraction, resetAt: resetAt)
+                var merged = quotaBucket(slot: slot, remainingFraction: remainingFraction, resetAt: resetAt)
+                if let current = bucketsBySlot[slot] {
+                    // A change in the highest-usage row must not move the clock.
+                    merged.usedPercent = max(current.usedPercent, merged.usedPercent)
+                    merged.resetAt = [current.resetAt, resetAt].compactMap { $0 }.max()
+                }
+                bucketsBySlot[slot] = merged
             }
         }
         let buckets = QuotaSummarySlot.displayOrder.compactMap { bucketsBySlot[$0] }

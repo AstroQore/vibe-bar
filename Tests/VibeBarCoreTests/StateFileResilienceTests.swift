@@ -376,6 +376,7 @@ final class StateFileResilienceTests: XCTestCase {
         let store = SubscriptionHistoryStore(fileURL: url)
         let recovered = await store.samples(accountId: quota.accountId, bucketId: bucket.id)
         XCTAssertEqual(recovered.count, 1)
+        await store.importLegacyTimeline([])
         await store.observe(quota, now: start.addingTimeInterval(60))
         await store.flushPendingWrites()
         XCTAssertEqual(try Data(contentsOf: url), future)
