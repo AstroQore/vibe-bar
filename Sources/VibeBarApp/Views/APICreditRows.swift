@@ -93,25 +93,37 @@ struct APICreditRows: View {
                         .layoutPriority(1)
                 }
                 Spacer(minLength: 0)
-                if let expiry = row.expiry, let compactExpiry = row.compactExpiry {
+                if let expiry = row.expiry {
                     let full = L10n.Quota.ResetCredits.expiresAt(when: expiry)
-                    detailCaption(L10n.Quota.ResetCredits.expiresAt(when: compactExpiry),
-                                  color: row.model.expiresSoon ? .orange : .secondary)
+                    let label = row.compactExpiry.map { L10n.Quota.ResetCredits.expiresAt(when: $0) } ?? expiry
+                    caption(label, color: row.model.expiresSoon ? .orange : .secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(2)
                         .help(full)
                         .accessibilityLabel(Text(full))
                 }
             }
             if let forecast = row.forecast {
-                detailCaption(APICreditCopy.forecast(forecast, hidesMoney: hidesMoney),
+                detailCaption(forecastLabel(forecast, hidesMoney: hidesMoney),
                         color: QuotaForecastPalette.color(for: forecast.runsOutBeforeExpiry ? .atRisk : .enough))
             } else if row.model.isPending {
                 caption(L10n.Quota.Window.notStartedShort)
             } else if row.expiry != nil {
                 detailCaption(row.model.canTrackForecast
-                        ? APICreditCopy.collecting
+                        ? L10n.Quota.Grant.Forecast.collecting
                         : L10n.Quota.Forecast.Metric.unavailable)
             }
         }
+    }
+
+    private func forecastLabel(_ forecast: APICreditDisplayCache.Forecast, hidesMoney: Bool) -> String {
+        if forecast.runsOutBeforeExpiry {
+            return forecast.runsOutDate.map { L10n.Quota.Grant.Forecast.runsOutOn(date: $0) }
+                ?? L10n.Quota.Grant.Forecast.runsOut
+        }
+        return L10n.Quota.Grant.Forecast.remaining(
+            remaining: hidesMoney ? forecast.remainingPercent : forecast.remaining
+        )
     }
 
     private func detailCaption(_ value: String, color: Color = .secondary) -> some View {
@@ -128,7 +140,7 @@ struct APICreditRows: View {
     }
 
     private func title(for row: APICreditDisplayCache.Row) -> String {
-        let label = row.model.grant.map { APICreditCopy.title(for: $0.kind) } ?? L10n.Quota.Wallet.apiBalance
+        let label = row.model.grant?.kind.localizedTitle ?? L10n.Quota.Wallet.apiBalance
         guard let number = row.walletNumber else { return label }
         return L10n.Workbench.Usage.Quota.Column.account + " " + number + " · " + label
     }

@@ -30,7 +30,7 @@ package final class APICreditDisplayCache {
 
     package struct Forecast {
         package let remaining: String
-        package let remainingPercent: Int
+        package let remainingPercent: String
         package let runsOutBeforeExpiry: Bool
         package let runsOutDate: String?
         let used: QuotaForecastBarProjection
@@ -69,6 +69,7 @@ package final class APICreditDisplayCache {
             })
             let dateStyle = Date.FormatStyle(locale: locale).year().month(.abbreviated).day()
             let compactDateStyle = Date.FormatStyle(locale: locale).month(.abbreviated).day()
+            let percentStyle = FloatingPointFormatStyle<Double>.Percent(locale: locale).precision(.fractionLength(0))
             let numberStyle = IntegerFormatStyle<Int>.number.locale(locale)
             let formatted = rows.map { model in
                 func amount(_ value: Decimal, style: Decimal.FormatStyle) -> String {
@@ -91,7 +92,7 @@ package final class APICreditDisplayCache {
                     }
                     return Forecast(
                         remaining: amount(forecast.remainingAtExpiry, style: estimateStyle),
-                        remainingPercent: Int((100 - projected).rounded()),
+                        remainingPercent: ((100 - projected) / 100).formatted(percentStyle),
                         runsOutBeforeExpiry: forecast.runsOutBeforeExpiry,
                         runsOutDate: forecast.runsOutAt?.formatted(dateStyle),
                         used: bar(.used), left: bar(.remaining)
@@ -99,9 +100,11 @@ package final class APICreditDisplayCache {
                 }
                 return Row(model: model, amount: amount(model.amount, style: style), total: limit.map { amount($0, style: style) },
                            expiry: expiry?.formatted(dateStyle),
-                           compactExpiry: expiry.map {
-                               let sameYear = dateStyle.calendar.isDate($0, equalTo: now, toGranularity: .year)
-                               return $0.formatted(sameYear ? compactDateStyle : dateStyle)
+                           compactExpiry: expiry.flatMap {
+                               guard dateStyle.calendar.isDate($0, equalTo: now, toGranularity: .year) else {
+                                   return nil
+                               }
+                               return $0.formatted(compactDateStyle)
                            },
                            walletNumber: model.walletNumber?.formatted(numberStyle),
                            paid: model.breakdown.map { amount($0.paid, style: style) },

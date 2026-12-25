@@ -173,3 +173,15 @@ public struct APICreditSpend: Codable, Hashable, Sendable {
         self.periodStart = periodStart
     }
 }
+
+extension APICreditGrant.Kind {
+    package var localizedTitle: String {
+        switch self {
+        case .promotional: L10n.Quota.Grant.promotional
+        case .subscriptionGrant: L10n.Quota.Grant.subscription
+        case .purchased: L10n.Quota.Grant.purchased
+        case .monthly: L10n.Quota.Grant.monthly
+        case .other: L10n.Quota.Grant.other
+        }
+    }
+}

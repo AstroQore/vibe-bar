@@ -13,7 +13,7 @@ final class APICreditForecastTests: XCTestCase {
             (.other, L10n.Quota.Grant.other),
         ]
         for (kind, title) in cases {
-            XCTAssertEqual(APICreditCopy.title(for: kind), title)
+            XCTAssertEqual(kind.localizedTitle, title)
             XCTAssertNotEqual(title, L10n.ResetJournal.creditGranted)
         }
     }
@@ -84,11 +84,25 @@ final class APICreditForecastTests: XCTestCase {
         XCTAssertFalse(later.model.expiresSoon)
         XCTAssertEqual(near.total, "200.00 USD")
         XCTAssertEqual(near.forecast?.remaining, "43.90 USD")
+        XCTAssertEqual(near.forecast?.remainingPercent, "22%")
         XCTAssertTrue(near.model.expiresSoon)
         XCTAssertEqual(reading.nextChangeAt, now.addingTimeInterval(1))
         let updated = cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(1))
         XCTAssertTrue(updated.rows.first { $0.grant?.id == laterExpiry.id }?.expiresSoon == true)
         XCTAssertEqual(reading.displayed(hidesMoney: true).wallets(expanded: false).map { $0.rows.count }, [1, 1])
+    }
+
+    @MainActor
+    func testCompactExpiryKeepsYearForCrossYearGrants() {
+        let sameYear = grant("same-year", remaining: 50, expiry: now.addingTimeInterval(day))
+        let nextYear = grant("next-year", remaining: 50, expiry: now.addingTimeInterval(365 * day))
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 100,
+                                               grants: [sameYear, nextYear])], source: .officialAPI)
+        let reading = APICreditDisplayCache().reading(for: credits, locale: Locale(identifier: "en_US"), now: now)
+        let rows = reading.displayed(hidesMoney: true).initial
+        XCTAssertNotNil(rows.first?.compactExpiry)
+        XCTAssertNil(rows.last?.compactExpiry)
+        XCTAssertTrue(rows.last?.expiry?.contains("2028") == true)
     }
 
     func testForecastAfterTopUpUsesOnlyNewBaseline() throws {
