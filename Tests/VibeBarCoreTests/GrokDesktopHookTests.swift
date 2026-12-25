@@ -646,6 +646,26 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(id, SyncUsage.id(harness: "grokBuild", native: UsageNativeIdentity("event-model", "turn", "unknown-test")))
     }
 
+    func testLegacyCLIStopAfterBackfill() async throws {
+        try enable()
+        let ledger = try UsageEventLedger(url: base.appendingPathComponent("ledger.sqlite3"))
+        let now = Date()
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+        let cli = home.appendingPathComponent(".grok/sessions/%2Fsynthetic/desktop")
+        try FileManager.default.createDirectory(at: cli, withIntermediateDirectories: true)
+        let line = #"{"method":"session/update","params":{"_meta":{"eventId":"turn"},"sessionId":"desktop","update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":50,"outputTokens":10}}},"timestamp":\#(Int(now.timeIntervalSince1970))}"#
+        try Data(line.utf8).write(to: cli.appendingPathComponent("updates.jsonl"))
+        let first = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, eventSink: ledger)
+        XCTAssertEqual(first?.allTimeTokens, 60)
+        GrokDesktopHook.append(try turn(), home: home.path)
+        let preview = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path)
+        XCTAssertEqual(preview?.allTimeTokens, 60)
+        let replay = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, eventSink: ledger)
+        XCTAssertEqual(replay?.allTimeTokens, 60)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+    }
+
     func testLedgerIdempotenceUnpricedAndUnifiedCLI() async throws {
         try enable(["desktop", "cli"])
         let history = CostHistoryStore(fileURL: base.appendingPathComponent("history.json"))

@@ -565,6 +565,31 @@ final class SourceReplacementTests: XCTestCase {
                        [["2", "5007"]])
     }
 
+    func testFoldedSharesRespectScanCutoff() async throws {
+        for tool in [ToolType.grok, .mistralVibe] {
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("FoldedCutoff")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let path = tool == .grok ? "/synthetic/session/usage.json" : "/synthetic/session/meta.json"
+            let today = Calendar.current.startOfDay(for: afterCursorEra)
+            let cutoff = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -29, to: today))
+            let old = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: cutoff))
+            let turn = UsageLedgerFixtures.event(date: old, model: "m", input: 70, output: 0,
+                                                 sessionId: "session", messageId: "old")
+            try await ledger.ingest(batch(tool, path: path, size: 1, [turn, event(cutoff, input: 30)]))
+            try await ledger.rollupAndPrune(now: afterCursorEra, detailDays: 10, retentionDays: 365)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT SUM(fresh_input) FROM usage_daily_rollups"), [["100"]])
+            try await ledger.ingest(batch(tool, path: path, size: 2, retainedSince: cutoff,
+                                          [event(afterCursorEra, input: 10)]))
+            for table in ["usage_daily_rollups", "usage_source_rollups"] {
+                XCTAssertEqual(try ledgerRows(directory, "SELECT day, fresh_input FROM \(table)"),
+                               [[dayKey(old), "70"]], tool.rawValue)
+            }
+            if tool == .grok {
+                XCTAssertEqual(try ledgerRows(directory, "SELECT day FROM grok_cli_turns"), [[dayKey(old)]])
+            }
+        }
+    }
+
     /// Two Devin sessions with an identical response in the same second:
     /// deleting the first from the database must not hand its stored row to
     /// the second, nor drop the second's row as "missing".

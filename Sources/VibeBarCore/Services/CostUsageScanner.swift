@@ -1825,13 +1825,6 @@ public enum CostUsageScanner {
             if emitBatch, let first = events.lazy.map(\.date).min() {
                 coverage.record(start: first, lastWrite: mtime)
             }
-            if hostUsage && emitBatch {
-                for event in events {
-                    if let session = event.sessionId, let id = event.messageId {
-                        cliTurns.insert(GrokDesktopTurn.source(session, id))
-                    }
-                }
-            }
             var priced: [PricedUsageEvent] = []
             priced.reserveCapacity(eventSink == nil ? 0 : events.count)
             for event in events {
@@ -1844,6 +1837,10 @@ public enum CostUsageScanner {
                     priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                 }
                 guard event.requestStatus != .failed else { continue }
+                if emitBatch, !(eventSink is UsageEventLedger),
+                   let session = event.sessionId, let id = event.messageId {
+                    cliTurns.insert(GrokDesktopTurn.source(session, id))
+                }
                 aggregator.add(at: event.date, model: event.model, input: event.input,
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }

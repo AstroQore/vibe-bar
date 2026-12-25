@@ -1533,19 +1533,25 @@ public actor UsageEventLedger: CostUsageEventSink {
         let legacyFloor = batch.tool == .grok && !batch.desktopQueue && tracksFoldedShare && floor != nil
             ? try scalarText("SELECT value FROM ledger_meta WHERE key = 'grok_share_floor'", []) ?? floor : nil
         var attributedDays: [String: Set<String>] = [:]
-        let unifiedCLI = !metadataOnly && batch.tool == .grok && batch.filePath.hasSuffix("/usage.json")
+        // A scan can replace only days it read. The scanner cuts at local
+        // midnight, so the same inclusive day bounds identities and shares.
+        let retainedDay = batch.retainedSince.map(dayString(for:)) ?? ""
+        let grokCLI = !metadataOnly && batch.tool == .grok && !batch.desktopQueue
         func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String, staging: Bool = false) throws {
-            guard unifiedCLI, event.requestStatus != .failed,
-                  let session = event.sessionId, let id = event.messageId else { return }
+            guard grokCLI, event.requestStatus != .failed,
+                  let session = event.sessionId, !session.isEmpty,
+                  let id = event.messageId, !id.isEmpty else { return }
             let table = staging ? "grok_rebuild_turns" : "grok_cli_turns"
             try run("INSERT OR REPLACE INTO \(table)(source, owner, day) VALUES(?,?,?)",
                     [.text(GrokDesktopTurn.source(session, id)), .text(batchSource), .text(day)])
         }
         try execute("BEGIN IMMEDIATE")
         do {
-            if unifiedCLI {
-                try run("DELETE FROM grok_cli_turns WHERE owner=?", [.text(batchSource)])
-                try run("DELETE FROM grok_rebuild_turns WHERE owner=?", [.text(batchSource)])
+            if grokCLI {
+                try run("DELETE FROM grok_cli_turns WHERE owner=? AND day>=?",
+                        [.text(batchSource), .text(retainedDay)])
+                try run("DELETE FROM grok_rebuild_turns WHERE owner=? AND day>=?",
+                        [.text(batchSource), .text(retainedDay)])
             }
             let statement = metadataOnly ? nil : try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
@@ -1682,7 +1688,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     guard sqlite3_step(statement) == SQLITE_DONE else {
                         throw UsageLedgerError.statement
                     }
-                    if unifiedCLI {
+                    if grokCLI {
                         // An unchanged row may win without an UPDATE. Verify
                         // the exact persisted owner before renewing its proof.
                         let winner = try scalarText("""
@@ -1718,7 +1724,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     retainedSince: batch.retainedSince
                 )
                 if tracksFoldedShare {
-                    try applyFoldedShares(staged, tool: batch.tool, sources: coveredSources)
+                    try applyFoldedShares(staged, tool: batch.tool, sources: coveredSources, retainedDay: retainedDay)
                 }
                 if stagesRollups {
                     try replaceStagedRollups(
@@ -2677,14 +2683,15 @@ public actor UsageEventLedger: CostUsageEventSink {
     private func applyFoldedShares(
         _ staged: [StagedRollupKey: StagedRollup],
         tool: ToolType,
-        sources: Set<String>
+        sources: Set<String>,
+        retainedDay: String
     ) throws {
         var previous: [StagedRollupKey: StagedRollup] = [:]
         let select = try prepare(
             """
             SELECT day, harness, model, requests, fresh_input, output, cache_read,
                    cache_creation, cost_micros, unpriced
-              FROM usage_source_rollups WHERE tool = ? AND source_key = ?
+              FROM usage_source_rollups WHERE tool = ? AND source_key = ? AND day >= ?
             """
         )
         do {
@@ -2692,7 +2699,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             for source in sources.sorted() {
                 sqlite3_reset(select)
                 sqlite3_clear_bindings(select)
-                bindAll([.text(tool.rawValue), .text(source)], to: select)
+                bindAll([.text(tool.rawValue), .text(source), .text(retainedDay)], to: select)
                 while true {
                     let step = sqlite3_step(select)
                     if step == SQLITE_DONE { break }
@@ -2713,7 +2720,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 }
             }
         }
-        let current = staged.filter { sources.contains($0.key.source) }
+        let current = staged.filter { $0.key.day >= retainedDay && sources.contains($0.key.source) }
         guard !previous.isEmpty || !current.isEmpty else { return }
         let adjust = try prepare(
             """
@@ -2755,13 +2762,13 @@ public actor UsageEventLedger: CostUsageEventSink {
             """,
             [.text(tool.rawValue)]
         )
-        let delete = try prepare("DELETE FROM usage_source_rollups WHERE tool = ? AND source_key = ?")
+        let delete = try prepare("DELETE FROM usage_source_rollups WHERE tool = ? AND source_key = ? AND day >= ?")
         do {
             defer { sqlite3_finalize(delete) }
             for source in sources.sorted() {
                 sqlite3_reset(delete)
                 sqlite3_clear_bindings(delete)
-                bindAll([.text(tool.rawValue), .text(source)], to: delete)
+                bindAll([.text(tool.rawValue), .text(source), .text(retainedDay)], to: delete)
                 guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
             }
         }
