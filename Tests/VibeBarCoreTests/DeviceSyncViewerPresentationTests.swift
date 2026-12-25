@@ -375,6 +375,29 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                        Date(timeIntervalSince1970: TimeInterval(now + 200)))
     }
 
+    func testSharedPoolsRankByObservationThenPublicationThenDevice() throws {
+        func record(fetched: Int64, published: Int64) throws -> SyncJSON {
+            let reading = account("codex", tag: 1, fetched: fetched,
+                                  buckets: [bucket("weekly", "Weekly", short: "wk")])
+            let tag = try XCTUnwrap(reading["account"]?.text)
+            let pool = try XCTUnwrap(SyncQuotaSharedPool(name: nil,
+                                                        row: .init(tool: .codex, account: tag, bucket: "weekly"),
+                                                        members: []))
+            return snapshot([reading], presentation: .object(["display_mode": .string("used")]), published: published)
+                .setting("shared_pool", pool.wire)
+        }
+        let older = try record(fetched: now - 100, published: now)
+        let fresher = try record(fetched: now - 10, published: now - 20)
+        let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [fresher]], now: now)
+        XCTAssertEqual(quota.presentationDevice, mac)
+        XCTAssertEqual(quota.sharedPools.compactMap(\.publisher), [server, mac])
+        let sameObservation = try record(fetched: now - 10, published: now - 30)
+        XCTAssertEqual(SyncViewerPayloads.quotaSnapshot([mac: [sameObservation], server: [fresher]], now: now)
+            .sharedPools.compactMap(\.publisher), [server, mac])
+        XCTAssertEqual(SyncViewerPayloads.quotaSnapshot([mac: [fresher], server: [fresher]], now: now)
+            .sharedPools.compactMap(\.publisher), [mac, server])
+    }
+
     func testOlderMacsChatSnapshotCannotReenterThePhoneQuotaLayout() {
         let ids = ["image_gen", "deep_research", "gpt6_pro_weekly", "sol_pro_daily", "pro_daily", "pro_weekly"]
         let oldMac = snapshot([account("chatgptChat", tag: 1, fetched: now, buckets: ids.map { bucket($0, $0, short: $0) }),

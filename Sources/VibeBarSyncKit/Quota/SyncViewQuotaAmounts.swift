@@ -6,6 +6,7 @@ public struct SyncViewAmount<Value: Sendable & Equatable>: Sendable, Equatable {
     public let device: String
     public let observedAt: Date
     public let endsAt: Date?
+    private(set) var readingFetchedAt: Date?
 
     public init(value: Value, device: String, observedAt: Date, endsAt: Date? = nil) {
         self.value = value
@@ -14,8 +15,22 @@ public struct SyncViewAmount<Value: Sendable & Equatable>: Sendable, Equatable {
         self.endsAt = endsAt
     }
 
+    func carried(by fetchedAt: Date) -> Self {
+        var copy = self
+        copy.readingFetchedAt = fetchedAt
+        return copy
+    }
+
+    func replacingValue(_ value: Value) -> Self {
+        var copy = Self(value: value, device: device, observedAt: observedAt, endsAt: endsAt)
+        copy.readingFetchedAt = readingFetchedAt
+        return copy
+    }
+
     public func isUsable(at now: Date) -> Bool {
-        now <= observedAt.addingTimeInterval(30 * 86_400) && (endsAt.map { now < $0 } ?? true)
+        now <= observedAt.addingTimeInterval(30 * 86_400)
+            && (readingFetchedAt.map { now <= $0.addingTimeInterval(30 * 86_400) } ?? true)
+            && (endsAt.map { now < $0 } ?? true)
     }
 
     public func isCurrent(at now: Date) -> Bool {
@@ -99,5 +114,33 @@ public struct SyncViewAccountAmounts: Sendable, Equatable {
         self.resetCredits = resetCredits
     }
 
+    var readingFetchedAt: Date?
+
     public var isEmpty: Bool { wallets.isEmpty && resetCredits == nil }
+}
+
+
+// Kept on each cached scoped account so folding and replacing presentation
+// preserve the amount sources without exposing candidates through layout.
+struct SyncQuotaAmountCandidates: Sendable, Equatable {
+    struct Wallet: Sendable, Equatable {
+        let walletClass: SyncQuotaWallet.WalletClass
+        let unit: String
+        let balances: [SyncViewAmount<SyncViewBalance>]
+        let spends: [SyncViewAmount<SyncQuotaWallet.Spend>]
+
+        func selected(at now: Date) -> SyncViewQuotaWallet? {
+            let balance = balances.first { $0.isUsable(at: now) }
+            let spend = spends.first { $0.isUsable(at: now) }
+            guard balance != nil || spend != nil else { return nil }
+            return .init(walletClass: walletClass, unit: unit, balance: balance, spend: spend)
+        }
+    }
+
+    let wallets: [Wallet]
+    let inventories: [SyncViewAmount<SyncViewResetCredits>]
+
+    func selected(at now: Date) -> (wallets: [SyncViewQuotaWallet], inventory: SyncViewAmount<SyncViewResetCredits>?) {
+        (wallets.compactMap { $0.selected(at: now) }, inventories.first { $0.isUsable(at: now) })
+    }
 }

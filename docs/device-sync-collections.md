@@ -340,8 +340,10 @@ device-local readings compete only within their device. The public
 snapshot keeps one row per provider and tag when scopes collide and
 carries amounts only from the chosen scope. Bucket money belongs to the
 winning reading. Each wallet class and unit selects its balance and spend
-separately by observation time, and the newest reset inventory replaces
-the whole older inventory, including when the newer count is zero. Amount
+separately by observation time, and the newest usable reset inventory
+replaces the whole older inventory, including when the newer count is zero.
+The cached snapshot retains eligible candidates so the layout can reselect
+when a winner or its carrying reading ages out. Amount
 ties go to the lower device ID. Matching estimates retain their source
 device and each source bucket's own reset. Invalid estimate cost is
 discarded independently of the token estimate.
@@ -431,7 +433,8 @@ whole when it is malformed, exceeds a bound, names a `name` outside the
 vocabulary, lists `row`'s account among `members`, or names an account
 the same record does not carry. The `row` account shows that row alone.
 When several devices publish one, a viewer applies them in the
-presentation's rank order and skips a decision that names an account an
+order of the newest account observation in each snapshot, then the latest
+`published_at`, then the lower device UUID, and skips a decision that names an account an
 earlier one already claimed, or whose `row` it does not hold. It is
 applied after duplicate accounts fold, resolving references through the folded account IDs.
 

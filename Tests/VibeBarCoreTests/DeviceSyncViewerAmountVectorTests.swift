@@ -152,15 +152,15 @@ final class DeviceSyncViewerAmountVectorTests: XCTestCase {
 
     func testDecodeVectorsThroughViewer() throws {
         let cases = try vectors().filter { $0.fields["operation"] as? String == "decode" }
-        // Shares, labels and shared-pool validation have separate coverage. Provider-list
+        // Shares and shared-pool validation have separate coverage. Provider-list
         // repeats intentionally retain the viewer's existing normalization.
-        let outsideScope = ["shares-", "label-", "pool-"]
+        let outsideScope = ["shares-", "pool-"]
         let omitted: Set<String> = ["absent-shares", "absent-shared_pool", "provider-lists-order-and-repeat"]
         let selected = cases.filter { vector in
             !omitted.contains(vector.name) && !outsideScope.contains { vector.name.hasPrefix($0) }
         }
         XCTAssertEqual(cases.count, 105)
-        XCTAssertEqual(selected.count, 84)
+        XCTAssertEqual(selected.count, 93)
         for vector in selected {
             if ["forbidden-fraction", "forbidden-integer"].contains(vector.name) {
                 let reason = try XCTUnwrap(vector.json("expected")["removed"]?.items?.first?["reason"]?.text)
@@ -272,6 +272,70 @@ final class DeviceSyncViewerAmountVectorTests: XCTestCase {
         let member = try XCTUnwrap(members(SyncQuotaLayout.make(hidden, now: vector.clock)).first)
         XCTAssertEqual(member.rows.map { SyncJSONKey($0.bucket.id) }, [SyncJSONKey(winningID)])
         XCTAssertEqual(member.amounts.first?.resetCredits?.value.credits?.first?.clears, [])
+    }
+
+    func testCachedQuotaReselectsWalletAndInventoryCandidates() throws {
+        let vector = try XCTUnwrap(vectors().first { $0.name == "full" })
+        let snapshot = try XCTUnwrap(vector.records().values.first?.first)
+        let account = try XCTUnwrap(snapshot["accounts"]?.items?.first)
+        let before = vector.now - 30 * 86_400
+        func record(observed: Int64, period: Int64, used: Int64) -> SyncJSON {
+            let spend = SyncJSON.object(["period": .string("month"), "period_start": .int(period),
+                                         "observed_at": .int(observed), "used_micros": .int(used)])
+            let wallet = SyncJSON.object(["class": .string("api"), "unit": .string("USD"),
+                                          "observed_at": .int(observed), "total_micros": .int(used), "spend": spend])
+            let inventory = SyncJSON.object(["observed_at": .int(observed), "available": .int(used)])
+            let reading = account.setting("credits", .array([wallet])).setting("reset_credits", inventory)
+            return snapshot.setting("accounts", .array([reading])).setting("shared_pool", nil)
+        }
+        let cached = SyncViewerPayloads.quotaSnapshot([
+            "device-a": [record(observed: vector.now, period: vector.now - 31 * 86_400 + 10, used: 1)],
+            "device-b": [record(observed: before + 100, period: before, used: 2)]
+        ], now: vector.now)
+        func projected(_ offset: TimeInterval) throws -> SyncViewAccountAmounts {
+            try XCTUnwrap(members(SyncQuotaLayout.make(cached.with(presentation: nil),
+                                                       now: vector.clock.addingTimeInterval(offset))).first?.amounts.first)
+        }
+        let initialMember = try XCTUnwrap(members(SyncQuotaLayout.make(cached, now: vector.clock)).first)
+        XCTAssertEqual(initialMember.nextAmountChange(after: vector.clock), vector.clock.addingTimeInterval(10))
+        XCTAssertEqual(try projected(0).wallets.first?.spend?.device, "device-a")
+        XCTAssertEqual(try projected(10).wallets.first?.spend?.device, "device-b")
+        XCTAssertEqual(try projected(10).wallets.first?.balance?.device, "device-a")
+
+        // A newer observation can expire first when its carrying reading is older.
+        let olderReading = record(observed: vector.now, period: before, used: 1)
+        let olderAccount = try XCTUnwrap(olderReading["accounts"]?.items?.first)
+        let aged = olderReading.setting("accounts", .array([olderAccount.setting("fetched_at", .int(before + 5))]))
+        let fallbacks = SyncViewerPayloads.quotaSnapshot([
+            "device-a": [aged], "device-b": [record(observed: before + 100, period: before, used: 2)]
+        ], now: vector.now)
+        func walletAndInventory(_ offset: TimeInterval) throws -> SyncViewAccountAmounts {
+            try XCTUnwrap(members(SyncQuotaLayout.make(fallbacks, now: vector.clock.addingTimeInterval(offset)))
+                .first?.amounts.first)
+        }
+        XCTAssertEqual(try walletAndInventory(5).wallets.first?.balance?.device, "device-a")
+        XCTAssertEqual(try walletAndInventory(5).resetCredits?.device, "device-a")
+        XCTAssertEqual(try walletAndInventory(6).wallets.first?.balance?.device, "device-b")
+        XCTAssertEqual(try walletAndInventory(6).resetCredits?.value.available, 2)
+    }
+
+    func testInvalidLabelsRemoveBucketAndResetCreditReach() throws {
+        let vector = try XCTUnwrap(vectors().first { $0.name == "full" })
+        let record = try XCTUnwrap(vector.records().values.first?.first)
+        let account = try XCTUnwrap(record["accounts"]?.items?.first)
+        let bucket = try XCTUnwrap(account["buckets"]?.items?.first)
+        for field in ["title", "short_label"] {
+            let badBucket = bucket.setting(SyncJSONKey(field), .string("invalid@label"))
+            let wire = account.setting("buckets", .array([badBucket])).setting("plan", .string("invalid@plan"))
+            let snapshot = SyncViewerPayloads.quotaSnapshot([
+                "device-a": [record.setting("accounts", .array([wire]))]
+            ], now: vector.now)
+            let reading = try XCTUnwrap(snapshot.accounts.first)
+            XCTAssertNil(reading.plan)
+            XCTAssertTrue(reading.buckets.isEmpty)
+            XCTAssertNotNil(reading.resetCredits?.value.credits?.first)
+            XCTAssertNil(reading.resetCredits?.value.credits?.first?.clears)
+        }
     }
 
     private func members(_ layout: SyncQuotaLayout) -> [SyncQuotaLayout.Member] {

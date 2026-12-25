@@ -135,6 +135,14 @@ final class DeviceSyncViewerForecastTests: XCTestCase {
         XCTAssertEqual(accounts.map(\.device), [mac])
         XCTAssertEqual(accounts.first?.fetchedAt, now.addingTimeInterval(30))
 
+        let winner = try XCTUnwrap(accounts.first)
+        let winningBucket = try XCTUnwrap(winner.buckets.first)
+        let winningLanes = SyncViewerPayloads.quotaForecastLanes([server: [behind.lane]], now: time)
+        let winningForecast = SyncViewerPayloads.quotaForecast(account: winner, bucket: winningBucket,
+                                                               lanes: winningLanes, now: now)
+        XCTAssertEqual(winningForecast.evaluatedAt, now)
+        XCTAssertNotNil(winningForecast.forecast)
+
         let aheadAccount = try XCTUnwrap(ahead.quota["accounts"]?.items?.first)
         let tooFarAhead = ahead.quota.setting("accounts", .array([aheadAccount.setting("fetched_at", .int(time + 301))]))
         let fallback = SyncViewerPayloads.quota([mac: [tooFarAhead], server: [behind.quota]], now: time)

@@ -96,7 +96,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     }
 
     public struct Member: Sendable, Equatable, Identifiable {
-        /// Display projection only. Use `forecast(forBucketID:lanes:activity:now:allowsPostResetGrace:)` for prediction.
+        /// Display identity and percentages. Read amounts from `amounts` and `rows`. Use `forecast(forBucketID:lanes:activity:now:allowsPostResetGrace:)` for prediction.
         public let account: SyncViewQuotaAccount
         /// The L2 row title inside the company card: "ChatGPT" for both
         /// OpenAI sources, "Grok Bot" for Cursor's Grok Bot pool, the Mac's
@@ -115,7 +115,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         public let headline: [Row]
         /// Titled groups, in the order each first appears.
         public let groups: [Group]
-        /// Display fold before any shared-pool presentation is applied.
+        /// Display fold before shared pools, with identity and forecast inputs only.
         public let foldedAccount: FoldedAccount
         /// The shared-pool decision actually applied to this member, including its original account IDs.
         public let sharedPool: SyncQuotaSharedPool?
@@ -126,14 +126,14 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         public init(account: SyncViewQuotaAccount, subProvider: String, sourceLabel: String?, plan: String?,
                     freshness: Freshness, headline: [Row], groups: [Group], foldedAccount: FoldedAccount,
                     sharedPool: SyncQuotaSharedPool?, id: String, amounts: [SyncViewAccountAmounts] = []) {
-            self.account = account
+            self.account = account.withoutAmounts()
             self.subProvider = subProvider
             self.sourceLabel = sourceLabel
             self.plan = plan
             self.freshness = freshness
             self.headline = headline
             self.groups = groups
-            self.foldedAccount = foldedAccount
+            self.foldedAccount = foldedAccount.withoutAmounts()
             self.sharedPool = sharedPool
             self.id = id
             self.amounts = amounts
@@ -146,37 +146,46 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                 guard let date, date > now, next.map({ date < $0 }) ?? true else { return }
                 next = date
             }
-            func considerAmount(observedAt: Date, endsAt: Date?) {
+            func considerAmount(observedAt: Date, endsAt: Date?, fetchedAt: Date?) {
                 // The age bounds are inclusive; expiry occurs immediately after them.
                 for age: TimeInterval in [86_400, 30 * 86_400] {
                     let boundary = observedAt.timeIntervalSinceReferenceDate + age
+                    consider(Date(timeIntervalSinceReferenceDate: boundary.nextUp))
+                }
+                if let fetchedAt {
+                    let boundary = fetchedAt.timeIntervalSinceReferenceDate + 30 * 86_400
                     consider(Date(timeIntervalSinceReferenceDate: boundary.nextUp))
                 }
                 consider(endsAt)
             }
             for row in rows {
                 if let money = row.bucket.money {
-                    considerAmount(observedAt: money.observedAt, endsAt: money.endsAt)
+                    considerAmount(observedAt: money.observedAt, endsAt: money.endsAt,
+                                       fetchedAt: money.readingFetchedAt ?? account.fetchedAt)
                 }
                 for estimate in row.bucket.windowEstimates {
-                    considerAmount(observedAt: estimate.observedAt, endsAt: estimate.endsAt)
+                    considerAmount(observedAt: estimate.observedAt, endsAt: estimate.endsAt,
+                                       fetchedAt: estimate.readingFetchedAt ?? account.fetchedAt)
                 }
             }
             for reading in amounts {
                 for wallet in reading.wallets {
                     if let balance = wallet.balance {
-                        considerAmount(observedAt: balance.observedAt, endsAt: balance.endsAt)
+                        considerAmount(observedAt: balance.observedAt, endsAt: balance.endsAt,
+                                       fetchedAt: balance.readingFetchedAt ?? reading.readingFetchedAt)
                         for grant in balance.value.grants ?? [] {
                             consider(grant.startsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) })
                             consider(grant.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) })
                         }
                     }
                     if let spend = wallet.spend {
-                        considerAmount(observedAt: spend.observedAt, endsAt: spend.endsAt)
+                        considerAmount(observedAt: spend.observedAt, endsAt: spend.endsAt,
+                                       fetchedAt: spend.readingFetchedAt ?? reading.readingFetchedAt)
                     }
                 }
                 if let inventory = reading.resetCredits {
-                    considerAmount(observedAt: inventory.observedAt, endsAt: inventory.endsAt)
+                    considerAmount(observedAt: inventory.observedAt, endsAt: inventory.endsAt,
+                                       fetchedAt: inventory.readingFetchedAt ?? reading.readingFetchedAt)
                     for credit in inventory.value.credits ?? [] { consider(credit.expiresAt) }
                 }
             }
@@ -344,7 +353,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         let coreRank = Dictionary(uniqueKeysWithValues: presentation.resolvedCoreOrder.enumerated().map { ($1, $0) })
         let miscRank = Dictionary(uniqueKeysWithValues: presentation.resolvedMiscOrder.enumerated().map { ($1, $0) })
 
-        var placed: [Section: [ToolType: [(account: SyncViewQuotaAccount, fold: FoldedAccount)]]] = [:]
+        var placed: [Section: [ToolType: [MemberProjection]]] = [:]
         for account in pooledAccounts where account.tool.isQuotaProvider {
             guard let fold = byID[account.id] else { continue }
             let tool = account.tool
@@ -361,7 +370,9 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             let section: Section = !visible ? .notVisibleOnMac
                 : !recent ? .notUpdatedRecently
                 : tool.isMiscPageProvider ? .misc : .primary
-            placed[section, default: [:]][company, default: []].append((account, fold))
+            if let projection = memberProjection(account, fold: fold, presentation: presentation, now: now) {
+                placed[section, default: [:]][company, default: []].append(projection)
+            }
         }
 
         func companies(_ section: Section) -> [Company] {
@@ -386,8 +397,8 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                     ? ProviderPlanDisplay.chatGPTQuotaBadge(sources: entries.map { ($0.account.plan, $0.account.displayPlan) })
                     : nil
                 let members = entries.flatMap {
-                    members(for: $0.account, fold: $0.fold, labelsSource: bothOpenAISources,
-                            showsPlan: commonPlan == nil, pool: pools[$0.account.id], presentation: presentation,
+                    members(for: $0, labelsSource: bothOpenAISources,
+                            showsPlan: commonPlan == nil, pool: pools[$0.account.id],
                             staleAfter: staleAfter, now: now)
                 }
                 guard !members.isEmpty else { return nil }
@@ -403,38 +414,51 @@ public struct SyncQuotaLayout: Sendable, Equatable {
 
     // MARK: Members
 
-    /// One member per card row: a bucket the catalogue resolves to another
-    /// SubProvider is that SubProvider's own row, as on the Mac — Cursor's
-    /// `grok_bot_weekly` is Grok Bot's, its group title suppressed because the
-    /// resolved grouping is `ungrouped`. An account
-    /// that stands for a shared pool (`pool`) is one member, the pool's row
-    /// alone, under the Mac's name for it.
-    private static func members(for account: SyncViewQuotaAccount, fold: FoldedAccount, labelsSource: Bool, showsPlan: Bool,
-                                pool: PoolRole?, presentation: SyncQuotaPresentation,
-                                staleAfter: TimeInterval, now: Date) -> [Member] {
+    private struct MemberProjection {
+        let account: SyncViewQuotaAccount
+        let fold: FoldedAccount
+        let buckets: [SyncViewQuotaBucket]
+        let amounts: [SyncViewAccountAmounts]
+    }
+
+    private static func memberProjection(_ account: SyncViewQuotaAccount, fold: FoldedAccount,
+                                         presentation: SyncQuotaPresentation, now: Date) -> MemberProjection? {
         let provider = SyncJSONKey(account.tool.rawValue)
-        let bucketTargets = (presentation.hiddenBuckets ?? []).filter { SyncJSONKey($0.provider) == provider }.map(\.target)
-        func isHidden(_ bucketID: String, _ groupTitle: String?) -> Bool {
-            bucketTargets.contains { target in
-                switch target {
-                case let .bucket(id): SyncJSONKey(id) == SyncJSONKey(bucketID)
-                case let .group(title): SyncJSONKey(title) == groupTitle.map { SyncJSONKey($0) }
-                }
+        var bucketIDs = Set<SyncJSONKey>()
+        var groupTitles = Set<SyncJSONKey>()
+        for rule in presentation.hiddenBuckets ?? [] where SyncJSONKey(rule.provider) == provider {
+            switch rule.target {
+            case let .bucket(id): bucketIDs.insert(SyncJSONKey(id))
+            case let .group(title): groupTitles.insert(SyncJSONKey(title))
             }
         }
-        let hiddenAmounts = (presentation.hiddenAmounts ?? []).filter { SyncJSONKey($0.provider) == provider }
-            .map(\.amountClass)
+        func isHidden(_ bucketID: String, _ groupTitle: String?) -> Bool {
+            bucketIDs.contains(SyncJSONKey(bucketID)) || (groupTitle.map { groupTitles.contains(SyncJSONKey($0)) } ?? false)
+        }
+        let hiddenAmounts = (presentation.hiddenAmounts ?? []).filter { SyncJSONKey($0.provider) == provider }.map(\.amountClass)
         let hiddenProvider = presentation.isHiddenOnItsOwn(account.tool)
         let amounts = hiddenProvider ? [] : fold.readings.compactMap { reading in
             visibleAmounts(reading, hidden: hiddenAmounts, isHidden: isHidden, now: now)
         }
+        let omitBucketAmounts = hiddenProvider || now > account.fetchedAt.addingTimeInterval(30 * 86_400)
         let buckets = account.buckets.filter { !isHidden($0.id, $0.groupTitle) }.map { bucket in
-            let money = hiddenProvider || hiddenAmounts.contains(.extraUsage) ? nil
+            let money = omitBucketAmounts || hiddenAmounts.contains(.extraUsage) ? nil
                 : bucket.money.flatMap { $0.isUsable(at: now) ? $0 : nil }
-            let estimates = hiddenProvider ? [] : bucket.windowEstimates.filter { $0.isUsable(at: now) }
+            let estimates = omitBucketAmounts ? [] : bucket.windowEstimates.filter { $0.isUsable(at: now) }
             return bucket.with(money: money, windowEstimates: estimates)
         }
-        guard !buckets.isEmpty || !amounts.isEmpty else { return [] }
+        let originallyEmpty = fold.account.buckets.isEmpty && !fold.readings.contains(where: \.hasAmounts)
+        guard originallyEmpty || !buckets.isEmpty || !amounts.isEmpty else { return nil }
+        return MemberProjection(account: account, fold: fold, buckets: buckets, amounts: amounts)
+    }
+
+    /// Split visible buckets into the account's own row and any other SubProvider rows.
+    private static func members(for projection: MemberProjection, labelsSource: Bool, showsPlan: Bool,
+                                pool: PoolRole?, staleAfter: TimeInterval, now: Date) -> [Member] {
+        let account = projection.account
+        let fold = projection.fold
+        let buckets = projection.buckets
+        let amounts = projection.amounts
         let freshness = freshness(account, staleAfter: staleAfter, now: now)
         let subProvider = pool?.name
             ?? (account.tool.isChatGPTQuotaSource ? ToolType.chatGPTQuotaTitle : account.tool.quotaSubProviderName())
@@ -499,7 +523,9 @@ public struct SyncQuotaLayout: Sendable, Equatable {
 
     private static func visibleAmounts(_ reading: SyncViewQuotaAccount, hidden: [SyncQuotaHiddenAmountClass],
                                        isHidden: (String, String?) -> Bool, now: Date) -> SyncViewAccountAmounts? {
-        let wallets = reading.wallets.compactMap { wallet -> SyncViewQuotaWallet? in
+        guard now <= reading.fetchedAt.addingTimeInterval(30 * 86_400) else { return nil }
+        let (selectedWallets, inventory) = reading.amountCandidates?.selected(at: now) ?? (reading.wallets, reading.resetCredits)
+        let wallets = selectedWallets.compactMap { wallet -> SyncViewQuotaWallet? in
             let kind: SyncQuotaHiddenAmountClass = wallet.walletClass == .api ? .apiCredits : .subscriptionCredits
             guard !hidden.contains(kind) else { return nil }
             let balance = wallet.balance.flatMap { $0.isUsable(at: now) ? $0 : nil }
@@ -507,17 +533,17 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             guard balance != nil || spend != nil else { return nil }
             return .init(walletClass: wallet.walletClass, unit: wallet.unit, balance: balance, spend: spend)
         }
-        let resetCredits = reading.resetCredits.flatMap { inventory -> SyncViewAmount<SyncViewResetCredits>? in
+        let resetCredits = inventory.flatMap { inventory -> SyncViewAmount<SyncViewResetCredits>? in
             guard !hidden.contains(.resetCredits), inventory.isUsable(at: now) else { return nil }
             let credits = inventory.value.credits?.filter { $0.expiresAt > now }.map { credit in
                 SyncViewResetCredits.Credit(expiresAt: credit.expiresAt,
                                            clears: credit.clears?.filter { !isHidden($0.id, $0.groupTitle) })
             }
             let expired = (inventory.value.credits?.count ?? 0) - (credits?.count ?? 0)
-            return SyncViewAmount(value: SyncViewResetCredits(available: inventory.value.available - Int64(expired), credits: credits),
-                                  device: inventory.device, observedAt: inventory.observedAt, endsAt: inventory.endsAt)
+            return inventory.replacingValue(.init(available: max(0, max(0, inventory.value.available) - Int64(expired)), credits: credits))
         }
-        let amounts = SyncViewAccountAmounts(device: reading.device, wallets: wallets, resetCredits: resetCredits)
+        var amounts = SyncViewAccountAmounts(device: reading.device, wallets: wallets, resetCredits: resetCredits)
+        amounts.readingFetchedAt = reading.fetchedAt
         return amounts.isEmpty ? nil : amounts
     }
 
@@ -682,6 +708,11 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         /// Filters display buckets while keeping every original reading and its identity.
         public func withDisplayedBuckets(_ buckets: [SyncViewQuotaBucket]) -> Self {
             Self(display: account.with(buckets: buckets), readings: readings, identityReading: identityReading)
+        }
+
+        fileprivate func withoutAmounts() -> Self {
+            Self(display: account.withoutAmounts(), readings: readings.map { $0.withoutAmounts() },
+                 identityReading: identityReading.withoutAmounts())
         }
 
         fileprivate init(display: SyncViewQuotaAccount, readings: [SyncViewQuotaAccount],

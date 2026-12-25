@@ -54,6 +54,7 @@ public struct SyncQuotaWindowEstimateSource: Sendable, Equatable {
     public let device: String
     public let value: SyncQuotaWindowEstimate
     public let endsAt: Date
+    private(set) var readingFetchedAt: Date?
     public var observedAt: Date { Date(timeIntervalSince1970: TimeInterval(value.observedAt)) }
 
     public init(device: String, value: SyncQuotaWindowEstimate, endsAt: Date) {
@@ -62,12 +63,19 @@ public struct SyncQuotaWindowEstimateSource: Sendable, Equatable {
         self.endsAt = endsAt
     }
 
+    func carried(by fetchedAt: Date) -> Self {
+        var copy = self
+        copy.readingFetchedAt = fetchedAt
+        return copy
+    }
+
     func isUsable(at now: Date) -> Bool { amount.isUsable(at: now) }
 
     public func isCurrent(at now: Date) -> Bool { amount.isCurrent(at: now) }
 
     private var amount: SyncViewAmount<SyncQuotaWindowEstimate> {
-        .init(value: value, device: device, observedAt: observedAt, endsAt: endsAt)
+        let amount = SyncViewAmount(value: value, device: device, observedAt: observedAt, endsAt: endsAt)
+        return readingFetchedAt.map { amount.carried(by: $0) } ?? amount
     }
 
     static func preferred(_ left: Self, _ right: Self) -> Bool {

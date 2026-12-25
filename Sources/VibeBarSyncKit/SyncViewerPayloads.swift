@@ -144,6 +144,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     public private(set) var wallets: [SyncViewQuotaWallet]
     public private(set) var resetCredits: SyncViewAmount<SyncViewResetCredits>?
 
+    private(set) var amountCandidates: SyncQuotaAmountCandidates?
+
     var hasAmounts: Bool { !wallets.isEmpty || resetCredits != nil }
 
     public var id: String { tool.rawValue + "/" + account }
@@ -171,6 +173,19 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
         copy.wallets = wallets
         copy.resetCredits = resetCredits
         return copy
+    }
+
+    func with(amountCandidates: SyncQuotaAmountCandidates, at now: Date) -> Self {
+        let selected = amountCandidates.selected(at: now)
+        var copy = with(wallets: selected.wallets, resetCredits: selected.inventory)
+        copy.amountCandidates = amountCandidates.wallets.isEmpty && amountCandidates.inventories.isEmpty ? nil : amountCandidates
+        return copy
+    }
+
+    func withoutAmounts() -> Self {
+        var copy = with(wallets: [], resetCredits: nil)
+        copy.amountCandidates = nil
+        return copy.with(buckets: buckets.map { $0.with(money: nil, windowEstimates: []) })
     }
 
     /// A display copy with different buckets, preserving the rest of the reading.
@@ -500,7 +515,12 @@ public enum SyncViewerPayloads {
                 return left != right ? left > right : quotaIDPrecedes($0.account.device, $1.account.device)
             })?.account else { return nil }
             let accounts = readings.map(\.account)
-            let estimateBuckets = Dictionary(grouping: accounts.flatMap(\.buckets).filter { !$0.windowEstimates.isEmpty }) {
+            let estimateBuckets = Dictionary(grouping: accounts.flatMap { account in
+                account.buckets.compactMap { bucket -> SyncViewQuotaBucket? in
+                    guard !bucket.windowEstimates.isEmpty else { return nil }
+                    return bucket.with(money: nil, windowEstimates: bucket.windowEstimates.map { $0.carried(by: account.fetchedAt) })
+                }
+            }) {
                 SyncJSONKey($0.id)
             }
             let buckets = winner.buckets.map { bucket in
@@ -513,9 +533,8 @@ public enum SyncViewerPayloads {
                 }
                 return bucket.with(money: money, windowEstimates: estimates)
             }
-            let resetCredits = accounts.compactMap(\.resetCredits).filter { $0.isUsable(at: now) }
-                .min(by: preferredAmount)
-            return winner.with(buckets: buckets).with(wallets: mergedWallets(accounts, at: now), resetCredits: resetCredits)
+            let candidates = amountCandidates(accounts, at: now)
+            return winner.with(buckets: buckets).with(amountCandidates: candidates, at: now)
         }.sorted {
             if $0.fetchedAt != $1.fetchedAt { return $0.fetchedAt > $1.fetchedAt }
             if SyncJSONKey($0.device) != SyncJSONKey($1.device) { return quotaIDPrecedes($0.device, $1.device) }
@@ -531,17 +550,24 @@ public enum SyncViewerPayloads {
         left.observedAt != right.observedAt ? left.observedAt > right.observedAt : quotaIDPrecedes(left.device, right.device)
     }
 
-    private static func mergedWallets(_ accounts: [SyncViewQuotaAccount], at now: Date) -> [SyncViewQuotaWallet] {
-        let groups = Dictionary(grouping: accounts.flatMap(\.wallets)) {
-            $0.walletClass.rawValue + "/" + $0.unit
-        }
-        return groups.keys.sorted().compactMap { key in
+    private static func amountCandidates(_ accounts: [SyncViewQuotaAccount], at now: Date) -> SyncQuotaAmountCandidates {
+        let groups = Dictionary(grouping: accounts.flatMap { account in
+            account.wallets.map { wallet in
+                SyncViewQuotaWallet(walletClass: wallet.walletClass, unit: wallet.unit,
+                                    balance: wallet.balance?.carried(by: account.fetchedAt),
+                                    spend: wallet.spend?.carried(by: account.fetchedAt))
+            }
+        }) { $0.walletClass.rawValue + "/" + $0.unit }
+        let wallets = groups.keys.sorted().compactMap { key -> SyncQuotaAmountCandidates.Wallet? in
             guard let wallets = groups[key], let first = wallets.first else { return nil }
-            let balance = wallets.compactMap(\.balance).filter { $0.isUsable(at: now) }.min(by: preferredAmount)
-            let spend = wallets.compactMap(\.spend).filter { $0.isUsable(at: now) }.min(by: preferredAmount)
-            guard balance != nil || spend != nil else { return nil }
-            return SyncViewQuotaWallet(walletClass: first.walletClass, unit: first.unit, balance: balance, spend: spend)
+            let balances = wallets.compactMap(\.balance).filter { $0.isUsable(at: now) }.sorted(by: preferredAmount)
+            let spends = wallets.compactMap(\.spend).filter { $0.isUsable(at: now) }.sorted(by: preferredAmount)
+            guard !balances.isEmpty || !spends.isEmpty else { return nil }
+            return .init(walletClass: first.walletClass, unit: first.unit, balances: balances, spends: spends)
         }
+        let inventories = accounts.compactMap { $0.resetCredits?.carried(by: $0.fetchedAt) }
+            .filter { $0.isUsable(at: now) }.sorted(by: preferredAmount)
+        return .init(wallets: wallets, inventories: inventories)
     }
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64, marked: Bool) -> SyncViewQuotaAccount? {
@@ -581,7 +607,7 @@ public enum SyncViewerPayloads {
             return SyncViewAmount(value: SyncViewResetCredits(available: inventory.available, credits: credits),
                                   device: device, observedAt: Date(timeIntervalSince1970: TimeInterval(inventory.observedAt)))
         }
-        return SyncViewQuotaAccount(tool: tool, account: hash, plan: label(wire["plan"]?.text, limit: 96),
+        return SyncViewQuotaAccount(tool: tool, account: hash, plan: SyncQuotaWire.label(wire["plan"]?.text, limit: 96),
                                     fetchedAt: Date(timeIntervalSince1970: TimeInterval(fetched)), buckets: buckets,
                                     device: device, planLabel: extras.planLabel, state: extras.state,
                                     lastAttemptAt: extras.lastAttemptAt, isDeviceLocal: extras.deviceLocal,
@@ -589,8 +615,8 @@ public enum SyncViewerPayloads {
     }
 
     private static func quotaBucket(_ wire: SyncJSON, device: String, now: Int64, portable: Bool) -> SyncViewQuotaBucket? {
-        guard let id = SyncQuotaWire.label(wire["id"]?.text, limit: 160), let title = label(wire["title"]?.text, limit: 160),
-              let short = label(wire["short_label"]?.text, limit: 80),
+        guard let id = SyncQuotaWire.label(wire["id"]?.text, limit: 160), let title = SyncQuotaWire.label(wire["title"]?.text, limit: 160),
+              let short = SyncQuotaWire.label(wire["short_label"]?.text, limit: 80),
               let notStarted = wire["not_started"]?.boolean else { return nil }
         let ppm = wire["used_ppm"]?.number
         let reset = wire["reset_at"]?.number

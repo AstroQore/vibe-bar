@@ -42,7 +42,61 @@ final class DeviceSyncViewerAmountLayoutTests: XCTestCase {
         XCTAssertEqual(entries.filter { !$0.amounts.isEmpty }.map(\.id).sorted(), [rowless.id, scoped.id].sorted())
         XCTAssertTrue(entries.filter { !$0.amounts.isEmpty }.allSatisfy { $0.rows.isEmpty })
         XCTAssertEqual(entries.first { !$0.rows.isEmpty }?.subProvider, "Grok Bot")
-        XCTAssertTrue(members(.init(accounts: [account("empty")])).isEmpty)
+    }
+
+    func testOriginallyEmptyAccountKeepsItsMember() throws {
+        let entry = try XCTUnwrap(members(.init(accounts: [account("empty")])).first)
+        XCTAssertTrue(entry.rows.isEmpty)
+        XCTAssertTrue(entry.amounts.isEmpty)
+    }
+
+    func testFullyHiddenAccountDoesNotAffectCompanyBadge() throws {
+        let shown = SyncViewQuotaAccount(tool: .codex, account: "shown", plan: "pro", fetchedAt: now,
+                                        buckets: [bucket()], device: "device-a")
+        let hidden = SyncViewQuotaAccount(tool: .codex, account: "hidden", plan: "prolite", fetchedAt: now,
+                                          buckets: [bucket("daily")], device: "device-b")
+        let choices = SyncQuotaPresentation(hiddenBuckets: [.init(provider: "codex", target: .bucket("daily"))])
+        let company = try XCTUnwrap(SyncQuotaLayout.make(.init(accounts: [shown, hidden], presentation: choices),
+                                                        now: now).primary.first)
+        XCTAssertEqual(company.members.map(\.id), [shown.id])
+        XCTAssertEqual(company.plan, shown.displayPlan)
+        XCTAssertNil(company.members.first?.sourceLabel)
+    }
+
+    func testMemberCopiesStripAmountsAndExpiredInventoryDoesNotGoNegative() throws {
+        let value = try XCTUnwrap(SyncQuotaMoney(unit: "USD", limitMicros: 100, remainingMicros: 80, observedAt: epoch))
+        let money = SyncViewAmount(value: value, device: "device-a", observedAt: now)
+        let inventory = SyncViewAmount(value: SyncViewResetCredits(available: 0, credits: [.init(expiresAt: now)]),
+                                       device: "device-a", observedAt: now)
+        let original = account("raw", buckets: [bucket(money: money)], wallets: [wallet(15)], inventory: inventory)
+        let choices = SyncQuotaPresentation(hiddenAmounts: [.init(provider: "cursor", amountClass: .subscriptionCredits),
+                                                             .init(provider: "cursor", amountClass: .extraUsage)])
+        let entry = try XCTUnwrap(members(.init(accounts: [original], presentation: choices)).first)
+        for reading in [entry.account, entry.foldedAccount.account, entry.foldedAccount.identityReading] + entry.foldedAccount.readings {
+            XCTAssertTrue(reading.wallets.isEmpty)
+            XCTAssertNil(reading.resetCredits)
+            XCTAssertTrue(reading.buckets.allSatisfy { $0.money == nil && $0.windowEstimates.isEmpty })
+        }
+        XCTAssertNil(entry.rows.first?.money)
+        XCTAssertTrue(entry.amounts.first?.wallets.isEmpty == true)
+        XCTAssertEqual(entry.amounts.first?.resetCredits?.value.available, 0)
+        XCTAssertEqual(entry.amounts.first?.resetCredits?.value.credits, [])
+    }
+
+    func testCachedReadingAgeExpiresAllItsAmounts() throws {
+        let money = try XCTUnwrap(SyncQuotaMoney(unit: "USD", limitMicros: 100, remainingMicros: 80, observedAt: epoch))
+        let reading = account("aged", offset: -30 * 86_400, buckets: [
+            bucket(money: .init(value: money, device: "device-a", observedAt: now))
+        ], wallets: [wallet(12)])
+        let cached = SyncViewQuota(accounts: [reading])
+        let before = try XCTUnwrap(members(cached).first)
+        XCTAssertNotNil(before.rows.first?.money)
+        XCTAssertFalse(before.amounts.isEmpty)
+        let expiry = try XCTUnwrap(before.nextAmountChange(after: now))
+        XCTAssertLessThan(expiry.timeIntervalSince(now), 1)
+        let after = try XCTUnwrap(members(cached, at: expiry).first)
+        XCTAssertNil(after.rows.first?.money)
+        XCTAssertTrue(after.amounts.isEmpty)
     }
 
     func testSharedPoolKeepsAmountsAndEstimateWhenPercentageInvalidatesMoney() throws {
