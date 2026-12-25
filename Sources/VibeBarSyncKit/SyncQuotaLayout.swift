@@ -396,13 +396,13 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                 let commonPlan = key == .codex
                     ? ProviderPlanDisplay.chatGPTQuotaBadge(sources: entries.map { ($0.account.plan, $0.account.displayPlan) })
                     : nil
-                let members = entries.flatMap {
+                let shown = entries.flatMap {
                     members(for: $0, labelsSource: bothOpenAISources,
                             showsPlan: commonPlan == nil, pool: pools[$0.account.id],
                             staleAfter: staleAfter, now: now)
                 }
-                guard !members.isEmpty else { return nil }
-                return Company(representative: key, name: key.vendorName, plan: commonPlan, members: members)
+                guard !shown.isEmpty else { return nil }
+                return Company(representative: key, name: key.vendorName, plan: commonPlan, members: shown)
             }
         }
 
