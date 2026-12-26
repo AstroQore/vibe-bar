@@ -377,7 +377,7 @@ final class GrokDesktopHookTests: XCTestCase {
     }
 
     @MainActor
-    func testConsentContentionPreservesSnapshotsAndErrorState() throws {
+    func testConsentContentionPreservesSnapshotsAndErrorState() async throws {
         try enable()
         try invoke(payload())
         let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
@@ -392,8 +392,54 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertFalse(service.privacyCleanupFailed)
 
         XCTAssertEqual(flock(fd, LOCK_UN), 0)
-        XCTAssertFalse(service.updatePrivacyRecovery())
+        let deadline = ContinuousClock.now + .seconds(2)
+        while service.isCostCollectionPaused && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(service.isCostCollectionPaused)
         XCTAssertNotNil(service.snapshot(for: .gemini))
+    }
+
+    @MainActor
+    func testStartingPrivacyHidesPublishedCostsWhileWaitingForConsentLock() async throws {
+        try enable()
+        try invoke(payload())
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let fd = open(authority.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_SH), 0)
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [.gemini: .empty(tool: .gemini)])
+        let homePath = home.path
+        let transition = Task.detached { GrokDesktopHook.beginPrivacy(home: homePath) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !service.updatePrivacyRecovery() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(service.isCostCollectionPaused)
+        XCTAssertTrue(service.snapshots.isEmpty)
+        XCTAssertFalse(service.privacyCleanupFailed)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        let operation = await transition.value
+        XCTAssertNotNil(operation)
+    }
+
+    func testInterruptedResumeRequiresAnExplicitFreshTicket() throws {
+        try enable()
+        try invoke(payload("before"))
+        let original = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        try UUID().uuidString.write(to: authority, atomically: false, encoding: .utf8)
+        let recovery = GrokDesktopHook.privacyRecoveryPending(home: home.path)
+        XCTAssertEqual(recovery, .interruptedResume)
+        XCTAssertNil(recovery.cleanupOperation)
+        XCTAssertFalse(GrokDesktopHook.erase(home: home.path, privacyOperation: original.cleanup))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: base.appendingPathComponent(GrokDesktopHook.file).path))
+        let replacement = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, privacyOperation: replacement.cleanup))
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: replacement) { true })
+        try invoke(payload("resumed"))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["resumed"])
     }
 
     @MainActor
@@ -487,6 +533,7 @@ final class GrokDesktopHookTests: XCTestCase {
         try invoke(payload("after-marker-failure"))
         XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
         XCTAssertThrowsError(try GrokDesktopHook.commit(home: home.path, epoch: epoch) { XCTFail() })
+        XCTAssertEqual(GrokDesktopHook.privacyRecoveryPending(home: home.path), .failedTransition)
         let retry = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
         XCTAssertTrue(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
         XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: retry) { true })

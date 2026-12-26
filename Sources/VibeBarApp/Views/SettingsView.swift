@@ -383,21 +383,18 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         Toggle(L10n.Settings.privacyMode, isOn: Binding(
                             get: {
-                                if case .pending = costService.privacyRecovery { return true }
-                                return settingsStore.settings.costData.privacyModeEnabled
+                                switch costService.privacyRecovery {
+                                case .pending, .interruptedResume: return true
+                                default: return settingsStore.settings.costData.privacyModeEnabled
+                                }
                             },
                             set: { enabled in
-                                changingCostPrivacy = true
-                                costDataClearResult = nil
-                                Task {
-                                    let completed = await environment.setCostPrivacy(enabled)
-                                    if !completed { costDataClearResult = false }
-                                    changingCostPrivacy = false
-                                }
+                                changeCostPrivacy { await environment.setCostPrivacy(enabled) }
                             }
                         ))
                         .disabled(changingCostPrivacy || costService.privacyRecovery == .unknown
-                                  || costService.privacyRecovery == .busy)
+                                  || costService.privacyRecovery == .busy
+                                  || costService.privacyRecovery == .transitioning)
                         if !costService.isCostCollectionPaused, !costRecoveryWarnings.isEmpty {
                             costRecoveryNotice
                         }
@@ -408,9 +405,14 @@ struct SettingsView: View {
                                 Label(L10n.Settings.rescanCostLogs, systemImage: "arrow.triangle.2.circlepath")
                             }
                             .disabled(costService.isCostCollectionPaused)
-                            if costService.privacyRecovery == .unknown {
+                            if costService.privacyRecovery == .unknown || costService.privacyRecovery == .busy {
                                 Button(L10n.Common.retry) { environment.refreshCostUsage() }
                                     .disabled(costService.isRefreshing)
+                            } else if costService.privacyRecovery == .failedTransition {
+                                Button(L10n.Common.retry) {
+                                    changeCostPrivacy { await environment.retryCostPrivacyTransition() }
+                                }
+                                .disabled(changingCostPrivacy)
                             }
                             Button(role: .destructive) {
                                 confirmCostDataClear = true
@@ -437,7 +439,8 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         if settingsStore.settings.costData.privacyModeEnabled
-                            || costService.privacyRecovery.cleanupOperation != nil {
+                            || costService.privacyRecovery.cleanupOperation != nil
+                            || costService.privacyRecovery == .interruptedResume {
                             Text(L10n.Settings.privacyModeDetail)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -777,6 +780,16 @@ struct SettingsView: View {
         default:
             if seconds % 60 == 0 { return "\(seconds / 60) minutes" }
             return "\(seconds)s"
+        }
+    }
+
+    private func changeCostPrivacy(_ operation: @escaping @MainActor () async -> Bool) {
+        changingCostPrivacy = true
+        costDataClearResult = nil
+        Task {
+            let completed = await operation()
+            if !completed { costDataClearResult = false }
+            changingCostPrivacy = false
         }
     }
 

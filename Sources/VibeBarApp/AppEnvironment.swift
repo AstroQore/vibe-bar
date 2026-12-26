@@ -182,6 +182,7 @@ final class AppEnvironment: ObservableObject {
     private var sessionIndexPreparation: Task<SessionIndexReparse.Outcome?, Never>?
     private var sessionIndexMaintenance: Task<Void, Never>?
     private var changingCostPrivacy = false
+    private var failedCostPrivacyIntent: Bool?
     private var cancellables: Set<AnyCancellable> = []
     private var routineBudgetInFlightAccountIds: Set<String> = []
     private var lastRoutineBudgetAttemptByAccount: [String: Date] = [:]
@@ -1058,16 +1059,23 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    func retryCostPrivacyTransition() async -> Bool {
+        guard let enabled = failedCostPrivacyIntent else { return false }
+        return await setCostPrivacy(enabled)
+    }
+
     func setCostPrivacy(_ enabled: Bool) async -> Bool {
         guard !changingCostPrivacy else { return false }
         changingCostPrivacy = true
+        failedCostPrivacyIntent = enabled
         defer { changingCostPrivacy = false }
 
+        costService.setPrivacyTransitionInFlight(true)
         let home = RealHomeDirectory.path
         let operation = await Task.detached(priority: .userInitiated) {
             GrokDesktopHook.beginPrivacy(home: home)
         }.value
-        costService.updatePrivacyRecovery()
+        costService.setPrivacyTransitionInFlight(false)
         guard let operation else { return false }
         if enabled {
             var paused = settingsStore.settings
@@ -1079,6 +1087,7 @@ final class AppEnvironment: ObservableObject {
             }) == true
             if saved { settingsStore.adoptFlushedPrivacySettings(paused) }
             let cleared = await costService.clearPrivateCostData(operation: operation.cleanup)
+            if saved && cleared { failedCostPrivacyIntent = nil }
             return saved && cleared
         }
 
@@ -1091,6 +1100,7 @@ final class AppEnvironment: ObservableObject {
             settingsStore.flush(resumed)
         }) else { return false }
         settingsStore.adoptFlushedPrivacySettings(resumed)
+        failedCostPrivacyIntent = nil
         await costService.applyCostDataSettings()
         await costService.refreshAll()
         return true

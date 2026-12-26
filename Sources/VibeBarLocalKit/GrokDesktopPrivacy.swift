@@ -32,6 +32,9 @@ extension GrokDesktopHook {
     public enum PrivacyRecovery: Equatable, Sendable {
         case inactive
         case pending(PrivacyCleanup?)
+        case interruptedResume
+        case failedTransition
+        case transitioning
         case busy
         case unknown
 
@@ -133,8 +136,8 @@ extension GrokDesktopHook {
 
     private static func localRecovery(_ home: String) -> PrivacyRecovery? {
         gate.withLock {
-            if beginningPrivacy.contains(home) { return .busy }
-            return failed[home] == nil ? nil : .unknown
+            if beginningPrivacy.contains(home) { return .transitioning }
+            return failed[home] == nil ? nil : .failedTransition
         }
     }
 
@@ -148,8 +151,10 @@ extension GrokDesktopHook {
             return generation == .revoked ? .pending(nil) : .inactive
         }
         let data = readFile(directory, privacyMarker, maximum: 36)
-        guard let marker = UUID(uuidString: String(decoding: data, as: UTF8.self)),
-              generation == .active(marker) || generation == .revoked else { return .unknown }
+        guard let marker = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return .unknown }
+        // Resume rotates the authority first. A surviving marker still
+        // fences collection, but a new explicit transition must own cleanup.
+        guard generation == .active(marker) || generation == .revoked else { return .interruptedResume }
         // The marker identifies the cleanup even if a crash left the
         // authority revoked. Both values must match again before every step.
         return .pending(PrivacyCleanup(home: home, marker: marker, generation: generation))
@@ -259,7 +264,7 @@ extension GrokDesktopHook {
             throw CancellationError()
         }
         let state = recovery(home: operation.home, directory: directory, authority: fd)
-        if state == .busy { throw PrivacyLockBusy() }
+        if state == .busy || state == .transitioning { throw PrivacyLockBusy() }
         guard state == .pending(operation) else { throw CancellationError() }
         return try body()
     }

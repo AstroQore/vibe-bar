@@ -16,6 +16,8 @@ public final class CostUsageService: ObservableObject {
     @Published public private(set) var isClearingLocalCostData = false
     @Published package private(set) var privacyRecovery: GrokDesktopHook.PrivacyRecovery = .inactive
     @Published package private(set) var privacyCleanupFailed = false
+    private var privacyTransitionInFlight = false
+    private var privacyRecheck: Task<Void, Never>?
 
     private enum ClearScope: Equatable {
         case confirmed
@@ -75,24 +77,55 @@ public final class CostUsageService: ObservableObject {
         costDataSettingsProvider().privacyModeEnabled || privacyRecovery != .inactive
     }
 
+    package func setPrivacyTransitionInFlight(_ inFlight: Bool) {
+        privacyTransitionInFlight = inFlight
+        updatePrivacyRecovery()
+    }
+
     @discardableResult
     package func updatePrivacyRecovery() -> Bool {
-        let observed = GrokDesktopHook.privacyRecoveryPending(home: homeDirectory)
+        let observed: GrokDesktopHook.PrivacyRecovery = privacyTransitionInFlight
+            ? .transitioning : GrokDesktopHook.privacyRecoveryPending(home: homeDirectory)
         let recovery = observed == .pending(nil)
             ? GrokDesktopHook.recoverRevokedPrivacy(home: homeDirectory) : observed
         if recovery != privacyRecovery { privacyRecovery = recovery }
-        if recovery == .busy { return true }
+        if recovery == .busy {
+            schedulePrivacyRecheck()
+            return true
+        }
         if isCostCollectionPaused {
             snapshotLoadGeneration &+= 1
             discardPublishedCosts()
         }
-        if recovery == .unknown || recovery == .pending(nil) {
+        if recovery == .unknown || recovery == .pending(nil) ||
+            recovery == .interruptedResume || recovery == .failedTransition {
             privacyCleanupFailed = true
         } else if !isCostCollectionPaused {
             privacyCleanupFailed = false
         }
         return isCostCollectionPaused
     }
+    // Typical lock collisions clear quickly. Keep one bounded recheck per
+    // service, with a manual retry available if the other owner stays busy.
+    private func schedulePrivacyRecheck() {
+        guard privacyRecheck == nil else { return }
+        privacyRecheck = Task { [weak self] in
+            for delay in [50, 150, 500] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard let self, !Task.isCancelled, self.privacyRecovery == .busy else { break }
+                self.updatePrivacyRecovery()
+                if self.privacyRecovery != .busy {
+                    self.privacyRecheck = nil
+                    if self.privacyRecovery != .transitioning {
+                        await self.hydratePersistedSnapshots()
+                    }
+                    return
+                }
+            }
+            self?.privacyRecheck = nil
+        }
+    }
+
     /// Optional per-request event ledger. When present it receives every
     /// event behind each scan, so a usage UI can query request-level
     /// history without re-walking the JSONL. Nil keeps the scan pipeline
