@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 
 /// One scanned event plus the price the cost pipeline put on it.
 ///
@@ -65,7 +66,7 @@ public struct UsageEventFileBatch: Sendable {
     /// usage file appearing after a hook was already scanned.
     var desktopQueue = false
     var desktopLoops: [String: Int] = [:]
-    var desktopConsent: (home: String, epoch: UInt64)?
+    var desktopConsent: (home: String, epoch: GrokDesktopHook.Epoch)?
     var supersededSources: Set<String> = []
     /// The scanner's retention cutoff for this pass: events before it were
     /// left out on purpose, not because the source lost them. Source

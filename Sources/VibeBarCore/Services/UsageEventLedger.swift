@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 import SQLite3
 
 public enum UsageLedgerError: Error, Sendable {
@@ -1416,7 +1417,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     // The queue is disposable only after this actor has committed it. Keep
     // first-seen dates through folding and remember positive CLI replacements.
     func reconcileGrokDesktop(
-        _ rows: [PricedUsageEvent], home: String, epoch: UInt64, now: Date, cutoff: Date?, version: Int,
+        _ rows: [PricedUsageEvent], home: String, epoch: GrokDesktopHook.Epoch, now: Date, cutoff: Date?, version: Int,
         summarize: Bool = true, loops: [String: Int] = [:]
     ) throws -> (CostUsageScanner.CostAggregator, [Date: DailyCostPoint])? {
         guard !passIngestFailures.contains(.grok), !Task.isCancelled else { throw UsageLedgerError.statement }
@@ -3094,6 +3095,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Wipe every ingested row. The schema (and its version stamp) stays so
     /// the next scan can start writing immediately.
     public func eraseAll() throws {
+        try eraseAll(privacyHome: nil)
+    }
+
+    func eraseAll(privacyHome: String?) throws {
         try execute("BEGIN IMMEDIATE")
         do {
             try execute("DELETE FROM usage_events")
@@ -3110,7 +3115,11 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_rollup_rebuild_days")
             try execute("DELETE FROM usage_source_rollups")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
-            try execute("COMMIT")
+            if let privacyHome {
+                try GrokDesktopHook.whilePrivate(home: privacyHome) { try execute("COMMIT") }
+            } else {
+                try execute("COMMIT")
+            }
             completedCapacityScans.removeAll()
             incompleteCapacityScans.removeAll()
             contentRevisionValue &+= 1

@@ -180,6 +180,7 @@ final class AppEnvironment: ObservableObject {
     private var sessionIndexStorage: SharedSessionIndex?
     private var sessionIndexPreparation: Task<SessionIndexReparse.Outcome?, Never>?
     private var sessionIndexMaintenance: Task<Void, Never>?
+    private var changingCostPrivacy = false
     private var cancellables: Set<AnyCancellable> = []
     private var routineBudgetInFlightAccountIds: Set<String> = []
     private var lastRoutineBudgetAttemptByAccount: [String: Date] = [:]
@@ -460,10 +461,8 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData)
             .removeDuplicates()
             .sink { [weak self] costData in
-                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled)
+                guard self?.changingCostPrivacy == false else { return }
                 Task { @MainActor in
-                    // Publish the privacy switch to the separate hook process before erasure.
-                    if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {
                         await self?.costService.refreshAll()
@@ -1051,6 +1050,36 @@ final class AppEnvironment: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.remoteProbeService.refresh()
         }
+    }
+
+    func setCostPrivacy(_ enabled: Bool) async -> Bool {
+        guard !changingCostPrivacy else { return false }
+        changingCostPrivacy = true
+        defer { changingCostPrivacy = false }
+
+        let home = RealHomeDirectory.path
+        let operation = await Task.detached(priority: .userInitiated) {
+            GrokDesktopHook.beginPrivacy(home: home)
+        }.value
+        if enabled {
+            settingsStore.settings.costData.privacyModeEnabled = true
+            let saved = settingsStore.flush()
+            let cleared = await costService.clearPrivateCostData()
+            return operation != nil && saved && cleared
+        }
+
+        // Stay private through a fresh clear. Only this explicit action can
+        // use its ticket to reopen collection, even if settings were stale.
+        guard let operation, await costService.clearPrivateCostData() else { return false }
+        var resumed = settingsStore.settings
+        resumed.costData.privacyModeEnabled = false
+        guard GrokDesktopHook.finishPrivacy(home: home, operation: operation, persistDisabled: {
+            settingsStore.flush(resumed)
+        }) else { return false }
+        settingsStore.settings = resumed
+        await costService.applyCostDataSettings()
+        await costService.refreshAll()
+        return true
     }
 
     func refreshCostUsage() {

@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 import Combine
 
 @MainActor
@@ -47,6 +48,7 @@ public final class SettingsStore: ObservableObject {
     /// adoption does not schedule a write of what was just read.
     private var isAdoptingExternalChange = false
     private var watcher: FileChangeWatcher?
+    private let privacyHome: String?
 
     private let defaultsKey = "VibeBar.settings.v1"
 
@@ -127,14 +129,15 @@ public final class SettingsStore: ObservableObject {
     /// Callers that hand settings to something reading `settings.json` from
     /// disk pass the value they were just given — `@Published` emits during
     /// `willSet`, so `self.settings` may still be the previous value there.
-    public func flush(_ snapshot: AppSettings? = nil) {
+    @discardableResult
+    public func flush(_ snapshot: AppSettings? = nil) -> Bool {
         pendingPersist?.cancel()
         pendingPersist = nil
         persistSequence += 1
         let sequence = persistSequence
         let value = snapshot ?? settings
         let fold = foldHandler()
-        Self.writeQueue.sync {
+        return Self.writeQueue.sync {
             Self.write(value, sequence: sequence, foldedExternalChange: fold)
         }
     }
@@ -189,6 +192,7 @@ public final class SettingsStore: ObservableObject {
 
     public init(userDefaults: UserDefaults = .standard, settingsURL: URL? = nil) {
         let url = settingsURL ?? VibeBarLocalStore.settingsURL
+        self.privacyHome = settingsURL == nil ? RealHomeDirectory.path : nil
         // The raw object as well as the decoded value: a write puts back only
         // what changed, so it needs to know what was there to begin with.
         var existing: SettingsDocument.Object?
@@ -220,6 +224,7 @@ public final class SettingsStore: ObservableObject {
             self.settings = .default
             adoptStartingPosition(writingOver: existing)
         }
+        settings = applyingPrivacyRecovery(settings)
         // `didSet` does not run for assignments made inside `init`, so the
         // language chosen in a previous session has to be installed here.
         applyLanguage()
@@ -360,7 +365,7 @@ public final class SettingsStore: ObservableObject {
         pendingPersist = nil
 
         isAdoptingExternalChange = true
-        settings = adopted.settings
+        settings = applyingPrivacyRecovery(adopted.settings)
         isAdoptingExternalChange = false
         if hadUnsavedEdits { schedulePersist() }
 
@@ -375,7 +380,7 @@ public final class SettingsStore: ObservableObject {
             let decoded = try? JSONDecoder().decode(AppSettings.self, from: data)
         else { return }
         isAdoptingExternalChange = true
-        settings = Self.migrated(decoded)
+        settings = applyingPrivacyRecovery(Self.migrated(decoded))
         isAdoptingExternalChange = false
         report(replaced: replaced)
     }
@@ -396,6 +401,13 @@ public final class SettingsStore: ObservableObject {
     /// Dismiss the notice, once the user has seen it.
     public func acknowledgeExternalChange() {
         replacedByAnotherWriter = nil
+    }
+
+    private func applyingPrivacyRecovery(_ settings: AppSettings) -> AppSettings {
+        guard let privacyHome, GrokDesktopHook.privacyRecoveryPending(home: privacyHome) else { return settings }
+        var effective = settings
+        effective.costData.privacyModeEnabled = true
+        return effective
     }
 
     private func persist() {
@@ -442,23 +454,24 @@ public final class SettingsStore: ObservableObject {
     /// rewrite from a decoded `AppSettings` deletes every key the writer did
     /// not know — another client's settings, or a newer build's — and the loss
     /// only shows up later as a setting that quietly reverted.
+    @discardableResult
     private nonisolated static func write(
         _ settings: AppSettings,
         sequence: UInt64?,
         foldedExternalChange: (@Sendable (SettingsDocument.Object, [String]) -> Void)? = nil
-    ) {
+    ) -> Bool {
         if let sequence {
-            guard sequence > lastWrittenSequence else { return }
+            guard sequence > lastWrittenSequence else { return false }
             lastWrittenSequence = sequence
         }
         guard let mine = SettingsDocument.object(encoding: settings) else {
             SafeLog.warn("Saving settings failed: settings did not encode to an object")
-            return
+            return false
         }
         // Re-read and write under one lock: the re-read is what lets the
         // other writer's keys survive, and without the lock another writer
         // can land between the two and have its whole merge undone.
-        SharedFileLock.withLock(named: "settings", in: fileURL.deletingLastPathComponent()) {
+        return SharedFileLock.withLock(named: "settings", in: fileURL.deletingLastPathComponent()) {
             // Re-read rather than trusting the baseline: something else may have
             // written since, and its keys have to survive this write.
             let theirs = readTheirs() ?? baseline
@@ -516,7 +529,7 @@ public final class SettingsStore: ObservableObject {
                 // chose anything by it, so losing it is not worth a notice.
                 editedKeys.formUnion(sequence == nil ? changed.subtracting([displayItemsKey]) : changed)
                 lastMine = mine
-                guard readable else { return }
+                guard readable else { return true }
                 // Their value is our position now for anything we are not
                 // writing ourselves.
                 for key in theirChanges where !changed.contains(key) {
@@ -530,8 +543,10 @@ public final class SettingsStore: ObservableObject {
                 if !theirChanges.isEmpty {
                     foldedExternalChange?(merged, conflicts)
                 }
+                return true
             } catch {
                 SafeLog.warn("Saving settings failed: \(SafeLog.sanitize(error.localizedDescription))")
+                return false
             }
         }
     }
