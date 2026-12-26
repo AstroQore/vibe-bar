@@ -3267,8 +3267,9 @@ wallet), and a scheduled grant is `pending`.
   since the exchange began (`OpenAIConsoleSessionStore.revision`).
 - *Exchanges are rationed*, because each may open another session at OpenAI.
   Refreshes reuse the stored one. Only a rejected billing read (401) of an
-  imported session exchanges again, once, for the same organization;
-  `OpenAIConsoleRenewalLimit` then waits 30 minutes, doubling up to 16 hours.
+  imported session exchanges again, once, for the same organization (never
+  when that is unknown); `OpenAIConsoleRenewalLimit` then waits 30 minutes,
+  doubling up to 16 hours.
 - *Gates.* The source's switch (`enabledConsoleCredits`), then
   `ExitRegionGuard`, before the browser is read or a request is sent. A
   failure keeps the last balance.

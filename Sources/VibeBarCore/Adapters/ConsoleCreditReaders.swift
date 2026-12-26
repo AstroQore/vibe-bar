@@ -306,9 +306,11 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
         case .failure(.browserSignInNeeded):
             // Each exchange may open another session at OpenAI, so an expired
             // one is replaced once, and not again until the limit allows it.
-            guard await renewals.claim() else { return observation }
+            // Without an organization nothing ties the browser's current login
+            // to this session, so only the person can import again.
+            guard let organization = session.organization, await renewals.claim() else { return observation }
             do throws(APICreditReadFailure) {
-                let renewed = try await exchangeBrowserLogin(interactive: false, keeping: session.organization)
+                let renewed = try await exchangeBrowserLogin(interactive: false, keeping: organization)
                 try save(renewed, ifRevision: revision)
                 return await observe(renewed)
             } catch .noCredential, .browserUnavailable {

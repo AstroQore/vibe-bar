@@ -177,6 +177,16 @@ final class OpenAIPlatformImportTests: XCTestCase {
         XCTAssertEqual(store.session?.token, "sess-pasted")
     }
 
+    func testAnImportWithoutAnOrganizationIsNotRenewed() async {
+        let server = Server()
+        server.acceptedTokens = ["sess-new"]
+        let store = Store(.init(token: "sess-old", isImported: true))
+        let result = await reader(server, store).readStoredObservation().result
+        XCTAssertEqual(result, .failure(.browserSignInNeeded))
+        XCTAssertEqual(server.exchanges, 0)
+        XCTAssertEqual(store.session?.token, "sess-old")
+    }
+
     func testAPasteOrClearDuringAnExchangeStands() async {
         for (stored, choice) in [(Self.imported, OpenAIConsoleSession(token: "sess-pasted")), (Self.imported, nil), (nil, nil)] {
             let server = Server()
