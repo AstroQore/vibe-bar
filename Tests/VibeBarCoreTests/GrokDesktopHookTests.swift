@@ -185,11 +185,50 @@ final class GrokDesktopHookTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
 
-        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
-        try enable()
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: false) {
+            do {
+                try self.enable()
+            } catch {
+                XCTFail("Could not persist fixture privacy settings: \(error)")
+            }
+        }
         try invoke(payload("after-privacy"))
         let records = GrokDesktopHook.pending(home: home.path).records
         XCTAssertEqual(records.map(\.turn.generation_id), ["after-privacy"])
+    }
+
+    func testFailedPrivacyPersistenceStillFencesReceiver() throws {
+        try enable()
+        try invoke(payload("before-privacy"))
+        let inbox = base.appendingPathComponent(GrokDesktopHook.file)
+
+        // Leave the on-disk setting enabled for collection as a failed flush would.
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: true)
+        try invoke(payload("while-private"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
+        try invoke(payload("after-privacy"))
+        let records = GrokDesktopHook.pending(home: home.path).records
+        XCTAssertEqual(records.map(\.turn.generation_id), ["after-privacy"])
+    }
+
+    func testFailedPrivacyDiscardBlocksCollectionUntilScannerRetries() throws {
+        try enable()
+        try invoke(payload("before-privacy"))
+        let obstacle = base.appendingPathComponent(GrokDesktopHook.file + ".bad-0")
+        try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: false)
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: true)
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
+
+        try invoke(payload("while-discard-pending"))
+        XCTAssertFalse(GrokDesktopHook.pending(home: home.path).complete)
+
+        try FileManager.default.removeItem(at: obstacle)
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).complete)
+        try invoke(payload("after-discard"))
+        let records = GrokDesktopHook.pending(home: home.path).records
+        XCTAssertEqual(records.map(\.turn.generation_id), ["after-discard"])
     }
 
     func testPrivacyAfterSnapshotRollsBack() async throws {

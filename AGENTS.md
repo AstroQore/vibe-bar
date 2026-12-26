@@ -2065,8 +2065,10 @@ capture against § 8 before committing it — a screenshot is source content.
   for up to seven days, including expiry scans after disable. Drain verified
   stops before disabling. Persist drain-pending to stop producers while
   keeping verified rows readable until the ledger commits. Privacy erase
-  discards the inbox immediately. On receipt days max-merge CLI tokens and
-  cost separately, replacing only the saved desktop share, even when the
+  discards the inbox immediately. The on-disk privacy discard marker blocks
+  the receiver and reader until privacy is off and a discard succeeds. The
+  scanner retries an unfinished discard before reading. On receipt days
+  max-merge CLI tokens and cost separately, replacing only the saved desktop share, even when the
   new share is zero and the daily series omits that day.
   Import complete interrupted writes and quarantine up
   to three damaged inboxes. Log only recovery and expiry counts. Prefer CLI turns with
