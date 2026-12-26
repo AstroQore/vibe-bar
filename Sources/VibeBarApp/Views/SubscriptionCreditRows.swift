@@ -1,101 +1,102 @@
 import SwiftUI
 import VibeBarCore
 
-/// Shared by wallet-only balances and the credit rows in Misc Providers.
-struct CreditAmountRow: View {
-    let label: String
-    let value: String
-    let density: Theme.Density
-    var isCompact = false
-    var isWarning = false
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-            Spacer()
-            Text(value)
-                .fontWeight(.semibold)
-                .monospacedDigit()
-                .foregroundStyle(isWarning ? Color.orange : Color.primary)
-        }
-        .font(.system(size: density.bucketTitleFontSize - (isCompact ? 2 : 1)))
-    }
-}
-
-/// Once per account. Recurring allowances travel with their quota buckets.
-struct SubscriptionCreditRows: View {
+/// The balances that travel with a subscription's quota, once per account:
+/// the subscription's own credits, then any API balance read with it.
+/// Recurring allowances travel with their quota buckets.
+struct SubscriptionCreditRows<Row: View>: View {
     let quota: AccountQuota
     let density: Theme.Density
     let now: Date
+    /// Off when no quota row stands above these.
+    var showsFirstSeparator = true
+    /// The card's own quota row, for a credit with a total.
+    @ViewBuilder let row: (CreditQuotaRow) -> Row
     @EnvironmentObject private var settingsStore: SettingsStore
 
+    private enum Line {
+        case amount(label: String, value: String)
+        case quota(CreditQuotaRow)
+        case note(String)
+        case failure(String)
+    }
+
     var body: some View {
+        let lines = subscriptionLines
+        if !lines.isEmpty {
+            QuotaGroupSection(title: L10n.Quota.Credits.subscription, density: density,
+                              showsSeparator: showsFirstSeparator, parentSpacing: density.cardSpacing) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    switch line {
+                    case let .amount(label, value):
+                        CreditAmountRow(label: label, value: value, density: density)
+                    case .quota(let credit):
+                        row(credit)
+                    case .note(let text):
+                        CreditCaption(text: text, density: density)
+                    case .failure(let reason):
+                        // The usage windows did refresh, so the failure stays
+                        // beside the one figure it concerns, in the wording of
+                        // the card's own error line.
+                        Text(L10n.Quota.Update.failed(reason: reason))
+                            .font(.system(size: density.subtitleFontSize))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
         if let credits = quota.apiCredits {
-            APICreditRows(credits: credits, density: density)
-        }
-        if !settingsStore.settings.costData.privacyModeEnabled,
-           let extras = quota.providerExtras, extras.tool == quota.tool {
-            switch (quota.tool, extras.subscriptionCredits) {
-            case (.codex, .codex(let balance)):
-                CreditAmountRow(label: L10n.Quota.Credits.subscription,
-                                value: credits(balance),
-                                density: density)
-            case (.claude, .claude(let prepaid, let promotions)):
-                if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }) {
-                    CreditAmountRow(label: "Claude Cloud", value: usd(cloud.remainingUSD) + " / " + usd(cloud.limitUSD),
-                                    density: density)
-                    if let expiry = cloud.expiresAt {
-                        Text(L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "MMMdHHmm")))
-                            .font(.system(size: density.resetCountdownFontSize))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                switch prepaid {
-                case .available(let balance):
-                    prepaidRow(balance)
-                case .empty:
-                    prepaidRow(0)
-                case .unread(let reason, let last?):
-                    prepaidRow(last.usd)
-                    Text(L10n.Quota.Freshness.staleUpdatedAgo(
-                        age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(last.readAt)))))
-                        .font(.system(size: density.resetCountdownFontSize))
-                        .foregroundStyle(.secondary)
-                    if let failure = reason.failureText { failureLine(failure) }
-                case .unread(let reason, nil):
-                    if let failure = reason.failureText {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(L10n.Quota.Credits.subscription)
-                                .font(.system(size: density.bucketTitleFontSize - 1))
-                            Spacer(minLength: 8)
-                            failureLine(failure).multilineTextAlignment(.trailing)
-                        }
-                    }
-                }
-            default:
-                EmptyView()
-            }
-            if quota.tool == .claude, extras.extraUsageEnabled, let spend = extras.extraUsageSpendUSD {
-                let cap = extras.extraUsageLimitUSD.map { " / " + usd($0) } ?? ""
-                CreditAmountRow(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap, density: density)
-            }
+            APICreditGroups(credits: credits, density: density, tracksForecast: true,
+                            showsFirstSeparator: showsFirstSeparator || !lines.isEmpty,
+                            parentSpacing: density.cardSpacing, now: now, row: row)
         }
     }
-}
 
-private extension SubscriptionCreditRows {
-    /// An empty wallet has no currency, so its 0 is drawn plain.
-    func prepaidRow(_ balance: Double) -> some View {
-        CreditAmountRow(label: L10n.Quota.Credits.subscription,
-                        value: balance > 0 ? usd(balance) : credits(0), density: density)
+    /// A handful of lines from values already in hand; an empty list draws no
+    /// heading.
+    private var subscriptionLines: [Line] {
+        guard let extras = quota.providerExtras, extras.tool == quota.tool else { return [] }
+        let hidesMoney = settingsStore.settings.costData.privacyModeEnabled
+        var lines: [Line] = []
+        switch (quota.tool, extras.subscriptionCredits) {
+        case (.codex, .codex(let balance)):
+            if !hidesMoney { lines.append(balanceLine(credits(balance))) }
+        case (.claude, .claude(let prepaid, let promotions)):
+            if !hidesMoney { lines += prepaidLines(prepaid) }
+            if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }),
+               let credit = CreditQuotaRow(cloud: cloud) {
+                lines.append(.quota(credit))
+            }
+        default:
+            break
+        }
+        if !hidesMoney, quota.tool == .claude, extras.extraUsageEnabled, let spend = extras.extraUsageSpendUSD {
+            let cap = extras.extraUsageLimitUSD.map { " / " + usd($0) } ?? ""
+            lines.append(.amount(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap))
+        }
+        return lines
     }
 
-    /// The usage windows did refresh, so the failure stays beside the one
-    /// figure it concerns, in the wording of the card's own error line.
-    func failureLine(_ reason: String) -> some View {
-        Text(L10n.Quota.Update.failed(reason: reason))
-            .font(.system(size: density.subtitleFontSize))
-            .foregroundStyle(.orange)
+    private func balanceLine(_ value: String) -> Line {
+        .amount(label: L10n.Quota.Misc.creditBalance, value: value)
+    }
+
+    private func prepaidLines(_ prepaid: PrepaidCredits) -> [Line] {
+        // An empty wallet has no currency, so its 0 is drawn plain.
+        func balance(_ value: Double) -> Line { balanceLine(value > 0 ? usd(value) : credits(0)) }
+        switch prepaid {
+        case .available(let value):
+            return [balance(value)]
+        case .empty:
+            return [balance(0)]
+        case .unread(let reason, let last):
+            var lines: [Line] = []
+            if let last {
+                lines = [balance(last.usd), .note(L10n.Quota.Freshness.staleUpdatedAgo(
+                    age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(last.readAt)))))]
+            }
+            return lines + (reason.failureText.map { [.failure($0)] } ?? [])
+        }
     }
 }
 

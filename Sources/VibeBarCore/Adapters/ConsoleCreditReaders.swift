@@ -353,19 +353,24 @@ private extension CreditJSON {
         (self["kind"] as? String).flatMap(APICreditGrant.Kind.init(rawValue:)) ?? .other
     }
 
+    /// TypeSafe documents no list of reasons, so this reads the words in
+    /// whatever spelling arrives ("signupBonus", "sign-up bonus"). A reason
+    /// with none of them stays `.other`.
     var typeSafeGrantKind: APICreditGrant.Kind {
         if grantKind != .other { return grantKind }
-        let reason = (self["reason"] as? String)?.lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
-        switch reason {
-        case "promotional", "promo", "signup_bonus", "welcome_bonus": return .promotional
-        case "subscription", "subscription_grant", "plan_credit": return .subscriptionGrant
-        case "purchased", "purchase", "top_up", "topup": return .purchased
-        case "monthly", "monthly_credit": return .monthly
-        default: return .other
-        }
+        let words = Set((self["reason"] as? String ?? "")
+            .replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
+            .lowercased()
+            .split { !$0.isLetter }
+            .map(String.init))
+        func has(_ candidates: String...) -> Bool { !words.isDisjoint(with: candidates) }
+        if has("purchase", "purchased", "topup", "payment", "paid") || words.isSuperset(of: ["top", "up"]) { return .purchased }
+        if has("subscription", "plan") { return .subscriptionGrant }
+        if has("monthly") { return .monthly }
+        if has("promotional", "promotion", "promo", "bonus", "signup", "welcome", "free", "trial", "gift", "coupon", "referral",
+               "starter", "onboarding", "initial")
+            || words.isSuperset(of: ["sign", "up"]) { return .promotional }
+        return .other
     }
 
     func grant(

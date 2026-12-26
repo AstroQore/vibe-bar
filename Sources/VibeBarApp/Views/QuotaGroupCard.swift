@@ -18,6 +18,8 @@ struct QuotaGroupModule: Identifiable {
         let tool: ToolType
         let accountId: String?
         let bucket: QuotaBucket
+        /// Set when the row is a credit with a total rather than a window.
+        var credit: CreditQuotaRow?
     }
 
     /// Layout-engine identity: `"quota-group:<tool>:<groupKey>"`. Stable across
@@ -263,9 +265,6 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
-            if module.showsProviderHeader {
-                ProviderConsoleCreditRows(tool: module.pageTool, density: density)
-            }
             if module.showsSourceMetadata, let remote = environment.syncedQuota(accountID: module.accountId) {
                 PageClock(interval: 30) { now in
                     Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
@@ -277,7 +276,7 @@ struct QuotaGroupCard: View {
                 }
             }
             if module.showsSourceMetadata, let quota = sourceQuota {
-                SubscriptionCreditRows(quota: quota, density: density, now: now)
+                SubscriptionCreditRows(quota: quota, density: density, now: now) { creditRow($0, tool: module.tool) }
                     .opacity(needsAccountAction(quota.accountId) ? 0.5 : 1)
                 let ledger = settingsStore.displayVisibility.showsMainQuota(module.tool)
                     ? quotaService.resetCreditLedger[quota.accountId] ?? [] : []
@@ -285,6 +284,10 @@ struct QuotaGroupCard: View {
                     Divider()
                     ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
                 }
+            }
+            if module.showsProviderHeader,
+               let provider = ConsoleCreditProvider.allCases.first(where: { $0.tool == module.pageTool }) {
+                ConsoleCreditResultRows(provider: provider, density: density, now: now) { creditRow($0, tool: provider.tool) }
             }
             if module.pageTool == .codex, module.showsProviderHeader,
                settingsStore.displayVisibility.showsMainQuota(.codex) {
@@ -379,11 +382,7 @@ struct QuotaGroupCard: View {
             }
             if module.showsGroupTitle, let title = module.title {
                 HStack(spacing: 5) {
-                    Text(QuotaGroupLabelLocalizer.display(title))
-                        .font(.system(size: max(9, density.subtitleFontSize - 1), weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .textCase(.uppercase)
-                        .tracking(0.4)
+                    QuotaGroupHeading(title: QuotaGroupLabelLocalizer.display(title), density: density)
                 }
             }
         }
@@ -537,6 +536,11 @@ struct QuotaGroupCard: View {
 
     // MARK: - Rows
 
+    /// A credit with a total, drawn as this page draws its windows.
+    private func creditRow(_ credit: CreditQuotaRow, tool: ToolType) -> some View {
+        row(for: .init(id: credit.id, tool: tool, accountId: nil, bucket: credit.bucket, credit: credit), isStale: false)
+    }
+
     @ViewBuilder
     private func row(for item: QuotaGroupModule.Row, isStale: Bool) -> some View {
         percentageRow(for: item, isStale: isStale)
@@ -546,7 +550,7 @@ struct QuotaGroupCard: View {
     private func percentageRow(for item: QuotaGroupModule.Row, isStale: Bool) -> some View {
         let bucket = item.bucket
         let pace = UsagePace.compute(bucket: bucket, now: now, allowsPostResetGrace: true)
-        let forecast = paceForecast(for: item)
+        let forecast = item.credit == nil ? paceForecast(for: item) : item.credit?.forecast
         let used = bucket.displayPercent(.used, tool: item.tool)
         let timeExpected = pace.map { displayedPercent(fromUsed: $0.expectedUsedPercent) }
         let forecastProjection = forecast.map {
@@ -562,7 +566,7 @@ struct QuotaGroupCard: View {
         // to secondary, so a stale 100% cannot pass for a live one.
         // A window that has not started has no countdown at all — Codex's
         // quoted reset for it is "if you started now" (`QuotaWindowStart`).
-        let caption = QuotaWindowStart.caption(for: bucket, now: now)
+        let caption = item.credit?.deadline(now: now) ?? QuotaWindowStart.caption(for: bucket, now: now)
         let resetStatus: ResetCountdownFormatter.ResetStatus? = {
             if case .reset(let status) = caption { return status }
             return nil
@@ -572,39 +576,13 @@ struct QuotaGroupCard: View {
         // twice would erase it.
         let barOpacity = isExpired && !isStale ? 0.45 : 1
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(QuotaGroupLabelLocalizer.displayComposed(bucket.title))
-                    .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
-                    .lineLimit(1).layoutPriority(2)
-                if let resetStatus {
-                    // One size and one scale floor for every provider — the
-                    // per-tool bump and the 0.80 shrink made visually
-                    // different caption sizes from row to row.
-                    Text(resetStatus.label)
-                        .font(.system(size: density.resetCountdownFontSize))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                        .layoutPriority(1)
-                        .help(resetStatus.label)
-                } else if caption == .notStarted {
-                    Text(L10n.Quota.Window.notStarted)
-                        .font(.system(size: density.resetCountdownFontSize))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                        .layoutPriority(1)
-                        .help(L10n.Quota.Window.notStartedHelp)
-                }
-                Spacer(minLength: 6)
-                if bucket.hasPercentage {
-                Text(percentLabel(used: used))
-                    .font(.system(size: density.bucketPercentFontSize, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(isExpired ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-            }
+            QuotaRowHeader(
+                title: item.credit?.title ?? QuotaGroupLabelLocalizer.displayComposed(bucket.title),
+                caption: caption,
+                percent: bucket.hasPercentage ? percentLabel(used: used) : nil,
+                percentStyle: isExpired ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary),
+                density: density, wrapsCaption: item.credit != nil
+            )
             let breakdown = bucket.hasPercentage ? bucket.shares.flatMap(QuotaShareBreakdown.init(shares:)) : nil
             quotaReferenceBar(
                 used: used,
@@ -628,7 +606,8 @@ struct QuotaGroupCard: View {
             referenceLegend(
                 timeExpected: timeExpected,
                 forecastExpected: forecastProjection?.medianPercent,
-                forecastColor: forecast.map { QuotaForecastPalette.color(for: $0.verdict) }
+                forecastColor: forecast.map { QuotaForecastPalette.color(for: $0.verdict) },
+                endsAtExpiry: item.credit != nil
             )
             // The split as a table, under the bar's own axis and markers so
             // the bar keeps its scale; the product strip above it is the
@@ -655,7 +634,9 @@ struct QuotaGroupCard: View {
             }
             Text(SubscriptionWindowProgress.summary(
                 usedPercent: used,
-                resetAt: bucket.notStarted ? nil : bucket.resetAt,
+                // A grant past its expiry has no reset coming. Until the card
+                // drops it, only the figure is left to say.
+                resetAt: bucket.notStarted || (item.credit != nil && isExpired) ? nil : bucket.resetAt,
                 rawWindowSeconds: bucket.rawWindowSeconds,
                 displayMode: mode,
                 now: now
@@ -664,7 +645,7 @@ struct QuotaGroupCard: View {
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
             QuotaAmountCaption(bucket: bucket, mode: mode, fontSize: density.subtitleFontSize)
-            if item.tool == .claude {
+            if item.tool == .claude, item.credit == nil {
                 QuotaCreditCaption(accountId: item.accountId, bucket: bucket, mode: mode, now: now,
                                    fontSize: density.subtitleFontSize)
             }
@@ -681,7 +662,8 @@ struct QuotaGroupCard: View {
                     now: now,
                     fontSize: density.subtitleFontSize,
                     showGuidance: true,
-                    displayMode: mode
+                    displayMode: mode,
+                    endsAtExpiry: item.credit != nil
                 )
             } else if let pace {
                 HStack(spacing: 6) {
@@ -703,7 +685,7 @@ struct QuotaGroupCard: View {
                 )
             }
             if let forecast {
-                forecastExplanation(itemID: item.id, forecast: forecast, pace: pace)
+                forecastExplanation(itemID: item.id, forecast: forecast, pace: pace, endsAtExpiry: item.credit != nil)
             }
             } else {
                 QuotaLearningStatus(bucket: bucket, fontSize: density.subtitleFontSize)
@@ -804,14 +786,16 @@ struct QuotaGroupCard: View {
     private func referenceLegend(
         timeExpected: Double?,
         forecastExpected: Double?,
-        forecastColor: Color?
+        forecastColor: Color?,
+        endsAtExpiry: Bool
     ) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
                 referenceItems(
                     timeExpected: timeExpected,
                     forecastExpected: forecastExpected,
-                    forecastColor: forecastColor
+                    forecastColor: forecastColor,
+                    endsAtExpiry: endsAtExpiry
                 )
                 Spacer(minLength: 4)
             }
@@ -821,14 +805,16 @@ struct QuotaGroupCard: View {
                         referenceItems(
                             timeExpected: timeExpected,
                             forecastExpected: forecastExpected,
-                            forecastColor: forecastColor
+                            forecastColor: forecastColor,
+                            endsAtExpiry: endsAtExpiry
                         )
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         referenceItems(
                             timeExpected: timeExpected,
                             forecastExpected: forecastExpected,
-                            forecastColor: forecastColor
+                            forecastColor: forecastColor,
+                            endsAtExpiry: endsAtExpiry
                         )
                     }
                 }
@@ -840,7 +826,8 @@ struct QuotaGroupCard: View {
     private func referenceItems(
         timeExpected: Double?,
         forecastExpected: Double?,
-        forecastColor: Color?
+        forecastColor: Color?,
+        endsAtExpiry: Bool
     ) -> some View {
         if let timeExpected {
             referenceLegendItem(
@@ -854,7 +841,7 @@ struct QuotaGroupCard: View {
             referenceLegendItem(
                 color: forecastColor,
                 markerStyle: .forecast,
-                label: L10n.Quota.Forecast.Metric.forecastAtReset,
+                label: endsAtExpiry ? L10n.Quota.Forecast.Metric.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
                 value: modeValue(percent: Int(forecastExpected.rounded()))
             )
         }
@@ -918,9 +905,10 @@ struct QuotaGroupCard: View {
     private func forecastExplanation(
         itemID: String,
         forecast: QuotaPaceForecast,
-        pace: UsagePace?
+        pace: UsagePace?,
+        endsAtExpiry: Bool
     ) -> some View {
-        let metrics = forecastMetrics(forecast: forecast, pace: pace)
+        let metrics = forecastMetrics(forecast: forecast, pace: pace, endsAtExpiry: endsAtExpiry)
         let isExpanded = expandedForecastIDs.contains(itemID)
         return VStack(alignment: .leading, spacing: 7) {
             Button {
@@ -1007,8 +995,15 @@ struct QuotaGroupCard: View {
 
     private func forecastMetrics(
         forecast: QuotaPaceForecast,
-        pace: UsagePace?
+        pace: UsagePace?,
+        endsAtExpiry: Bool
     ) -> [ForecastMetric] {
+        func atEnd(_ value: String) -> String {
+            endsAtExpiry ? L10n.Quota.Forecast.Value.atExpiry(value: value) : L10n.Quota.Forecast.Value.atReset(value: value)
+        }
+        // A grant runs once, so it has no earlier cycles to compare. Without
+        // a start date it has no schedule to be measured against either.
+        let omitted: Set<String> = !endsAtExpiry ? [] : pace == nil ? ["history", "time", "plan", "activity"] : ["history"]
         let diagnostics = forecast.diagnostics
         let timePaceValue = pace
             .map { atNow(quotaValue(fromUsed: $0.expectedUsedPercent)) }
@@ -1017,13 +1012,13 @@ struct QuotaGroupCard: View {
             .map { L10n.Quota.Forecast.Metric.timePaceDetail(stage: $0.stageSummary) }
             ?? L10n.Quota.Forecast.Metric.timePaceMissing
         let recentValue = diagnostics.recentProjectionUsedPercent
-            .map { atReset(quotaValue(fromUsed: $0)) }
+            .map { atEnd(quotaValue(fromUsed: $0)) }
             ?? L10n.Quota.Forecast.Confidence.learning
         let recentDetail = diagnostics.recentSampleCount > 0
             ? L10n.Quota.Forecast.Metric.recentIntervals(count: diagnostics.recentSampleCount)
             : L10n.Quota.Forecast.Metric.recentMissing
         let historyValue = diagnostics.historicalProjectionUsedPercent
-            .map { atReset(quotaValue(fromUsed: $0)) }
+            .map { atEnd(quotaValue(fromUsed: $0)) }
             ?? L10n.Quota.Forecast.Metric.noComparison
         let historyDetail = diagnostics.comparableCycleCount > 0
             ? L10n.Quota.Forecast.Metric.comparableCycles(count: diagnostics.comparableCycleCount)
@@ -1089,7 +1084,7 @@ struct QuotaGroupCard: View {
             ),
             ForecastMetric(
                 id: "forecast",
-                label: L10n.Quota.Forecast.Metric.forecastAtReset,
+                label: endsAtExpiry ? L10n.Quota.Forecast.Metric.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
                 value: quotaValue(fromUsed: forecast.projectedUsedPercent),
                 detail: mode == .used
                     ? L10n.Quota.Forecast.Metric.expectedLeft(
@@ -1152,12 +1147,12 @@ struct QuotaGroupCard: View {
             ForecastMetric(
                 id: "behavior",
                 label: L10n.Quota.Forecast.Metric.behaviorFallback,
-                value: atReset(
+                value: atEnd(
                     quotaValue(fromUsed: diagnostics.behavioralProjectionUsedPercent)
                 ),
                 detail: L10n.Quota.Forecast.Metric.behaviorDetail
             ),
-        ]
+        ].filter { !omitted.contains($0.id) }
     }
 
     // MARK: - Formatting
@@ -1183,10 +1178,6 @@ struct QuotaGroupCard: View {
         case .used: L10n.Quota.usedPercent(percent: percent)
         case .remaining: L10n.Quota.remainingPercent(percent: percent)
         }
-    }
-
-    private func atReset(_ value: String) -> String {
-        L10n.Quota.Forecast.Value.atReset(value: value)
     }
 
     private func atNow(_ value: String) -> String {

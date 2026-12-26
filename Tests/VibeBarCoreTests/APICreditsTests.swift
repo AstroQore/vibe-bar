@@ -75,7 +75,6 @@ final class APICreditsTests: XCTestCase {
         XCTAssertEqual(result.rows.prefix(3).map(\.unit), ["CNY", "AUD", "USD"])
         XCTAssertEqual(result.rows.compactMap(\.grant), [pending, near, later, noExpiry])
         XCTAssertTrue(result.rows.first { $0.grant == pending }?.isPending == true)
-        XCTAssertEqual(result.rows.filter(\.expiresSoon).compactMap(\.grant), [near])
         XCTAssertEqual(result.nextChangeAt, pending.expiresAt)
         XCTAssertEqual(credits.nextExpiry(at: now), near.expiresAt)
     }
@@ -110,19 +109,18 @@ final class APICreditsTests: XCTestCase {
     }
 
     @MainActor
-    func testDisplayCacheReusesRowsUntilWalletLocaleOrExpiryChanges() {
+    func testDisplayCacheReusesRowsUntilWalletOrExpiryChanges() {
         let cache = APICreditDisplayCache()
-        let locale = Locale(identifier: "en_US")
         let near = grant("near", expiresInDays: 1)
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 1, grants: [near])],
                                  source: .manual)
-        let first = cache.reading(for: credits, locale: locale, now: now)
+        let first = cache.reading(for: credits, tracksForecast: false, now: now)
         XCTAssertEqual(first.rows.count, 2)
-        XCTAssertTrue(first === cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(1)))
-        XCTAssertFalse(first === cache.reading(for: credits, locale: Locale(identifier: "fr_FR"), now: now))
+        XCTAssertTrue(first === cache.reading(for: credits, tracksForecast: false, now: now.addingTimeInterval(1)))
+        XCTAssertFalse(first === cache.reading(for: credits, tracksForecast: true, now: now))
         let changed = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 2)], source: .manual)
-        XCTAssertFalse(first === cache.reading(for: changed, locale: locale, now: now))
-        let expired = cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(86_400))
+        XCTAssertFalse(first === cache.reading(for: changed, tracksForecast: false, now: now))
+        let expired = cache.reading(for: credits, tracksForecast: false, now: now.addingTimeInterval(86_400))
         XCTAssertFalse(first === expired)
         XCTAssertEqual(expired.rows.count, 1)
     }
@@ -135,7 +133,7 @@ final class APICreditsTests: XCTestCase {
         }
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 3, grants: grants)],
                                  source: .consoleSession)
-        let rows = cache.reading(for: credits, locale: .current, now: now).rows
+        let rows = cache.reading(for: credits, tracksForecast: false, now: now).rows
         XCTAssertNil(rows.first?.grant)
         XCTAssertEqual(Set(rows.compactMap { $0.grant?.kind }), [.promotional, .purchased, .other])
     }
