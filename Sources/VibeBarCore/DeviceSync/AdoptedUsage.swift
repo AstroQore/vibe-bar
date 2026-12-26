@@ -81,6 +81,9 @@ struct AdoptedUsage: Equatable, Sendable {
     }
     let expired: [String]
     let status: SyncUsageSummary.ReadResult.Status
+    var unavailable: Bool {
+        status == .recoveryRequired || (status == .waitingForEvidence && group.isEmpty && devices.isEmpty)
+    }
 
     init(digest: String, days: [UsageSummaryDay], states: [UsageSummaryState],
          hidden: Set<String> = [], custom: UsageProjectionResult? = nil,
@@ -134,7 +137,13 @@ struct AdoptedUsage: Equatable, Sendable {
             let frozen = (devices[owner] ?? []).filter {
                 $0.final != nil && retained.contains($0.tool.rawValue + "/" + $0.day)
             }
-            let missing = Set(projected.expiredDays).subtracting(frozen.map(\.day))
+            let covered = Set(frozen.map { $0.tool.rawValue + "/" + $0.day })
+            let expiredDays = Set(projected.expiredDays)
+            var missing = expiredDays.subtracting(frozen.map(\.day))
+            for key in retained.subtracting(covered) {
+                let day = String(key.suffix(10))
+                if expiredDays.contains(day) { missing.insert(day) }
+            }
             if !missing.isEmpty { expiredByDevice[owner] = missing.sorted() }
             devices[owner] = frozen + projected.days.map { day in
                 var row = day
@@ -151,6 +160,9 @@ struct AdoptedUsage: Equatable, Sendable {
             if !retainedOnly, days.contains(where: { range?.contains($0) ?? true }) {
                 throw SyncProtocolError("usage_custom_history_expired")
             }
+        }
+        if unavailable && !selection.usesLocalLedger {
+            throw SyncProtocolError("usage_summary_unavailable")
         }
         switch selection {
         case .all:
@@ -212,9 +224,10 @@ struct AdoptedUsage: Equatable, Sendable {
                 replacements[binding.via] = Date(timeIntervalSince1970: Double(binding.start))
             }
         }
+        let available = !unavailable && expired.isEmpty
         let complete = devices.filter { expiredByDevice[$0.key]?.isEmpty != false }
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
-            publishedTotal: expired.isEmpty ? snapshots(group) : nil, publishedTokenDays: expired.isEmpty ? tokens : nil)
+            publishedTotal: available ? snapshots(group) : nil, publishedTokenDays: available ? tokens : nil)
         contribution.adopted = self
         return contribution
     }

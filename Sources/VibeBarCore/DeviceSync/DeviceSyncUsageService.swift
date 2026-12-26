@@ -146,7 +146,9 @@ public actor DeviceSyncUsageService {
         let week = calendar.date(byAdding: .day, value: -6, to: today) ?? today
         let month = calendar.date(byAdding: .day, value: -29, to: today) ?? today
         var next: [String: DeviceUsageTotals] = [:]
-        let waiting = await ledger.publishedUsageScope()?.adopted?.waitingForRepublication ?? []
+        let adopted = await ledger.publishedUsageScope()?.adopted
+        if adopted?.unavailable == true { return [:] }
+        let waiting = adopted?.waitingForRepublication ?? []
         for device in await engine.devices() where !waiting.contains(device.id) {
             try Task.checkCancellation()
             let selection: UsageDeviceSelection = device.isLocal && !published ? .local : .devices([device.id])

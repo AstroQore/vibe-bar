@@ -846,6 +846,53 @@ extension DeviceSyncQueryTests {
         XCTAssertEqual(adopted.selection?.cache.calculations.withLock { $0 }, 1)
     }
 
+    @MainActor
+    func testUnavailableAdoptionAndSharedWriterCard() async throws {
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let service = CostUsageService(homeDirectory: "/synthetic", initialSnapshots: [:])
+        for status in [SyncUsageSummary.ReadResult.Status.waitingForEvidence, .recoveryRequired] {
+            let missing = AdoptedUsage(digest: "", days: [], states: [], status: status)
+            XCTAssertThrowsError(try missing.rows(.all, local: local))
+            XCTAssertThrowsError(try missing.rows(.devices([peer]), local: local))
+            XCTAssertEqual(try missing.rows(.local, local: local), [])
+            let contribution = missing.contribution(now: now, calendar: .current)
+            XCTAssertNil(contribution.publishedTotal)
+            service.setRemoteSnapshots([:], contribution: contribution, excluding: [])
+            XCTAssertEqual(service.deviceSyncOverview(tools: [.codex], localDeviceID: nil).unavailableStatus, status)
+        }
+        let shared = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [UPF.w1, UPF.w2],
+                                       requestDetail: "partial")
+        let record = UsageSummaryDay(scope: "device", subject: UPF.subject, tool: .codex, day: UPF.day, tokens: 5)
+        let adopted = AdoptedUsage(digest: "shared", days: [record], states: [shared])
+        service.setRemoteSnapshots([:], contribution: adopted.contribution(now: now, calendar: .current), excluding: [])
+        let overview = service.deviceSyncOverview(tools: [.codex], localDeviceID: nil)
+        XCTAssertEqual(Set(overview.byDevice.keys), [UPF.subject])
+        XCTAssertEqual(overview.linkedWriters[UPF.subject], shared.writers.sorted())
+        XCTAssertEqual(overview.byDevice[UPF.subject]?.allTimeTokens, 5)
+        for writer in shared.writers {
+            XCTAssertEqual(try adopted.rows(.devices([writer]), local: local), [record])
+        }
+    }
+
+    func testOneFrozenToolDoesNotClearAnotherToolsExpiration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let day = "2024-01-02"
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macA, tool: .codex,
+                                  day: day, tokens: 7, sources: ["full_snapshot"], final: "frozen")
+        var adopted = AdoptedUsage(digest: "old", days: [row], states: [])
+        var full = UPF.covered(day: day)
+        full.costDays.append(UPF.cost(day, tool: .cursor, tokens: 6, micros: 2))
+        let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: full])
+        try adopted.attachSelection(.init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:])),
+            excludingEarly: [UPF.macA])
+        XCTAssertEqual(adopted.expiredByDevice[UPF.macA], [day])
+        XCTAssertThrowsError(try adopted.rows(.devices([UPF.macA]), local: ""))
+        XCTAssertNil(adopted.contribution(now: Date(), calendar: .current).snapshots[UPF.macA])
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

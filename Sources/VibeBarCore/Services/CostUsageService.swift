@@ -251,14 +251,21 @@ public final class CostUsageService: ObservableObject {
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
         let standalone = preSyncAggregations.totals(of: tools)
         if hasPublishedDeviceUsage {
+            var linked: [String: [String]] = [:]
             if let adoptedUsage {
-                for writer in adoptedUsage.aliases.keys.sorted() {
-                    if let subject = adoptedUsage.aliases[writer], let totals = devices.removeValue(forKey: subject) {
+                var groups: [String: [String]] = [:]
+                for (writer, subject) in adoptedUsage.aliases { groups[subject, default: []].append(writer) }
+                for (subject, writers) in groups {
+                    if writers.count == 1, let writer = writers.first, let totals = devices.removeValue(forKey: subject) {
                         devices[writer] = totals
+                    } else if devices[subject] != nil {
+                        linked[subject] = writers.sorted()
                     }
                 }
             }
             var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
+            overview.linkedWriters = linked
+            if let adoptedUsage, adoptedUsage.unavailable { overview.unavailableStatus = adoptedUsage.status }
             overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
             overview.expiredDays = adoptedUsage?.expired ?? []
             overview.expiredDeviceDays = adoptedUsage?.expiredByDevice ?? [:]
@@ -397,6 +404,7 @@ public final class CostUsageService: ObservableObject {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
         if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
+        if adoptedUsage?.unavailable == true { return nil }
         if devices == .all, hasPublishedDeviceUsage || !dashboardDays.isEmpty {
             return aggregations.snapshot(for: tool, now: now)
         }

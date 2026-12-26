@@ -433,6 +433,13 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
         let localKey = overview.byDevice.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
         var entries = overview.byDevice.map { id, totals in
             let device = devices.first { $0.id == id }
+            if let writers = overview.linkedWriters[id] {
+                let names = writers.map { writer in
+                    devices.first { $0.id == writer }?.name
+                        ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(writer.prefix(4)).uppercased())
+                }
+                return Entry(id: id, name: names.joined(separator: " + "), isLocal: false, platform: nil, totals: totals)
+            }
             let isLocal = id == localKey
             return Entry(id: id, name: isLocal ? (device?.name ?? L10n.Settings.DeviceSync.thisMac)
                             : device?.name ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(id.prefix(4)).uppercased()),
