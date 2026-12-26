@@ -59,3 +59,20 @@ change authority. Only the statistics Mac can resolve writer links.
   and record daily growth, peak backfill, changes and tombstones, two live
   terms, viewer traffic, cold phone time, disk and peak memory. Check a
   1.12.x Mac, iPhone a9feea36, both new clients and a live v1 Linux host.
+
+### Reading pending withdrawals
+
+Use `DeviceSyncCostOverview.groupWaitingForRepublication` to show
+`sync.usage.republish` in place of the group number. Apply the same rule to
+cards whose roster ID or subject is in `waitingForRepublication`. Other
+cards remain readable. A zero amount with no pending flag is a real zero.
+The ledger rejects affected queries with `usage_waiting_for_republication`.
+The published total replaces the probe-inclusive local calculation. Probes
+remain part of the standalone view.
+
+To profile custom selections, run
+`VIBEBAR_LARGE_SELECTION=1 swift test --filter testCustomSelectionHistoryBenchmark`
+in a fresh process. The test reports Darwin process peak RSS in bytes
+before input construction, after construction and after projection. Its
+elapsed interval covers projection only. Both synthetic writers report
+the same request IDs to exercise winner selection.

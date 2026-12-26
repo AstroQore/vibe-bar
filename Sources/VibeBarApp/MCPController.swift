@@ -358,8 +358,13 @@ final class MCPController: ObservableObject, MCPDataSource {
         if devices == .all, members.isEmpty { return try await costSnapshots(tools: tools) }
         let wanted = tools.map(Set.init)
         let local = members.first(where: \.isLocal)?.id
-        let snapshots = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }.compactMap {
-            environment.costService.deviceScopedSnapshot(for: $0, devices: devices, localID: local)
+        let now = Date()
+        var snapshots: [CostSnapshot] = []
+        for tool in ToolType.costAwareProviders where wanted?.contains(tool) ?? true {
+            if let snapshot = await environment.costService.deviceScopedSnapshot(for: tool, devices: devices,
+                                                                                 localID: local, now: now) {
+                snapshots.append(snapshot)
+            }
         }
         return MCPCostSnapshotsDTO(generatedAt: Date(),
             privacyModeEnabled: environment.settingsStore.settings.costData.privacyModeEnabled,

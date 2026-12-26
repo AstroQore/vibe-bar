@@ -9,12 +9,15 @@ struct AdoptedUsage: Equatable, Sendable {
         let input: UsageSummaryInput
         let mark: SyncStore.UsageSummaryReadMark
         let local: UsageAuthorityLocalEvidence
+        var excludingEarly: Set<String> = []
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.mark == rhs.mark && lhs.local == rhs.local && lhs.input.pricing == rhs.input.pricing
+                && lhs.excludingEarly == rhs.excludingEarly
                 && lhs.input.now / 3600 == rhs.input.now / 3600
         }
 
         func project(_ subjects: Set<String>) throws -> UsageProjectionResult {
+            dispatchPrecondition(condition: .notOnQueue(.main))
             var copy = input
             copy.scope = .custom(subjects)
             return try UsageProjection.run(copy).get()
@@ -26,6 +29,26 @@ struct AdoptedUsage: Equatable, Sendable {
     let devices: [String: [UsageSummaryDay]]
     let states: [UsageSummaryState]
     let hidden: Set<String>
+    let aliases: [String: String]
+
+    static func writerAliases(_ states: [UsageSummaryState]) -> [String: String] {
+        var aliases: [String: String] = [:]
+        for state in states where state.link == "bound" && state.subject.hasPrefix("s-") {
+            for writer in state.writers { aliases[writer] = state.subject }
+        }
+        return aliases
+    }
+
+    var waitingForRepublication: Set<String> {
+        hidden.union(aliases.compactMap { hidden.contains($0.value) ? $0.key : nil })
+    }
+
+    func normalized(_ ids: Set<String>, local: String) -> Set<String> {
+        Set(ids.map {
+            let id = $0 == UsageDeviceSelection.localIdentifier ? local : $0
+            return aliases[id] ?? id
+        })
+    }
     let expired: [String]
     let status: SyncUsageSummary.ReadResult.Status
 
@@ -35,17 +58,22 @@ struct AdoptedUsage: Equatable, Sendable {
         self.digest = digest
         self.states = states
         self.status = status
+        // A republished withdrawal can keep independent writer rows and
+        // zeroed unavailable days. Never expose residual subject history.
+        let residual = Set(days.compactMap { $0.final == "unavailable" ? nil : $0.subject })
+        let hidden = hidden.union(states.compactMap {
+            $0.history == "withdrawn" && residual.contains($0.subject) ? $0.subject : nil
+        })
         self.hidden = hidden
+        aliases = Self.writerAliases(states)
         expired = custom?.expiredDays ?? []
         group = hidden.isEmpty ? (custom?.days ?? days.filter { $0.subject == nil }) : []
         var cards: [String: [UsageSummaryDay]] = [:]
         for day in days {
             if let subject = day.subject { cards[subject, default: []].append(day) }
         }
-        for state in states where state.link == "bound" && state.subject.hasPrefix("s-") {
-            for writer in state.writers {
-                if let earlier = cards.removeValue(forKey: writer) { cards[state.subject, default: []] += earlier }
-            }
+        for (writer, subject) in aliases {
+            if let earlier = cards.removeValue(forKey: writer) { cards[subject, default: []] += earlier }
         }
         for subject in hidden { cards[subject] = nil }
         devices = cards
@@ -53,12 +81,15 @@ struct AdoptedUsage: Equatable, Sendable {
 
     func rows(_ selection: UsageDeviceSelection, local: String) throws -> [UsageSummaryDay] {
         switch selection {
-        case .all: return group
+        case .all:
+            guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
+            return group
         case .local: return []
         case .devices(let ids):
-            let selected = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? local : $0 })
+            let selected = normalized(Set(ids), local: local)
+            guard hidden.isDisjoint(with: selected) else { throw SyncProtocolError("usage_waiting_for_republication") }
             if selected.count > 1 {
-                guard hidden.isDisjoint(with: selected), let selection = self.selection else {
+                guard let selection = self.selection else {
                     throw SyncProtocolError("usage_custom_projection_required")
                 }
                 return try selection.project(selected).days
@@ -126,6 +157,7 @@ extension DeviceSyncEngine {
         }
         let states = try accepted.states.map(SyncUsageSummary.state)
         let closed = try await store.closedUsageGrants(workspace: workspace)
+        let days = try accepted.days.map(SyncUsageSummary.day)
         var hidden = Set<String>()
         for state in states where state.subject.hasPrefix("s-") {
             let grant = read?.subjects?.grants[state.subject]
@@ -134,7 +166,11 @@ extension DeviceSyncEngine {
                 read?.subjects?.paused.contains(state.subject) == true ||
                 read?.subjects?.selected[state.subject]?.sharing == false ||
                 grant.map { $0.status != .open || $0.generation != state.grant } == true
-            if (!withdrawn && blocked) || (withdrawn && grant?.status == .open) { hidden.insert(state.subject) }
+            // A closed grant is expected after withdrawal has been published.
+            // While offline, wait for a verified view of the grant.
+            if withdrawn ? (grant == nil || grant?.status == .open) : (blocked || (state.grant != nil && grant == nil)) {
+                hidden.insert(state.subject)
+            }
         }
         var custom: UsageProjectionResult?
         let selection = hidden.isEmpty ? (try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
@@ -142,7 +178,10 @@ extension DeviceSyncEngine {
         if hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty) {
             let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
             if let selection {
-                custom = try selection.project(members.subtracting(preferences.excludedCostDevices))
+                let aliases = AdoptedUsage.writerAliases(states)
+                let included = Set(members.map { aliases[$0] ?? $0 })
+                let excluded = Set(preferences.excludedCostDevices.map { aliases[$0] ?? $0 })
+                custom = try selection.project(included.subtracting(excluded))
             } else {
                 // Never substitute an unfiltered group for a custom scope.
                 return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states, status: .waitingForEvidence)
@@ -153,7 +192,7 @@ extension DeviceSyncEngine {
               try await store.closedUsageGrants(workspace: workspace) == closed else {
             throw UsageAuthoritySnapshotError.changing
         }
-        var adopted = try AdoptedUsage(digest: accepted.manifest.digest, days: accepted.days.map(SyncUsageSummary.day),
+        var adopted = AdoptedUsage(digest: accepted.manifest.digest, days: days,
                                 states: states, hidden: hidden, custom: custom, status: read?.status ?? .updating)
         adopted.selection = selection
         return adopted
@@ -174,6 +213,6 @@ extension DeviceSyncEngine {
             input.full[owner]?.costDays.removeAll { $0.early }
             input.full[owner]?.tokenDays.removeAll { $0.early }
         }
-        return .init(input: input, mark: snapshot.mark, local: snapshot.localEvidence)
+        return .init(input: input, mark: snapshot.mark, local: snapshot.localEvidence, excludingEarly: excludingEarly)
     }
 }

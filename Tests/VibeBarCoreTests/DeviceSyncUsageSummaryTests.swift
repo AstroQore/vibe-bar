@@ -388,6 +388,11 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(offline?.status, .updating)
         let current = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
         XCTAssertEqual(current?.group.first?.micros, 15)
+        // An accepted result can survive loss of the separate metadata marker.
+        try await engine.store.setMetadata("usage_summary_adopted", nil)
+        let (attachment, _) = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now,
+                                                                  prepareAuthority: true)
+        XCTAssertNotNil(attachment)
     }
 
     func testViewerRequiresVerifiedActiveOwnerAfterEmptyReset() async throws {

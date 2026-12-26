@@ -251,7 +251,14 @@ public final class CostUsageService: ObservableObject {
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
         let standalone = preSyncAggregations.totals(of: tools)
         if hasPublishedDeviceUsage {
-            return .init(total: totals(of: tools), byDevice: devices, local: standalone)
+            if let adoptedUsage {
+                for (writer, subject) in adoptedUsage.aliases {
+                    devices[writer] = devices[subject]
+                }
+            }
+            var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
+            overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
+            return overview
         }
         devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
         return .init(total: totals(of: tools), byDevice: devices,
@@ -291,20 +298,80 @@ public final class CostUsageService: ObservableObject {
     }
 
     private var adoptedUsage: AdoptedUsage?
+    private var adoptionGeneration: UInt64 = 0
+    private struct SelectionCache {
+        let subjects: Set<String>
+        let day: Date
+        let calendar: Calendar
+        let task: Task<[ToolType: CostSnapshot]?, Never>
+    }
+    // Serialize distinct scopes too. Two concurrent projections can each
+    // require several GiB of temporary winner tables on long histories.
+    private actor SelectionWorker {
+        func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
+                     now: Date, calendar: Calendar) -> [ToolType: CostSnapshot]? {
+            guard !Task.isCancelled, let rows = try? selection.project(subjects).days, !Task.isCancelled else { return nil }
+            return AdoptedUsage(digest: digest, days: rows, states: [])
+                .contribution(now: now, calendar: calendar).publishedTotal
+        }
+    }
+    private let selectionWorker = SelectionWorker()
+    private var selectionCache: SelectionCache?
+    #if DEBUG
+    private(set) var selectionProjectionCount = 0
+    #endif
+
+    private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async -> [ToolType: CostSnapshot]? {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: now)
+        let generation = adoptionGeneration
+        let task: Task<[ToolType: CostSnapshot]?, Never>
+        if let cached = selectionCache, cached.subjects == subjects, cached.day == day, cached.calendar == calendar {
+            task = cached.task
+        } else {
+            guard let selection = adoption.selection, adoption.hidden.isDisjoint(with: subjects) else { return nil }
+            #if DEBUG
+            selectionProjectionCount += 1
+            #endif
+            let worker = selectionWorker
+            let digest = adoption.digest
+            task = Task.detached(priority: .userInitiated) {
+                await worker.project(selection, subjects: subjects, digest: digest, now: now, calendar: calendar)
+            }
+            selectionCache = SelectionCache(subjects: subjects, day: day, calendar: calendar, task: task)
+        }
+        let result = await task.value
+        guard generation == adoptionGeneration, !costDataSettingsProvider().privacyModeEnabled else { return nil }
+        return result
+    }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot], contribution: DeviceSyncCostContribution,
                                    excluding: Set<String>) {
-        setRemoteSnapshots(probes, synced: contribution.snapshots, excluding: excluding,
+        applyRemoteSnapshots(probes, synced: contribution.snapshots, excluding: excluding, adopted: contribution.adopted,
                            publishedTotal: contribution.publishedTotal, publishedTokenDays: contribution.publishedTokenDays)
-        adoptedUsage = contribution.adopted
     }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
                                    synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>,
                                    publishedTotal: [ToolType: CostSnapshot]? = nil,
                                    publishedTokenDays: [ToolType: [Date: Int64]]? = nil) {
-        adoptedUsage = nil
-        guard remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != excluding
+        applyRemoteSnapshots(probes, synced: synced, excluding: excluding, adopted: nil,
+                             publishedTotal: publishedTotal, publishedTokenDays: publishedTokenDays)
+    }
+
+    private func applyRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
+                                      synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>,
+                                      adopted: AdoptedUsage?, publishedTotal: [ToolType: CostSnapshot]?,
+                                      publishedTokenDays: [ToolType: [Date: Int64]]?) {
+        let normalized = adopted?.normalized(excluding, local: UsageDeviceSelection.localIdentifier) ?? excluding
+        let changed = adoptedUsage != adopted
+        if changed {
+            selectionCache?.task.cancel()
+            selectionCache = nil
+            adoptionGeneration &+= 1
+            adoptedUsage = adopted
+        }
+        guard changed || remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != normalized
                 || publishedDeviceTotal != publishedTotal || self.publishedTokenDays != publishedTokenDays else { return }
         publishedDeviceTotal = publishedTotal
         if self.publishedTokenDays != publishedTokenDays {
@@ -313,12 +380,12 @@ public final class CostUsageService: ObservableObject {
         }
         remoteSnapshots = probes
         syncedSnapshots = synced
-        excludedSyncDevices = excluding
+        excludedSyncDevices = normalized
         publishMergedSnapshots()
     }
 
     public func deviceScopedSnapshot(for tool: ToolType, devices: UsageDeviceSelection,
-                                     localID: String?, now: Date = Date()) -> CostSnapshot? {
+                                     localID: String?, now: Date = Date()) async -> CostSnapshot? {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
         if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
@@ -327,11 +394,10 @@ public final class CostUsageService: ObservableObject {
         }
         if hasPublishedDeviceUsage {
             if case let .devices(ids) = devices {
-                let deviceIDs = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
+                let deviceIDs = adoptedUsage?.normalized(ids, local: localID ?? UsageDeviceSelection.localIdentifier)
+                    ?? Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
                 if let adoptedUsage, deviceIDs.count > 1 {
-                    guard let rows = try? adoptedUsage.rows(.devices(deviceIDs), local: localID ?? "") else { return nil }
-                    return AdoptedUsage(digest: adoptedUsage.digest, days: rows, states: [])
-                        .contribution(now: now, calendar: .current).publishedTotal?[tool]
+                    return await selectedCosts(deviceIDs, adoption: adoptedUsage, now: now)?[tool]
                 }
                 let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
                 if parts.isEmpty { return nil }
@@ -664,7 +730,7 @@ public final class CostUsageService: ObservableObject {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !costDataSettingsProvider().privacyModeEnabled else { return base }
         if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
-            let snapshot = deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
+            let snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             let calendar = Calendar.current
             let today = calendar.startOfDay(for: now)
             let offset: Int? = switch timeframe {

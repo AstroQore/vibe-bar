@@ -619,8 +619,19 @@ extension DeviceSyncQueryTests {
         let before = AdoptedUsage(digest: "test", days: rows, states: [state])
         XCTAssertEqual(before.devices["s-linux"]?.count, 2)
         XCTAssertNil(before.devices[peer])
+        XCTAssertEqual(try before.rows(.devices([peer]), local: local), before.devices["s-linux"])
+        XCTAssertEqual(try before.rows(.devices([peer, "s-linux"]), local: local), before.devices["s-linux"])
+        var withdrawn = state
+        withdrawn.history = "withdrawn"
+        let offline = AdoptedUsage(digest: "old", days: rows, states: [withdrawn])
+        XCTAssertTrue(offline.group.isEmpty)
+        XCTAssertNil(offline.devices["s-linux"])
         let after = AdoptedUsage(digest: "test", days: rows, states: [state], hidden: ["s-linux"])
         XCTAssertTrue(after.group.isEmpty)
+        XCTAssertEqual(after.waitingForRepublication, ["s-linux", peer])
+        XCTAssertThrowsError(try after.rows(.all, local: local))
+        XCTAssertThrowsError(try after.rows(.devices([peer]), local: local))
+        XCTAssertEqual(try after.rows(.devices([local]), local: local).count, 1)
         XCTAssertEqual(Set(after.devices.keys), [local])
         XCTAssertNotNil(after.contribution(now: Date(), calendar: .current).publishedTotal)
     }
@@ -662,5 +673,87 @@ extension DeviceSyncQueryTests {
         let mismatch = try UsageComparison.compare(input, published: result, window: range)
         XCTAssertEqual(mismatch.differentDays, [day.id])
         XCTAssertTrue(mismatch.differentFingerprints.contains(day.id))
+    }
+}
+
+extension DeviceSyncQueryTests {
+    @MainActor
+    func testSelectedCostsUseOneBackgroundProjectionAndSeparateProbes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)],
+            full: [UPF.macA: UPF.covered(), UPF.macB: UPF.covered()])
+        var adopted = AdoptedUsage(digest: "generation", days: try UsageProjection.run(input).get().days, states: [])
+        adopted.selection = .init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        let contribution = adopted.contribution(now: now, calendar: .current)
+        let probes = try XCTUnwrap(contribution.publishedTotal)
+        service.setRemoteSnapshots(probes, contribution: contribution, excluding: [])
+        XCTAssertEqual(service.snapshot(for: .codex)?.allTimeTokens, probes[.codex]?.allTimeTokens)
+        let selection = UsageDeviceSelection.devices([UPF.macA, UPF.macB])
+        let first = await service.deviceScopedSnapshot(for: .codex, devices: selection, localID: nil, now: now)
+        let second = await service.deviceScopedSnapshot(for: .cursor, devices: selection, localID: nil, now: now)
+        XCTAssertEqual(first?.allTimeTokens, 200)
+        XCTAssertNil(second)
+        XCTAssertEqual(service.selectionProjectionCount, 1)
+        let pending = AdoptedUsage(digest: "generation", days: adopted.group, states: [], hidden: [UPF.macA])
+        service.setRemoteSnapshots(probes, contribution: pending.contribution(now: now, calendar: .current), excluding: [])
+        let overview = service.deviceSyncOverview(tools: [.codex], localDeviceID: nil)
+        XCTAssertTrue(overview.groupWaitingForRepublication)
+        XCTAssertEqual(overview.waitingForRepublication, [UPF.macA])
+        let suppressed = await service.deviceScopedSnapshot(for: .codex, devices: selection, localID: nil, now: now)
+        XCTAssertNil(suppressed)
+        service.setRemoteSnapshots(probes, contribution: contribution, excluding: [])
+        let restored = await service.deviceScopedSnapshot(for: .codex, devices: selection, localID: nil, now: now)
+        XCTAssertEqual(restored?.allTimeTokens, 200)
+        XCTAssertEqual(service.selectionProjectionCount, 2)
+        XCTAssertFalse(service.deviceSyncOverview(tools: [.codex], localDeviceID: nil).groupWaitingForRepublication)
+    }
+}
+
+extension DeviceSyncQueryTests {
+    // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
+    // Darwin ru_maxrss is the process high-water mark in bytes.
+    func testCustomSelectionHistoryBenchmark() async throws {
+        let large = ProcessInfo.processInfo.environment["VIBEBAR_LARGE_SELECTION"] == "1"
+        let days = large ? 730 : 2
+        let perWriter = large ? 1_000 : 10
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let mark = try await store.usageSummaryReadMark()
+        try await Task.detached {
+            func peak() -> Int {
+                var usage = rusage()
+                precondition(getrusage(RUSAGE_SELF, &usage) == 0)
+                return Int(usage.ru_maxrss)
+            }
+            let baseline = peak()
+            let start = UPF.now - UPF.now % 86_400 - Int64(days * 86_400)
+            func events(_ owner: String) -> [UsageSummaryInput.Event] {
+                (0..<(days * perWriter)).map { index in
+                    let timestamp = start + Int64(index / perWriter * 86_400 + index % perWriter * 60)
+                    return UPF.event(owner, id: "shared-\(index)", t: timestamp, tokens: 1, cost: 1,
+                                     position: Int64(index))
+                }
+            }
+            let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                                  writers: [UPF.w1: events(UPF.w1), UPF.w2: events(UPF.w2)])
+            let selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            let loaded = peak()
+            let clock = ContinuousClock()
+            let begin = clock.now
+            let result = try selection.project([UPF.w1, UPF.w2])
+            let elapsed = begin.duration(to: clock.now)
+            let high = peak()
+            XCTAssertEqual(result.days.count + result.expiredDays.count, days)
+            XCTAssertFalse(result.days.isEmpty)
+            XCTAssertTrue(result.days.allSatisfy { $0.tokens == Int64(perWriter) })
+            print("Custom selection facts=\(days * perWriter * 2) baseline=\(baseline) inputPeak=\(loaded) peak=\(high) elapsed=\(elapsed) retained=\(result.days.count) expired=\(result.expiredDays.count)")
+        }.value
     }
 }

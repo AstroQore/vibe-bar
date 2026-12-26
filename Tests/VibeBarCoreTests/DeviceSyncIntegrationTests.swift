@@ -493,7 +493,8 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let localAfter = costA.overviewTokenHeadline(tools: tools, localLedger: ledgerTokens,
             displayedTotals: try XCTUnwrap(overviewA.local), selectedRemote: .empty, thisMacOnly: true, now: now)
         XCTAssertEqual(localAfter, standalone)
-        XCTAssertEqual(costA.deviceScopedSnapshot(for: .codex, devices: .local, localID: idA), standaloneSnapshot)
+        let localSnapshot = await costA.deviceScopedSnapshot(for: .codex, devices: .local, localID: idA)
+        XCTAssertEqual(localSnapshot, standaloneSnapshot)
         XCTAssertEqual(costA.quotaActivitySnapshot(for: .codex), standaloneSnapshot)
         let headlineA = costA.overviewTokenHeadline(tools: tools, localLedger: ledgerTokens,
             displayedTotals: overviewA.total, selectedRemote: .empty, thisMacOnly: false, now: now)
@@ -530,7 +531,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let perDeviceB = try await usageB.deviceTotals()
         XCTAssertEqual(perDeviceA, perDeviceB)
         XCTAssertEqual(perDeviceA[idB]?.today.costMicros, 14_000_000_000)
-        let cursor = costA.deviceScopedSnapshot(for: .cursor, devices: .all, localID: idA, now: now)
+        let cursor = await costA.deviceScopedSnapshot(for: .cursor, devices: .all, localID: idA, now: now)
         XCTAssertEqual(cursor?.allTimeCostUSD, 6_000)
         let history = await costA.deviceScopedHistory(for: .codex, timeframe: .all, devices: .all, localID: idA, now: now)
         XCTAssertEqual(history.days.reduce(0) { $0 + $1.costUSD }, 349_000)

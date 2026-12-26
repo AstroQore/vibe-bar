@@ -46,6 +46,9 @@ public struct DeviceSyncRangeStatus: Equatable, Sendable {
 public struct DeviceSyncCostOverview: Equatable, Sendable {
     public let total: CostTotals
     public let byDevice: [String: CostTotals]
+    /// Hide the group and these cards until the next verified publication.
+    public var waitingForRepublication: Set<String> = []
+    public var groupWaitingForRepublication: Bool { !waitingForRepublication.isEmpty }
     public let legacyProbes: CostTotals
     public let local: CostTotals?
 
