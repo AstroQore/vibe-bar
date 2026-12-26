@@ -47,7 +47,7 @@ extension ToolType {
         allCases.filter { $0.supportsTokenCost && $0.isQuotaProvider }
 
     /// Provider keys exposed by the Workbench usage ledger. Cursor dashboard
-    /// events are a source inside the SpaceXAI provider total, matching the
+    /// events are a source inside the SpaceXSI provider total, matching the
     /// combined cost card instead of creating a second, contradictory provider
     /// total — which is exactly the set that can be priced per token, so this
     /// is `costAwareProviders`. It stays a separate name because the two
@@ -70,7 +70,7 @@ extension ToolType {
         [.gemini, .antigravity]
     }
 
-    /// Grok plus Cursor, presented as one SpaceXAI provider family.
+    /// Grok plus Cursor, presented as one SpaceXSI provider family.
     public static var grokFamily: [ToolType] {
         [.grok, .cursor]
     }
@@ -79,7 +79,7 @@ extension ToolType {
     /// `.antigravity` share the Google Apps Status dashboard feed
     /// (`https://www.google.com/appsstatus/dashboard/incidents.json`,
     /// filtered to product id `npdyhgECDJ6tB66MxXyo` = "Gemini").
-    /// Grok reads the SpaceXAI service-status HTML at `https://status.x.ai/`;
+    /// Grok reads the SpaceXSI service-status HTML at `https://status.x.ai/`;
     /// Cursor reads its Statuspage v2 JSON feed.
     /// Codex / Claude use their own Atlassian / incident.io feeds.
     /// Muse Code reads Meta's Model API status JSON at
@@ -187,7 +187,7 @@ extension ToolType {
     /// L1 vendor name — used by ServiceStatusCard and any surface
     /// that should pick one consistent level across all tools. The
     /// dedicated tools roll up to their vendors. `.antigravity` shares
-    /// Google's status feed with `.gemini`; Cursor is grouped under SpaceXAI
+    /// Google's status feed with `.gemini`; Cursor is grouped under SpaceXSI
     /// for quota/cost and contributes a nested Cursor Status group.
     public var statusProviderName: String {
         switch self {

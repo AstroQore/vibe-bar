@@ -4,7 +4,7 @@ import Foundation
 /// UI needs to identify a provider at a single, consistent level.
 ///
 /// - `vendor` (L1) — the enterprise / brand owner shown by Vibe Bar
-///   (OpenAI, Anthropic, Google AI, SpaceXAI, Meta AI, Cognition, Mistral AI).
+///   (OpenAI, Anthropic, Google AI, SpaceXSI, Meta AI, Cognition, Mistral AI).
 /// - `product` (L2) — the SubProvider users consume inside that owner
 ///   (ChatGPT Agentic, Claude, Gemini Web, AntiGravity, Grok, Cursor, Muse Code,
 ///   Muse, Devin, Mistral Vibe).
@@ -37,7 +37,7 @@ public struct ProviderHierarchy: Sendable, Equatable, Hashable {
 public enum ProviderHierarchyCatalog {
     // MARK: - Dedicated and linked tool hierarchy
     //
-    //   L1 vendor      : OpenAI         | Anthropic   | Google AI | Google AI   | SpaceXAI | SpaceXAI | Meta AI   | Meta AI | Cognition | Mistral AI
+    //   L1 vendor      : OpenAI         | Anthropic   | Google AI | Google AI   | SpaceXSI | SpaceXSI | Meta AI   | Meta AI | Cognition | Mistral AI
     //   L2 SubProvider : ChatGPT Agentic| Claude      | Gemini Web| AntiGravity | Grok     | Cursor   | Muse Code | Muse    | Devin     | Mistral Vibe
     //   L3 tool        : Codex          | Claude Code | Gemini Web| AntiGravity | Grok     | Cursor   | Muse Code | Muse    | Devin     | Mistral Vibe
 

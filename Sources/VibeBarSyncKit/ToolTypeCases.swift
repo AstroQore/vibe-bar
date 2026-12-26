@@ -39,7 +39,7 @@ import Foundation
 /// - **Partial-Primary** (`.gemini`, `.antigravity`, `.grok`, `.cursor`,
 ///   `.muse`, `.museAgent`, `.devin`, `.mistralVibe`) — dedicated product
 ///   surfaces. Gemini+AntiGravity share Google AI; Grok CLI + Cursor share
-///   SpaceXAI; Muse Code + Muse share Meta AI; Devin is Cognition's, Mistral
+///   SpaceXSI; Muse Code + Muse share Meta AI; Devin is Cognition's, Mistral
 ///   Vibe is Mistral AI's. These can still opt into token-cost
 ///   scanning and status polling as provider data becomes known.
 /// - **Misc** (`.alibaba`, `.alibabaTokenPlan`, `.copilot`, `.zai`,

@@ -58,7 +58,7 @@ extension AppSettings {
 /// in local account ids; `DeviceSyncQuotaService.publish` turns it into the
 /// record's `shared_pool` (`SyncQuotaSharedPool`) with the same account
 /// hashes the record carries, so a viewer draws the pool once, as the
-/// Overview's SpaceXAI card does, without re-deriving the decision.
+/// Overview's SpaceXSI card does, without re-deriving the decision.
 public struct DeviceSyncQuotaSharedPool: Equatable, Sendable {
     public struct Row: Equatable, Sendable {
         /// `AccountIdentity.id` of a local account.
@@ -84,7 +84,7 @@ public struct DeviceSyncQuotaSharedPool: Equatable, Sendable {
         self.members = members
     }
 
-    /// Applies the SpaceXAI card's grouping rules to this Mac's own readings,
+    /// Applies the SpaceXSI card's grouping rules to this Mac's own readings,
     /// so the published pool and the entries in the same record agree:
     ///
     /// - The X Subscription — the Grok account is unified

@@ -3,7 +3,7 @@ import SQLite3
 @testable import VibeBarCore
 
 /// The X Subscription proper: a Grok account on the unified pool is the
-/// SpaceXAI family's one card, and Cursor's account steps aside.
+/// SpaceXSI family's one card, and Cursor's account steps aside.
 final class XSubscriptionPolicyTests: XCTestCase {
     private let reset = Date(timeIntervalSince1970: 1_792_092_466)
     private let shares = [
