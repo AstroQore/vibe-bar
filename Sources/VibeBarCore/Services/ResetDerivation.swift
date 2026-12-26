@@ -189,12 +189,12 @@ extension SubscriptionHistoryStore {
     /// Inspect one contiguous visit to the old usage band. Even several
     /// polls in the band can be part of a climb straight through it.
     private static func sustainedReturn(_ rows: [ResetReading], from start: Int,
-                                        old: SubscriptionWindowSample) -> Bool {
+                                        old: SubscriptionWindowSample, through cutoff: Date) -> Bool {
         let tolerance = oldUsageTolerance(old.lastUsedPercent)
         var last = rows[start]
         var climbing = true
         for row in rows.dropFirst(start + 1) where !row.rolling {
-            guard deadlinesMatch(old.windowEnd, row.deadline) else { break }
+            guard row.at <= cutoff, deadlinesMatch(old.windowEnd, row.deadline) else { break }
             if row.used > old.lastUsedPercent + tolerance && climbing { return false }
             guard abs(row.used - old.lastUsedPercent) <= tolerance else { break }
             climbing = climbing && row.used >= last.used
@@ -216,6 +216,9 @@ extension SubscriptionHistoryStore {
         var same = deadlinesMatch(old.windowEnd, first.deadline)
         let undatedEmpty = first.deadline == nil && first.used <= idle && !scheduled && credit == nil
         var checkDip = same && first.tool == .antigravity && !scheduled && credit == nil
+        // Allow a stabilization window plus one grace period for slow polls.
+        // Bound every lookahead from the dip itself, well before replayWindow.
+        let dipCutoff = first.at.addingTimeInterval(2 * rollbackGrace)
         var inOldBand = false
         var reused = false
         var staleThrough = i
@@ -223,7 +226,7 @@ extension SubscriptionHistoryStore {
             let r = rows[j]
             if r.rolling || j <= staleThrough { continue }
             let originalClock = deadlinesMatch(old.windowEnd, r.deadline)
-            if checkDip && !originalClock {
+            if checkDip && (!originalClock || r.at > dipCutoff) {
                 if proof.stable != nil { break }
                 checkDip = false
             }
@@ -236,12 +239,13 @@ extension SubscriptionHistoryStore {
                 inOldBand = nearOld
                 if !nearOld && r.used > first.used + idle { reused = true }
                 let plateau = j <= i + 2 && !nearOld && distance <= abs(r.used - first.used) && j + 1 < rows.count
-                    && !rows[j + 1].rolling && deadlinesMatch(old.windowEnd, rows[j + 1].deadline)
+                    && rows[j + 1].at <= dipCutoff && !rows[j + 1].rolling
+                    && deadlinesMatch(old.windowEnd, rows[j + 1].deadline)
                     && rows[j + 1].used <= r.used && r.used - rows[j + 1].used <= idle
                 // An immediate snap back without reuse is still a transient
                 // dip. After reuse, passing through the old band is harmless.
                 let snapBack = nearOld && !reused && j <= i + 2
-                if snapBack || plateau || (entering && sustainedReturn(rows, from: j, old: old)) {
+                if snapBack || plateau || (entering && sustainedReturn(rows, from: j, old: old, through: dipCutoff)) {
                     // A delayed clock change can corroborate the first dip.
                     // Group intervening returns only when a new anchor follows.
                     let next = rows[(j + 1)...].prefix {
@@ -259,8 +263,7 @@ extension SubscriptionHistoryStore {
                     checkDip = false
                     continue
                 }
-                // Stability fixes the confirmation time, but the rest of
-                // this same-deadline run can still invalidate the dip.
+                // Keep the original confirmation time while checking for a timely return.
                 if proof.stable != nil { continue }
             }
             // A run of cached pre-redemption values can be bracketed by

@@ -230,11 +230,17 @@ public actor SubscriptionHistoryStore {
                     if let last, last.derivedAt == start, let end = last.resetDetails?.previousResetAt,
                        rows.contains(where: { $0.at == start && !$0.rolling && ignored?.contains($0.id) != true }) {
                         // The predecessor can begin before the journal overlap.
-                        // Carry only its observations and pre-close deadline.
+                        // Its published peak includes conflicts after closure.
+                        // Replay only retained pre-close observations, using the
+                        // last accepted value as a floor if the prefix was trimmed.
+                        let retained = rows.filter {
+                            $0.at >= last.firstSeenAt && $0.at <= last.lastSeenAt && ignored?.contains($0.id) != true
+                        }
+                        let peak = Self.derive(seed: nil, readings: retained, receipts: []).last?.peakUsedPercent
                         let prior = SubscriptionWindowSample(
                             accountId: last.accountId, tool: last.tool, bucketId: last.bucketId,
                             windowEnd: end, windowStart: last.windowStart, rawWindowSeconds: last.rawWindowSeconds,
-                            peakUsedPercent: last.peakUsedPercent, lastUsedPercent: last.lastUsedPercent,
+                            peakUsedPercent: max(peak ?? 0, last.lastUsedPercent), lastUsedPercent: last.lastUsedPercent,
                             observationCount: last.observationCount, firstSeenAt: last.firstSeenAt,
                             lastSeenAt: last.lastSeenAt)
                         checkpoint = Checkpoint(through: prior.lastSeenAt, open: prior, ignoredFuture: ignored)

@@ -370,6 +370,44 @@ final class ResetDerivationTests: XCTestCase {
         }
     }
 
+    func testCheckpointReplayMatchesBatchWithLateReturns() async throws {
+        for seed in 1...20 {
+            let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+            var store = SubscriptionHistoryStore(fileURL: file)
+            var state = UInt64(seed)
+            func random(_ n: Int) -> Int {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return Int(state >> 32) % n
+            }
+            let peak = Double(30 + random(40))
+            let late = (100 + random(44)) * 3600
+            var series: [Observation] = [(0, peak, week)]
+            for i in 0...9 {
+                series.append(((i + 1) * 300, Double(i), week))
+            }
+            series += [(76 * 3600, 10, week), (98 * 3600, 11, week),
+                       (late, peak, week), (late + 300, peak, week)]
+            let rows = series.map { row($0, window: week, tool: .antigravity) }
+            for r in rows {
+                await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+                await store.flushPendingWrites()
+                if r.at == at(98 * 3600) {
+                    await store.closeReadingJournal()
+                    let journal = ResetReadingJournal(history: file)
+                    journal.load()
+                    XCTAssertEqual(journal.rows[r.key]?.first?.at, at(76 * 3600))
+                    journal.closeDatabase()
+                    store = SubscriptionHistoryStore(fileURL: file)
+                }
+            }
+            await store.closeReadingJournal()
+            let actual = await SubscriptionHistoryStore(fileURL: file).allSamples()
+            let batch = SubscriptionHistoryStore.derive(seed: nil, readings: rows, receipts: [])
+            XCTAssertEqual(actual, batch, "seed \(seed)")
+            XCTAssertEqual(batch.count, 2)
+        }
+    }
+
     func testCheckpointReplayMatchesBatch() async throws {
         for seed in 1...300 {
             var state = UInt64(seed)
@@ -816,6 +854,13 @@ extension ResetDerivationTests {
 }
 
 extension ResetDerivationTests {
+    func testSameDeadlineReturnCutoff() {
+        let prefix: [Observation] = [(0, 31, a), (300, 0, a), (600, 12, a), (5640, 31, a)]
+        XCTAssertEqual(project(prefix + [(5700, 31, a)]).count, 1)
+        XCTAssertEqual(project(prefix + [(5701, 31, a)]).count, 2)
+        XCTAssertEqual(project(prefix + [(5700, 31, a), (5701, 36, a)]).count, 1)
+    }
+
     func testDelayedSameDeadlineReturns() {
         for values in [[31,0,0,0,12,31,31,31], [31,0,14,31,31,31],
                        [31,0,0,0,0,0,0,0,0,0,0,12,31,31]] {
@@ -831,11 +876,12 @@ extension ResetDerivationTests {
         XCTAssertEqual(project(prefix + [(1260, 31, a), (1320, 36, a)]).count, 2)
     }
 
-    private func checkRewind(_ prefix: [Observation], correction: Observation, window: Int = 604800) async throws {
+    private func checkRewind(_ prefix: [Observation], correction: Observation, window: Int = 604800,
+                             removed: [Observation] = []) async throws {
         let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
         let store = SubscriptionHistoryStore(fileURL: file)
         // Move the checkpoint past the boundary, retaining its predecessor in the overlap.
-        for value in prefix + [(14400, 6, correction.2), (3 * 86400 + 14400, 7, correction.2)] {
+        for value in prefix + removed + [(14400, 6, correction.2), (3 * 86400 + 14400, 7, correction.2)] {
             let r = row(value, window: window, tool: .antigravity)
             await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
             await store.flushPendingWrites()
@@ -851,6 +897,11 @@ extension ResetDerivationTests {
         await store.flushPendingWrites()
         let saved = await SubscriptionHistoryStore(fileURL: file).allSamples()
         XCTAssertEqual(saved, expected)
+    }
+
+    func testRewindDropsPostCloseConflictPeak() async throws {
+        try await checkRewind([(-300, 35, 300), (0, 31, 300), (300, 0, b), (600, 1, b)],
+                              correction: (900, 2, b), removed: [(5400, 95, 300)])
     }
 
     func testRewindUndatedBoundary() async throws {
