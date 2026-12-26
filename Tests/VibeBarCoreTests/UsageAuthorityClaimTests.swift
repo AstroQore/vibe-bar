@@ -2312,6 +2312,32 @@ extension UsageAuthorityClaimTests {
 }
 
 extension UsageAuthorityClaimTests {
+    func testFreshPhoneViewerAdoptsPublishedManifestOnLoopback() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let publisher = nodes[0]
+        guard case let .ready(plan) = try await publisher.debugPrepareUsageClaim(now: now) else {
+            return XCTFail("Expected initial authority")
+        }
+        let key = try await publisher.debugCommitUsageClaim(plan)
+        let action = try await publisher.debugPublishUsage(key, now: now)
+        XCTAssertEqual(action, .reclaimAdopted)
+        let expected = try await publisher.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertNotNil(expected)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let phone = DeviceSyncEngine(store: SyncStore(directory: root),
+            vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 1)
+        let code = try await publisher.announcePairing()
+        let check = try await phone.join(code: code, name: "Phone", role: .viewer)
+        _ = try await publisher.approvePairing(code: code, matchingCheck: check)
+        try await phone.completeJoin()
+        try await phone.pull()
+        let result = try await SyncViewer(engine: phone).debugUsageSummary()
+        XCTAssertEqual(result?.status, .current)
+        XCTAssertEqual(result?.accepted?.manifest.digest, expected?.manifest.digest)
+    }
+
     func testPublicationPumpAcrossThreeTermsAndColdRevocation() async throws {
         let (relay, nodes) = try await group(3)
         defer { relay.kill() }

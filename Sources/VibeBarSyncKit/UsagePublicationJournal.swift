@@ -633,6 +633,29 @@ extension SyncStore {
         return try Self.journalRead(db(), category: "terminal", id: key.storageID, as: UsagePublicationRun.self)
     }
 
+    // A refresh can retire before adoption. The reader still references the
+    // prior manifest, whose plan has moved to the same claim's terminal rows.
+    package func referenceFingerprints(for key: UsagePublicationKey, manifest: String) throws -> UsagePublicationFingerprints? {
+        if let current = try usagePublicationFingerprints(for: key), current.targetManifestDigest == manifest {
+            return current
+        }
+        let db = try db()
+        let ids = try db.all("""
+            SELECT id FROM usage_publication_journal WHERE category='terminal' AND id>=? AND id<?
+            """, [.text(key.runID + "/"), .text(key.runID + "0")])
+        for row in ids {
+            guard let id = row[0].text,
+                  let run = try Self.journalRead(db, category: "terminal", id: id, as: UsagePublicationRun.self),
+                  run.plan.storageID == id else { throw UsagePublicationRecovery.damagedJournal }
+            guard run.phase == .adopted, try Self.journalHeader(db, key: run.plan).manifestDigest == manifest else { continue }
+            guard let saved = try usagePublicationFingerprints(for: run.plan), saved.targetManifestDigest == manifest else {
+                throw UsagePublicationRecovery.damagedJournal
+            }
+            return saved
+        }
+        return nil
+    }
+
     /// Kept apart from UsageProjectorRunState.fingerprints. D3 may promote
     /// only the candidate named by the officially adopted manifest.
     package func usagePublicationFingerprints(for key: UsagePublicationKey) throws -> UsagePublicationFingerprints? {

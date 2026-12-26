@@ -92,8 +92,7 @@ extension DeviceSyncEngine {
             input.reference.unrecoverableThrough = source.manifest.payload["unrecoverable_through"]?.text
             input.reference.inherited = inherited
             if !inherited, let progress = try await store.usagePublicationProgress(for: key),
-               let saved = try await store.usagePublicationFingerprints(for: progress.run.plan),
-               saved.targetManifestDigest == source.manifest.digest {
+               let saved = try await store.referenceFingerprints(for: progress.run.plan, manifest: source.manifest.digest) {
                 input.reference.fingerprints = saved.fingerprints
                 input.reference.scopeSnapshots = saved.scopeSnapshots
             }
