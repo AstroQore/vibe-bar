@@ -173,6 +173,10 @@ final class GoogleCloudCreditReaderTests: XCTestCase {
         XCTAssertEqual(derived.first?.grants.map(\.remaining), [1300])
         XCTAssertThrowsError(try Self.parse([Self.credit(used: "null", left: #"["CNY","1oops"]"#, id: "a")]))
         XCTAssertThrowsError(try Self.parse([Self.credit(owner: Self.second, left: #"["CNY","1"]"#, id: "a")]))
+        // One readable credit does not stand for the account.
+        XCTAssertThrowsError(try Self.parse([
+            Self.credit(left: #"["CNY","1"]"#, id: "a"), Self.credit(used: "null", left: #"["CNY","1oops"]"#, id: "b"),
+        ]))
         let empty = try GoogleCloudCreditReader.parseCredits(Data("[]".utf8), account: Self.account, observedAt: Self.now)
         XCTAssertEqual(empty.map(\.unit), ["CNY"])
         XCTAssertEqual(empty.first?.grants, [])

@@ -230,6 +230,8 @@ public struct GoogleCloudCreditReader: APICreditReader {
     }
 
     /// One wallet per currency, or an empty one for an account without credits.
+    /// One credit that cannot be read fails the account: leaving it out would
+    /// replace a whole reading with a part of it.
     static func parseCredits(
         _ data: Data, account: BillingAccount, observedAt: Date
     ) throws(APICreditReadFailure) -> [APICreditWallet] {
@@ -237,11 +239,10 @@ public struct GoogleCloudCreditReader: APICreditReader {
         var units: [String] = []
         var grants: [String: [APICreditGrant]] = [:]
         for (index, row) in rows.enumerated() {
-            guard let (unit, grant) = grant(row, index: index, account: account, observedAt: observedAt) else { continue }
+            guard let (unit, grant) = grant(row, index: index, account: account, observedAt: observedAt) else { throw .decodingFailed }
             if grants[unit] == nil { units.append(unit) }
             grants[unit, default: []].append(grant)
         }
-        guard !grants.isEmpty || rows.isEmpty else { throw .decodingFailed }
         if units.isEmpty { units = [account.currency ?? APICreditWallet.creditsUnit] }
         return units.map { APICreditWallet(unit: $0, observedAt: observedAt, grants: grants[$0] ?? []) }
     }
