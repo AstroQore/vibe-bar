@@ -9,7 +9,8 @@ extension DeviceSyncEngine {
     /// Explicit loopback pump. A call may finish one publication, never
     /// implicitly start the next. A bounded caller can simulate process loss.
     func debugPublishUsage(_ key: UsageProjectorRunKey, now: Int64, steps: Int = 256,
-                           refresh: Bool = false, resume: UsagePublicationStorageStop? = nil) async throws
+                           refresh: Bool = false, confirmedPrice: UsageRefreshPricePreview? = nil,
+                           resume: UsagePublicationStorageStop? = nil) async throws
         -> UsagePublicationAction {
         guard legacyUsageEnabled, context?.workspace == key.workspace, context?.device == key.device else { return .suspend }
         publicationPrice = { try UsageAuthorityPricing.current() }
@@ -31,7 +32,7 @@ extension DeviceSyncEngine {
             case .createPlan, .reclaimAdopted, .reconcileRetired:
                 guard action == .createPlan || start else { return action }
                 let mirror = try await debugRebuildUsagePublicationOwnerMirror(key)
-                if let writer = try await prepareProjection(key, now: now, mirror: mirror) {
+                if let writer = try await prepareProjection(key, now: now, mirror: mirror, confirmedPrice: confirmedPrice) {
                     let plan = try await debugPrepareUsageDecision(.writerRoot(writer: writer), now: now)
                     _ = try await debugCommitUsageDecision(plan)
                 } else {
@@ -64,7 +65,7 @@ extension DeviceSyncEngine {
     }
 
     private func prepareProjection(_ key: UsageProjectorRunKey, now: Int64,
-                                   mirror: UsagePublicationOwnerMirror) async throws -> String? {
+                                   mirror: UsagePublicationOwnerMirror, confirmedPrice: UsageRefreshPricePreview?) async throws -> String? {
         _ = try await indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: Double(now)),
                                         prepareAuthority: true)
         let price = try UsageAuthorityPricing.snapshot()
@@ -79,10 +80,14 @@ extension DeviceSyncEngine {
         let inherited = previous?.manifest.claim != claim.digest
         // After first adoption the seed is discarded. The verified manifest
         // carries the confirmed table for every further refresh of this term.
-        if !inherited, let manifest = previous?.manifest {
-            try syncRequire(manifest.pricingRevision == price.pricing.revision &&
-                            manifest.pricingDigest == price.pricing.digest,
-                            "usage_publication_confirmation_required")
+        if !inherited, let manifest = previous?.manifest,
+           manifest.pricingRevision != price.pricing.revision || manifest.pricingDigest != price.pricing.digest {
+            guard let preview = confirmedPrice, preview.key == key, preview.manifest == manifest.digest,
+                  preview.proposed == price.pricing, preview.generation == price.generation,
+                  preview.mark == snapshot.mark, preview.local == snapshot.localEvidence,
+                  preview.hour == now / 3600 else {
+                throw SyncProtocolError("usage_publication_confirmation_required")
+            }
         }
         var source = previous
         if inherited {

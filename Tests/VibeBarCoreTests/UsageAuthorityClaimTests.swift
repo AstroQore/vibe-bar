@@ -2337,6 +2337,24 @@ extension UsageAuthorityClaimTests {
         }
         let after = try await engine.store.usagePublicationProgress(for: key)
         XCTAssertEqual(after?.run.plan, before?.run.plan)
+        guard case let .confirmRefreshPrice(preview) = try await engine.debugPrepareUsageClaim(now: now + 2) else {
+            return XCTFail("No confirmation path for the current projector")
+        }
+        XCTAssertNotNil(preview.difference.comparison)
+        try await expectProtocolError("usage_publication_confirmation_required") {
+            _ = try await engine.debugPublishUsage(key, now: self.now + 3600, refresh: true, confirmedPrice: preview)
+        }
+        // The later indexing pass can advance retention. Preview that new
+        // snapshot rather than attempting to reuse the expired report.
+        guard case let .confirmRefreshPrice(fresh) = try await engine.debugPrepareUsageClaim(now: now + 3601) else {
+            return XCTFail("Expected an updated difference report")
+        }
+        let refreshed = try await engine.debugPublishUsage(key, now: now + 3602, refresh: true, confirmedPrice: fresh)
+        XCTAssertEqual(refreshed, .reclaimAdopted)
+        let accepted = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertEqual(accepted?.manifest.pricingRevision, preview.proposed.revision)
+        XCTAssertEqual(accepted?.manifest.pricingDigest, preview.proposed.digest)
+        XCTAssertEqual(accepted?.manifest.claim, key.claimDigest)
     }
 
     func testFreshPhoneViewerAdoptsPublishedManifestOnLoopback() async throws {

@@ -55,7 +55,19 @@ struct UsageAuthorityInputConflict: Error, Equatable, Sendable {
     let collection = SyncCollection.usage
 }
 
+struct UsageRefreshPricePreview: Sendable {
+    let key: UsageProjectorRunKey
+    let manifest: String
+    let proposed: UsageSummaryInput.Pricing
+    let difference: UsageAuthorityPriceDifference
+    let generation: UInt64
+    let mark: SyncStore.UsageSummaryReadMark
+    let local: UsageAuthorityLocalEvidence
+    let hour: Int64
+}
+
 enum UsageAuthorityClaimDecision: Sendable {
+    case confirmRefreshPrice(UsageRefreshPricePreview)
     case ready(UsageAuthorityClaimPlan)
     case alreadyProjector(UsageProjectorRunKey)
     case confirmPrice(UsageAuthorityClaimPlan)
@@ -144,8 +156,28 @@ extension DeviceSyncEngine {
                 streams[owner]?.values.contains { $0 == "incomplete" || $0 == "conflict" } == true
             }) { return .waitingForSummary(owner: owner) }
         }
+        func unreadyPriceOwner() -> SyncRoster.Device? {
+            snapshot.roster.latest?.devices.values.sorted(by: { $0.id < $1.id }).first(where: { source in
+                guard source.active && (source.kind == .full || source.isWriter) else { return false }
+                let state = snapshot.mark.usageStates[source.id]
+                return state == "incomplete" || state == "conflict" || snapshot.mark.pendingUsageOwners.contains(source.id) ||
+                    snapshot.mark.usage[source.id] != snapshot.mark.visibleUsage[source.id]
+            })
+        }
         if let parent, parent.publisher == current.device {
-            return .alreadyProjector(.init(workspace: current.workspace, device: current.device, claimDigest: parent.digest))
+            let key = UsageProjectorRunKey(workspace: current.workspace, device: current.device, claimDigest: parent.digest)
+            if let generation = priceGeneration, let accepted = snapshot.lastAccepted,
+               accepted.manifest.claim == parent.digest,
+               accepted.manifest.pricingRevision != pricing.revision || accepted.manifest.pricingDigest != pricing.digest {
+                if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
+                guard let difference = try await priceDifference(snapshot, accepted) else {
+                    throw SyncProtocolError("usage_publication_confirmation_required")
+                }
+                return .confirmRefreshPrice(.init(key: key, manifest: accepted.manifest.digest, proposed: pricing,
+                    difference: difference, generation: generation, mark: snapshot.mark,
+                    local: snapshot.localEvidence, hour: now / 3600))
+            }
+            return .alreadyProjector(key)
         }
         let candidate = try await snapshot.facts.usageSummaryCandidate(viewer: SyncViewer(engine: self), authority: authority)
         let omittable = snapshot.controls.omittable
@@ -218,12 +250,7 @@ extension DeviceSyncEngine {
         var priceChange: UsageAuthorityClaimPlan.PriceChange?
         if let predecessor, let manifest,
            manifest.pricingRevision != pricing.revision || manifest.pricingDigest != pricing.digest {
-            if let owner = snapshot.roster.latest?.devices.values.sorted(by: { $0.id < $1.id }).first(where: { source in
-                guard source.active && (source.kind == .full || source.isWriter) else { return false }
-                let state = snapshot.mark.usageStates[source.id]
-                return state == "incomplete" || state == "conflict" || snapshot.mark.pendingUsageOwners.contains(source.id) ||
-                    snapshot.mark.usage[source.id] != snapshot.mark.visibleUsage[source.id]
-            }) { return .waitingForPriceInput(owner: owner.id) }
+            if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
             let difference = try await priceDifference(snapshot, predecessor)
             priceChange = .init(previous: .init(revision: manifest.pricingRevision, digest: manifest.pricingDigest),
                                 proposed: pricing, difference: difference)
