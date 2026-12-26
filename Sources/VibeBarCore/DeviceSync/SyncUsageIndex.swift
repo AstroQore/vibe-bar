@@ -211,9 +211,13 @@ extension SyncStore {
             """, bindings)
     }
 
-    private static let eligible = """
-        NOT EXISTS (SELECT 1 FROM usage_replacements AS r WHERE r.via=e.via AND e.ts>=r.ts)
-        """
+    private static let eligible = usageWinnerEligibility(replacementsTable: "usage_replacements")
+
+    static let usageWinnerOrder = "e.rank,e.parser DESC,e.device,e.wire_id DESC,e.position DESC,e.record_key"
+
+    static func usageWinnerEligibility(replacementsTable: String) -> String {
+        "NOT EXISTS (SELECT 1 FROM \(replacementsTable) AS r WHERE r.via=e.via AND e.ts>=r.ts)"
+    }
 
     func updateUsageIndex(local: String, devices: [String: SyncDeviceKind],
                           identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
@@ -539,8 +543,9 @@ extension SyncStore {
         try db.run("""
             UPDATE usage_remote_events SET winner=1 WHERE id IN (
                 SELECT (SELECT e.id FROM usage_remote_events AS e
-                        WHERE e.native_id=d.id AND \(eligible) \(fallback)
-                        ORDER BY e.rank,e.parser DESC,e.device,e.wire_id DESC,e.position DESC,e.record_key LIMIT 1)
+                        WHERE e.native_id=d.id
+                          AND \(eligible) \(fallback)
+                        ORDER BY \(usageWinnerOrder) LIMIT 1)
                 FROM usage_dirty AS d
             )
             """, args)
