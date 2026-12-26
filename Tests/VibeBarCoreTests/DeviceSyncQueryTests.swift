@@ -893,6 +893,27 @@ extension DeviceSyncQueryTests {
         XCTAssertNil(adopted.contribution(now: Date(), calendar: .current).snapshots[UPF.macA])
     }
 
+    func testRecoveryAndUnavailableDaysNeverBecomeZero() throws {
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let past = "2024-01-02"
+        let rows = [nil, peer].flatMap { id in
+            [UsageSummaryDay(scope: id == nil ? "group" : "device", subject: id, tool: .codex,
+                             day: past, final: "unavailable", finalReason: "withdrawn"),
+             UsageSummaryDay(scope: id == nil ? "group" : "device", subject: id, tool: .codex,
+                             day: UPF.day, tokens: 7)]
+        }
+        let recovery = AdoptedUsage(digest: "recovery", days: rows, states: [], status: .recoveryRequired)
+        XCTAssertTrue(recovery.contribution(now: now, calendar: .current).snapshots.isEmpty)
+        let current = AdoptedUsage(digest: "current", days: rows, states: [])
+        for selection in [UsageDeviceSelection.all, .devices([peer])] {
+            XCTAssertThrowsError(try current.rows(selection, local: local, range: past...past))
+            XCTAssertEqual(try current.rows(selection, local: local, range: UPF.day...UPF.day).map(\.tokens), [7])
+        }
+        let contribution = current.contribution(now: now, calendar: .current)
+        XCTAssertNil(contribution.publishedTotal)
+        XCTAssertNil(contribution.snapshots[peer])
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

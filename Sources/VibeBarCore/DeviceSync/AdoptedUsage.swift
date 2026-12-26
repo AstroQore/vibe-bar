@@ -26,7 +26,7 @@ struct AdoptedUsage: Equatable, Sendable {
         var excludingEarly: Set<String> = []
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.mark == rhs.mark && lhs.local == rhs.local && lhs.input.pricing == rhs.input.pricing
-                && lhs.excludingEarly == rhs.excludingEarly
+                && lhs.excludingEarly == rhs.excludingEarly && lhs.input.closedGrants == rhs.input.closedGrants
                 && lhs.input.now / 3600 == rhs.input.now / 3600
         }
 
@@ -99,8 +99,10 @@ struct AdoptedUsage: Equatable, Sendable {
         })
         self.hidden = hidden
         aliases = Self.writerAliases(states)
-        expired = custom?.expiredDays ?? []
-        group = hidden.isEmpty ? (custom?.days ?? days.filter { $0.subject == nil }) : []
+        let groupRows = custom?.days ?? days.filter { $0.subject == nil }
+        let unavailableDays = groupRows.compactMap { $0.final == "unavailable" ? $0.day : nil }
+        expired = Set(custom?.expiredDays ?? []).union(unavailableDays).sorted()
+        group = hidden.isEmpty ? groupRows.filter { $0.final != "unavailable" } : []
         var cards: [String: [UsageSummaryDay]] = [:]
         for day in days {
             if let subject = day.subject { cards[subject, default: []].append(day) }
@@ -117,7 +119,11 @@ struct AdoptedUsage: Equatable, Sendable {
             }
         }
         for subject in hidden { cards[subject] = nil }
-        devices = cards
+        for (id, rows) in cards {
+            let lost = Set(rows.compactMap { $0.final == "unavailable" ? $0.day : nil })
+            if !lost.isEmpty { expiredByDevice[id] = lost.sorted() }
+        }
+        devices = cards.mapValues { $0.filter { $0.final != "unavailable" } }
     }
 
     // Called once on the sync engine, never while rendering a card.
@@ -144,6 +150,7 @@ struct AdoptedUsage: Equatable, Sendable {
                 let day = String(key.suffix(10))
                 if expiredDays.contains(day) { missing.insert(day) }
             }
+            missing.formUnion(expiredByDevice[owner] ?? [])
             if !missing.isEmpty { expiredByDevice[owner] = missing.sorted() }
             devices[owner] = frozen + projected.days.map { day in
                 var row = day
@@ -225,7 +232,7 @@ struct AdoptedUsage: Equatable, Sendable {
             }
         }
         let available = !unavailable && expired.isEmpty
-        let complete = devices.filter { expiredByDevice[$0.key]?.isEmpty != false }
+        let complete = devices.filter { !unavailable && expiredByDevice[$0.key]?.isEmpty != false }
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
             publishedTotal: available ? snapshots(group) : nil, publishedTokenDays: available ? tokens : nil)
         contribution.adopted = self
@@ -234,7 +241,8 @@ struct AdoptedUsage: Equatable, Sendable {
 }
 
 extension DeviceSyncEngine {
-    func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences) async throws -> AdoptedUsage? {
+    func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
+                          reusing previous: AdoptedUsage? = nil) async throws -> AdoptedUsage? {
         guard legacyUsageEnabled, let workspace = context?.workspace else { return nil }
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
         guard read?.accepted?.manifest.digest == cached?.manifest.digest || read == nil else {
@@ -245,6 +253,9 @@ extension DeviceSyncEngine {
                 return AdoptedUsage(digest: "", days: [], states: [], status: .recoveryRequired)
             }
             return nil
+        }
+        if read?.status == .recoveryRequired {
+            return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: [], status: .recoveryRequired)
         }
         let states = try accepted.states.map(SyncUsageSummary.state)
         let closed = try await store.closedUsageGrants(workspace: workspace)
@@ -265,7 +276,8 @@ extension DeviceSyncEngine {
         }
         var custom: UsageProjectionResult?
         let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
-            now: now, manifest: accepted.manifest.digest)
+            now: now, manifest: accepted.manifest.digest, closed: closed,
+            previous: previous?.digest == accepted.manifest.digest ? previous?.selection : nil)
         if hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty) {
             let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
             if let selection {
@@ -290,11 +302,22 @@ extension DeviceSyncEngine {
     }
 
     private func selectionInput(excludingEarly: Set<String>, now: Date,
-                                manifest: String) async throws -> AdoptedUsage.SelectionInput {
+                                manifest: String, closed: Set<String>,
+                                previous: AdoptedUsage.SelectionInput?) async throws -> AdoptedUsage.SelectionInput {
         guard legacyUsageEnabled else { throw UsageAuthoritySnapshotError.notMember }
         let timestamp = Int64(now.timeIntervalSince1970)
         let snapshot = try await usageAuthoritySnapshot(now: timestamp,
             pricing: .init(revision: PricingResolver.activeRevision, digest: ""), scope: .custom([]))
+        // Validate the new pinned snapshot before reusing any materialized
+        // events. Local retention and grant changes can occur at equal heads.
+        if let previous, snapshot.lastAccepted?.manifest.digest == manifest,
+           previous.mark == snapshot.mark, previous.local == snapshot.localEvidence,
+           previous.excludingEarly == excludingEarly, previous.input.closedGrants == closed,
+           previous.input.pricing.revision == PricingResolver.activeRevision,
+           previous.input.now / 3600 == timestamp / 3600 {
+            await snapshot.close()
+            return previous
+        }
         var input: UsageSummaryInput
         do { input = try await snapshot.materialize() }
         catch { await snapshot.close(); throw error }

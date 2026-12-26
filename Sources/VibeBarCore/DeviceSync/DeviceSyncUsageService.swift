@@ -119,7 +119,7 @@ public actor DeviceSyncUsageService {
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
-        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences) {
+        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences, reusing: previous) {
             guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
             configured?.adopted = adopted
             configured?.published = true
