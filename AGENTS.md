@@ -457,6 +457,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── quotas/
 ├── cost_snapshots/
 ├── scan_cache/
+├── scan-cache-*.seen
 ├── service_status.json
 ├── cost_history.json
 ├── subscription_history.json  (cycle summaries, credit records and replay checkpoints)
@@ -573,9 +574,19 @@ legitimate empty start and never looks at the `.bak`.
 Quota refreshes use the same quarantine helper for undecodable current
 and legacy caches, with a shared three-copy limit under the hashed name.
 A failed copy stops the refresh from replacing or removing the old files.
-Other rebuildable caches (`cost_snapshots/`, `scan_cache/`, pricing,
-service status) rebuild directly. The forecast timeline quarantines
-unusable SQLite databases and their sidecars in up to three sibling
+Other rebuildable caches (`cost_snapshots/`, pricing, service status) rebuild
+directly. The per-tool SQLite databases in `scan_cache/` also preserve
+evidence for history corrections and Gemini CLI chat/telemetry deduplication.
+Each sibling `scan-cache-<tool>.seen` marker records that a scan cache has
+existed. A marker with a missing database triggers lossy recovery. History
+corrections pause when earlier scan evidence is lost. Gemini CLI also
+withholds new snapshots if it cannot recover the covered-session set from
+a readable cache. Quit the app before backing up or restoring the cache
+directory and its matching markers as one set. To start over, use
+**Settings → Cost Data → Clear cost data**, then **Rescan cost logs**.
+Rebuilt history is limited to usage still present in local logs.
+
+The forecast timeline quarantines unusable SQLite databases and their sidecars in up to three sibling
 directories before rebuilding. A read-only probe leaves newer schemas
 in place, including their WAL, and disables the timeline for that run.
 A new store that holds unrebuildable state should read with

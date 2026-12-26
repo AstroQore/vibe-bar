@@ -158,11 +158,39 @@ struct SettingsView: View {
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var quotaService: QuotaService
+    @EnvironmentObject var costService: CostUsageService
 
     private let intervalOptions = AppSettings.refreshIntervalOptions
     private let popoverRefreshCooldownOptions: [Int] = [60, 120, 300, 600]
     private let costRetentionOptions = CostDataSettings.retentionOptions
-    @State private var costDataClearStatus: String?
+    @State private var confirmCostDataClear = false
+    @State private var costRecoveryWarnings: Set<CostUsageScanCache.RecoveryWarning> = []
+
+    private var costRecoveryNotice: some View {
+        let bundle = L10n.bundle
+        let instructionsKey = "settings.costRecovery.instructions"
+        let instructions = bundle.localizedString(forKey: instructionsKey, value: nil, table: nil)
+        let readme = L10n.resolvedLocale == "zh-Hans" ? "README.zh-CN.md" : "README.md"
+        let documentation = URL(string: "https://github.com/AstroQore/vibe-bar/blob/main/\(readme)#cost-data-recovery")!
+        return VStack(alignment: .leading, spacing: 4) {
+            if costRecoveryWarnings.contains(.geminiCoverageLost) {
+                Label(bundle.localizedString(
+                    forKey: "settings.costRecovery.gemini", value: Harness.geminiCLI.displayName, table: nil
+                ), systemImage: "exclamationmark.triangle")
+            }
+            if costRecoveryWarnings.contains(.historyEvidenceLost) {
+                Label(bundle.localizedString(
+                    forKey: "settings.costRecovery.history", value: L10n.Cost.History.title, table: nil
+                ), systemImage: "exclamationmark.triangle")
+            }
+            // Keep the warning and guide available with the 0.43.0 catalog.
+            if instructions != instructionsKey {
+                Text(instructions)
+            }
+            Link(L10n.Workbench.Sessions.details, destination: documentation)
+        }
+        .font(.caption)
+    }
     @State private var launchAtLoginStatusText: String = LoginItemController.statusText
     @State private var launchAtLoginError: String?
 
@@ -362,36 +390,45 @@ struct SettingsView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Toggle(L10n.Settings.privacyMode, isOn: $settingsStore.settings.costData.privacyModeEnabled)
+                        if !settingsStore.settings.costData.privacyModeEnabled, !costRecoveryWarnings.isEmpty {
+                            costRecoveryNotice
+                        }
                         HStack {
                             Button {
                                 environment.refreshCostUsage()
-                                costDataClearStatus = nil
                             } label: {
                                 Label(L10n.Settings.rescanCostLogs, systemImage: "arrow.triangle.2.circlepath")
                             }
                             .disabled(settingsStore.settings.costData.privacyModeEnabled)
                             Button(role: .destructive) {
-                                environment.clearCostData()
-                                costDataClearStatus = "Cost data cleared."
+                                confirmCostDataClear = true
                             } label: {
                                 Label(L10n.Settings.clearCostData, systemImage: "trash")
                             }
+                        }
+                        .disabled(costService.isRefreshing)
+                        .confirmationDialog(L10n.Settings.clearCostData, isPresented: $confirmCostDataClear) {
+                            Button(L10n.Settings.clearCostData, role: .destructive) {
+                                Task { await costService.clearLocalCostData() }
+                            }
+                            Button(L10n.Common.cancel, role: .cancel) {}
                         }
                         if settingsStore.settings.costData.privacyModeEnabled {
                             Text(L10n.Settings.privacyModeDetail)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        if let costDataClearStatus {
-                            Text(costDataClearStatus)
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        }
                         Text(L10n.Settings.pricingDataDate(date: CostUsagePricing.pricingDataUpdatedAt))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
                     .id(SettingsSectionID.costData.id)
+                    .task(id: costService.isRefreshing) {
+                        guard !costService.isRefreshing else { return }
+                        let warnings = await costService.scanRecoveryWarnings()
+                        guard !Task.isCancelled else { return }
+                        costRecoveryWarnings = warnings
+                    }
                     }
 
                     if selectedSection == .pricing {

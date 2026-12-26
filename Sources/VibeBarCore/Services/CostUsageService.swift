@@ -660,6 +660,21 @@ public final class CostUsageService: ObservableObject {
         lastRefreshedAt = cached.values.map(\.updatedAt).max()
     }
 
+    public func scanRecoveryWarnings() async -> Set<CostUsageScanCache.RecoveryWarning> {
+        let home = homeDirectory
+        return await Task.detached(priority: .utility) {
+            CostUsageScanCache.recoveryWarnings(homeDirectory: home)
+        }.value
+    }
+
+    /// Serialize the Settings action with scans that write to the same stores.
+    public func clearLocalCostData() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        await eraseLocalCostData()
+    }
+
     public func eraseLocalCostData() async {
         GrokDesktopHook.erase(home: homeDirectory)
         await CostHistoryStore.shared.eraseAll()

@@ -229,6 +229,7 @@ Vibe Bar persists derived data under the user's home directory:
 ├── quotas/
 ├── cost_snapshots/
 ├── scan_cache/
+├── scan-cache-*.seen
 ├── service_status.json
 ├── cost_history.json
 └── mini_window_geometry.json
@@ -238,6 +239,10 @@ If you are debugging weird behavior, that directory is the place to
 look. Deleting it resets the app to first-run state. Vibe Bar-owned cookies
 and provider secrets live in one versioned Keychain Vault — they are not in
 `~/.vibebar/`.
+
+Keep `scan_cache/` and its sibling `scan-cache-*.seen` markers together
+when backing up or restoring scan evidence. For a missing cache or stalled
+Gemini CLI usage, see [Recover local cost data](README.md#cost-data-recovery).
 
 The app reads (never writes) provider-owned CLI credential files and local
 session/usage records. Treat those as read-only inputs.

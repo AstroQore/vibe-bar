@@ -462,6 +462,21 @@ public struct CostUsageScanCache: Codable {
 
     // The witness survives loss of the whole cache directory. Its presence
     // makes a missing header ambiguous even if no quarantine copy survives.
+    public enum RecoveryWarning: Hashable, Sendable {
+        case geminiCoverageLost
+        case historyEvidenceLost
+    }
+
+    static func recoveryWarnings(homeDirectory: String) -> Set<RecoveryWarning> {
+        var warnings: Set<RecoveryWarning> = []
+        for tool in ToolType.allCases {
+            warnings.formUnion(CostUsageScanCacheDatabase.recoveryWarnings(
+                at: fileURL(homeDirectory: homeDirectory, tool: tool), tool: tool
+            ))
+        }
+        return warnings
+    }
+
     private static func cacheWitnessURL(_ database: URL) -> URL {
         database.deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("scan-cache-\(database.deletingPathExtension().lastPathComponent).seen")

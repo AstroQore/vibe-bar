@@ -49,12 +49,7 @@ final class CostUsageScanCacheDatabase {
         } catch {
             return nil
         }
-        // SQLite's NOFOLLOW rejects a symlink in any component. Resolve the
-        // directory (including macOS's /var alias), and protect the file itself.
-        guard let resolved = realpath(directory.path, nil) else { return nil }
-        defer { free(resolved) }
-        let canonical = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
-            .appendingPathComponent(url.lastPathComponent)
+        guard let canonical = Self.canonicalURL(url) else { return nil }
         // Set permissions before SQLite can create a journal or write data.
         let fd = Darwin.open(canonical.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         if fd >= 0 {
@@ -66,6 +61,15 @@ final class CostUsageScanCacheDatabase {
         self.db = db
         self.url = canonical
         recoveredDamage = recovered
+    }
+
+    private static func canonicalURL(_ url: URL) -> URL? {
+        // SQLite's NOFOLLOW rejects a symlink in any component. Resolve the
+        // directory (including macOS's /var alias), and protect the file itself.
+        guard let resolved = realpath(url.deletingLastPathComponent().path, nil) else { return nil }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+            .appendingPathComponent(url.lastPathComponent)
     }
 
     private static func open(_ url: URL, mayRecover: Bool = true) -> (TimelineSQLite, Bool)? {
@@ -126,6 +130,32 @@ final class CostUsageScanCacheDatabase {
     deinit {
         for statement in statements.values { sqlite3_finalize(statement) }
         db.close()
+    }
+
+    /// Read committed recovery flags without creating or repairing a cache.
+    static func recoveryWarnings(at url: URL, tool: ToolType) -> Set<CostUsageScanCache.RecoveryWarning> {
+        guard let canonical = canonicalURL(url),
+              let db = TimelineSQLite(url: canonical, readOnly: true, noFollow: true) else { return [] }
+        defer { db.close() }
+        // A busy database can be checked again after the next scan.
+        sqlite3_busy_timeout(db.handle, 0)
+        guard let statement = db.prepare("""
+            SELECT checkpoint.history_evidence_lost,
+                   CASE WHEN json_valid(CAST(header.payload AS TEXT))
+                        THEN json_extract(CAST(header.payload AS TEXT), '$.geminiCoverageLost')
+                   END
+            FROM scan_checkpoint AS checkpoint
+            LEFT JOIN scan_header AS header ON header.id = checkpoint.id
+            WHERE checkpoint.id = 1
+            """) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return [] }
+        var warnings: Set<CostUsageScanCache.RecoveryWarning> = []
+        if sqlite3_column_int(statement, 0) != 0 { warnings.insert(.historyEvidenceLost) }
+        if tool == .gemini, sqlite3_column_int(statement, 1) == 1 {
+            warnings.insert(.geminiCoverageLost)
+        }
+        return warnings
     }
 
     func readHeader() -> Header? {
@@ -470,8 +500,14 @@ final class CostUsageScanCacheDatabase {
                 header.historyEvidenceLost = true
             }
             if expected.geminiCoverageLost == true {
-                header.coveredSessions = nil
-                header.geminiCoverageLost = true
+                if header.coveredSessions != nil, header.geminiCoverageLost != true {
+                    // A witness says a cache once existed. The readable legacy
+                    // coverage is still evidence for suppressing telemetry.
+                    header.geminiCoverageLost = nil
+                } else {
+                    header.coveredSessions = nil
+                    header.geminiCoverageLost = true
+                }
             }
             header.importedLegacy = reader.generation
             guard commit(header) else { return .deferred }

@@ -151,6 +151,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 ├── quotas/
 ├── cost_snapshots/
 ├── scan_cache/
+├── scan-cache-*.seen
 ├── pricing_sources/
 ├── pricing_cache.json
 ├── quota_limits.json
@@ -241,6 +242,19 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   Cost Data 也可以手动清除。
 
 为支持浏览器导入和本地 AntiGravity 探测，Vibe Bar 未启用 App Sandbox。文件访问范围见[项目指南](AGENTS.md)。
+
+<a id="cost-data-recovery"></a>
+
+### 恢复本地花费数据
+
+`scan_cache/` 同级的 `scan-cache-*.seen` 标记记录哪些工具曾建立过扫描缓存。
+如果只删除缓存目录，保留这些标记，Vibe Bar 会进入有损恢复状态，暂停受影响工具
+的历史花费修正。若用于核对聊天记录与遥测数据的覆盖记录也已丢失，Gemini CLI
+的用量更新会暂停。
+
+备份或还原时，请先退出 Vibe Bar，再一起处理 `scan_cache/` 与配套标记。
+如需从头重建，使用「设置 → 花费数据 → 清除花费数据」，再点「重新扫描花费日志」。
+这会清除本机的衍生花费历史，只有仍留在来源日志中的用量可以重建。
 
 <a id="build"></a>
 

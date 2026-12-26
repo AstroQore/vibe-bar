@@ -159,6 +159,7 @@ audit metadata only. Derived state stays under:
 ├── quotas/
 ├── cost_snapshots/
 ├── scan_cache/
+├── scan-cache-*.seen
 ├── pricing_sources/
 ├── pricing_cache.json
 ├── quota_limits.json
@@ -288,6 +289,21 @@ audit metadata only. Derived state stays under:
   enabled. Retention is configurable, and Cost Data can be cleared manually.
 
 Vibe Bar runs without the App Sandbox for browser import and local AntiGravity discovery. See [the project guide](AGENTS.md) for file access details.
+
+<a id="cost-data-recovery"></a>
+
+### Recover local cost data
+
+The `scan-cache-*.seen` markers beside `scan_cache/` record which tools
+have had a scan cache. If the directory is deleted while those markers
+remain, Vibe Bar enters lossy recovery and pauses historical cost corrections
+for the affected tools. Gemini CLI also pauses usage updates if its record
+of which sessions the chat logs covered is lost.
+
+Quit Vibe Bar before backing up or restoring `scan_cache/` and the matching
+markers together. To start over, choose **Settings → Cost Data → Clear cost
+data**, then **Rescan cost logs**. This erases derived local cost history.
+Only usage still present in the source logs can be rebuilt.
 
 <a id="build"></a>
 
