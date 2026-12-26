@@ -146,6 +146,7 @@ public enum GrokDesktopHook {
 
     nonisolated(unsafe) private static var privateHomes = Set<String>()
     nonisolated(unsafe) private static var pendingPrivacyDiscards = Set<String>()
+    nonisolated(unsafe) private static var privacyFenceLocks: [String: Int32] = [:]
 
     // Fence in-process commits before publishing consent to the separate
     // receiver. Discard the inbox at the transition, before cost cleanup queues.
@@ -164,14 +165,18 @@ public enum GrokDesktopHook {
         inboxLock.lock()
         defer { inboxLock.unlock() }
         gate.withLock {
-            if !enabled { privateHomes.remove(home) }
+            if !enabled {
+                privateHomes.remove(home)
+                if let lock = privacyFenceLocks.removeValue(forKey: home) { close(lock) }
+            }
             let fd = directory(home)
             guard fd >= 0 else { return }
             defer { close(fd) }
             if enabled {
                 guard flock(fd, LOCK_EX) == 0 else { return }
-                let marker = openat(fd, privacyFence, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-                if marker >= 0 { close(marker) }
+                if privacyFenceLocks[home] == nil {
+                    privacyFenceLocks[home] = lockPrivacyFence(fd, mode: LOCK_SH, create: true)
+                }
                 if hasPrivacyFence(fd) || consent(fd)?.costData.privacyModeEnabled == true {
                     _ = removeInbox(fd, home: home)
                 }
@@ -186,6 +191,21 @@ public enum GrokDesktopHook {
         return fstatat(fd, privacyFence, &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT
     }
 
+    // Acquire under the directory flock so a racing instance cannot unlink
+    // the fence between opening and locking it. Privacy owners share the lock.
+    private static func lockPrivacyFence(_ fd: Int32, mode: Int32, create: Bool = false) -> Int32? {
+        let flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+        let fence = openat(fd, privacyFence, create ? flags | O_CREAT : flags, 0o600)
+        guard fence >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fence, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              flock(fence, mode | LOCK_NB) == 0 else {
+            close(fence)
+            return nil
+        }
+        return fence
+    }
+
     // Called with both locks held. Regular scans retry a failed discard
     // before reading. The receiver observes the on-disk fence until it clears.
     private static func finishPrivacyDiscard(_ fd: Int32, home: String) -> Bool {
@@ -194,6 +214,14 @@ public enum GrokDesktopHook {
         guard consent(fd)?.costData.privacyModeEnabled == false, flock(fd, LOCK_EX | LOCK_NB) == 0
         else { return false }
         defer { flock(fd, LOCK_UN) }
+        var fence: Int32?
+        defer { if let fence { close(fence) } }
+        if hasPrivacyFence(fd) {
+            // Another instance can still be private after its consent write
+            // failed, even though this scanner sees privacy off on disk.
+            guard let unlockedFence = lockPrivacyFence(fd, mode: LOCK_EX) else { return false }
+            fence = unlockedFence
+        }
         guard consent(fd)?.costData.privacyModeEnabled == false,
               removeInbox(fd, home: home),
               unlinkat(fd, privacyFence, 0) == 0 || errno == ENOENT else { return false }

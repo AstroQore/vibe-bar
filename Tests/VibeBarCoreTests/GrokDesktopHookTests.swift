@@ -204,6 +204,10 @@ final class GrokDesktopHookTests: XCTestCase {
 
         // Leave the on-disk setting enabled for collection as a failed flush would.
         GrokDesktopHook.privacyChanged(home: home.path, enabled: true)
+        defer { GrokDesktopHook.privacyChanged(home: home.path, enabled: false) }
+        // The alias shares the on-disk inbox but has no in-process privacy state.
+        let otherInstance = home.path + "/."
+        XCTAssertFalse(GrokDesktopHook.pending(home: otherInstance).complete)
         try invoke(payload("while-private"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
 
