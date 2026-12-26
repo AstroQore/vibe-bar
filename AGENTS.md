@@ -3319,6 +3319,41 @@ wallet), and a scheduled grant is `pending`.
   `ExitRegionGuard`, before the browser is read or a request is sent. A
   failure keeps the last balance.
 
+**GCP credits.** `GoogleCloudCreditReader` (display item `google-cloud/credits`)
+reads the promotional credits of every Cloud billing account the Google account
+can see. It calls the service behind `aistudio.google.com/billing`, which is
+internal to AI Studio: undocumented, and it may change without notice. A failure
+or an answer that no longer parses keeps the last reading and shows the error.
+
+- *Requests.* `ListBillingAccounts`, then one `BatchGetCredits` per account,
+  POSTed as JSON arrays to `alkalimakersuite-pa.clients6.google.com/$rpc/…MakerSuiteService/`.
+  Fields are read by position. Amounts are `[currency, "units", nanos]` with
+  zero fields left out, so a currency alone is 0. The status field (6) is 1 for
+  spent credits too and is not read.
+- *Sign-in.* The Gemini Web session (`GeminiWebCookieStore`), then the browsers'
+  own Google cookies; Import from Browser starts with the browsers. Of the
+  cookies that store keeps, only the account-wide `.google.com` ones are sent:
+  the `SID`, `PSID` and `PAPISID` families, `HSID`, `SSID`. Never the
+  host-scoped `OSID`, `__Secure-OSID` and `COMPASS`. `SAPISID`
+  (or `__Secure-3PAPISID`) is required: `Authorization` carries Google's
+  `SAPISIDHASH`, `SAPISID1PHASH` and `SAPISID3PHASH`, SHA-1 over
+  `<seconds> <secret> https://aistudio.google.com`, so `Origin` must match.
+  `X-Goog-AuthUser` is 0, the session's first account.
+- *API key.* AI Studio gives every visitor the same browser key. It is read
+  from the configuration in `https://aistudio.google.com/welcome`, which is
+  public and is asked without cookies. No key on the page is a parse failure.
+- *What is kept.* Cookies, key and signature stay in memory, and a session found
+  in a browser is not written to the Gemini store. Billing account ids and names
+  are not in the reading, and credit ids are digests. The forecast's balances go
+  to `api_credit_history.json` with every other grant's.
+- *Currency.* A wallet's unit is the billing account's own currency, shown as it
+  is and never converted. Two currencies in one account are two wallets.
+- *Gates.* The same as the other consoles: the source's switch
+  (`enabledConsoleCredits`), then `ExitRegionGuard`, which cannot verify
+  Google's hosts and lets the read through. Like them it is not published to
+  other devices, so it has no `hidden_amounts` entry, and E-ink panels do not
+  show it.
+
 A credit with a total has no view of its own. `CreditQuotaRow` turns it into a
 `QuotaBucket` whose reset is the expiry, and each card draws it with the row it
 draws its windows with (`ProviderBucketRow`, `QuotaGroupCard`'s row, the misc
@@ -3411,7 +3446,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.45.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.46.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

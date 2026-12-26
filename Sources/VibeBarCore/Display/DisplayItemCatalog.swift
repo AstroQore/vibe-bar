@@ -22,9 +22,8 @@ public struct DisplayItemID: RawRepresentable, Hashable, Sendable, Comparable {
     public static let claudeDuet = Self(.claude, "duet")
     public static let geminiWebQuota = Self(.geminiWeb, "quota")
     public static let antigravityQuota = Self(SubProviderID.antigravity, "quota")
-    /// Reserved for GCP credits. Nothing reads them yet, so it has no switch
-    /// (`DisplayItem.isSurfaced`).
-    public static let googleAPICredits = Self(CompanyID.googleAI, "api-credits")
+    /// Google Cloud sells no subscription, so it has no SubProvider id.
+    public static let googleCloudCredits = Self(rawValue: "google-cloud/credits")
     public static let grokAll = Self(SubProviderID.grok, "all")
     public static let museCodeQuota = Self(.museCode, "quota")
     public static let museAgentQuota = Self(.museAgent, "quota")
@@ -49,7 +48,7 @@ public struct DisplayItem: Identifiable, Hashable, Sendable {
         case subscriptionCredits
         /// A developer platform's balance, read by its own console reader.
         /// `AppSettings.enabledConsoleCredits` is where its switch lives.
-        case apiCredits(ConsoleCreditProvider?)
+        case apiCredits(ConsoleCreditProvider)
         /// A product with nothing else to switch: its windows, and its rows
         /// in the usage and cost summaries.
         case product
@@ -64,18 +63,15 @@ public struct DisplayItem: Identifiable, Hashable, Sendable {
     /// The buckets it covers, or nil for every bucket no sibling claims.
     public let bucketIDs: Set<String>?
     public let isOnByDefault: Bool
-    /// False for an id that is reserved for a source nothing reads yet.
-    public let isSurfaced: Bool
 
     init(_ id: DisplayItemID, _ company: ToolType, _ kind: Kind, tools: [ToolType] = [],
-         bucketIDs: Set<String>? = nil, isOnByDefault: Bool = true, isSurfaced: Bool = true) {
+         bucketIDs: Set<String>? = nil, isOnByDefault: Bool = true) {
         self.id = id
         self.company = company
         self.kind = kind
         self.tools = tools
         self.bucketIDs = bucketIDs
         self.isOnByDefault = isOnByDefault
-        self.isSurfaced = isSurfaced
     }
 
     /// Whether its company page has a switch above the list of sources. With
@@ -108,7 +104,7 @@ public enum DisplayItemCatalog {
         DisplayItem(.claudeDuet, .claude, .subscriptionQuota, tools: [.claude], bucketIDs: duetBucketIDs),
         DisplayItem(.geminiWebQuota, .gemini, .product, tools: [.gemini]),
         DisplayItem(.antigravityQuota, .gemini, .product, tools: [.antigravity]),
-        DisplayItem(.googleAPICredits, .gemini, .apiCredits(nil), isOnByDefault: false, isSurfaced: false),
+        DisplayItem(.googleCloudCredits, .gemini, .apiCredits(.googleCloud), isOnByDefault: false),
         DisplayItem(.grokAll, .grok, .product, tools: [.grok, .cursor]),
         DisplayItem(.museCodeQuota, .muse, .product, tools: [.muse]),
         DisplayItem(.museAgentQuota, .muse, .product, tools: [.museAgent]),
@@ -118,10 +114,15 @@ public enum DisplayItemCatalog {
 
     public static func item(_ id: DisplayItemID) -> DisplayItem? { all.first { $0.id == id } }
 
+    /// The source of a developer platform's balance.
+    public static func item(_ provider: ConsoleCreditProvider) -> DisplayItem? {
+        all.first { $0.kind == .apiCredits(provider) }
+    }
+
     /// The switches of one company's Settings page.
     public static func sources(of company: ToolType) -> [DisplayItem] {
         guard let representative = company.coreProviderRepresentative else { return [] }
-        return all.filter { $0.company == representative && $0.isSurfaced }
+        return all.filter { $0.company == representative }
     }
 
     /// The source a bucket is drawn for.
@@ -138,7 +139,8 @@ extension DisplayItem {
         switch id {
         case .chatGPTQuota, .claudeQuota: L10n.Settings.Sources.subscriptionQuota
         case .chatGPTCredits, .claudeCredits: L10n.Quota.Credits.subscription
-        case .openAIAPICredits, .anthropicAPICredits, .googleAPICredits: L10n.Quota.Wallet.apiBalance
+        case .openAIAPICredits, .anthropicAPICredits: L10n.Quota.Wallet.apiBalance
+        case .googleCloudCredits: L10n.Quota.Wallet.gcpCredits
         case .claudeDuet: "Duet"
         // One switch for the family, named after the product it became.
         case .grokAll: ToolType.cursor.quotaSubProviderName()

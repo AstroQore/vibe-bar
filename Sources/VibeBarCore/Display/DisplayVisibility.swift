@@ -91,7 +91,14 @@ public struct DisplayVisibility: Equatable, Sendable {
     }
 
     public func showsAPICredits(_ provider: ConsoleCreditProvider) -> Bool {
-        DisplayItemCatalog.all.contains { $0.kind == .apiCredits(provider) && shows($0.id) }
+        DisplayItemCatalog.item(provider).map { shows($0.id) } ?? false
+    }
+
+    /// Whether a card names the tool's product: its quota is drawn, or it has
+    /// subscription credits that can be. Otherwise the card is there only for
+    /// a balance that belongs to neither.
+    public func namesProduct(_ tool: ToolType) -> Bool {
+        showsQuota(tool) || DisplayItemCatalog.all.contains { $0.kind == .subscriptionCredits && $0.tools.contains(tool) }
     }
 
     /// Whether the tool's token usage and cost are listed. These come from

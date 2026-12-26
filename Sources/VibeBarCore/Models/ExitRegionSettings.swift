@@ -129,6 +129,7 @@ public enum ExitRegionSubject: Hashable, Sendable {
             ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)?.company.id.rawValue
         case .console(.openAI): CompanyID.openAI.rawValue
         case .console(.anthropic): CompanyID.anthropic.rawValue
+        case .console(.googleCloud): CompanyID.googleAI.rawValue
         }
     }
 }

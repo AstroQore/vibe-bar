@@ -29,6 +29,8 @@ public enum ExitRegionHosts {
         case let .tool(tool): hosts(for: tool)
         case .console(.anthropic): [.traceable("platform.claude.com")]
         case .console(.openAI): [.traceable("api.openai.com")]
+        case .console(.googleCloud):
+            [.untraceable("aistudio.google.com"), .untraceable("alkalimakersuite-pa.clients6.google.com")]
         }
     }
 

@@ -619,7 +619,8 @@ enum PageModuleCatalog {
         // The card waits on a source that is on, never on one that is off.
         let awaited = tool.coreProviderMembers.first(where: visibility.showsQuota) ?? tool
         return [QuotaGroupModuleBuilder.placeholderModule(
-            pageTool: tool, tool: awaited, accountId: environment.account(for: awaited)?.id ?? accountId
+            pageTool: tool, tool: awaited, accountId: environment.account(for: awaited)?.id ?? accountId,
+            namesProduct: visibility.namesProduct(awaited)
         )]
     }
 
