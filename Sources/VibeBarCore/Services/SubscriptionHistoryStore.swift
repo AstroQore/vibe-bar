@@ -220,17 +220,28 @@ public actor SubscriptionHistoryStore {
                     continue
                 }
                 if rewind.at <= checkpoint.through {
-                    // The old summary includes invalid future observations.
-                    // Rebuild only the open cycle from the journal overlap.
-                    // The closing read of the last frozen cycle also opens
-                    // its successor. Leave the correction itself in the tail.
-                    let start = positions.compactMap { storage.samples[$0].completedAt }
-                        .filter { $0 < rewind.at }.max() ?? .distantPast
-                    let opening = rows.first {
-                        $0.at == start && !$0.rolling && checkpoint.ignoredFuture?.contains($0.id) != true
+                    // Replay the closing observation too. A successor depends on
+                    // lookahead, excluded readings and gaps, not just that row.
+                    let last = positions.map { storage.samples[$0] }
+                        .filter { ($0.completedAt ?? .distantFuture) < rewind.at }
+                        .max { ($0.completedAt ?? .distantPast) < ($1.completedAt ?? .distantPast) }
+                    let start = last?.completedAt ?? .distantPast
+                    let ignored = checkpoint.ignoredFuture
+                    if let last, last.derivedAt == start, let end = last.resetDetails?.previousResetAt,
+                       rows.contains(where: { $0.at == start && !$0.rolling && ignored?.contains($0.id) != true }) {
+                        // The predecessor can begin before the journal overlap.
+                        // Carry only its observations and pre-close deadline.
+                        let prior = SubscriptionWindowSample(
+                            accountId: last.accountId, tool: last.tool, bucketId: last.bucketId,
+                            windowEnd: end, windowStart: last.windowStart, rawWindowSeconds: last.rawWindowSeconds,
+                            peakUsedPercent: last.peakUsedPercent, lastUsedPercent: last.lastUsedPercent,
+                            observationCount: last.observationCount, firstSeenAt: last.firstSeenAt,
+                            lastSeenAt: last.lastSeenAt)
+                        checkpoint = Checkpoint(through: prior.lastSeenAt, open: prior, ignoredFuture: ignored)
+                    } else {
+                        // Keep legacy or compacted boundaries frozen.
+                        checkpoint = Checkpoint(through: start, open: nil, ignoredFuture: ignored)
                     }
-                    let seed = opening.flatMap { row in row.deadline.map { row.open($0) } }
-                    checkpoint = Checkpoint(through: start, open: seed, ignoredFuture: checkpoint.ignoredFuture)
                 }
             }
             if !corrections.isEmpty {

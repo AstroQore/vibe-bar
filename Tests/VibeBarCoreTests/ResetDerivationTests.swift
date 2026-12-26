@@ -430,7 +430,12 @@ final class ResetDerivationTests: XCTestCase {
                 t = max(t + poll, end)
                 end = t + window
                 let peak = 24 + random(40)
-                for value in [peak, 0, peak / 2 + 1, peak * 2 / 3, peak * 4 / 5, peak] {
+                let shapes = [
+                    [peak, 0, peak / 2 + 1, peak * 2 / 3, peak * 4 / 5, peak, peak + 5],
+                    [peak, 0, 0, 0, peak / 3, peak, peak, peak],
+                    [peak, 0, peak / 2, peak, peak, peak]
+                ]
+                for value in shapes[(seed / 3) % shapes.count] {
                     var r = row((t, Double(value), end), window: window, tool: .antigravity)
                     r.pollSeconds = poll
                     rows.append(r)
@@ -811,6 +816,58 @@ extension ResetDerivationTests {
 }
 
 extension ResetDerivationTests {
+    func testDelayedSameDeadlineReturns() {
+        for values in [[31,0,0,0,12,31,31,31], [31,0,14,31,31,31],
+                       [31,0,0,0,0,0,0,0,0,0,0,12,31,31]] {
+            let cycles = project(values.enumerated().map { ($0.offset * 300, Double($0.element), a) })
+            XCTAssertEqual(cycles.count, 1, "\(values)")
+        }
+    }
+
+    func testSameDeadlineReturnDurationAndPassThrough() {
+        let prefix: [Observation] = [(0, 31, a), (300, 0, a), (600, 14, a), (900, 22, a), (1200, 29, a)]
+        XCTAssertEqual(project(prefix + [(1259, 31, a)]).count, 2)
+        XCTAssertEqual(project(prefix + [(1260, 31, a)]).count, 1)
+        XCTAssertEqual(project(prefix + [(1260, 31, a), (1320, 36, a)]).count, 2)
+    }
+
+    private func checkRewind(_ prefix: [Observation], correction: Observation, window: Int = 604800) async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        // Move the checkpoint past the boundary, retaining its predecessor in the overlap.
+        for value in prefix + [(14400, 6, correction.2), (3 * 86400 + 14400, 7, correction.2)] {
+            let r = row(value, window: window, tool: .antigravity)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            await store.flushPendingWrites()
+        }
+        let r = row(correction, window: window, tool: .antigravity)
+        await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+        let expected = project(prefix + [correction], window: window)
+        XCTAssertEqual(expected.count, 2)
+        let live = await store.allSamples()
+        XCTAssertEqual(live, expected)
+        let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(recovered, expected)
+        await store.flushPendingWrites()
+        let saved = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(saved, expected)
+    }
+
+    func testRewindUndatedBoundary() async throws {
+        try await checkRewind([(0, 70, 300), (300, 0, nil), (600, 0, nil)], correction: (9000, 0, nil))
+    }
+
+    func testRewindCorroboratedDip() async throws {
+        try await checkRewind([(0, 31, a), (300, 0, a), (600, 31, a), (900, 31, a),
+                               (1200, 0, b), (1800, 1, b), (2400, 2, b), (3000, 3, b),
+                               (3600, 4, b), (4200, 5, b)], correction: (9000, 5, b))
+    }
+
+    func testRewindPausedSuccessor() async throws {
+        try await checkRewind([(-24000, 70, -18000), (300, 1, 12000), (600, 2, 12000)],
+                              correction: (9000, 3, 12000), window: 18000)
+    }
+
     func testClockRewindKeepsRetainedPrefix() async throws {
         for correction in [9000, 14400] {
             let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
