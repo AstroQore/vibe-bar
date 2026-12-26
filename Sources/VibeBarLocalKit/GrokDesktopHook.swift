@@ -142,9 +142,11 @@ public enum GrokDesktopHook {
 
     nonisolated(unsafe) private static var privateHomes = Set<String>()
 
-    // Called synchronously by the settings publisher, before its asynchronous
-    // cache cleanup. A rapid off/on cycle cannot revive a pre-clear page.
-    public static func privacyChanged(home: String, enabled: Bool) {
+    // Fence in-process commits before publishing consent to the separate
+    // receiver. Discard the inbox at the transition, before cost cleanup queues.
+    public static func privacyChanged(
+        home: String, enabled: Bool, persistPrivacySetting: () -> Void = {}
+    ) {
         gate.withLock {
             if enabled {
                 privateHomes.insert(home)
@@ -152,6 +154,10 @@ public enum GrokDesktopHook {
             } else {
                 privateHomes.remove(home)
             }
+        }
+        if enabled {
+            persistPrivacySetting()
+            erase(home: home)
         }
     }
 

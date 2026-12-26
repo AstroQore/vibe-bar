@@ -170,6 +170,28 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(GrokDesktopHook.pending(home: home.path).next, 0)
     }
 
+    func testPrivacyTransitionDiscardsInboxBeforeReenable() throws {
+        try enable()
+        try invoke(payload("before-privacy"))
+        let inbox = base.appendingPathComponent(GrokDesktopHook.file)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.path))
+
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: true) {
+            do {
+                try self.enable(privacy: true)
+            } catch {
+                XCTFail("Could not persist fixture privacy settings: \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+
+        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
+        try enable()
+        try invoke(payload("after-privacy"))
+        let records = GrokDesktopHook.pending(home: home.path).records
+        XCTAssertEqual(records.map(\.turn.generation_id), ["after-privacy"])
+    }
+
     func testPrivacyAfterSnapshotRollsBack() async throws {
         try enable()
         try invoke(payload())
