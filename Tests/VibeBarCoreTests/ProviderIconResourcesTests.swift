@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import VibeBarCore
+@testable import VibeBarCore
 
 final class ProviderIconResourcesTests: XCTestCase {
     func testProviderIconSVGsExistAndLoad() throws {
@@ -69,6 +69,36 @@ final class ProviderIconResourcesTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// A badge's fractional size used to leave a faint square of tint around
+    /// every misc mark, which are drawn edge to edge. Wherever the artwork is
+    /// clear, the tinted glyph has to be clear too.
+    @MainActor
+    func testTintedMarksLeaveNoFrame() throws {
+        let directory = try repoRoot().appendingPathComponent("Resources/ProviderIcons")
+        for side in [17, 22, 22.1, 20.4] as [CGFloat] {
+            let size = NSSize(width: side, height: side)
+            for tool in ToolType.miscPageProviders {
+                let name = try XCTUnwrap(tool.markResourceName, tool.rawValue)
+                let source = try XCTUnwrap(NSImage(contentsOf: directory.appendingPathComponent(name + ".svg")), name)
+                source.size = size
+                let tinted = BrandGlyphRenderer.tinted(source, in: NSRect(origin: .zero, size: size), size: size, tint: .black)
+                let plain = NSImage(size: size)
+                plain.lockFocus()
+                source.draw(in: NSRect(origin: .zero, size: size))
+                plain.unlockFocus()
+                XCTAssertEqual(try edgeCoverage(tinted), try edgeCoverage(plain), accuracy: 0.05, "\(name) at \(side)")
+            }
+        }
+    }
+
+    /// Summed opacity of the outermost pixels.
+    private func edgeCoverage(_ image: NSImage) throws -> Double {
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        let (right, top) = (bitmap.pixelsWide - 1, bitmap.pixelsHigh - 1)
+        let edge = (0...right).flatMap { [($0, 0), ($0, top)] } + (0...top).flatMap { [(0, $0), (right, $0)] }
+        return edge.reduce(0) { $0 + Double(bitmap.colorAt(x: $1.0, y: $1.1)?.alphaComponent ?? 0) }
     }
 
     func testTencentEditionArtworkFollowsSettingsAndBucketIDs() {

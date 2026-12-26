@@ -1,56 +1,47 @@
 import Foundation
 
-package struct APICreditForecast: Equatable, Sendable {
-    let remainingAtExpiry: Decimal
-    let usedPercentAtExpiry: Double
-    let runsOutBeforeExpiry: Bool
-    let runsOutAt: Date?
-
+/// Feeds one grant's recorded balances to the forecast every quota window
+/// uses, so a grant is judged by the same model, thresholds and wording.
+enum APICreditForecast {
     static let day: TimeInterval = 86_400
     static let lookback = 7 * day
 
     static func project(
         _ grant: APICreditGrant, samples: [APICreditBalanceSample], observedAt: Date, now: Date
-    ) -> Self? {
-        guard grant.state(at: now) == .available, let limit = grant.limit, limit > 0,
-              let expiry = grant.expiresAt, expiry > now, observedAt <= now,
-              now.timeIntervalSince(observedAt) < day else { return nil }
+    ) -> QuotaPaceForecast? {
+        guard grant.state(at: now) == .available, let limit = grant.limit, observedAt <= now,
+              let expiry = grant.expiresAt,
+              var bucket = CreditQuotaRow.bucket(id: grant.id, grant: grant, unit: APICreditWallet.creditsUnit)
+        else { return nil }
 
-        let cutoff = observedAt.addingTimeInterval(-lookback)
-        let dates = [cutoff, grant.issuedAt, grant.startsAt].compactMap { $0 }
-        let firstAllowed = dates.max() ?? cutoff
-        var baseline: APICreditBalanceSample?
-        var previous: APICreditBalanceSample?
+        // Seven days of the current run: a balance that rose was topped up,
+        // and what was spent before says nothing about the new one.
+        let first = [observedAt.addingTimeInterval(-lookback), grant.issuedAt, grant.startsAt].compactMap { $0 }.max() ?? observedAt
+        var run: [APICreditBalanceSample] = []
         let current = APICreditBalanceSample(at: observedAt, remaining: grant.remaining)
-        for sample in samples where sample.at >= firstAllowed && sample.at < observedAt {
-            if baseline == nil || previous.map({ sample.remaining > $0.remaining }) == true {
-                baseline = sample
-            }
-            previous = sample
+        for sample in samples.filter({ $0.at >= first && $0.at < observedAt }) + [current] {
+            if let last = run.last, sample.remaining > last.remaining { run.removeAll() }
+            run.append(sample)
         }
-        guard let baseline, let previous, current.remaining <= previous.remaining else { return nil }
-        let span = current.at.timeIntervalSince(baseline.at)
-        guard span >= day else { return nil }
+        let points = run.map { sample in
+            let used = min(100, max(0, 100 - NSDecimalNumber(decimal: sample.remaining / limit).doubleValue * 100))
+            return FillTimelinePoint(accountId: "", tool: .noQuotaHarness, bucketId: bucket.id,
+                                     slotStart: sample.at, usedPercent: used, sampledAt: sample.at)
+        }
 
-        let secondsToExpiry = expiry.timeIntervalSince(current.at)
-        let spent = baseline.remaining - current.remaining
-        let consumption = spent * Decimal(secondsToExpiry / span)
-        let projected = current.remaining - consumption
-        guard !projected.isNaN else { return nil }
-        let remaining = max(0, projected)
-        let share = NSDecimalNumber(decimal: min(limit, remaining)).doubleValue
-            / NSDecimalNumber(decimal: limit).doubleValue
-        let runsOutAt: Date? = if projected < 0, spent > 0 {
-            current.at.addingTimeInterval(span * NSDecimalNumber(decimal: current.remaining / spent).doubleValue)
-        } else {
-            nil
+        if bucket.rawWindowSeconds == nil {
+            // The provider left the start out. A day of readings gives the
+            // pace; the window is then the one that pace would have taken
+            // from full, which makes the model's average the observed one.
+            guard let oldest = points.first else { return nil }
+            let span = observedAt.timeIntervalSince(oldest.sampledAt)
+            guard span >= day else { return nil }
+            let spent = bucket.usedPercent - oldest.usedPercent
+            let elapsed = spent > 0 ? bucket.usedPercent / spent * span : .infinity
+            let start = observedAt.addingTimeInterval(-min(max(elapsed, span), 3_650 * day))
+            bucket.rawWindowSeconds = Int(expiry.timeIntervalSince(start))
         }
-        return Self(
-            remainingAtExpiry: remaining,
-            usedPercentAtExpiry: (1 - share) * 100,
-            runsOutBeforeExpiry: projected < 0,
-            runsOutAt: runsOutAt
-        )
+        return QuotaPaceForecast.compute(bucket: bucket, observations: points, cycles: [], now: now)
     }
 }
 
@@ -137,16 +128,21 @@ package actor APICreditForecastStore {
         }
     }
 
-    func forecasts(for credits: APICredits, now: Date) -> [String: APICreditForecast] {
-        guard credits.source != .manual, credits.wallets.contains(where: { !$0.grants.isEmpty }) else { return [:] }
+    func forecasts(for credits: APICredits, now: Date) -> [String: QuotaPaceForecast] {
+        guard credits.wallets.contains(where: { !$0.grants.isEmpty }) else { return [:] }
         loadIfNeeded()
-        var result: [String: APICreditForecast] = [:]
+        var result: [String: QuotaPaceForecast] = [:]
         let counts = grantCounts(in: credits)
         for wallet in credits.wallets {
-            for grant in wallet.grants where grant.hasStableID == true {
-                guard counts[grant.id] == 1, let lane = state?.lanes[grant.id],
-                      lane.last == APICreditBalanceSample(at: wallet.observedAt, remaining: grant.remaining) else { continue }
-                result[grant.id] = APICreditForecast.project(grant, samples: lane, observedAt: wallet.observedAt, now: now)
+            for grant in wallet.grants where counts[grant.id] == 1 {
+                // The history belongs to this grant only when its latest point
+                // is the reading on screen. Without one the forecast rests on
+                // the grant's own dates, as a new quota window's does.
+                let lane = grant.hasStableID == true ? state?.lanes[grant.id] ?? [] : []
+                let isCurrent = lane.last == APICreditBalanceSample(at: wallet.observedAt, remaining: grant.remaining)
+                result[grant.id] = APICreditForecast.project(
+                    grant, samples: isCurrent ? lane : [], observedAt: wallet.observedAt, now: now
+                )
             }
         }
         return result

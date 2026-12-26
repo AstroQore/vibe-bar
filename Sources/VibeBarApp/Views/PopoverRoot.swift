@@ -2604,7 +2604,7 @@ struct ProviderQuotaCard: View {
                     VStack(alignment: .leading, spacing: density.cardSpacing) {
                         bucketContent(buckets, accountId: bucketAccountId, isStale: reading.isStale, now: tickDate)
                         if let creditQuota, creditQuota.providerExtras != nil {
-                            SubscriptionCreditRows(quota: creditQuota, density: density, now: tickDate)
+                            creditRows(creditQuota, now: tickDate)
                         }
                     }
                     .quotaReading(reading)
@@ -2625,16 +2625,18 @@ struct ProviderQuotaCard: View {
                 if let liveError = resolvedLiveError {
                     messageRow(text: L10n.Quota.Update.failed(reason: liveError.userFacingMessage), color: .orange)
                 }
-            } else if showsResetCreditInventory, let credits = resolvedQuota?.apiCredits {
+            } else if showsResetCreditInventory, let quota = resolvedQuota, quota.apiCredits != nil {
                 let actionError = resolvedActionRequiredError
                 if let actionError {
                     messageRow(text: actionError.userFacingMessage, color: .red)
                 }
                 PageClock(interval: 30) { now in
-                    APICreditRows(credits: credits, density: density)
-                        .quotaReading(environment.quotaReading(
-                            accountId: resolvedAccount?.id, needsAction: actionError != nil, now: now
-                        ))
+                    VStack(alignment: .leading, spacing: density.cardSpacing) {
+                        creditRows(quota, now: now, followsQuota: false)
+                    }
+                    .quotaReading(environment.quotaReading(
+                        accountId: resolvedAccount?.id, needsAction: actionError != nil, now: now
+                    ))
                 }
                 if actionError == nil, let liveError = resolvedLiveError {
                     messageRow(text: L10n.Quota.Update.failed(reason: liveError.userFacingMessage), color: .orange)
@@ -2643,7 +2645,9 @@ struct ProviderQuotaCard: View {
                 // The windows are switched off: the credits stand on their own.
                 if showsResetCreditInventory, let quota = resolvedQuota {
                     PageClock(interval: 30) { now in
-                        SubscriptionCreditRows(quota: quota, density: density, now: now)
+                        VStack(alignment: .leading, spacing: density.cardSpacing) {
+                            creditRows(quota, now: now, followsQuota: false)
+                        }
                     }
                 }
             } else if let liveError = resolvedLiveError {
@@ -2780,6 +2784,12 @@ struct ProviderQuotaCard: View {
         )
     }
 
+    private func creditRows(_ quota: AccountQuota, now: Date, followsQuota: Bool = true) -> some View {
+        SubscriptionCreditRows(quota: quota, density: density, now: now, showsFirstSeparator: followsQuota) { credit in
+            ProviderBucketRow(tool: tool, credit: credit, mode: settingsStore.displayMode, density: density, now: now)
+        }
+    }
+
     private func bucketContent(
         _ buckets: [QuotaBucket],
         accountId: String?,
@@ -2806,17 +2816,10 @@ struct ProviderQuotaCard: View {
             if !compact, !extras.isEmpty {
                 let groups = split.groups
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                    if index > 0 || !primary.isEmpty {
-                        Divider()
-                            .opacity(0.18)
-                            .padding(.vertical, 1)
-                    }
-                    VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
-                        Text(QuotaGroupLabelLocalizer.display(group.title))
-                            .font(.system(size: max(9, density.subtitleFontSize - 1), weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .textCase(.uppercase)
-                            .tracking(0.4)
+                    QuotaGroupSection(
+                        title: QuotaGroupLabelLocalizer.display(group.title), density: density,
+                        showsSeparator: index > 0 || !primary.isEmpty, parentSpacing: density.bucketGroupSpacing
+                    ) {
                         ForEach(group.buckets) { bucket in
                             ProviderBucketRow(
                                 tool: tool,
@@ -2925,6 +2928,8 @@ struct ProviderBucketRow: View {
     /// The enclosing card already draws this reading as stale, so the row
     /// does not dim its bar a second time.
     var isStale = false
+    /// Set when the row draws a credit with a total rather than a window.
+    var credit: CreditQuotaRow?
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
@@ -2937,12 +2942,12 @@ struct ProviderBucketRow: View {
     private func content(now: Date) -> some View {
         let percent = bucket.displayPercent(mode, tool: tool)
         let pace = UsagePace.compute(bucket: bucket, now: now, allowsPostResetGrace: true)
-        let forecast = paceForecast(now: now)
+        let forecast = credit == nil ? paceForecast(now: now) : credit?.forecast
         let timePaceDisplayed = pace.map { expectedDisplay(for: $0, mode: mode) }
         // Same expired-window treatment as `QuotaGroupCard`: past the reset
         // grace this row is drawing the previous cycle, so it says "reset
         // passed" and drops the live percent colour.
-        let caption = QuotaWindowStart.caption(for: bucket, now: now)
+        let caption = credit?.deadline(now: now) ?? QuotaWindowStart.caption(for: bucket, now: now)
         let resetStatus: ResetCountdownFormatter.ResetStatus? = {
             if case .reset(let status) = caption { return status }
             return nil
@@ -2950,42 +2955,15 @@ struct ProviderBucketRow: View {
         let isExpired = resetStatus?.isExpired ?? false
         let barOpacity = isExpired && !isStale ? 0.45 : 1
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(QuotaGroupLabelLocalizer.displayComposed(bucket.title))
-                    .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
-                    .lineLimit(1).layoutPriority(2)
-                if let resetStatus {
-                    // Same size and scale floor as the primary bucket rows —
-                    // see QuotaGroupCard: mismatched caption sizes read as a
-                    // typography bug.
-                    Text(resetStatus.label)
-                        .font(.system(size: density.resetCountdownFontSize))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                        .layoutPriority(1)
-                        .help(resetStatus.label)
-                } else if caption == .notStarted {
-                    Text(L10n.Quota.Window.notStarted)
-                        .font(.system(size: density.resetCountdownFontSize))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                        .layoutPriority(1)
-                        .help(L10n.Quota.Window.notStartedHelp)
-                }
-                Spacer(minLength: 6)
-                if bucket.hasPercentage {
-                Text(L10n.Common.percent(value: Int(percent.rounded())))
-                    .font(.system(size: density.bucketPercentFontSize, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(
-                        isExpired
-                            ? AnyShapeStyle(.secondary)
-                            : AnyShapeStyle(Theme.barColor(percent: percent, mode: mode))
-                    )
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-            }
+            QuotaRowHeader(
+                title: credit?.title ?? QuotaGroupLabelLocalizer.displayComposed(bucket.title),
+                caption: caption,
+                percent: bucket.hasPercentage ? L10n.Common.percent(value: Int(percent.rounded())) : nil,
+                percentStyle: isExpired
+                    ? AnyShapeStyle(.secondary)
+                    : AnyShapeStyle(Theme.barColor(percent: percent, mode: mode)),
+                density: density, wrapsCaption: credit != nil
+            )
             let breakdown = bucket.hasPercentage ? bucket.shares.flatMap(QuotaShareBreakdown.init(shares:)) : nil
             bucketBar(
                 percent: percent,
@@ -3017,14 +2995,14 @@ struct ProviderBucketRow: View {
                 UsagePaceRow(pace: pace, now: now, fontSize: density.resetCountdownFontSize)
             }
             QuotaAmountCaption(bucket: bucket, mode: mode, fontSize: density.resetCountdownFontSize)
-            if tool == .claude {
+            if tool == .claude, credit == nil {
                 QuotaCreditCaption(accountId: accountId, bucket: bucket, mode: mode, now: now,
                                    fontSize: density.resetCountdownFontSize)
             }
             // The provider page's whole-window estimate, one secondary line,
             // only where the estimate is reliable — the same dictionary read
             // and the same words as the provider card.
-            if bucket.hasPercentage,
+            if credit == nil, bucket.hasPercentage,
                let capacity = QuotaCapacityCaption.text(
                    environment: environment,
                    accountId: accountId ?? environment.account(for: tool)?.id,
@@ -3099,6 +3077,13 @@ struct ProviderBucketRow: View {
         case .used:      return pace.expectedUsedPercent
         case .remaining: return 100 - pace.expectedUsedPercent
         }
+    }
+}
+
+extension ProviderBucketRow {
+    /// A credit in the same row: its bucket, its name, its own forecast.
+    init(tool: ToolType, credit: CreditQuotaRow, mode: DisplayMode, density: Theme.Density, now: Date) {
+        self.init(tool: tool, accountId: nil, bucket: credit.bucket, mode: mode, density: density, now: now, credit: credit)
     }
 }
 
