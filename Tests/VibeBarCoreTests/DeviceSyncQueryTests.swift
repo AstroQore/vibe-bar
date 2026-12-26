@@ -93,6 +93,68 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(total.costMicros, 500_000)
     }
 
+    func testQuotaWindowUsesBestSelectedCopyWhenGlobalWinnerIsExcluded() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("SelectedCapacityWinner")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+
+        let otherPeer = "00000000-0000-4000-8000-000000000012"
+        let outside = "00000000-0000-4000-8000-000000000013"
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        let second = Int64(start.timeIntervalSince1970)
+        let end = start.addingTimeInterval(600)
+        let reading = AccountQuota(accountId: "synthetic", tool: .codex, buckets: [], queriedAt: end)
+        let receipt = SyncQuotaReceipt(receivedAt: second, accounts: ["codex": "portable"])
+        let sources = QuotaCapacitySources(reading: .init(reading), provider: "codex", tag: "portable",
+            fullDevices: [peer, otherPeer], receipts: [peer: [receipt], otherPeer: [receipt]],
+            writerDevices: [], writersMatchCurrentAccounts: false)
+
+        func insert(_ owner: String, _ identity: String, rank: Int64 = 1, parser: Int64, offset: Int64,
+                    tokens: Int64, via: String? = nil) throws {
+            try db.run("""
+                INSERT INTO usage_remote_events (
+                    device,record_key,wire_id,rank,parser,position,native_id,via,tool,harness,ts,day,model,
+                    fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+                ) VALUES (?,X'A1','fixture',?,?,0,?,?,'codex','codex',?,'2026-01-01','gpt-5',?,0,0,0,0,?,0)
+                """, [.text(owner), .int(rank), .int(parser), .text(identity), via.map(SyncDatabase.Value.text) ?? .null,
+                       .int(second + offset), .int(tokens), .int(tokens * 10)])
+        }
+
+        try insert(outside, "shared", rank: 0, parser: 1, offset: 100, tokens: 500)
+        try insert(peer, "shared", parser: 1, offset: 100, tokens: 40)
+        try insert(otherPeer, "shared", parser: 2, offset: 100, tokens: 60)
+        try insert(otherPeer, "shared", rank: 0, parser: 3, offset: 100, tokens: 900, via: "replaced")
+        try db.run("INSERT INTO usage_replacements(via, ts) VALUES ('replaced', ?)", [.int(second)])
+        try insert(otherPeer, "selected-winner", parser: 2, offset: 120, tokens: 30)
+        try insert(peer, "selected-winner", parser: 1, offset: 120, tokens: 20)
+        try insert(outside, "outside-only", parser: 1, offset: 130, tokens: 800)
+        try insert(outside, "next-shared", rank: 0, parser: 1, offset: 610, tokens: 500)
+        try insert(peer, "next-shared", parser: 1, offset: 610, tokens: 70)
+        try db.exec("INSERT INTO usage_dirty SELECT DISTINCT native_id FROM usage_remote_events")
+        try SyncStore.chooseWinners(db, unpublishedLocal: nil)
+
+        for revoke in [false, true] {
+            try await ledger.attachSyncedUsage(.init(url: url, localDevice: local,
+                devices: [peer, otherPeer, outside], published: true,
+                excludedDevices: revoke ? [] : [outside], revokedDevices: revoke ? [outside] : []))
+            let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex],
+                modelSubstrings: nil, from: start, to: end, capacitySources: sources, windowStart: start)
+            XCTAssertEqual(usage.requests, 2)
+            XCTAssertEqual(usage.syncedRequests, 2)
+            XCTAssertEqual(usage.tokens, 90)
+            XCTAssertEqual(usage.costMicros, 900)
+            XCTAssertEqual(usage.contributingDevices, [otherPeer])
+            XCTAssertEqual(usage.nextEventAt, end.addingTimeInterval(10))
+        }
+
+        let storedWinners = try db.all(
+            "SELECT device FROM usage_remote_events WHERE native_id = 'shared' AND winner = 1"
+        )
+        XCTAssertEqual(storedWinners.compactMap { $0.first?.text }, [outside])
+    }
+
     func testSyncedQuotaEstimateRequiresCoverageFromEachContributingPeer() async throws {
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("SyncedCapacityCoverage")
         defer { try? FileManager.default.removeItem(at: root) }

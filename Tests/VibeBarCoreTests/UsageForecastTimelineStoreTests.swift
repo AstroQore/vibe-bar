@@ -595,29 +595,29 @@ final class UsageForecastTimelineStoreTests: XCTestCase {
     }
 
     func testNewerSQLiteSchemaInUncheckpointedWALPreservesBothFiles() async throws {
-        let fixture = try XCTUnwrap(TimelineSQLite(url: tempURL))
-        XCTAssertTrue(fixture.exec("""
-            PRAGMA journal_mode=WAL;
-            PRAGMA wal_autocheckpoint=0;
-            PRAGMA user_version=99;
-            CREATE TABLE future_points (value TEXT NOT NULL);
-            INSERT INTO future_points VALUES ('synthetic WAL marker');
-            """))
-        let walURL = URL(fileURLWithPath: tempURL.path + "-wal")
-        let mainBytes = try Data(contentsOf: tempURL)
-        let walBytes = try Data(contentsOf: walURL)
+        let seedURL = tempURL.deletingLastPathComponent().appendingPathComponent("future-seed.sqlite3")
+        let seedWAL = URL(fileURLWithPath: seedURL.path + "-wal")
+        let (mainBytes, walBytes): (Data, Data) = try {
+            let fixture = try XCTUnwrap(TimelineSQLite(url: seedURL))
+            defer { fixture.close() }
+            XCTAssertTrue(fixture.exec("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA wal_autocheckpoint=0;
+                PRAGMA user_version=99;
+                CREATE TABLE future_points (value TEXT NOT NULL);
+                INSERT INTO future_points VALUES ('synthetic WAL marker');
+                """))
+            XCTAssertEqual(fixture.userVersion, 99)
+            return (try Data(contentsOf: seedURL), try Data(contentsOf: seedWAL))
+        }()
         XCTAssertGreaterThan(walBytes.count, 32)
         XCTAssertEqual(Array(mainBytes[60..<64]), [0, 0, 0, 0], "version 99 exists only in the WAL")
 
-        // A read-only transaction prevents the fixture writer from checkpointing
-        // on close. Leave both connections closed before the store opens.
-        let reader = try XCTUnwrap(TimelineSQLite(url: tempURL, readOnly: true))
-        XCTAssertTrue(reader.exec("BEGIN"))
-        XCTAssertEqual(reader.userVersion, 99)
-        fixture.close()
-        reader.close()
-        XCTAssertEqual(try Data(contentsOf: tempURL), mainBytes)
-        XCTAssertEqual(try Data(contentsOf: walURL), walBytes)
+        // Closing a WAL writer can checkpoint. Stage the committed bytes
+        // captured before close, with no connection to the store's fixture.
+        let walURL = URL(fileURLWithPath: tempURL.path + "-wal")
+        try mainBytes.write(to: tempURL)
+        try walBytes.write(to: walURL)
 
         let store = UsageForecastTimelineStore(fileURL: tempURL)
         let initial = await store.allPoints()

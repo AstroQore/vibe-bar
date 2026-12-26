@@ -211,6 +211,8 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
                 ))]
             ))
         }
+        // Join startup maintenance before editing the fixture through another connection.
+        await ledger.optimizeStorage()
         // Rewind to the old shape: one row per session, keys that differ.
         try execute(directory, """
             UPDATE usage_events SET dedupe_key = 'old-' || session_id;
@@ -226,7 +228,8 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         try await upgraded.runReingestMigrationsIfNeeded()
         XCTAssertEqual(try ledgerRows(directory, "SELECT session_id FROM usage_events"), [["a"]])
         XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM ingested_files WHERE tool = 'claude'"), [["0"]])
-        // Once.
+        // Once. The newly opened ledger also schedules startup maintenance.
+        await upgraded.optimizeStorage()
         try execute(directory, "UPDATE usage_events SET dedupe_key = 'old-again'")
         let third = try UsageEventLedger(url: url)
         try await third.runReingestMigrationsIfNeeded()

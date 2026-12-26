@@ -130,6 +130,8 @@ public final class SessionIndexCompactor: @unchecked Sendable {
     private let scratchDirectoryURL: URL
     private let policy: SessionIndexExcerptPolicy
     private let queue: DispatchQueue
+    private let maintenanceGate: SessionIndexMaintenanceGate
+    private let availableDiskBytes: @Sendable (URL) -> Int64
 
     /// Floor between two completed passes. A policy-version change ignores it.
     private let interval: TimeInterval
@@ -144,7 +146,7 @@ public final class SessionIndexCompactor: @unchecked Sendable {
     /// move is to do nothing.
     private static let supportedKitSchemaVersion: Int32 = 5
 
-    public init(
+    public convenience init(
         databaseURL: URL = VibeBarLocalStore.sessionIndexURL,
         stampURL: URL = VibeBarLocalStore.sessionIndexMaintenanceStampURL,
         scratchDirectoryURL: URL = VibeBarLocalStore.sessionIndexScratchDirectoryURL,
@@ -152,12 +154,24 @@ public final class SessionIndexCompactor: @unchecked Sendable {
         interval: TimeInterval = 24 * 60 * 60,
         timeBudget: TimeInterval = 10 * 60
     ) {
+        self.init(databaseURL: databaseURL, stampURL: stampURL, scratchDirectoryURL: scratchDirectoryURL,
+                  policy: policy, interval: interval, timeBudget: timeBudget, maintenanceGate: .shared,
+                  availableDiskBytes: Self.freeDiskBytes(in:))
+    }
+
+    init(
+        databaseURL: URL, stampURL: URL, scratchDirectoryURL: URL, policy: SessionIndexExcerptPolicy,
+        interval: TimeInterval = 24 * 60 * 60, timeBudget: TimeInterval = 10 * 60,
+        maintenanceGate: SessionIndexMaintenanceGate, availableDiskBytes: @escaping @Sendable (URL) -> Int64
+    ) {
         self.databaseURL = databaseURL
         self.stampURL = stampURL
         self.scratchDirectoryURL = scratchDirectoryURL
         self.policy = policy
         self.interval = interval
         self.timeBudget = timeBudget
+        self.maintenanceGate = maintenanceGate
+        self.availableDiskBytes = availableDiskBytes
         self.queue = DispatchQueue(label: "vibebar.session-index-compactor", qos: .utility)
     }
 
@@ -173,13 +187,12 @@ public final class SessionIndexCompactor: @unchecked Sendable {
     /// transactions. A maintenance pass that is due today is equally due in
     /// an hour, so this one simply yields.
     public func compactIfDue(now: Date = Date()) async -> Outcome? {
-        let gate = SessionIndexMaintenanceGate.shared
-        guard await gate.tryAcquire() else { return nil }
+        guard await maintenanceGate.tryAcquire() else { return nil }
         let outcome: Outcome? = await onQueue { [self] in
             guard isDue(now: now) else { return nil }
             return performCompact(now: now)
         }
-        await gate.release()
+        await maintenanceGate.release()
         return outcome
     }
 
@@ -414,7 +427,8 @@ public final class SessionIndexCompactor: @unchecked Sendable {
             // writer can bounce it — the stamp stays unwritten and the next
             // pass tries again.
             let liveBytes = (db.int("PRAGMA page_count") - db.int("PRAGMA freelist_count")) * pageSize
-            guard freeDiskBytes() > liveBytes + 512 * 1_048_576 else { return false }
+            guard availableDiskBytes(databaseURL.deletingLastPathComponent()) > liveBytes + 512 * 1_048_576
+            else { return false }
             guard db.exec("PRAGMA auto_vacuum = INCREMENTAL"), db.exec("VACUUM") else {
                 return false
             }
@@ -429,9 +443,8 @@ public final class SessionIndexCompactor: @unchecked Sendable {
         return true
     }
 
-    private func freeDiskBytes() -> Int64 {
-        let values = try? databaseURL.deletingLastPathComponent()
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    private static func freeDiskBytes(in directory: URL) -> Int64 {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
