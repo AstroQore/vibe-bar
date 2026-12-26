@@ -4,32 +4,21 @@ import Foundation
 public struct APICreditCardProjection: Sendable {
     public struct Row: Identifiable, Equatable, Sendable {
         public let id: String
-        let walletID: String
         public let unit: String
         public let walletNumber: Int?
         public let amount: Decimal
         public let grant: APICreditGrant?
         let breakdown: WalletBreakdown?
 
-        package var canTrackForecast: Bool { grant?.hasStableID == true }
-
-        package var limit: Decimal? { grant?.limit.flatMap { $0 > 0 && !$0.isNaN ? $0 : nil } }
-
-        package func isDisplayed(hidesMoney: Bool) -> Bool {
-            !hidesMoney || limit != nil
-        }
         public let isPending: Bool
-        public let expiresSoon: Bool
     }
 
-    struct WalletBreakdown: Equatable, Sendable {
-        let paid: Decimal
-        let granted: Decimal
+    package struct WalletBreakdown: Equatable, Sendable {
+        package let paid: Decimal
+        package let granted: Decimal
     }
 
     package static let collapsedGrantLimit = 3
-    // Only active grants within the next seven elapsed days get an expiry warning.
-    private static let expiryWarningInterval: TimeInterval = 7 * 24 * 60 * 60
 
     public let rows: [Row]
     /// The next event that can change these rows without a new reading.
@@ -52,8 +41,8 @@ public struct APICreditCardProjection: Sendable {
             let breakdown: WalletBreakdown? = if let paid = entry.wallet.toppedUp, let granted = entry.wallet.granted {
                 WalletBreakdown(paid: paid, granted: granted)
             } else { nil }
-            return Row(id: entry.id, walletID: entry.id, unit: entry.wallet.unit, walletNumber: entry.number, amount: total, grant: nil, breakdown: breakdown,
-                       isPending: false, expiresSoon: false)
+            return Row(id: entry.id, unit: entry.wallet.unit, walletNumber: entry.number, amount: total, grant: nil, breakdown: breakdown,
+                       isPending: false)
         }.sorted {
             let leftPositive = $0.amount > 0
             let rightPositive = $1.amount > 0
@@ -70,15 +59,12 @@ public struct APICreditCardProjection: Sendable {
                 let occurrence = occurrences[grant.id, default: 0]
                 occurrences[grant.id] = occurrence + 1
                 let id = entry.id + ":" + grant.id + (occurrence == 0 ? "" : ":\(occurrence)")
-                let state = grant.state(at: now)
-                let warningDate = grant.expiresAt?.addingTimeInterval(-Self.expiryWarningInterval)
-                let expiresSoon = state == .available && warningDate.map { $0 <= now } == true
                 grantRows.append(Row(
-                    id: id, walletID: entry.id, unit: entry.wallet.unit, walletNumber: entry.number,
+                    id: id, unit: entry.wallet.unit, walletNumber: entry.number,
                     amount: grant.remaining, grant: grant, breakdown: nil,
-                    isPending: state == .pending, expiresSoon: expiresSoon
+                    isPending: grant.state(at: now) == .pending
                 ))
-                changes.append(contentsOf: [grant.startsAt, warningDate, grant.expiresAt].compactMap { $0 })
+                changes.append(contentsOf: [grant.startsAt, grant.expiresAt].compactMap { $0 })
             }
         }
         grantRows.sort {

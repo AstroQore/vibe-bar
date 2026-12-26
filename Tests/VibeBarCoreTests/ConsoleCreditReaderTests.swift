@@ -127,6 +127,22 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertNotNil(wallet.grants.first?.expiresAt)
     }
 
+    func testTypeSafeReasonsNameTheirGrant() throws {
+        let cases: [(String, APICreditGrant.Kind)] = [
+            ("signup_bonus", .promotional), ("signupCredit", .promotional), ("Sign-up bonus", .promotional),
+            ("free_credits", .promotional), ("trial", .promotional), ("PROMO_CODE", .promotional),
+            ("top-up", .purchased), ("topup", .purchased), ("credit purchase", .purchased),
+            ("plan_credit", .subscriptionGrant), ("subscriptionGrant", .subscriptionGrant),
+            ("monthly_credit", .monthly), ("free monthly credits", .monthly),
+            ("adjustment", .other), ("support_credit", .other), ("", .other),
+        ]
+        for (reason, kind) in cases {
+            let data = Data(#"{"billing":{"credits":[{"id":"fixture","reason":"\#(reason)","remaining":1,"amount":5}]}}"#.utf8)
+            let credits = try TypeSafeConsoleCreditReader.parse(data, observedAt: Date(timeIntervalSince1970: 1_800_000_000))
+            XCTAssertEqual(credits.wallets.first?.grants.first?.kind, kind, reason)
+        }
+    }
+
     func testOpenAISessionBearerAndTotals() async throws {
         let reader = OpenAIConsoleCreditReader(http: ConsoleCreditHTTP { request in
             XCTAssertEqual(request.url?.absoluteString, "https://api.openai.com/v1/dashboard/billing/credit_grants")

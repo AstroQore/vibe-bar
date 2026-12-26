@@ -3240,6 +3240,19 @@ usual pace and history. Only their dollar captions come from the grant.
 Privacy mode hides the amounts. Wallet balances stay separate from forecasts,
 local cost and the reset inventory.
 
+A credit with a total has no view of its own. `CreditQuotaRow` turns it into a
+`QuotaBucket` whose reset is the expiry, and each card draws it with the row it
+draws its windows with (`ProviderBucketRow`, `QuotaGroupCard`'s row, the misc
+row). Style the row and both change. Balances sit under `QuotaGroupSection`,
+the heading and separator the bucket groups use: "Subscription credits", then
+one "API balance" group per account or organization, whose currencies are named
+on their rows. On company cards a grant's forecast is `QuotaPaceForecast` over
+its recorded balances (`APICreditForecastStore`). Without a start date it needs
+a day of readings, and until then, or once the balance is a day old, the row
+is a plain bar. A grant expires, so its forecast lines never say "reset"
+(`QuotaForecastRow.endsAtExpiry`). Misc cards forecast
+no quota, so their grants carry neither pace nor forecast.
+
 Usage-limit reset credits are one provider-neutral model, `ResetCredits`
 (`AccountQuota.resetCredits`; Codex from `/wham/rate-limit-reset-credits`,
 Claude from the usage payload's `cedar_ember` block, Grok from
@@ -3319,7 +3332,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.44.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.45.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

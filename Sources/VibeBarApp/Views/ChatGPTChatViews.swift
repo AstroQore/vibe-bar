@@ -186,7 +186,7 @@ struct OpenAICombinedQuotaCard: View {
                                       statusSource: tools.count > 1 ? sourceLabel : nil)
                 }
             }
-            ConsoleCreditResultRows(provider: .openAI, density: density)
+            ProviderConsoleCreditRows(tool: .codex, density: density)
         }
     }
 }
