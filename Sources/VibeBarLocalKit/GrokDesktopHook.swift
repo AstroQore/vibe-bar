@@ -99,9 +99,13 @@ public enum GrokDesktopHook {
     }
 
     static func settingsPrivacy(_ directory: Int32) -> Bool? {
-        struct Privacy: Decodable { let costData: Consent.Cost }
+        struct Privacy: Decodable {
+            struct Cost: Decodable { let privacyModeEnabled: Bool? }
+            let costData: Cost?
+        }
         let data = readFile(directory, "settings.json", maximum: 8 * limit)
-        return (try? JSONDecoder().decode(Privacy.self, from: data))?.costData.privacyModeEnabled
+        guard let settings = try? JSONDecoder().decode(Privacy.self, from: data) else { return nil }
+        return settings.costData?.privacyModeEnabled ?? false
     }
 
     // A failed settings flush must not let an active producer race the final page.
@@ -513,6 +517,10 @@ public enum GrokDesktopHook {
 
     @discardableResult
     package static func erase(home: String, privacyOperation: PrivacyCleanup?) -> Bool {
+        (try? eraseInbox(home: home, privacyOperation: privacyOperation)) ?? false
+    }
+
+    package static func eraseInbox(home: String, privacyOperation: PrivacyCleanup?) throws -> Bool {
         guard privacyOperation == nil || privacyOperation?.home == home else { return false }
         inboxLock.lock()
         defer { inboxLock.unlock() }
@@ -538,6 +546,6 @@ public enum GrokDesktopHook {
             }
             return fsync(fd) == 0 && removed
         }
-        return (try? withPrivacyCleanup(privacyOperation, removeInbox)) ?? false
+        return try withPrivacyCleanup(privacyOperation, removeInbox)
     }
 }

@@ -2077,12 +2077,15 @@ capture against § 8 before committing it — a screenshot is source content.
   Failed marker writes leave the generation invalid. If both durable
   writes fail, retain an exclusive kernel lock where possible, keep the
   app private and surface the existing cost-data error. Crash recovery
-  depends on a durable revocation, marker or private settings value.
+  depends on a durable revocation or marker.
 
-  Startup treats the marker or revoked generation as private and retries
-  discard. Only an explicit resume that owns the current marker ticket can
-  release it after erasing the inbox and accounting stores and persisting
-  privacy off. Resume rotates the generation before removing the marker.
+  A saved privacy setting pauses collection. Startup retries discard with a
+  verified marker and matching authority, and can publish a cleanup ticket
+  after verifying a durable revocation. Unreadable state pauses collection
+  until the next successful read. Only an explicit resume that owns the
+  current marker ticket can release it after erasing the inbox and accounting
+  stores and persisting privacy off. Resume rotates the generation before
+  removing the marker.
   A stale settings file or page cannot reopen collection or commit a
   pre-discard turn. The inbox maintenance lock is independent of consent.
 

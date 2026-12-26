@@ -77,8 +77,11 @@ public final class CostUsageService: ObservableObject {
 
     @discardableResult
     package func updatePrivacyRecovery() -> Bool {
-        let recovery = GrokDesktopHook.privacyRecoveryPending(home: homeDirectory)
+        let observed = GrokDesktopHook.privacyRecoveryPending(home: homeDirectory)
+        let recovery = observed == .pending(nil)
+            ? GrokDesktopHook.recoverRevokedPrivacy(home: homeDirectory) : observed
         if recovery != privacyRecovery { privacyRecovery = recovery }
+        if recovery == .busy { return true }
         if isCostCollectionPaused {
             snapshotLoadGeneration &+= 1
             discardPublishedCosts()
@@ -382,7 +385,9 @@ public final class CostUsageService: ObservableObject {
     public func drainGrokDesktopBeforeDisabling() async -> Bool {
         if updatePrivacyRecovery() {
             guard let operation = privacyRecovery.cleanupOperation else { return false }
-            return GrokDesktopHook.erase(home: homeDirectory, privacyOperation: operation)
+            return (try? await Self.retryPrivacyLock {
+                try GrokDesktopHook.eraseInbox(home: homeDirectory, privacyOperation: operation)
+            }) ?? false
         }
         let settings = costDataSettingsProvider()
         guard !mockProvider(), !DemoMode.isEnabled, let usageLedger,
@@ -806,6 +811,19 @@ public final class CostUsageService: ObservableObject {
         await clearLocalCostData()
     }
 
+    // Resume and final inbox drain can briefly own LOCK_EX. Wait off the
+    // actor for ordinary contention, keeping the same cleanup ticket.
+    package static func retryPrivacyLock<T>(_ action: () async throws -> T) async throws -> T {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while true {
+            do { return try await action() }
+            catch is GrokDesktopHook.PrivacyLockBusy {
+                guard ContinuousClock.now < deadline else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+
     @discardableResult
     private func eraseCostDataStores(_ scope: ClearScope) async -> Bool {
         let operation: GrokDesktopHook.PrivacyCleanup?
@@ -821,18 +839,26 @@ public final class CostUsageService: ObservableObject {
         isErasingCostData = true
         defer { isErasingCostData = false }
 
-        let inboxCleared = GrokDesktopHook.erase(home: homeDirectory, privacyOperation: operation)
         let cleared: Bool
         do {
+            let inboxCleared = try await Self.retryPrivacyLock {
+                try GrokDesktopHook.eraseInbox(home: homeDirectory, privacyOperation: operation)
+            }
             if operation != nil {
                 guard inboxCleared else { throw CancellationError() }
                 try await didErasePrivateInbox?()
             }
-            let historyCleared = try await costHistoryStore.eraseAll(privacyOperation: operation)
-            let snapshotsCleared = try await costSnapshotCache.eraseAll(privacyOperation: operation)
+            let historyCleared = try await Self.retryPrivacyLock {
+                try await costHistoryStore.eraseAll(privacyOperation: operation)
+            }
+            let snapshotsCleared = try await Self.retryPrivacyLock {
+                try await costSnapshotCache.eraseAll(privacyOperation: operation)
+            }
             let ledgerCleared: Bool
             do {
-                try await usageLedger?.eraseAll(privacyOperation: operation)
+                try await Self.retryPrivacyLock {
+                    try await usageLedger?.eraseAll(privacyOperation: operation)
+                }
                 ledgerCleared = true
             } catch is CancellationError {
                 throw CancellationError()
@@ -840,8 +866,10 @@ public final class CostUsageService: ObservableObject {
                 ledgerCleared = false
             }
             let accountingCleared = historyCleared && snapshotsCleared && ledgerCleared
-            let scanCacheCleared = try GrokDesktopHook.withPrivacyCleanup(operation) {
-                CostUsageScanCache.eraseAll(homeDirectory: homeDirectory, includingWitnesses: accountingCleared)
+            let scanCacheCleared = try await Self.retryPrivacyLock {
+                try GrokDesktopHook.withPrivacyCleanup(operation) {
+                    CostUsageScanCache.eraseAll(homeDirectory: homeDirectory, includingWitnesses: accountingCleared)
+                }
             }
             discardPublishedCosts()
             cleared = inboxCleared && accountingCleared && scanCacheCleared
@@ -850,7 +878,7 @@ public final class CostUsageService: ObservableObject {
         }
         if operation != nil {
             updatePrivacyRecovery()
-            if isCostCollectionPaused { privacyCleanupFailed = !cleared }
+            if isCostCollectionPaused && privacyRecovery != .busy { privacyCleanupFailed = !cleared }
         }
         return cleared
     }

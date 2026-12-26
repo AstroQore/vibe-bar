@@ -32,6 +32,7 @@ extension GrokDesktopHook {
     public enum PrivacyRecovery: Equatable, Sendable {
         case inactive
         case pending(PrivacyCleanup?)
+        case busy
         case unknown
 
         package var cleanupOperation: PrivacyCleanup? {
@@ -40,9 +41,12 @@ extension GrokDesktopHook {
         }
     }
 
+    package struct PrivacyLockBusy: Error {}
+
     private static let transitions = NSLock()
     static let gate = NSLock()
     nonisolated(unsafe) static var epochs: [String: UInt64] = [:]
+    nonisolated(unsafe) private static var beginningPrivacy: Set<String> = []
     // Retain an exclusive flock as a last resort if both durable writes fail.
     nonisolated(unsafe) private static var failed: [String: Int32] = [:]
 
@@ -127,9 +131,16 @@ extension GrokDesktopHook {
         }
     }
 
+    private static func localRecovery(_ home: String) -> PrivacyRecovery? {
+        gate.withLock {
+            if beginningPrivacy.contains(home) { return .busy }
+            return failed[home] == nil ? nil : .unknown
+        }
+    }
+
     private static func recovery(home: String, directory: Int32, authority fd: Int32) -> PrivacyRecovery {
-        guard gate.withLock({ failed[home] == nil }), settingsPrivacy(directory) != nil,
-              let generation = authorityGeneration(fd) else { return .unknown }
+        if let local = localRecovery(home) { return local }
+        guard settingsPrivacy(directory) != nil, let generation = authorityGeneration(fd) else { return .unknown }
 
         if absent(directory, privacyMarker) {
             // Revocation alone blocks collection. With no marker UUID there
@@ -137,15 +148,15 @@ extension GrokDesktopHook {
             return generation == .revoked ? .pending(nil) : .inactive
         }
         let data = readFile(directory, privacyMarker, maximum: 36)
-        guard let marker = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return .unknown }
-        // The marker can outlive the generation write if a transition was
-        // interrupted. Both values belong to this observation and must match
-        // again before any store is touched.
+        guard let marker = UUID(uuidString: String(decoding: data, as: UTF8.self)),
+              generation == .active(marker) || generation == .revoked else { return .unknown }
+        // The marker identifies the cleanup even if a crash left the
+        // authority revoked. Both values must match again before every step.
         return .pending(PrivacyCleanup(home: home, marker: marker, generation: generation))
     }
 
     public static func privacyRecoveryPending(home: String) -> PrivacyRecovery {
-        guard gate.withLock({ failed[home] == nil }) else { return .unknown }
+        if let local = localRecovery(home) { return local }
         let directory = directory(home)
         guard directory >= 0 else { return .unknown }
         defer { close(directory) }
@@ -155,16 +166,35 @@ extension GrokDesktopHook {
         let fd = authority(directory, create: false)
         guard fd >= 0 else { return .unknown }
         defer { close(fd) }
-        guard lockFile(fd, LOCK_SH | LOCK_NB) else { return .unknown }
+        guard lockFile(fd, LOCK_SH | LOCK_NB) else { return errno == EWOULDBLOCK ? .busy : .unknown }
         return recovery(home: home, directory: directory, authority: fd)
+    }
+
+    // Revocation itself is durable evidence of privacy. Give an interrupted
+    // revocation a marker UUID before scheduling cleanup, under the resume lock.
+    package static func recoverRevokedPrivacy(home: String) -> PrivacyRecovery {
+        let directory = directory(home)
+        guard directory >= 0 else { return .unknown }
+        defer { close(directory) }
+        let fd = authority(directory, create: false)
+        guard fd >= 0 else { return .unknown }
+        defer { close(fd) }
+        guard lockFile(fd, LOCK_EX | LOCK_NB) else { return errno == EWOULDBLOCK ? .busy : .unknown }
+        let state = recovery(home: home, directory: directory, authority: fd)
+        guard state == .pending(nil) else { return state }
+        let marker = UUID()
+        guard publish(marker, in: directory, as: privacyMarker) else { return .unknown }
+        return .pending(PrivacyCleanup(home: home, marker: marker, generation: .revoked))
     }
 
     public static func beginPrivacy(home: String) -> PrivacyOperation? {
         transitions.withLock {
             let retained = gate.withLock { () -> Int32 in
+                beginningPrivacy.insert(home)
                 epochs[home, default: 0] &+= 1
                 return failed.updateValue(-1, forKey: home) ?? -1
             }
+            defer { _ = gate.withLock { beginningPrivacy.remove(home) } }
             let directory = directory(home)
             guard directory >= 0 else {
                 if retained >= 0 { gate.withLock { failed[home] = retained } }
@@ -224,9 +254,13 @@ extension GrokDesktopHook {
         let fd = authority(directory, create: false)
         guard fd >= 0 else { throw CancellationError() }
         defer { close(fd) }
-        guard lockFile(fd, LOCK_SH | LOCK_NB),
-              recovery(home: operation.home, directory: directory, authority: fd) == .pending(operation)
-        else { throw CancellationError() }
+        guard lockFile(fd, LOCK_SH | LOCK_NB) else {
+            if errno == EWOULDBLOCK { throw PrivacyLockBusy() }
+            throw CancellationError()
+        }
+        let state = recovery(home: operation.home, directory: directory, authority: fd)
+        if state == .busy { throw PrivacyLockBusy() }
+        guard state == .pending(operation) else { throw CancellationError() }
         return try body()
     }
 

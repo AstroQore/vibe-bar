@@ -1072,8 +1072,10 @@ final class AppEnvironment: ObservableObject {
         if enabled {
             var paused = settingsStore.settings
             paused.costData.privacyModeEnabled = true
-            let saved = (try? GrokDesktopHook.whilePrivate(operation.cleanup) {
-                settingsStore.flush(paused)
+            let saved = (try? await CostUsageService.retryPrivacyLock {
+                try GrokDesktopHook.whilePrivate(operation.cleanup) {
+                    settingsStore.flush(paused)
+                }
             }) == true
             if saved { settingsStore.adoptFlushedPrivacySettings(paused) }
             let cleared = await costService.clearPrivateCostData(operation: operation.cleanup)

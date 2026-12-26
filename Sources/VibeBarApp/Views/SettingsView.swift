@@ -396,7 +396,8 @@ struct SettingsView: View {
                                 }
                             }
                         ))
-                        .disabled(changingCostPrivacy)
+                        .disabled(changingCostPrivacy || costService.privacyRecovery == .unknown
+                                  || costService.privacyRecovery == .busy)
                         if !costService.isCostCollectionPaused, !costRecoveryWarnings.isEmpty {
                             costRecoveryNotice
                         }
@@ -407,6 +408,10 @@ struct SettingsView: View {
                                 Label(L10n.Settings.rescanCostLogs, systemImage: "arrow.triangle.2.circlepath")
                             }
                             .disabled(costService.isCostCollectionPaused)
+                            if costService.privacyRecovery == .unknown {
+                                Button(L10n.Common.retry) { environment.refreshCostUsage() }
+                                    .disabled(costService.isRefreshing)
+                            }
                             Button(role: .destructive) {
                                 confirmCostDataClear = true
                             } label: {
@@ -431,7 +436,8 @@ struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        if settingsStore.settings.costData.privacyModeEnabled {
+                        if settingsStore.settings.costData.privacyModeEnabled
+                            || costService.privacyRecovery.cleanupOperation != nil {
                             Text(L10n.Settings.privacyModeDetail)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
