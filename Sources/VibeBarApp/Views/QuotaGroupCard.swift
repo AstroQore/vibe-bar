@@ -634,7 +634,9 @@ struct QuotaGroupCard: View {
             }
             Text(SubscriptionWindowProgress.summary(
                 usedPercent: used,
-                resetAt: bucket.notStarted ? nil : bucket.resetAt,
+                // A grant past its expiry has no reset coming. Until the card
+                // drops it, only the figure is left to say.
+                resetAt: bucket.notStarted || (item.credit != nil && isExpired) ? nil : bucket.resetAt,
                 rawWindowSeconds: bucket.rawWindowSeconds,
                 displayMode: mode,
                 now: now

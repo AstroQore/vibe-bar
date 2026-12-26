@@ -68,6 +68,16 @@ final class APICreditForecastTests: XCTestCase {
         XCTAssertEqual(misc.bucket.usedPercent, row.bucket.usedPercent)
     }
 
+    /// What tells the row its credit is over, from the expiry on.
+    func testCreditIsExpiredFromItsExpiry() throws {
+        let cloud = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 50, remainingUSD: 30, resetsAt: nil, expiresAt: now)
+        let row = try XCTUnwrap(CreditQuotaRow(cloud: cloud))
+        for (offset, expired) in [(-1.0, false), (0, true), (1, true)] {
+            guard case .reset(let status) = row.deadline(now: now.addingTimeInterval(offset)) else { return XCTFail("Expected an expiry") }
+            XCTAssertEqual(status.isExpired, expired, "\(offset)")
+        }
+    }
+
     func testCloudCreditIsAStandardRow() throws {
         let cloud = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 50, remainingUSD: 30, resetsAt: nil,
                                                   expiresAt: now.addingTimeInterval(day))
