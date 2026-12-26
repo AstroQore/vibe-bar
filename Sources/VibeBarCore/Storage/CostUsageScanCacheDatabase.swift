@@ -500,14 +500,11 @@ final class CostUsageScanCacheDatabase {
                 header.historyEvidenceLost = true
             }
             if expected.geminiCoverageLost == true {
-                if header.coveredSessions != nil, header.geminiCoverageLost != true {
-                    // A witness says a cache once existed. The readable legacy
-                    // coverage is still evidence for suppressing telemetry.
-                    header.geminiCoverageLost = nil
-                } else {
-                    header.coveredSessions = nil
-                    header.geminiCoverageLost = true
-                }
+                // A leftover legacy file can predate later SQLite coverage.
+                // Import its entries, but only a surviving checkpoint can
+                // prove the full set after evidence of database loss.
+                header.coveredSessions = nil
+                header.geminiCoverageLost = true
             }
             header.importedLegacy = reader.generation
             guard commit(header) else { return .deferred }

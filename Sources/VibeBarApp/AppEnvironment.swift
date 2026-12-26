@@ -461,9 +461,12 @@ final class AppEnvironment: ObservableObject {
             .sink { [weak self] snapshot in
                 guard let self else { return }
                 let costData = snapshot.costData
-                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled) {
+                let hookPrivacyApplied = GrokDesktopHook.privacyChanged(
+                    home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled
+                ) {
                     self.settingsStore.flush(snapshot)
                 }
+                if !hookPrivacyApplied { SafeLog.warn("Grok desktop inbox privacy cleanup is incomplete") }
                 Task { @MainActor [weak self] in
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {

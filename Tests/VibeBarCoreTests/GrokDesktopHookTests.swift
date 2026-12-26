@@ -217,6 +217,55 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertEqual(records.map(\.turn.generation_id), ["after-privacy"])
     }
 
+    func testPrivacyFencesReceiverWhileAnotherReaderHoldsInbox() throws {
+        try enable()
+        try invoke(payload("before-privacy"))
+        let fd = Darwin.open(base.path, O_DIRECTORY | O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_SH), 0)
+        defer { GrokDesktopHook.privacyChanged(home: home.path, enabled: false) }
+
+        XCTAssertFalse(GrokDesktopHook.privacyChanged(home: home.path, enabled: true))
+        try invoke(payload("while-private"))
+        XCTAssertFalse(GrokDesktopHook.pending(home: home.path + "/.").complete)
+
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        XCTAssertTrue(GrokDesktopHook.privacyChanged(home: home.path, enabled: false))
+        try invoke(payload("after-privacy"))
+        let records = GrokDesktopHook.pending(home: home.path).records
+        XCTAssertEqual(records.map(\.turn.generation_id), ["after-privacy"])
+    }
+
+    func testPrivacyRetainsDirectoryLockWhenFenceCannotBeWritten() throws {
+        try enable()
+        try invoke(payload("before-privacy"))
+        let fileManager = FileManager.default
+        let inbox = base.appendingPathComponent(GrokDesktopHook.file)
+        try fileManager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: base.path)
+        defer {
+            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: base.path)
+            GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
+        }
+
+        XCTAssertFalse(GrokDesktopHook.privacyChanged(home: home.path, enabled: true))
+        let otherInstance = home.path + "/."
+        XCTAssertFalse(GrokDesktopHook.pending(home: otherInstance).complete)
+        XCTAssertThrowsError(try GrokDesktopHook.commit(home: otherInstance, epoch: GrokDesktopHook.epoch(otherInstance)) {
+            XCTFail("another instance must not commit with stale on-disk consent")
+        })
+        XCTAssertFalse(GrokDesktopHook.privacyChanged(home: home.path, enabled: false))
+        XCTAssertFalse(GrokDesktopHook.pending(home: otherInstance).complete)
+        XCTAssertTrue(fileManager.fileExists(atPath: inbox.path))
+
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: base.path)
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).complete)
+        XCTAssertFalse(fileManager.fileExists(atPath: inbox.path))
+        try invoke(payload("after-discard"))
+        let records = GrokDesktopHook.pending(home: home.path).records
+        XCTAssertEqual(records.map(\.turn.generation_id), ["after-discard"])
+    }
+
     func testFailedPrivacyDiscardBlocksCollectionUntilScannerRetries() throws {
         try enable()
         try invoke(payload("before-privacy"))

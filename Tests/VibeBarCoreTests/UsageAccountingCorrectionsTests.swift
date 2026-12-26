@@ -513,7 +513,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(summary.realTotalTokens, 1_100)
     }
 
-    func testGeminiMigratesReadableCoverageWithWitnessAndNoDatabase() async throws {
+    func testGeminiWithholdsTelemetryWhenLeftoverLegacyCoverageIsStale() async throws {
         let covered = #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"covered","model":"gemini-2.5-flash","input_token_count":2000,"output_token_count":100,"prompt_id":"p"}}"#
         let uncovered = #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"other","model":"gemini-2.5-flash","input_token_count":300,"output_token_count":100,"prompt_id":"q"}}"#
         let telemetry = try write([covered], to: ".gemini/telemetry.log")
@@ -523,31 +523,38 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         ], to: ".gemini/tmp/h/chats/session-1.jsonl")
         let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GeminiLegacyWitness")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let initial = try await scan(.gemini, sink: ledger)
-        XCTAssertEqual(initial.allTimeTokens, 1_100)
-
         var old = CostUsageScanCache()
-        old.coveredSessions = ["covered"]
+        old.coveredSessions = ["older"]
+        let legacyData = try JSONEncoder().encode(old)
         let legacy = CostUsageScanCache.legacyFileURL(homeDirectory: home.path, tool: .gemini)
         let sqlite = CostUsageScanCache.fileURL(homeDirectory: home.path, tool: .gemini)
         let witness = sqlite.deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("scan-cache-gemini.seen")
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try legacyData.write(to: legacy)
+        let initial = try await scan(.gemini, sink: ledger)
+        XCTAssertEqual(initial.allTimeTokens, 1_100)
         XCTAssertTrue(FileManager.default.fileExists(atPath: witness.path))
-        try JSONEncoder().encode(old).write(to: legacy)
+        XCTAssertEqual(Set(CostUsageScanCache.load(homeDirectory: home.path, tool: .gemini).coveredSessions ?? []),
+                       ["older", "covered"])
+        // Model an old JSON copy that survived the migration's best-effort cleanup.
+        try legacyData.write(to: legacy)
         try FileManager.default.removeItem(at: sqlite)
         try FileManager.default.removeItem(at: chat)
         try Data([covered, uncovered].joined(separator: "\n").utf8).write(to: telemetry)
 
         for _ in 0..<2 {
             let snapshot = await CostUsageScanner.scan(tool: .gemini, homeDirectory: home.path, now: now, eventSink: ledger)
-            XCTAssertEqual(snapshot?.allTimeTokens, 400)
-            XCTAssertEqual(snapshot?.scanCoverage?.isComplete, false)
+            XCTAssertNil(snapshot, "legacy coverage omits the chat already counted in the ledger")
+            let complete = await ledger.quotaCapacityScanIsComplete(for: .gemini)
+            XCTAssertFalse(complete)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
-        XCTAssertEqual(CostUsageScanCache.recoveryWarnings(homeDirectory: home.path), [.historyEvidenceLost])
+        XCTAssertEqual(CostUsageScanCache.recoveryWarnings(homeDirectory: home.path),
+                       [.geminiCoverageLost, .historyEvidenceLost])
         let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
-        XCTAssertEqual(summary.requests, 2)
-        XCTAssertEqual(summary.realTotalTokens, 1_500)
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_100)
     }
 
     func testGeminiDeferredMigrationDoesNotRecountDeletedChat() async throws {

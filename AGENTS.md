@@ -580,8 +580,10 @@ evidence for history corrections and Gemini CLI chat/telemetry deduplication.
 Each sibling `scan-cache-<tool>.seen` marker records that a scan cache has
 existed. A marker with a missing database triggers lossy recovery. History
 corrections pause when earlier scan evidence is lost. Gemini CLI also
-withholds new snapshots if it cannot recover the covered-session set from
-a readable cache. Quit the app before backing up or restoring the cache
+withholds new snapshots if its SQLite coverage cannot be recovered. A
+leftover legacy JSON can predate later scans and cannot prove full coverage
+once a SQLite generation is known to have been lost. Quit the app before
+backing up or restoring the cache
 directory and its matching markers as one set. To start over, use
 **Settings → Cost Data → Clear cost data**, then **Rescan cost logs**.
 Rebuilt history is limited to usage still present in local logs.
@@ -2068,7 +2070,9 @@ capture against § 8 before committing it — a screenshot is source content.
   discards the inbox immediately. Processes in privacy mode hold a shared
   lock on the on-disk discard marker. The marker blocks the receiver and
   reader until the last privacy owner releases it and a discard succeeds.
-  The scanner retries an unfinished discard before reading. On receipt days
+  If consent and the marker cannot be saved, a running privacy owner holds
+  the inbox directory lock until discard succeeds. The scanner retries an
+  unfinished discard before reading. On receipt days
   max-merge CLI tokens and cost separately, replacing only the saved desktop
   share, even when the new share is zero and the daily series omits that day.
   Import complete interrupted writes and quarantine up
