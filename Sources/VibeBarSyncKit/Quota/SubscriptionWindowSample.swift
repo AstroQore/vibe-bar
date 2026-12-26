@@ -39,6 +39,9 @@ public struct SubscriptionWindowSample: Codable, Hashable, Sendable {
     public var windowStart: Date?
     public var rawWindowSeconds: Int?
     public var peakUsedPercent: Double
+    /// Present only when post-close conflicts raised the published peak.
+    /// A rewind replays those conflicts from this pre-close value.
+    package var peakBeforeConflicts: Double?
     public var lastUsedPercent: Double
     public var observationCount: Int
     public var firstSeenAt: Date

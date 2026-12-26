@@ -220,8 +220,35 @@ public actor SubscriptionHistoryStore {
                     continue
                 }
                 if rewind.at <= checkpoint.through {
-                    let before = Date(timeIntervalSinceReferenceDate: rewind.at.timeIntervalSinceReferenceDate.nextDown)
-                    checkpoint = Checkpoint(through: before, open: nil)
+                    // Replay the closing observation too. A successor depends on
+                    // lookahead, excluded readings and gaps, not just that row.
+                    let last = positions.map { storage.samples[$0] }
+                        .filter { ($0.completedAt ?? .distantFuture) < rewind.at }
+                        .max { ($0.completedAt ?? .distantPast) < ($1.completedAt ?? .distantPast) }
+                    let start = last?.completedAt ?? .distantPast
+                    let ignored = checkpoint.ignoredFuture
+                    if let last, last.derivedAt == start, let end = last.resetDetails?.previousResetAt,
+                       rows.contains(where: { $0.at == start && !$0.rolling && ignored?.contains($0.id) != true }) {
+                        // The overlap may omit the true peak. Keep the saved
+                        // floor, excluding only documented conflict increases.
+                        // The tail will reapply any surviving conflicts.
+                        let floor = last.peakBeforeConflicts ?? last.peakUsedPercent
+                        let retained = rows.filter {
+                            $0.at >= last.firstSeenAt && $0.at <= last.lastSeenAt && ignored?.contains($0.id) != true
+                        }
+                        let peak = Self.derive(seed: nil, readings: retained, receipts: []).last?.peakUsedPercent
+                        let prior = SubscriptionWindowSample(
+                            accountId: last.accountId, tool: last.tool, bucketId: last.bucketId,
+                            windowEnd: end, windowStart: last.windowStart, rawWindowSeconds: last.rawWindowSeconds,
+                            peakUsedPercent: max(floor, peak ?? 0, last.lastUsedPercent),
+                            lastUsedPercent: last.lastUsedPercent,
+                            observationCount: last.observationCount, firstSeenAt: last.firstSeenAt,
+                            lastSeenAt: last.lastSeenAt)
+                        checkpoint = Checkpoint(through: prior.lastSeenAt, open: prior, ignoredFuture: ignored)
+                    } else {
+                        // Keep legacy or compacted boundaries frozen.
+                        checkpoint = Checkpoint(through: start, open: nil, ignoredFuture: ignored)
+                    }
                 }
             }
             if !corrections.isEmpty {
