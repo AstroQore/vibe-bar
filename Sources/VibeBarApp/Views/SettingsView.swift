@@ -165,6 +165,7 @@ struct SettingsView: View {
     private let costRetentionOptions = CostDataSettings.retentionOptions
     @State private var confirmCostDataClear = false
     @State private var costDataClearResult: Bool?
+    @State private var changingCostPrivacy = false
     @State private var costRecoveryWarnings: Set<CostUsageScanCache.RecoveryWarning> = []
 
     private var costRecoveryNotice: some View {
@@ -380,8 +381,21 @@ struct SettingsView: View {
                         Text(L10n.Settings.keepHistoryDetail)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Toggle(L10n.Settings.privacyMode, isOn: $settingsStore.settings.costData.privacyModeEnabled)
-                        if !settingsStore.settings.costData.privacyModeEnabled, !costRecoveryWarnings.isEmpty {
+                        Toggle(L10n.Settings.privacyMode, isOn: Binding(
+                            get: {
+                                switch costService.privacyRecovery {
+                                case .pending, .interruptedResume: return true
+                                default: return settingsStore.settings.costData.privacyModeEnabled
+                                }
+                            },
+                            set: { enabled in
+                                changeCostPrivacy { await environment.setCostPrivacy(enabled) }
+                            }
+                        ))
+                        .disabled(changingCostPrivacy || costService.privacyRecovery == .unknown
+                                  || costService.privacyRecovery == .busy
+                                  || costService.privacyRecovery == .transitioning)
+                        if !costService.isCostCollectionPaused, !costRecoveryWarnings.isEmpty {
                             costRecoveryNotice
                         }
                         HStack {
@@ -390,7 +404,16 @@ struct SettingsView: View {
                             } label: {
                                 Label(L10n.Settings.rescanCostLogs, systemImage: "arrow.triangle.2.circlepath")
                             }
-                            .disabled(settingsStore.settings.costData.privacyModeEnabled)
+                            .disabled(costService.isCostCollectionPaused)
+                            if costService.privacyRecovery == .unknown || costService.privacyRecovery == .busy {
+                                Button(L10n.Common.retry) { environment.refreshCostUsage() }
+                                    .disabled(costService.isRefreshing)
+                            } else if costService.privacyRecovery == .failedTransition {
+                                Button(L10n.Common.retry) {
+                                    changeCostPrivacy { await environment.retryCostPrivacyTransition() }
+                                }
+                                .disabled(changingCostPrivacy)
+                            }
                             Button(role: .destructive) {
                                 confirmCostDataClear = true
                             } label: {
@@ -408,13 +431,16 @@ struct SettingsView: View {
                         if costService.isClearingLocalCostData {
                             ProgressView(L10n.Settings.clearCostData)
                                 .font(.caption)
-                        } else if let costDataClearResult {
-                            Label(costDataClearResult ? L10n.Common.done : L10n.Error.unknown,
-                                  systemImage: costDataClearResult ? "checkmark.circle" : "exclamationmark.triangle")
+                        } else if costDataClearResult != nil || costService.privacyCleanupFailed {
+                            let succeeded = costDataClearResult == true && !costService.privacyCleanupFailed
+                            Label(succeeded ? L10n.Common.done : L10n.Error.unknown,
+                                  systemImage: succeeded ? "checkmark.circle" : "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        if settingsStore.settings.costData.privacyModeEnabled {
+                        if settingsStore.settings.costData.privacyModeEnabled
+                            || costService.privacyRecovery.cleanupOperation != nil
+                            || costService.privacyRecovery == .interruptedResume {
                             Text(L10n.Settings.privacyModeDetail)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -754,6 +780,16 @@ struct SettingsView: View {
         default:
             if seconds % 60 == 0 { return "\(seconds / 60) minutes" }
             return "\(seconds)s"
+        }
+    }
+
+    private func changeCostPrivacy(_ operation: @escaping @MainActor () async -> Bool) {
+        changingCostPrivacy = true
+        costDataClearResult = nil
+        Task {
+            let completed = await operation()
+            if !completed { costDataClearResult = false }
+            changingCostPrivacy = false
         }
     }
 

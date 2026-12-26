@@ -206,8 +206,8 @@ final class MCPController: ObservableObject, MCPDataSource {
                     let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
                     result[bucket.id] = quotaService.historyByAccountBucket[key]?.first(where: \.isCompleted)
                 } : [:],
-                includeCreditAmounts: !environment.settingsStore.settings.costData.privacyModeEnabled,
-                capacityPrivacyMode: includeForecast && environment.settingsStore.settings.costData.privacyModeEnabled,
+                includeCreditAmounts: !environment.costService.isCostCollectionPaused,
+                capacityPrivacyMode: includeForecast && environment.costService.isCostCollectionPaused,
                 source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
                     ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
                         ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
@@ -346,7 +346,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     // MARK: - MCPDataSource: cost
 
     func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? {
-        guard let environment, !environment.settingsStore.settings.costData.privacyModeEnabled else { return nil }
+        guard let environment, !environment.costService.isCostCollectionPaused else { return nil }
         let members = environment.deviceSync.presentation.status.details
         guard !members.isEmpty || selection != .all else { return nil }
         return await environment.usageLedger?.usageDeviceIDs(selection)
@@ -362,7 +362,7 @@ final class MCPController: ObservableObject, MCPDataSource {
             environment.costService.deviceScopedSnapshot(for: $0, devices: devices, localID: local)
         }
         return MCPCostSnapshotsDTO(generatedAt: Date(),
-            privacyModeEnabled: environment.settingsStore.settings.costData.privacyModeEnabled,
+            privacyModeEnabled: environment.costService.isCostCollectionPaused,
             tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)), devices: await usageDeviceIDs(devices))
     }
 
@@ -381,7 +381,7 @@ final class MCPController: ObservableObject, MCPDataSource {
             .compactMap { environment.costService.snapshot(for: $0) }
         return MCPCostSnapshotsDTO(
             generatedAt: Date(),
-            privacyModeEnabled: environment.settingsStore.settings.costData.privacyModeEnabled,
+            privacyModeEnabled: environment.costService.isCostCollectionPaused,
             tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:))
         )
     }
@@ -747,8 +747,8 @@ final class MCPController: ObservableObject, MCPDataSource {
         guard let environment, let ledger = environment.usageLedger else { return nil }
         let store = environment.settingsStore
         let settings = store.settings
-        let target = CursorAccountEventsProbe.Backfill(ledger: ledger) { @MainActor [weak store] in
-            guard let store else { return false }
+        let target = CursorAccountEventsProbe.Backfill(ledger: ledger) { @MainActor [weak store, weak environment] in
+            guard let store, let environment, !environment.costService.isCostCollectionPaused else { return false }
             let current = store.settings
             return current.mcpServer.enabled && current.mcpServer.allowRefreshTools
                 && current.isCoreProviderVisible(.cursor) && current.costData == settings.costData

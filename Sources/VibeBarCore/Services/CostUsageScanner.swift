@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 import SQLite3
 import AgentSessionKit
 
@@ -1915,7 +1916,7 @@ public enum CostUsageScanner {
 
     private static func drainGrokDesktop(
         homeDirectory: String, now: Date, cutoff: Date?, pricing: CostPricingContext,
-        eventSink: (any CostUsageEventSink)?, epoch: UInt64, version: Int,
+        eventSink: (any CostUsageEventSink)?, epoch: GrokDesktopHook.Epoch, version: Int,
         initial: CostAggregator, cliTurns: Set<String>, summarize: Bool
     ) async -> (aggregator: CostAggregator, days: [Date: DailyCostPoint], hasDesktop: Bool, complete: Bool) {
         var aggregator = initial
@@ -1957,6 +1958,13 @@ public enum CostUsageScanner {
                 }
             }
         } while cursor != 0 && !Task.isCancelled
+        if hasDesktop || !desktopDays.isEmpty {
+            do {
+                try GrokDesktopHook.commit(home: homeDirectory, epoch: epoch, requireEnabled: false) {}
+            } catch {
+                return (initial, [:], false, false)
+            }
+        }
         return (aggregator, desktopDays, hasDesktop, complete && cursor == 0 && !Task.isCancelled)
     }
 
