@@ -338,6 +338,58 @@ final class SourceReplacementTests: XCTestCase {
         return (ledger, directory)
     }
 
+    func testCloudSourcePreviewFloorMigration() async throws {
+        for local in [false, true] {
+            let (_, directory) = try UsageLedgerFixtures.makeLedger("CloudPreview")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try execute(directory, """
+                INSERT INTO ledger_meta VALUES('detail_floor_day:cursor','2026-10-31');
+                INSERT INTO cursor_cloud_ids VALUES('cloud','2026-10-01','cursor-cloud-v1-cursor-2026-10-01');
+                INSERT INTO usage_daily_rollups(day,tool,harness,model,requests)
+                VALUES('2026-10-01','cursor','grokBuild','grok-test',1);
+                """)
+            if local {
+                try execute(directory, """
+                    INSERT INTO usage_daily_rollups(day,tool,harness,model,requests)
+                    VALUES('2026-10-02','cursor','cursor','local',1);
+                    """)
+            }
+            let ledger = try UsageEventLedger(url: directory.appendingPathComponent("usage_events.sqlite3"))
+            let floor = try await ledger.detailFloorDay(for: .cursor)
+            XCTAssertEqual(floor, local ? "2026-10-31" : nil)
+            XCTAssertEqual(try ledgerRows(directory, """
+                SELECT value FROM ledger_meta WHERE key='detail_floor_day:cursor_cloud'
+                """), [["2026-10-31"]])
+        }
+    }
+
+    func testCloudSourceRebuild() async throws {
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        let at = now.addingTimeInterval(-100)
+        let (ledger, directory) = try await pendingRebuildLedger("CloudRebuild", tool: .grok, floor: now, rollups: [])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let window = try await ledger.cloudWindow(account: "one", now: now, retentionDays: 90)
+        let range = try XCTUnwrap(window.ranges.first)
+        let events = try ["cursor", "grok-chat"].map { product in
+            let data = Data(CursorCostUsageFetcherTests.billingRow(product, product).utf8)
+            let row = try JSONDecoder().decode(CursorBillingItemsPage.Item.self, from: data)
+            return try XCTUnwrap(CursorCloudEvent(row, account: window.account, range: range, clock: .init()))
+        }
+        _ = try await ledger.commitCloud(events, window: window)
+        try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+        try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 1, sourceKey: "grok-s1", [
+            event(at, input: 20, model: "grok-build", messageId: "t1")
+        ]))
+        await ledger.scanPassFinished(tool: .grok, complete: false)
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        let pending = try await ledger.summary(filter)
+        XCTAssertEqual(pending.freshInput, 2)
+        await ledger.scanPassFinished(tool: .grok, complete: true)
+        let published = try await ledger.summary(filter)
+        XCTAssertEqual(published.freshInput, 21)
+        XCTAssertEqual(published.requests, 2)
+    }
+
     /// Cursor and Grok Bot history folded under `tool = 'grok'` is not Grok
     /// Build's to rebuild: a rebuild replaces only Grok Build's own-harness
     /// rows, and leaves a whole day alone when its Grok Build rows hold a

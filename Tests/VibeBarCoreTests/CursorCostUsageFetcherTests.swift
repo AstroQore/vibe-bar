@@ -1152,7 +1152,7 @@ private final class CursorStalledPageURLProtocol: URLProtocol {
 }
 
 extension CursorCostUsageFetcherTests {
-    private static func billingRow(_ id: String, _ product: String, at time: Int = 1_899_999_900) -> String {
+    static func billingRow(_ id: String, _ product: String, at time: Int = 1_899_999_900) -> String {
         """
         {"billingItemId":"\(id)","product":"\(product)","eventTime":\(time),"chargeCategory":"usage",
          "displayExtras":{"model":"grok-test"},"totalTokens":"10",
@@ -1282,6 +1282,46 @@ extension CursorCostUsageFetcherTests {
             _ = try await ledger.commitCloud([], window: later)
             XCTFail("A queued response survived erase")
         } catch is CancellationError {}
+    }
+
+    func testCloudSourceIsolation() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudIsolation")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = CursorAppAuthTests.fixtureNow
+        let at = now.addingTimeInterval(-100)
+        let day = await ledger.dayString(for: at)
+        CursorCostStubURLProtocol.handler = { _ in
+            Self.response("{\"data\":[\(Self.billingRow("editor", "cursor"))]}")
+        }
+        let result = await cloudRun(ledger)
+        XCTAssertEqual(result.importedEvents, 1)
+        for folded in [false, true] {
+            if folded {
+                try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+            }
+            let hours = try await ledger.syncHourRevisions()
+            let legacy = try await ledger.syncLegacyDays(before: 0, fallback: [
+                .init(tool: .cursor, day: day, tokens: 42, micros: 7)
+            ], hours: hours)
+            XCTAssertEqual(legacy.count, 1, "folded=\(folded)")
+            let range = DateInterval(start: at.addingTimeInterval(-600), duration: 1200)
+            for tools: [ToolType]? in [nil, [.cursor], [.grok]] {
+                let filter = UsageQueryFilter(range: range, tools: tools, harnesses: [.grokBuild])
+                let hourly = try await ledger.supportsHourlyTrend(filter)
+                XCTAssertEqual(hourly, !folded || tools == [.grok], "tools=\(String(describing: tools))")
+            }
+        }
+        let floor = try await ledger.detailFloorDay(for: .cursor)
+        XCTAssertNil(floor)
+        let event = UsageLedgerFixtures.event(date: at, sourceKey: "cursor-event-v1-first", harness: .cursor)
+        try await ledger.ingest(UsageLedgerFixtures.batch(tool: .cursor, events: [.init(event: event, costUSD: 1)]))
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.freshInput, 1000)
+        let hours = try await ledger.syncHourRevisions()
+        let legacy = try await ledger.syncLegacyDays(before: 0, fallback: [
+            .init(tool: .cursor, day: day, tokens: 42, micros: 7)
+        ], hours: hours)
+        XCTAssertTrue(legacy.isEmpty)
     }
 
     func testCloudLatePageCanFillAnAlreadyFoldedDay() async throws {

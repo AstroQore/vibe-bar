@@ -469,6 +469,27 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard Self.migrateCursorToolRows(database) else {
             throw UsageLedgerError.open
         }
+        // Earlier preview builds advanced the file floor on cloud imports.
+        // Preserve a real file floor, including one backed only by rollups.
+        if storedMetaValue(database, CursorCloud.floorKey) == nil,
+           storedMetaValue(database, floorKeyPrefix + "cursor") != nil {
+            let split = """
+                BEGIN IMMEDIATE;
+                INSERT OR IGNORE INTO ledger_meta(key,value)
+                    SELECT '\(CursorCloud.floorKey)',value FROM ledger_meta
+                    WHERE key='\(floorKeyPrefix)cursor' AND EXISTS(SELECT 1 FROM cursor_cloud_ids);
+                DELETE FROM ledger_meta WHERE key='\(floorKeyPrefix)cursor'
+                    AND EXISTS(SELECT 1 FROM cursor_cloud_ids)
+                    AND NOT EXISTS(SELECT 1 FROM ingested_files WHERE tool='cursor')
+                    AND NOT EXISTS(SELECT 1 FROM usage_events WHERE tool='cursor' \(excludeCloud))
+                    AND NOT EXISTS(SELECT 1 FROM usage_daily_rollups WHERE tool='cursor' \(excludeCloud));
+                COMMIT;
+                """
+            guard sqlite3_exec(database, split, nil, nil, nil) == SQLITE_OK else {
+                sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
+                throw UsageLedgerError.open
+            }
+        }
         // Capture before *any* older re-ingest removes source fingerprints.
         // The marker guards subsequent opens, including a restart before ingest.
         if storedMetaValue(database, antigravityStepDateReingestKey) == nil {
@@ -2682,7 +2703,7 @@ public actor UsageEventLedger: CostUsageEventSink {
              FROM usage_events
             WHERE (\(scope)) AND source_key IS NOT NULL AND \(succeededOrUnknownSQL)
               AND (tool IN (\(foldedSourceTools.map { "'\($0.rawValue)'" }.sorted().joined(separator: ", ")))
-                   OR (tool = 'cursor' AND harness = 'grokBuild'))
+                   OR \(CursorCloud.rows))
             GROUP BY tool, source_key, day, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(tool, source_key, day, harness, model) DO UPDATE SET
                requests = usage_source_rollups.requests + excluded.requests,
@@ -2852,6 +2873,11 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // A staged identity can supersede a desktop stop only when
                 // its day is actually published by this transaction.
                 if tool == .grok {
+                    if try scalarText("""
+                        SELECT day FROM usage_rollup_rebuild WHERE tool=? AND day=? AND requests>0 LIMIT 1
+                        """, [toolBinding, .text(day)]) != nil {
+                        try displaceCloud(day: day, legacy: false, desktop: false)
+                    }
                     try run("""
                         INSERT OR REPLACE INTO grok_cli_turns(source, owner, day)
                         SELECT source, owner, day FROM grok_rebuild_turns WHERE day = ?
@@ -3046,15 +3072,10 @@ public actor UsageEventLedger: CostUsageEventSink {
             // allowed to backfill its own history.
             for tool in try ingestedTools() {
                 if try isRollupRebuildPending(tool) { continue }
-                let current = try detailFloorDay(for: tool)
-                guard current == nil || current! < floorTarget else { continue }
-                try run(
-                    """
-                    INSERT INTO ledger_meta(key, value) VALUES(?, ?)
-                       ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                    """,
-                    [.text(Self.floorKeyPrefix + tool.rawValue), .text(floorTarget)]
-                )
+                try advanceFloor(Self.floorKeyPrefix + tool.rawValue, to: floorTarget)
+            }
+            if try scalarText("SELECT day FROM cursor_cloud_ids LIMIT 1", []) != nil {
+                try advanceFloor(CursorCloud.floorKey, to: floorTarget)
             }
             try execute("COMMIT")
             // Rows moved between the two tables and retention may have
@@ -3580,7 +3601,14 @@ public actor UsageEventLedger: CostUsageEventSink {
         return cost.flatMap(PricedUsageEvent.micros(fromUSD:))
     }
 
-    /// Oldest day that still has request-level rows for `tool`, or nil when
+    private func advanceFloor(_ key: String, to day: String) throws {
+        try run("""
+            INSERT INTO ledger_meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value < excluded.value
+            """, [.text(key), .text(day)])
+    }
+
+    /// Last folded day for local files of `tool`, or nil when
     /// nothing has been rolled up yet.
     public func detailFloorDay(for tool: ToolType) throws -> String? {
         try scalarText(
@@ -3622,10 +3650,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func ingestedTools() throws -> [ToolType] {
-        let statement = try prepare("""
-            SELECT DISTINCT tool FROM ingested_files
-            UNION SELECT 'cursor' WHERE EXISTS(SELECT 1 FROM cursor_cloud_ids)
-            """)
+        let statement = try prepare("SELECT DISTINCT tool FROM ingested_files")
         defer { sqlite3_finalize(statement) }
         var tools: [ToolType] = []
         while sqlite3_step(statement) == SQLITE_ROW {
@@ -3693,8 +3718,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         if !fallback.isEmpty {
             var represented: [ToolType: Set<String>] = [:]
             try forEachDashboardRow("""
-                SELECT DISTINCT tool,day FROM usage_daily_rollups
-                UNION SELECT DISTINCT tool,day FROM usage_events
+                SELECT DISTINCT tool,day FROM usage_daily_rollups WHERE 1 \(Self.excludeCloud)
+                UNION SELECT DISTINCT tool,day FROM usage_events WHERE 1 \(Self.excludeCloud)
                 """, []) { row in
                 if let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)), let day = columnText(row, 1) {
                     represented[tool, default: []].insert(day)
@@ -4120,6 +4145,16 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         guard includesLocal(filter.devices) else { return .hour }
 
+        // Cloud rows are the exception to Harness.ledgerTool. Check the
+        // folded evidence itself so a displaced import cannot veto detail.
+        if filter.tools?.contains(CursorCloud.tool) != false,
+           filter.harnesses?.contains(CursorCloud.harness) != false,
+           let rollup = rollupPredicate(filter, includingPartialDays: true),
+           try scalarText("""
+               SELECT day FROM usage_daily_rollups WHERE \(CursorCloud.rows) AND \(rollup.sql) LIMIT 1
+               """, rollup.bindings) != nil {
+            return .day
+        }
         let selected = Self.floorCheckTools(
             tools: filter.tools, harnesses: filter.harnesses
         )
@@ -5080,7 +5115,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// filter covers end to end. A range that starts mid-afternoon simply
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
-    private func rollupPredicate(_ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false) -> Predicate? {
+    private func rollupPredicate(
+        _ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false, includingPartialDays: Bool = false
+    ) -> Predicate? {
         guard includesLocal(filter.devices) || syncAttachment?.published == true else { return nil }
         // A rollup holds no failed requests; it answers for totals, which
         // never depend on `statuses` (see `detailPredicate`).
@@ -5088,11 +5125,12 @@ public actor UsageEventLedger: CostUsageEventSink {
             || filter.harnesses?.isEmpty == true
             || filter.models?.isEmpty == true { return nil }
         let startOfStart = calendar.startOfDay(for: filter.range.start)
-        let firstFull = startOfStart == filter.range.start
+        let firstFull = includingPartialDays || startOfStart == filter.range.start
             ? startOfStart
             : (calendar.date(byAdding: .day, value: 1, to: startOfStart) ?? startOfStart)
         let endBoundary = calendar.startOfDay(for: filter.range.end)
-        guard let lastFull = calendar.date(byAdding: .day, value: -1, to: endBoundary),
+        let endOffset = includingPartialDays && endBoundary < filter.range.end ? 0 : -1
+        guard let lastFull = calendar.date(byAdding: .day, value: endOffset, to: endBoundary),
               lastFull >= firstFull
         else { return nil }
 
@@ -6031,7 +6069,16 @@ private struct DashboardInterner {
 // Reserve (cursor, grokBuild) for this local-only fallback, including after
 // folding. Ordinary Cursor rows use the cursor or grokBot harness.
 extension UsageEventLedger {
-    private static let excludeCloud = "AND NOT (tool='cursor' AND COALESCE(harness,'')='grokBuild')"
+    // This reserved pair survives aggregation even when source_key is gone.
+    // Keep billing and harness filters independent of file ingestion evidence.
+    private enum CursorCloud {
+        static let tool = ToolType.cursor
+        static let harness = Harness.grokBuild
+        static let rows = "(tool='\(tool.rawValue)' AND COALESCE(harness,'')='\(harness.rawValue)')"
+        static let floorKey = UsageEventLedger.floorKeyPrefix + "cursor_cloud"
+    }
+
+    private static let excludeCloud = "AND NOT \(CursorCloud.rows)"
 
     func cloudWindow(account: String, now: Date, retentionDays: Int, span: Int64 = 30 * 86400) throws -> CursorCloudWindow {
         let saved = try scalarText("SELECT value FROM ledger_meta WHERE key=?", [.text("cloud:" + account)])
@@ -6047,14 +6094,14 @@ extension UsageEventLedger {
         let binding = [Binding.text(day)]
         let sources = try dayColumn("SELECT DISTINCT source_key FROM cursor_cloud_ids WHERE \(scope)", binding)
         guard !sources.isEmpty else { return }
-        try run("DELETE FROM usage_events WHERE tool='cursor' AND harness='grokBuild' AND \(scope)", binding)
+        try run("DELETE FROM usage_events WHERE \(CursorCloud.rows) AND \(scope)", binding)
         try applyFoldedShares([:], tool: .cursor, sources: sources, retainedDay: "")
         try run("DELETE FROM cursor_cloud_ids WHERE \(scope)", binding)
     }
 
     func commitCloud(_ events: [CursorCloudEvent], window: CursorCloudWindow) throws -> Int {
         guard window.generation == cloudGeneration else { throw CancellationError() }
-        let floor = try detailFloorDay(for: .cursor) ?? ""
+        let floor = try scalarText("SELECT value FROM ledger_meta WHERE key=?", [.text(CursorCloud.floorKey)]) ?? ""
         let groups = Dictionary(grouping: events) { dayString(for: $0.date) }
         var count = 0
         try execute("BEGIN IMMEDIATE")
@@ -6080,7 +6127,7 @@ extension UsageEventLedger {
                     try run("""
                         INSERT INTO usage_events(tool,harness,day,model,fresh_input,output,cache_read,cache_creation,
                                                  ts,source_key,dedupe_key)
-                        VALUES('cursor','grokBuild',?,?,?,?,?,?,?,?,?)
+                        VALUES('\(CursorCloud.tool.rawValue)','\(CursorCloud.harness.rawValue)',?,?,?,?,?,?,?,?,?)
                         """, [.text(day), .text(row.model), .integer(row.input), .integer(row.output),
                               .integer(row.read), .integer(row.write), .integer(Int64(row.date.timeIntervalSince1970)),
                               .text(source), .text(row.key)])
@@ -6090,7 +6137,7 @@ extension UsageEventLedger {
             // Late history below the detail floor must be folded immediately.
             // Keep the product share so a later stop can withdraw just Cursor.
             if count > 0 && !floor.isEmpty {
-                let scope = "tool='cursor' AND harness='grokBuild' AND day<=?"
+                let scope = "\(CursorCloud.rows) AND day<=?"
                 try run(Self.rollupSQL(scope), [.text(floor)])
                 try run(Self.sourceShareFoldSQL(scope), [.text(floor)])
                 try run("DELETE FROM usage_events WHERE \(scope)", [.text(floor)])
