@@ -147,12 +147,13 @@ enum ChromiumLocalStorageCredentialImporter {
                             )
                     }),
                     let pair = credential.cookieHeader(from: entry.value) else {
+                        guard credential.isRequired else { continue }
                         complete = false
                         break
                     }
                     headerPairs.append(pair)
                 }
-                guard complete, headerPairs.count == credentials.count else {
+                guard complete, !headerPairs.isEmpty else {
                     continue
                 }
                 sessions.append(ChromiumLocalStorageBrowserSession(

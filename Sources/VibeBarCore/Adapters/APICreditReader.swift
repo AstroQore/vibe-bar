@@ -3,6 +3,9 @@ import Foundation
 public enum APICreditReadFailure: Error, Equatable, Sendable {
     case accessProtection(Int), httpStatus(Int)
     case noCredential, requiresConsoleSession, vaultUnavailable, browserUnavailable, sessionExpired, denied, decodingFailed, temporarilyUnavailable, rateLimited
+    /// The browser's sign-in, or the session imported from it, is no longer
+    /// accepted. Signing in there and importing again fixes it.
+    case browserSignInNeeded
     /// `ExitRegionGuard` refused the read; the console was sent nothing.
     case exitRegionBlocked(country: String?, allowed: [String])
 }

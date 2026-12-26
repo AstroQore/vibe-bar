@@ -145,10 +145,14 @@ final class ConsoleCreditReaderTests: XCTestCase {
 
     func testOpenAISessionBearerAndTotals() async throws {
         let reader = OpenAIConsoleCreditReader(http: ConsoleCreditHTTP { request in
-            XCTAssertEqual(request.url?.absoluteString, "https://api.openai.com/v1/dashboard/billing/credit_grants")
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sess-fixture")
+            XCTAssertNil(request.value(forHTTPHeaderField: "OpenAI-Organization"))
             XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            if request.url?.absoluteString == "https://api.openai.com/v1/dashboard/billing/wallet" {
+                return (Data(), Self.response(request, 404))
+            }
+            XCTAssertEqual(request.url?.absoluteString, "https://api.openai.com/v1/dashboard/billing/credit_grants")
             let data = Data("""
             {"total_granted":23,"total_used":"3.07","total_available":4.9,"grants":{"data":[
                 {"id":"fixture grant id","grant_amount":5,"used_amount":0.1,"expires_at":4102444800},
@@ -454,14 +458,17 @@ final class ConsoleCreditReaderTests: XCTestCase {
     }
 
     func testVaultReadFailureKeepsLastOpenAIBalanceAndIdentity() async {
-        let reader = OpenAIConsoleCreditReader(http: ConsoleCreditHTTP { request in
+        let http = ConsoleCreditHTTP { request in
             (Data(#"{"total_available":2}"#.utf8), Self.response(request, 200))
-        })
+        }
+        func read(_ stored: @escaping @Sendable () throws -> OpenAIConsoleSession) async -> ConsoleCreditObservation {
+            await OpenAIConsoleCreditReader(http: http, store: .init(read: stored, revision: { 0 }, write: { _, _ in true })).readStoredObservation()
+        }
         let credential = "sess-fixture"
-        let success = await reader.readStoredObservation { credential }
+        let success = await read { OpenAIConsoleSession(token: credential) }
         var reading = ConsoleCreditReading()
         reading.record(success)
-        let unavailable = await reader.readStoredObservation {
+        let unavailable = await read {
             throw KeychainStore.KeychainError.unhandledStatus(-25308)
         }
         reading.record(unavailable)
@@ -469,7 +476,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertEqual(reading.failure, .vaultUnavailable)
         reading.record(.init(result: .failure(.rateLimited), session: .identified(credential.hashValue)))
         XCTAssertEqual(reading.credits?.wallets.first?.total, 2)
-        let removed = await reader.readStoredObservation { throw KeychainStore.KeychainError.itemNotFound }
+        let removed = await read { throw KeychainStore.KeychainError.itemNotFound }
         reading.record(removed)
         XCTAssertEqual(reading.failure, .noCredential)
         XCTAssertNil(reading.credits)

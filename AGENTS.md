@@ -656,7 +656,8 @@ Keychain stores one Vibe Bar credential Vault
 (`com.astroqore.VibeBar.credential-vault` / `vault-v1`). Its versioned
 JSON payload keeps OpenAI / Claude / Gemini / Grok Web cookies logically
 split by source (`browser` vs `WebView`), plus the resolved Claude
-organization ID and misc-provider secrets. It also holds the version, mailbox and opaque subject ID for reading-bound
+organization ID, the OpenAI Platform session (§ 7) and misc-provider secrets.
+It also holds the version, mailbox and opaque subject ID for reading-bound
 quota identities. `quota_account_readings.json` holds the matching subject
 and reading IDs and sampling intervals without mailbox data.
 The single-item design is intentional: ad-hoc rebuilds change the app's Keychain ACL identity, so
@@ -3241,6 +3242,37 @@ snapshot enters the quota cache. Duet contributes two ordinary quota buckets,
 usual pace and history. Only their dollar captions come from the grant.
 Privacy mode hides the amounts. Wallet balances stay separate from forecasts,
 local cost and the reset inventory.
+
+**OpenAI API balance.** `OpenAIConsoleCreditReader` reads
+`/v1/dashboard/billing/credit_grants` and `…/billing/wallet` on
+`api.openai.com` with a Platform `sess-` session: the wallet's USD balance is
+the total (`total_available` stands in when the account has no readable
+wallet), and a scheduled grant is `pending`.
+
+- *Import from Browser.* `OpenAIPlatformBrowserLogin` reads two localStorage
+  keys of `https://platform.openai.com` in Chromium profiles through
+  `ChromiumLocalStorageCredentialImporter`: `oai-auth:onboard`, of which only
+  `accessToken` is taken, and `oai/activeOrg`. The access token is sent once, to
+  `POST https://api.openai.com/dashboard/onboarding/login`, which answers with
+  the session and the organizations. It stays in memory: never on disk, in the
+  vault or in a log.
+- *The refresh token is never read or used.* Spending it would compete with
+  the page and can sign the browser out. An expired access token asks the
+  person to open platform.openai.com and import again.
+- *What is stored.* The `sess-` session, in the credential vault behind
+  `OpenAIConsoleCredentialStore`, with a second entry holding the organization
+  id and a digest of the session it belongs to. A pasted session has no such
+  entry, sends no organization header, and is never replaced on its own. Both
+  entries go in one vault write, and only if nothing was pasted or cleared
+  since the exchange began (`OpenAIConsoleSessionStore.revision`).
+- *Exchanges are rationed*, because each may open another session at OpenAI.
+  Refreshes reuse the stored one. Only a rejected billing read (401) of an
+  imported session exchanges again, once, for the same organization (never
+  when that is unknown); `OpenAIConsoleRenewalLimit` then waits 30 minutes,
+  doubling up to 16 hours.
+- *Gates.* The source's switch (`enabledConsoleCredits`), then
+  `ExitRegionGuard`, before the browser is read or a request is sent. A
+  failure keeps the last balance.
 
 A credit with a total has no view of its own. `CreditQuotaRow` turns it into a
 `QuotaBucket` whose reset is the expiry, and each card draws it with the row it

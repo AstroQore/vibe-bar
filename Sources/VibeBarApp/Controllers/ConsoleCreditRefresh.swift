@@ -16,19 +16,21 @@ extension AppEnvironment {
         }
     }
 
-    func refreshConsoleCredits(_ provider: ConsoleCreditProvider, allowKeychainPrompt: Bool = false) {
+    /// `importingFromBrowser` is the person pressing Import from Browser.
+    func refreshConsoleCredits(_ provider: ConsoleCreditProvider, importingFromBrowser: Bool = false) {
         guard !DemoMode.isEnabled,
               settingsStore.settings.enabledConsoleCredits.contains(provider),
               consoleCreditTasks[provider] == nil else { return }
 
         let startedAt = Date()
         consoleCreditTasks[provider] = Task.detached(priority: .utility) { [weak self] in
-            let access = ConsoleBrowserCreditAccess(allowKeychainPrompt: allowKeychainPrompt)
+            let access = ConsoleBrowserCreditAccess(allowKeychainPrompt: importingFromBrowser)
             let observation = await ExitRegionGuard.shared.run(
                 .console(provider), refused: ConsoleCreditObservation.refused
             ) {
                 switch provider {
                 case .anthropic: await AnthropicConsoleCreditReader().readObservation(using: access)
+                case .openAI where importingFromBrowser: await OpenAIConsoleCreditReader().importObservation()
                 case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
                 }
             }

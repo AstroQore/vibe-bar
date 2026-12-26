@@ -31,7 +31,7 @@ public enum BrowserCredentialSource: Sendable, Hashable {
             return true
         }
         let names = Set(CookieHeaderNormalizer.pairs(from: header).map(\.name))
-        return credentials.allSatisfy { names.contains($0.syntheticCookieName) }
+        return credentials.allSatisfy { !$0.isRequired || names.contains($0.syntheticCookieName) }
     }
 }
 
@@ -53,19 +53,24 @@ public struct ChromiumLocalStorageCredential: Sendable, Hashable {
     public let keyMatch: KeyMatch
     public let syntheticCookieName: String
     public let valueFormat: BrowserCredentialValueFormat
+    /// A profile without a required field is passed over. An optional one is
+    /// left out of the header.
+    public let isRequired: Bool
 
     public init(
         origin: String,
         key: String,
         keyMatch: KeyMatch = .exact,
         syntheticCookieName: String,
-        valueFormat: BrowserCredentialValueFormat
+        valueFormat: BrowserCredentialValueFormat,
+        isRequired: Bool = true
     ) {
         self.origin = origin
         self.key = key
         self.keyMatch = keyMatch
         self.syntheticCookieName = syntheticCookieName
         self.valueFormat = valueFormat
+        self.isRequired = isRequired
     }
 
     public func matches(key candidate: String) -> Bool {

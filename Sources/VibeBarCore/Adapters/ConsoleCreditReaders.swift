@@ -238,47 +238,221 @@ public struct TypeSafeConsoleCreditReader: APICreditReader {
     }
 }
 
-/// Accepts an already obtained Platform session bearer. The ChatGPT web
-/// cookie importer does not supply this credential.
+/// Reads the OpenAI Platform balance with a `sess-` session bearer, which is
+/// either pasted or obtained from a browser signed in to platform.openai.com.
 public struct OpenAIConsoleCreditReader: APICreditReader {
-    private static let endpoint = URL(string: "https://api.openai.com/v1/dashboard/billing/credit_grants")!
+    typealias BrowserLogins = @Sendable (_ interactive: Bool) -> [OpenAIPlatformBrowserLogin.Batch]
+
+    private static let billingURL = URL(string: "https://api.openai.com/v1/dashboard/billing")!
+    private static let loginURL = URL(string: "https://api.openai.com/dashboard/onboarding/login")!
     private let http: ConsoleCreditHTTP
+    private let store: OpenAIConsoleSessionStore
+    private let browserLogins: BrowserLogins
+    private let renewals: OpenAIConsoleRenewalLimit
 
     public init() { self.init(http: ConsoleCreditHTTP()) }
 
-    init(http: ConsoleCreditHTTP) { self.http = http }
+    init(
+        http: ConsoleCreditHTTP,
+        store: OpenAIConsoleSessionStore = .vault,
+        browserLogins: @escaping BrowserLogins = { OpenAIPlatformBrowserLogin.batches(interactive: $0) },
+        renewals: OpenAIConsoleRenewalLimit = .shared
+    ) {
+        self.http = http
+        self.store = store
+        self.browserLogins = browserLogins
+        self.renewals = renewals
+    }
 
     public func readCredits(using credential: String) async -> Result<APICredits, APICreditReadFailure> {
         do throws(APICreditReadFailure) {
-            let token = try OpenAIConsoleCredentialStore.validatedToken(credential)
-            let credits = try await http.get(
-                Self.endpoint, provider: .openAI, headers: ["Authorization": "Bearer \(token)"]
-            ) { data throws(APICreditReadFailure) in
-                try Self.parse(data, observedAt: Date())
-            }
-            return .success(credits)
+            return .success(try await readCredits(using: OpenAIConsoleSession(token: credential)))
         } catch {
             return .failure(error)
         }
     }
 
-    package func readStoredObservation(
-        readCredential: () throws -> String = OpenAIConsoleCredentialStore.read
-    ) async -> ConsoleCreditObservation {
+    /// The person pressed Import: trade the browser's login for a session,
+    /// keep that session, and read with it. A failure leaves the stored
+    /// session as it was.
+    package func importObservation() async -> ConsoleCreditObservation {
+        let session: OpenAIConsoleSession
+        let revision = store.revision()
+        do throws(APICreditReadFailure) {
+            session = try await exchangeBrowserLogin(interactive: true, keeping: nil)
+            try save(session, ifRevision: revision)
+        } catch {
+            return ConsoleCreditObservation(result: .failure(error), session: .unknown)
+        }
+        await renewals.recordImport()
+        return await observe(session)
+    }
+
+    package func readStoredObservation() async -> ConsoleCreditObservation {
+        let session: OpenAIConsoleSession
+        let revision = store.revision()
         do {
-            let token = try readCredential()
-            let result = await readCredits(using: token)
-            return ConsoleCreditObservation(result: result, session: .identified(token.hashValue))
+            session = try store.read()
         } catch KeychainStore.KeychainError.itemNotFound {
             return ConsoleCreditObservation(result: .failure(.noCredential), session: .removed)
         } catch {
             return ConsoleCreditObservation(result: .failure(.vaultUnavailable), session: .unknown)
         }
+        let observation = await observe(session)
+        switch observation.result {
+        case .success:
+            await renewals.recordHealthyRead()
+            return observation
+        case .failure(.browserSignInNeeded):
+            // Each exchange may open another session at OpenAI, so an expired
+            // one is replaced once, and not again until the limit allows it.
+            // Without an organization nothing ties the browser's current login
+            // to this session, so only the person can import again.
+            guard let organization = session.organization, await renewals.claim() else { return observation }
+            do throws(APICreditReadFailure) {
+                let renewed = try await exchangeBrowserLogin(interactive: false, keeping: organization)
+                try save(renewed, ifRevision: revision)
+                return await observe(renewed)
+            } catch .noCredential, .browserUnavailable {
+                return observation
+            } catch {
+                return ConsoleCreditObservation(result: .failure(error), session: .identified(session.identity))
+            }
+        case .failure:
+            return observation
+        }
     }
 
-    static func parse(_ data: Data, observedAt: Date) throws(APICreditReadFailure) -> APICredits {
+    private func observe(_ session: OpenAIConsoleSession) async -> ConsoleCreditObservation {
+        do throws(APICreditReadFailure) {
+            let credits = try await readCredits(using: session)
+            return ConsoleCreditObservation(result: .success(credits), session: .identified(session.identity))
+        } catch {
+            let failure = error == .sessionExpired && session.isImported ? .browserSignInNeeded : error
+            return ConsoleCreditObservation(result: .failure(failure), session: .identified(session.identity))
+        }
+    }
+
+    private func save(_ session: OpenAIConsoleSession, ifRevision revision: UInt64) throws(APICreditReadFailure) {
+        guard !Task.isCancelled else { throw .temporarilyUnavailable }
+        let isSaved: Bool
+        do {
+            isSaved = try store.write(session, revision)
+        } catch {
+            throw .vaultUnavailable
+        }
+        // Pasted or cleared meanwhile. The settings row has already dropped
+        // this read, so its result is not shown.
+        guard isSaved else { throw .temporarilyUnavailable }
+    }
+
+    // MARK: - Browser login
+
+    /// Tries one browser profile after another. The access token is used for
+    /// this request only. Its refresh token is never read: spending it would
+    /// sign the browser out.
+    private func exchangeBrowserLogin(
+        interactive: Bool, keeping organization: String?
+    ) async throws(APICreditReadFailure) -> OpenAIConsoleSession {
+        var attempted: Set<String> = []
+        var rejection: APICreditReadFailure?
+        var isUnavailable = false
+        for load in browserLogins(interactive) {
+            guard !Task.isCancelled else { throw .temporarilyUnavailable }
+            let logins: [OpenAIPlatformBrowserLogin]
+            do {
+                logins = try load()
+            } catch {
+                isUnavailable = true
+                continue
+            }
+            for login in logins where attempted.insert(login.accessToken).inserted {
+                guard !login.isExpired(at: Date()) else {
+                    rejection = .browserSignInNeeded
+                    continue
+                }
+                do throws(APICreditReadFailure) {
+                    return try await http.post(
+                        Self.loginURL, json: Data("{}".utf8), provider: .openAI,
+                        headers: ["Authorization": "Bearer \(login.accessToken)"]
+                    ) { data throws(APICreditReadFailure) in
+                        try Self.parseLogin(data, activeOrganization: login.activeOrganization, keeping: organization)
+                    }
+                } catch .sessionExpired, .denied {
+                    rejection = .browserSignInNeeded
+                }
+            }
+        }
+        throw rejection ?? (isUnavailable ? .browserUnavailable : .noCredential)
+    }
+
+    /// `keeping` is the organization a renewed session must still reach, so a
+    /// renewal cannot move the balance to another account.
+    static func parseLogin(
+        _ data: Data, activeOrganization: String?, keeping: String? = nil
+    ) throws(APICreditReadFailure) -> OpenAIConsoleSession {
         let object = try CreditJSON.decodeCreditObject(data)
-        let total = object.amount("total_available")
+        guard let user = object["user"] as? CreditJSON,
+              let token = (user["session"] as? CreditJSON)?["sensitive_id"] as? String else { throw .decodingFailed }
+        let organizations = ((user["orgs"] as? CreditJSON)?.creditObjects("data") ?? []).compactMap { item in
+            (item["id"] as? String).flatMap(OpenAIConsoleSession.validatedOrganization)
+                .map { (id: $0, isDefault: item["is_default"] as? Bool == true) }
+        }
+        // A browser that changed accounts can still name the old organization.
+        func isReachable(_ id: String) -> Bool {
+            organizations.isEmpty ? id == activeOrganization : organizations.contains { $0.id == id }
+        }
+        let organization: String?
+        if let keeping {
+            guard isReachable(keeping) else { throw .sessionExpired }
+            organization = keeping
+        } else if let activeOrganization, isReachable(activeOrganization) {
+            organization = activeOrganization
+        } else {
+            organization = (organizations.first(where: \.isDefault) ?? organizations.first)?.id
+        }
+        do throws(APICreditReadFailure) {
+            return OpenAIConsoleSession(
+                token: try OpenAIConsoleCredentialStore.validatedToken(token),
+                organization: organization, isImported: true
+            )
+        } catch {
+            throw .decodingFailed
+        }
+    }
+
+    // MARK: - Billing
+
+    private func readCredits(using session: OpenAIConsoleSession) async throws(APICreditReadFailure) -> APICredits {
+        var headers = ["Authorization": "Bearer \(try OpenAIConsoleCredentialStore.validatedToken(session.token))"]
+        headers["OpenAI-Organization"] = session.organization
+        let grants = try await http.get(
+            Self.billingURL.appending(path: "credit_grants"), provider: .openAI, headers: headers
+        ) { data throws(APICreditReadFailure) in data }
+        let balance: Decimal?
+        do throws(APICreditReadFailure) {
+            balance = try await http.get(
+                Self.billingURL.appending(path: "wallet"), provider: .openAI, headers: headers, parse: Self.parseWalletBalance
+            )
+        } catch .denied, .decodingFailed, .httpStatus(404) {
+            // No wallet for this account: the grant total stands in for it.
+            balance = nil
+        }
+        return try Self.parse(grants, observedAt: Date(), balance: balance)
+    }
+
+    static func parseWalletBalance(_ data: Data) throws(APICreditReadFailure) -> Decimal {
+        let object = try CreditJSON.decodeCreditObject(data)
+        guard let balance = object.amount("balance"),
+              (object.nonNull("currency") as? String)?.uppercased() == "USD" else { throw .decodingFailed }
+        return balance
+    }
+
+    static func parse(
+        _ data: Data, observedAt: Date, balance: Decimal? = nil
+    ) throws(APICreditReadFailure) -> APICredits {
+        let object = try CreditJSON.decodeCreditObject(data)
+        let total = balance ?? object.amount("total_available")
         let granted = object.amount("total_granted")
         let used = object.amount("total_used")
         let list = (object["grants"] as? CreditJSON)?.creditObjects("data") ?? object.creditObjects("grants")
@@ -291,7 +465,7 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
             return grant.grant(
                 namespace: "openai-console", fallbackID: String(index), kind: grant.grantKind, remaining: remaining,
                 limit: limit, expiresAt: grant.creditDate("expires_at"), observedAt: observedAt,
-                startsAt: grant.creditDate("effective_at")
+                startsAt: grant.creditDate("effective_at"), isScheduled: grant["is_scheduled"] as? Bool == true
             )
         }
         guard total != nil || granted != nil || used != nil || !grants.isEmpty else { throw .decodingFailed }
@@ -375,12 +549,14 @@ private extension CreditJSON {
 
     func grant(
         namespace: String, fallbackID: String, kind: APICreditGrant.Kind, remaining: Decimal,
-        limit: Decimal?, expiresAt: Date?, observedAt: Date, issuedAt: Date? = nil, startsAt: Date? = nil
+        limit: Decimal?, expiresAt: Date?, observedAt: Date, issuedAt: Date? = nil, startsAt: Date? = nil, isScheduled: Bool = false
     ) -> APICreditGrant {
+        // A scheduled grant whose start has passed has no usable start date.
+        let startsAt = isScheduled ? startsAt.flatMap { $0 > observedAt ? $0 : nil } : startsAt
         let state: APICreditGrant.State
         if let expiresAt, expiresAt <= observedAt { state = .expired }
         else if remaining <= 0 { state = .usedUp }
-        else if let startsAt, startsAt > observedAt { state = .pending }
+        else if isScheduled || startsAt.map({ $0 > observedAt }) == true { state = .pending }
         else { state = .available }
         let suppliedID = (self["id"] as? String).flatMap { $0.isEmpty ? nil : "id:" + $0 }
         // Some ledgers omit an ID but give both ends of the grant. A
