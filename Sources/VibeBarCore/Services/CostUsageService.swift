@@ -290,10 +290,20 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
     }
 
+    private var adoptedUsage: AdoptedUsage?
+
+    public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot], contribution: DeviceSyncCostContribution,
+                                   excluding: Set<String>) {
+        setRemoteSnapshots(probes, synced: contribution.snapshots, excluding: excluding,
+                           publishedTotal: contribution.publishedTotal, publishedTokenDays: contribution.publishedTokenDays)
+        adoptedUsage = contribution.adopted
+    }
+
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
                                    synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>,
                                    publishedTotal: [ToolType: CostSnapshot]? = nil,
                                    publishedTokenDays: [ToolType: [Date: Int64]]? = nil) {
+        adoptedUsage = nil
         guard remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != excluding
                 || publishedDeviceTotal != publishedTotal || self.publishedTokenDays != publishedTokenDays else { return }
         publishedDeviceTotal = publishedTotal
@@ -318,6 +328,11 @@ public final class CostUsageService: ObservableObject {
         if hasPublishedDeviceUsage {
             if case let .devices(ids) = devices {
                 let deviceIDs = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
+                if let adoptedUsage, deviceIDs.count > 1 {
+                    guard let rows = try? adoptedUsage.rows(.devices(deviceIDs), local: localID ?? "") else { return nil }
+                    return AdoptedUsage(digest: adoptedUsage.digest, days: rows, states: [])
+                        .contribution(now: now, calendar: .current).publishedTotal?[tool]
+                }
                 let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
                 if parts.isEmpty { return nil }
                 return SyncCostAuthority.combine(tool: tool, snapshots: parts, now: now)

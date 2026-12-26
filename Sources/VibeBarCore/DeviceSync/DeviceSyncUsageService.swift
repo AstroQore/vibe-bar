@@ -7,6 +7,7 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     public var publishedTotal: [ToolType: CostSnapshot]? = nil
     public var publishedTokenDays: [ToolType: [Date: Int64]]? = nil
 
+    var adopted: AdoptedUsage? = nil
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
 
@@ -28,6 +29,7 @@ public struct DeviceUsageTotals: Sendable, Equatable {
 public actor DeviceSyncUsageService {
     private let ledger: UsageEventLedger
     private let engine: DeviceSyncEngine
+    private let viewer: SyncViewer
     private let publisher: SyncUsagePublisher
     private let clock: @Sendable () -> Date
     private let requiresCostAuthority: Bool
@@ -54,6 +56,7 @@ public actor DeviceSyncUsageService {
                 clock: @escaping @Sendable () -> Date = { Date() }) {
         self.ledger = ledger
         self.engine = engine
+        viewer = SyncViewer(engine: engine)
         self.clock = clock
         self.requiresCostAuthority = requiresCostAuthority
         publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: homeDirectory, clock: clock)
@@ -77,7 +80,10 @@ public actor DeviceSyncUsageService {
         merging = true
         defer { merging = false }
         let state = await engine.snapshot
-        guard state.details.contains(where: \.isLocal), state.details.contains(where: { !$0.isLocal }) else {
+        let enabled = await engine.legacyUsageEnabled
+        let read = enabled ? try await viewer.usageSummary() : nil
+        guard state.details.contains(where: \.isLocal),
+              state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
             try await ledger.attachSyncedUsage(nil)
             lastLocalRevision = nil
             published = false
@@ -107,16 +113,23 @@ public actor DeviceSyncUsageService {
             local = ids
         }
         try Task.checkCancellation()
-        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now)
+        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled)
         var configured = attachment
         configured?.useLegacyTotals = !requiresCostAuthority
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
+        let previous = await ledger.publishedUsageScope()?.adopted
+        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences) {
+            configured?.adopted = adopted
+            configured?.published = true
+            configured?.authoritative = true
+        }
+        let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
-        try await ledger.attachSyncedUsage(configured, indexChanged: changed)
+        try await ledger.attachSyncedUsage(configured, indexChanged: refreshed)
         lastLocalRevision = attachment == nil ? nil : revision
-        published = attachment?.published == true
-        return changed
+        published = configured?.published == true
+        return refreshed
     }
 
     public func harnessSourceStates() async -> [Harness: SyncDeviceSourceState] {
@@ -156,6 +169,11 @@ public actor DeviceSyncUsageService {
                                 calendar: calendar)
         if lastCostKey == key { return cachedCost }
         let scope = await ledger.publishedUsageScope()
+        if let adopted = scope?.adopted {
+            cachedCost = adopted.contribution(now: now, calendar: calendar)
+            lastCostKey = key
+            return cachedCost
+        }
         if requiresCostAuthority, scope?.authoritative != true { return .empty }
         cachedCost = try await engine.indexedCostContribution(now: now, calendar: calendar,
             scope: scope, excludingMirrorsOf: probeIDs)

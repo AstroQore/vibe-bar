@@ -48,9 +48,14 @@ extension DeviceSyncEngine {
         }
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty || prepareAuthority else { return (nil, false) }
+        var bounds: UsageAuthorityBounds?
+        if legacyUsageEnabled, try await store.metadata("usage_summary_adopted") == .string(current.workspace) {
+            let state = try await usageDecisionState(current, now: Int64(now.timeIntervalSince1970), allowMissingAccepted: true)
+            bounds = UsageAuthorityBounds(state.resolved)
+        }
         let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
-                                                      floors: floors, now: now, recordAuthorityRetention: prepareAuthority)
-        guard !peers.isEmpty else { return (nil, changed) }
+                                                      floors: floors, now: now, recordAuthorityRetention: prepareAuthority, bounds: bounds)
+        guard !peers.isEmpty || bounds != nil else { return (nil, changed) }
         let published = try await store.usesPublishedUsage(local: current.device)
         let revoked = Set(latest.devices.values.filter { !$0.active }.map(\.id))
         return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,

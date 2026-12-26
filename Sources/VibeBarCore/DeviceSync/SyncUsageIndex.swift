@@ -10,6 +10,7 @@ struct SyncUsageAttachment: Sendable, Equatable {
     let url: URL
     let localDevice: String
     let devices: Set<String>
+    var adopted: AdoptedUsage? = nil
     var published = false
     var authoritative = false
     var useLegacyTotals = true
@@ -23,6 +24,9 @@ extension SyncStore {
         CREATE TABLE IF NOT EXISTS usage_index_heads (owner TEXT PRIMARY KEY, head INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS usage_local_ids (
             id TEXT PRIMARY KEY, tool TEXT NOT NULL, ts INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_writer_bounds (
+            device TEXT PRIMARY KEY, lower_ts INTEGER NOT NULL
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS usage_replacements (
             via TEXT PRIMARY KEY, ts INTEGER NOT NULL
@@ -216,12 +220,16 @@ extension SyncStore {
     static let usageWinnerOrder = "e.rank,e.parser DESC,e.device,e.wire_id DESC,e.position DESC,e.record_key"
 
     static func usageWinnerEligibility(replacementsTable: String) -> String {
-        "NOT EXISTS (SELECT 1 FROM \(replacementsTable) AS r WHERE r.via=e.via AND e.ts>=r.ts)"
+        let writers = replacementsTable.replacingOccurrences(of: "usage_replacements", with: "usage_writer_bounds")
+        return """
+            NOT EXISTS (SELECT 1 FROM \(replacementsTable) AS r WHERE r.via=e.via AND e.ts>=r.ts)
+            AND NOT EXISTS (SELECT 1 FROM \(writers) AS w WHERE w.device=e.device AND e.ts<w.lower_ts)
+            """
     }
 
     func updateUsageIndex(local: String, devices: [String: SyncDeviceKind],
                           identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                          now: Date, recordAuthorityRetention: Bool = false) throws -> Bool {
+                          now: Date, recordAuthorityRetention: Bool = false, bounds: UsageAuthorityBounds? = nil) throws -> Bool {
         let db = try db()
         let second = Int64(now.timeIntervalSince1970)
         let retention = second - second % 3600 - 400 * 86_400
@@ -234,8 +242,31 @@ extension SyncStore {
                 if try Self.updateRemote(owner: owner, kind: kind, db: db) { changed = true }
             }
 
-            var replacements: [String: Int64] = [:]
-            for owner in devices.keys {
+            var lower: [String: Int64] = [:]
+            if let bounds {
+                for (id, kind) in devices where kind == .source {
+                    guard let plan = bounds.writers[id], !plan.held else { lower[id] = .max; continue }
+                    lower[id] = plan.lower
+                }
+            }
+            let rows = try db.all("SELECT device,lower_ts FROM usage_writer_bounds")
+            let old = Dictionary(uniqueKeysWithValues: rows.compactMap { row -> (String, Int64)? in
+                guard let id = row[0].text, let ts = row[1].int else { return nil }
+                return (id, ts)
+            })
+            for id in Set(lower.keys).union(old.keys) where lower[id] != old[id] {
+                changed = true
+                try Self.markSlots(db, where: "device=?", [.text(id)])
+                try db.run("INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events WHERE device=? AND native_id IS NOT NULL", [.text(id)])
+                try db.run("DELETE FROM usage_writer_bounds WHERE device=?", [.text(id)])
+                if let ts = lower[id] {
+                    try db.run("INSERT INTO usage_writer_bounds VALUES (?,?)", [.text(id), .int(ts)])
+                }
+                try db.run("UPDATE usage_remote_events AS e SET winner=\(Self.eligible) WHERE native_id IS NULL AND device=?", [.text(id)])
+            }
+
+            var replacements = bounds?.legacyUpper ?? [:]
+            for owner in devices.keys where bounds == nil {
                 if let replacement = try visible(owner: owner, collection: "device").first?["replaces"],
                    let via = replacement["via"]?.text,
                    let hour = replacement["hour"]?.text,

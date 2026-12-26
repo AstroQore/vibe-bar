@@ -571,3 +571,96 @@ final class DeviceSyncQueryTests: XCTestCase {
         return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
     }
 }
+
+extension DeviceSyncQueryTests {
+    func testAdoptionSharesAuthorityDaysWithoutAddingIndependentDevices() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Adopted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let day = "2026-01-01"
+        let rows = [
+            UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: day, micros: 60, tokens: 10, ledgerTokens: 8,
+                            models: [.init(name: "test", tokens: 3, micros: 20)]),
+            UsageSummaryDay(scope: "device", subject: peer, tool: .codex, day: day, micros: 40, tokens: 9, ledgerTokens: nil),
+            UsageSummaryDay(scope: "device", subject: local, tool: .codex, day: day, micros: 50, tokens: 8, ledgerTokens: 8)
+        ]
+        let adopted = AdoptedUsage(digest: "fixture", days: rows, states: [])
+        let scope = SyncUsageAttachment(url: url, localDevice: local, devices: [peer], adopted: adopted,
+                                        published: true, authoritative: true)
+        try await ledger.attachSyncedUsage(scope)
+        let now = Date(timeIntervalSince1970: 1_767_312_000)
+        let range = DateInterval(start: now.addingTimeInterval(-172800), end: now.addingTimeInterval(86400))
+        let all = try await ledger.summary(.init(range: range, devices: .all))
+        XCTAssertEqual(all.realTotalTokens, 8)
+        XCTAssertEqual(all.costMicros, 60)
+        let selected = try await ledger.summary(.init(range: range, devices: .devices([peer])))
+        XCTAssertEqual(selected.realTotalTokens, 9)
+        let model = try await ledger.summary(.init(range: range, models: ["test"], devices: .all))
+        XCTAssertEqual(model.costMicros, 20)
+        let standalone = try await ledger.summary(.init(range: range, devices: .local))
+        XCTAssertEqual(standalone.realTotalTokens, 0)
+        let cost = adopted.contribution(now: now, calendar: .current)
+        XCTAssertEqual(cost.publishedTotal?[.codex]?.allTimeTokens, 10)
+        XCTAssertEqual(cost.snapshots[peer]?[.codex]?.allTimeTokens, 9)
+        XCTAssertEqual(cost.publishedTokenDays?[.codex]?.values.first, 8)
+        try await ledger.attachSyncedUsage(nil)
+        let detached = try await ledger.summary(.init(range: range, devices: .all))
+        XCTAssertEqual(detached.realTotalTokens, 0)
+    }
+
+    func testWithdrawalSuppressesGroupAndLinkedCardUntilRepublication() throws {
+        let state = UsageSummaryState(subject: "s-linux", link: "bound", writers: [peer], requestDetail: "partial")
+        let rows = [nil, "s-linux", peer, local].map { id in
+            UsageSummaryDay(scope: id == nil ? "group" : "device", subject: id, tool: .codex,
+                            day: "2026-01-01", micros: 5, tokens: 6)
+        }
+        let before = AdoptedUsage(digest: "test", days: rows, states: [state])
+        XCTAssertEqual(before.devices["s-linux"]?.count, 2)
+        XCTAssertNil(before.devices[peer])
+        let after = AdoptedUsage(digest: "test", days: rows, states: [state], hidden: ["s-linux"])
+        XCTAssertTrue(after.group.isEmpty)
+        XCTAssertEqual(Set(after.devices.keys), [local])
+        XCTAssertNotNil(after.contribution(now: Date(), calendar: .current).publishedTotal)
+    }
+}
+
+extension DeviceSyncQueryTests {
+    func testSummaryBoundsHoldWriterBeforeStartAndLegacyFromH() throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("SummaryBounds")
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = ledger
+        let db = try SyncDatabase(url: root.appendingPathComponent("sync.sqlite3"),
+                                  flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec("""
+            INSERT INTO usage_writer_bounds VALUES ('writer',100);
+            INSERT INTO usage_replacements VALUES ('via',100);
+            INSERT INTO usage_remote_events (
+                device,record_key,wire_id,rank,parser,position,native_id,via,tool,harness,ts,day,model,
+                fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+            ) SELECT device,X'01','fixture',1,1,ts,'same-'||ts,via,'codex','codex',ts,'2026-01-01','m',1,0,0,0,0,1,0
+              FROM (SELECT 'writer' device,NULL via UNION ALL SELECT 'importer','via')
+              CROSS JOIN (SELECT 99 ts UNION ALL SELECT 100);
+            INSERT INTO usage_dirty SELECT DISTINCT native_id FROM usage_remote_events;
+            """)
+        try SyncStore.chooseWinners(db, unpublishedLocal: nil)
+        let chosen = try db.all("SELECT device FROM usage_remote_events WHERE winner=1 ORDER BY ts").compactMap { $0[0].text }
+        XCTAssertEqual(chosen, ["importer", "writer"])
+    }
+
+    func testComparisonReportsChangedDayAndFingerprint() throws {
+        let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(events: [])])
+        var result = try UsageProjection.run(input).get()
+        let day = try XCTUnwrap(result.days.first)
+        let range = day.day...day.day
+        let matching = try UsageComparison.compare(input, published: result, window: range)
+        XCTAssertTrue(matching.differentDays.isEmpty)
+        result.days[0].micros += 1
+        result.fingerprints[day.id] = .init(writers: ["changed"])
+        let mismatch = try UsageComparison.compare(input, published: result, window: range)
+        XCTAssertEqual(mismatch.differentDays, [day.id])
+        XCTAssertTrue(mismatch.differentFingerprints.contains(day.id))
+    }
+}
