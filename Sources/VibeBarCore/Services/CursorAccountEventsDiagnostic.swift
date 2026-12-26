@@ -8,7 +8,7 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
         case noCredential, credentialReadFailed, unsupportedFormat
         case keychainDenied, keychainInteractionRequired, keychainNotFound, keychainFailed
         case decryptionFailed, httpError, transportError, decodeError, truncated, empty, events
-        case legacyEndpointEmpty
+        case legacyEndpointEmpty, ledgerError
     }
 
     public struct SourceCoverage: Codable, Equatable, Sendable {
@@ -39,6 +39,7 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
         }
     }
 
+    public internal(set) var importedEvents: Int? = nil
     public internal(set) var billingItems: BillingItems? = nil
     public let state: State
     public let httpStatus: Int?
@@ -61,11 +62,22 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
     }
 }
 
-/// Explicit read-only account-events probe. Its fetcher never receives a
-/// cost-history store or event sink.
+/// Both explicit operations share the auth denial latch and single-flight gate.
+/// Diagnostic calls never receive a ledger.
 public actor CursorAccountEventsProbe {
+    public struct Backfill: Sendable {
+        let ledger: UsageEventLedger
+        let allowed: @Sendable () async -> Bool
+
+        public init(ledger: UsageEventLedger, allowed: @escaping @Sendable () async -> Bool) {
+            self.ledger = ledger
+            self.allowed = allowed
+        }
+    }
+
     private static let defaultNetworkTimeout: TimeInterval = 90
     private let networkTimeout: TimeInterval
+    private var historySpan: Int64 = 30 * 86400
     private var running = false
     private var lastStart: Date?
     private let auth: CursorDiagnosticAuth
@@ -106,26 +118,28 @@ public actor CursorAccountEventsProbe {
         mock: Bool,
         demo: Bool,
         retry: Bool = false,
+        backfill: Backfill? = nil,
         now: Date = Date()
     ) async -> CursorAccountEventsDiagnostic {
         guard settings.mcpServer.allowRefreshTools, settings.isCoreProviderVisible(.cursor),
               !settings.costData.privacyModeEnabled, !mock, !demo else { return .init(.disabled) }
         guard !running else { return .init(.inProgress) }
-        if let lastStart, now.timeIntervalSince(lastStart) < MCPServer.forcedRefreshMinimumInterval {
+        if let lastStart, now >= lastStart, now.timeIntervalSince(lastStart) < MCPServer.forcedRefreshMinimumInterval {
             return .init(.throttled)
         }
         running = true
         lastStart = now
         defer { running = false }
+        if let backfill, !(await backfill.allowed()) { return .init(.disabled) }
         if retry { await retryKeychainAccess() }
-        return await run(sourceEnabled: true, now: now)
+        return await run(sourceEnabled: true, now: now, backfill: backfill, retentionDays: settings.costData.retentionDays)
     }
 
     func retryKeychainAccess() async {
         await auth.retryKeychainAccess()
     }
 
-    func run(sourceEnabled: Bool, now: Date = Date()) async -> CursorAccountEventsDiagnostic {
+    func run(sourceEnabled: Bool, now: Date = Date(), backfill: Backfill? = nil, retentionDays: Int = 0) async -> CursorAccountEventsDiagnostic {
         guard sourceEnabled else { return .init(.disabled) }
         guard await ExitRegionGuard.shared.evaluate(.tool(.cursor)).allowsRequest else {
             return .init(.transportError)
@@ -138,6 +152,11 @@ public actor CursorAccountEventsProbe {
             return .init(state)
         case .usable(let session):
             guard let header = try? session.cookieHeader() else { return .init(.noCredential) }
+            if let backfill {
+                guard let id = session.identity?.userID, !id.isEmpty else { return .init(.noCredential) }
+                let account = PrivacyPreservingHash.fileComponent(prefix: "cursor-account-v1", rawValue: id)
+                return await importHistory(backfill, account: account, header: header, now: now, retentionDays: retentionDays)
+            }
             let fetcher = self.fetcher
             let outcome = await AsyncTimeout.run(seconds: networkTimeout) {
                 await fetcher.diagnose(
@@ -163,5 +182,39 @@ final class CursorProbeRedirectPolicy: NSObject, URLSessionTaskDelegate {
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+extension CursorAccountEventsProbe {
+    private func importHistory(_ target: Backfill, account: String, header: String, now: Date,
+                               retentionDays: Int) async -> CursorAccountEventsDiagnostic {
+        typealias State = CursorAccountEventsDiagnostic.State
+        do {
+            let window = try await target.ledger.cloudWindow(account: account, now: now, retentionDays: retentionDays,
+                                                             span: historySpan)
+            let fetcher = self.fetcher
+            let outcome = await AsyncTimeout.run(seconds: networkTimeout) { () -> Result<[CursorCloudEvent], State> in
+                do {
+                    return .success(try await fetcher.cloudEvents(header: header, window: window, allowed: target.allowed))
+                } catch let state as State { return .failure(state) }
+                catch is DecodingError { return .failure(.decodeError) }
+                catch is CursorDiagnosticHTTPError { return .failure(.httpError) }
+                catch { return .failure(.transportError) }
+            }
+            switch outcome {
+            case .timedOut: return .init(.timedOut)
+            case .completed(.failure(let state)):
+                // A dense account must be able to progress without relaxing
+                // the page cap or persisting a server continuation.
+                if state == .truncated { historySpan = max(60, historySpan / 2) }
+                return .init(state)
+            case .completed(.success(let events)):
+                guard !Task.isCancelled, await target.allowed() else { return .init(.disabled) }
+                let count = try await target.ledger.commitCloud(events, window: window)
+                var result = CursorAccountEventsDiagnostic(events.isEmpty ? .empty : .events)
+                result.importedEvents = count
+                return result
+            }
+        } catch { return .init(.ledgerError) }
     }
 }
