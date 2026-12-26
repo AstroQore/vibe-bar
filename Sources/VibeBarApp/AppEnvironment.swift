@@ -1059,12 +1059,6 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func clearCostData() {
-        Task { @MainActor in
-            await costService.eraseLocalCostData()
-        }
-    }
-
     func refresh(_ tool: ToolType) {
         refresh(tools: [tool])
     }

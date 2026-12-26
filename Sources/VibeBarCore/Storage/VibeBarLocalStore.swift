@@ -18,6 +18,18 @@ public enum VibeBarLocalStore {
             .appendingPathComponent(directoryName, isDirectory: true)
     }
 
+    /// Erasing a missing file already satisfies the caller's request.
+    static func removeItemIfPresent(at url: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private static let isTestProcess = NSClassFromString("XCTestCase") != nil
 
     private static let systemStoreRoot = baseDirectory(homeDirectory: RealHomeDirectory.systemPath)

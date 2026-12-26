@@ -806,14 +806,15 @@ public actor CostHistoryStore {
         save(storage)
     }
 
-    public func eraseAll() {
+    @discardableResult
+    public func eraseAll() -> Bool {
         cachedStorage = Storage(entries: [])
         pendingStorage = nil
         pendingFlushTask?.cancel()
         pendingFlushTask = nil
         lastSavedAt = nil
         isFileUnreadable = false
-        stateFile.removeAll()
+        return stateFile.removeAll()
     }
 
     /// Block until any pending throttled writes have flushed. Useful from

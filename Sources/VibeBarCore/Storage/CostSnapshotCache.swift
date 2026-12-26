@@ -103,10 +103,13 @@ public actor CostSnapshotCache {
         return out
     }
 
-    public func eraseAll() {
+    @discardableResult
+    public func eraseAll() -> Bool {
+        var removed = true
         for tool in ToolType.allCases {
-            try? FileManager.default.removeItem(at: fileURL(for: tool))
+            if !VibeBarLocalStore.removeItemIfPresent(at: fileURL(for: tool)) { removed = false }
         }
+        return removed
     }
 
     public func remove(tool: ToolType) {
