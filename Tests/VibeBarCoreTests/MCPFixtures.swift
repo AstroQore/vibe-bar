@@ -408,6 +408,12 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
 
     // MARK: Status and pricing
 
+    func cursorHistoryBackfill(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        var result = CursorAccountEventsDiagnostic(.events)
+        result.importedEvents = 3
+        return result
+    }
+
     func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
         .init(retry ? .empty : .keychainDenied)
     }

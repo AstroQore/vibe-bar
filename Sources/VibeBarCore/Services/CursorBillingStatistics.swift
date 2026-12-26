@@ -144,7 +144,7 @@ struct CursorBillingStatisticsAccumulator {
         bySecond[Int64(seconds.rounded(.down)), default: 0] += 1
     }
 
-    private func time(_ value: CursorBillingItemsPage.EventTime?) -> (String, Date?) {
+    func time(_ value: CursorBillingItemsPage.EventTime?) -> (String, Date?) {
         switch value {
         case .none: return ("missing", nil)
         case .unrecognized: return ("unrecognized", nil)

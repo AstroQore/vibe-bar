@@ -1150,3 +1150,212 @@ private final class CursorStalledPageURLProtocol: URLProtocol {
     override func startLoading() {}
     override func stopLoading() {}
 }
+
+extension CursorCostUsageFetcherTests {
+    private static func billingRow(_ id: String, _ product: String, at time: Int = 1_899_999_900) -> String {
+        """
+        {"billingItemId":"\(id)","product":"\(product)","eventTime":\(time),"chargeCategory":"usage",
+         "displayExtras":{"model":"grok-test"},"totalTokens":"10",
+         "usage":{"prompt-text-tokens":"1","cached-prompt-text-tokens":2,
+                  "cache-write-text-tokens":"3","completion-text-tokens":4}}
+        """
+    }
+
+    private func cloudRun(_ ledger: UsageEventLedger, privacy: Bool = false,
+                          now: Date = CursorAppAuthTests.fixtureNow) async -> CursorAccountEventsDiagnostic {
+        var settings = AppSettings.default
+        settings.setCoreProviderVisible(true, for: .cursor)
+        settings.costData.privacyModeEnabled = privacy
+        settings.mcpServer.allowRefreshTools = true
+        let probe = makeProbe {
+            XCTAssertFalse(privacy)
+            return CursorAppAuthTests.fixtureToken
+        }
+        return await probe.run(settings: settings, mock: false, demo: false,
+                               backfill: .init(ledger: ledger, allowed: { true }), now: now)
+    }
+
+    func testCloudPagesDeduplicateAcrossOrderAndFoldingAndStayLocal() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudPages")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = CursorAppAuthTests.fixtureNow
+        let a = Self.billingRow("a", "cursor")
+        let b = Self.billingRow("b", "grok-bot", at: 1_899_999_800)
+        let c = Self.billingRow("c", "grok-chat")
+        let unknown = Self.billingRow("d", "other")
+        CursorCostStubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/dashboard/v2/query-billing-items")
+            if request.url?.query?.contains("cursor=page2") == true {
+                return Self.response("{\"data\":[\(b),\(c),\(a),\(unknown)]}")
+            }
+            return Self.response("""
+                {"data":[\(a),\(b)],"pagination":{"hasMore":true,"nextCursor":"page2"}}
+                """)
+        }
+        let result = await cloudRun(ledger)
+        XCTAssertEqual(result.importedEvents, 3, "\(result.state)")
+        var filter = UsageLedgerFixtures.wideFilter(around: now)
+        filter.harnesses = [.grokBuild]
+        let summary = try await ledger.summary(filter)
+        XCTAssertEqual([summary.freshInput, summary.cacheRead, summary.cacheCreation, summary.output], [3,6,9,12])
+        let page = try await ledger.usageSyncPage(from: filter.range.start, to: filter.range.end, pageSize: 10)
+        XCTAssertTrue(page.events.isEmpty)
+        let days = try await ledger.syncTokenDayRecords(now: now)
+        XCTAssertTrue(days.isEmpty)
+        try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+        let again = await cloudRun(ledger, now: now.addingTimeInterval(-1))
+        XCTAssertEqual(again.importedEvents, 0)
+        let folded = try await ledger.summary(filter)
+        XCTAssertEqual(folded.requests, 3)
+        let foldedDays = try await ledger.syncTokenDayRecords(now: now)
+        XCTAssertTrue(foldedDays.isEmpty)
+    }
+
+    func testCloudHookOverlapInEitherOrder() async throws {
+        for (hookFirst, folded) in [(true, false), (false, false), (false, true)] {
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudHook")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let now = CursorAppAuthTests.fixtureNow
+            let event = UsageLedgerFixtures.event(date: now.addingTimeInterval(-95), model: "grok-test",
+                                                 sourceKey: "grok-desktop-v1-synthetic", harness: .grokBuild)
+            var batch = UsageLedgerFixtures.batch(tool: .grok, events: [.init(event: event, costUSD: nil)])
+            batch.desktopQueue = true
+            let rows = [Self.billingRow("turn", "cursor"), Self.billingRow("bot", "grok-bot"),
+                        Self.billingRow("chat", "grok-chat")].joined(separator: ",")
+            CursorCostStubURLProtocol.handler = { _ in Self.response("{\"data\":[\(rows)]}") }
+            if hookFirst { try await ledger.ingest(batch) }
+            let result = await cloudRun(ledger)
+            XCTAssertEqual(result.importedEvents, hookFirst ? 2 : 3)
+            if folded {
+                try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+            }
+            if !hookFirst { try await ledger.ingest(batch) }
+            let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+            XCTAssertEqual(summary.requests, 3)
+            XCTAssertEqual(summary.freshInput, 1002)
+            let replay = await cloudRun(ledger)
+            XCTAssertEqual(replay.importedEvents, 0)
+        }
+    }
+
+    func testCloudPrivacyAndFailedContinuationLeaveLedgerAlone() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudPrivacy")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        CursorCostStubURLProtocol.handler = { _ in XCTFail("unexpected transport"); return Self.response("{}") }
+        let disabled = await cloudRun(ledger, privacy: true)
+        XCTAssertEqual(disabled.state, .disabled)
+        let revision = await ledger.contentRevision()
+        XCTAssertEqual(revision, 0)
+        CursorCostStubURLProtocol.handler = { _ in
+            Self.response("{\"data\":[\(Self.billingRow("saved", "grok-chat"))]}")
+        }
+        let success = await cloudRun(ledger)
+        XCTAssertEqual(success.importedEvents, 1)
+        CursorCostStubURLProtocol.handler = { _ in
+            Self.response("""
+                {"data":[\(Self.billingRow("partial", "cursor"))],"pagination":{"hasMore":true,"nextCursor":"loop"}}
+                """)
+        }
+        let failure = await cloudRun(ledger)
+        XCTAssertEqual(failure.state, .decodeError)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: CursorAppAuthTests.fixtureNow))
+        XCTAssertEqual(summary.requests, 1)
+    }
+}
+
+extension CursorCostUsageFetcherTests {
+    func testCloudHistoryCheckpointsAndEraseFence() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudProgress")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = CursorAppAuthTests.fixtureNow
+        let window = try await ledger.cloudWindow(account: "one", now: now, retentionDays: 90)
+        _ = try await ledger.commitCloud([], window: window)
+        let later = try await ledger.cloudWindow(account: "one", now: now.addingTimeInterval(60), retentionDays: 90)
+        XCTAssertEqual(later.ranges.count, 2)
+        XCTAssertEqual(later.ranges.first?.upperBound, window.ranges.first?.lowerBound)
+        let rollback = try await ledger.cloudWindow(account: "one", now: now.addingTimeInterval(-60), retentionDays: 90)
+        XCTAssertEqual(rollback.upper, window.upper - 60)
+        let other = try await ledger.cloudWindow(account: "two", now: now, retentionDays: 90)
+        XCTAssertEqual(other.ranges, window.ranges)
+        try await ledger.eraseAll()
+        do {
+            _ = try await ledger.commitCloud([], window: later)
+            XCTFail("A queued response survived erase")
+        } catch is CancellationError {}
+    }
+
+    func testCloudLatePageCanFillAnAlreadyFoldedDay() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudFold")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = CursorAppAuthTests.fixtureNow
+        let window = try await ledger.cloudWindow(account: "one", now: now, retentionDays: 90)
+        let range = try XCTUnwrap(window.ranges.first)
+        func event(_ id: String) throws -> CursorCloudEvent {
+            let data = Data(Self.billingRow(id, "cursor").utf8)
+            let row = try JSONDecoder().decode(CursorBillingItemsPage.Item.self, from: data)
+            return try XCTUnwrap(CursorCloudEvent(row, account: window.account, range: range, clock: .init()))
+        }
+        let first = try event("first")
+        _ = try await ledger.commitCloud([first], window: window)
+        try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+        let added = try await ledger.commitCloud([first, try event("late")], window: window)
+        XCTAssertEqual(added, 1)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 2)
+        XCTAssertEqual(summary.output, 8)
+    }
+}
+
+extension CursorCostUsageFetcherTests {
+    func testCloudLegacyAccountDayTakesPrecedence() async throws {
+        let now = CursorAppAuthTests.fixtureNow
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudLegacy")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        CursorCostStubURLProtocol.handler = { _ in
+            Self.response("{\"data\":[\(Self.billingRow("hosted", "grok-bot"))]}")
+        }
+        let imported = await cloudRun(ledger)
+        XCTAssertEqual(imported.importedEvents, 1)
+        let event = UsageLedgerFixtures.event(date: now.addingTimeInterval(-100),
+                                              sourceKey: "cursor-event-v1-fixture", harness: .grokBot)
+        try await ledger.ingest(UsageLedgerFixtures.batch(tool: .cursor, events: [.init(event: event, costUSD: 1)]))
+        let replay = await cloudRun(ledger)
+        XCTAssertEqual(replay.importedEvents, 0)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.freshInput, 1000)
+    }
+
+    func testCloudPageLimitRollsBackAndShrinksTheNextWindow() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CloudLimit")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var calls = 0
+        var starts: [String] = []
+        let probe = makeProbe { CursorAppAuthTests.fixtureToken }
+        let target = CursorAccountEventsProbe.Backfill(ledger: ledger, allowed: { true })
+        let now = CursorAppAuthTests.fixtureNow
+        var settings = AppSettings.default
+        settings.setCoreProviderVisible(true, for: .cursor)
+        settings.mcpServer.allowRefreshTools = true
+        CursorCostStubURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            starts.append(try XCTUnwrap(query?.first { $0.name == "startTime" }?.value))
+            calls += 1
+            if calls > 20 { return Self.response("{\"data\":[]}") }
+            return Self.response("""
+                {"data":[\(Self.billingRow("a", "cursor"))],"pagination":{"hasMore":true,"nextCursor":"p\(calls)"}}
+                """)
+        }
+        let failed = await probe.run(settings: settings, mock: false, demo: false, backfill: target, now: now)
+        XCTAssertEqual(failed.state, .truncated)
+        XCTAssertEqual(calls, 20)
+        let retry = await probe.run(settings: settings, mock: false, demo: false, backfill: target,
+                                    now: now.addingTimeInterval(30))
+        XCTAssertEqual(retry.importedEvents, 0)
+        XCTAssertEqual(calls, 21)
+        XCTAssertNotEqual(starts.first, starts.last)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 0)
+    }
+}

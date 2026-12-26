@@ -28,3 +28,31 @@ local logs, or reconstruct hourly and project breakdowns. The app retains
 reported extra charges separately in the import. Subscription coverage
 and charges are not added to estimated API cost. All syncing Macs should
 use a build that understands these imports.
+
+## Backfill this Mac from Cursor
+
+Enable SpaceXSI and agent refresh tools, leave Cost Privacy Mode off and
+use the local MCP server. Request `status.get` with
+`{"cursorHistoryBackfill":true}`. macOS may ask for Cursor Safe Storage
+access. The ordinary seven-day diagnostic remains read-only. The import
+reads the signed-in Cursor app's personal billing items. It adds usage
+to Grok Build in the local ledger. With device sync enabled, choose this
+Mac to inspect the imported history.
+
+Check `cursorAccountEvents.state` and `importedEvents`. A successful
+call can add zero rows when the window is empty, already present or
+covered locally. Repeat at least 20 seconds apart to reach older dates.
+Each call extends history by up to 30 days within cost retention, with
+a shared budget of 20 pages and 90 seconds. After `truncated`, repeat
+to retry with a smaller window. Only complete windows advance progress.
+Clearing cost data also clears the import and its progress.
+
+Cursor, Grok Bot and Grok Chat contribute token meters. Grants, unknown
+products, missing IDs and inconsistent totals are skipped. Contracted
+prices do not change the cost card. Cursor billing IDs do not identify
+desktop generations. To avoid adding the same turn twice, the import
+skips the Cursor product on local Grok usage days and on adjacent days
+around desktop stops. Bot and Chat still count. A legacy Cursor account
+day takes precedence over all three products. This can undercount other
+requests on covered days. The same rules apply when local data arrives later. The import is excluded from device sync because another Mac may
+already have the corresponding local turns.
