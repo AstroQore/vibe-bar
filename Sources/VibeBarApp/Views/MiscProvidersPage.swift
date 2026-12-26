@@ -400,7 +400,7 @@ private struct MiscQuotaBody: View {
                 if let apiCredits {
                     // Misc cards forecast no quota, so their grants carry none.
                     APICreditGroups(credits: apiCredits, density: density, tracksForecast: false, isCompact: isCompact,
-                                    showsFirstSeparator: !quota.buckets.isEmpty, parentSpacing: spacing) { credit in
+                                    showsFirstSeparator: !quota.buckets.isEmpty, parentSpacing: spacing, now: now) { credit in
                         miscBucketRow(credit.bucket, credit: credit)
                     }
                         .quotaReading(reading)

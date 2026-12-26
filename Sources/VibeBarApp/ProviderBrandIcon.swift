@@ -120,7 +120,14 @@ enum ProviderBrandIcon {
         }
         let image = drawWithAppearance(appearance) {
             let sourceRect = sourceDrawRect(scale: mark.drawScale, in: NSRect(origin: .zero, size: size))
-            return BrandGlyphRenderer.tinted(source, in: sourceRect, size: size, tint: tint)
+            let image = NSImage(size: size)
+            image.lockFocus()
+            defer { image.unlockFocus() }
+            guard let context = NSGraphicsContext.current?.cgContext else { return image }
+            BrandGlyphCompositor.draw(in: context, canvas: NSRect(origin: .zero, size: size), tint: tint.cgColor) {
+                source.draw(in: sourceRect, from: .zero, operation: .sourceOver, fraction: 1)
+            }
+            return image
         }
         store(image, for: key)
         return image

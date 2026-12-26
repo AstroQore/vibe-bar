@@ -37,7 +37,20 @@ package final class APICreditDisplayCache {
         package let rows: [Row]
     }
 
+    /// What stands in for the groups when there is none to draw.
+    package enum EmptyState: Equatable, Sendable {
+        case nothing, noData
+        /// The rows are withheld, but not how the last read went.
+        case notesOnly
+    }
+
     package struct Rows: Sendable {
+        package func emptyState(hidesMoney: Bool, source: APICredits.Source, hasNotes: Bool) -> EmptyState? {
+            guard collapsed.isEmpty else { return nil }
+            if !hidesMoney, source == .consoleSession { return .noData }
+            return hasNotes ? .notesOnly : .nothing
+        }
+
         package let initial: [Row]
         package let more: [Row]
         package let collapsed: [Group]
@@ -74,8 +87,7 @@ package final class APICreditDisplayCache {
         }
 
         fileprivate init(
-            projection: APICreditCardProjection, forecasts: [String: QuotaPaceForecast],
-            tracksForecast: Bool, nextChangeAt: Date?
+            projection: APICreditCardProjection, forecasts: [String: QuotaPaceForecast], nextChangeAt: Date?
         ) {
             rows = projection.rows
             self.nextChangeAt = nextChangeAt
@@ -89,7 +101,7 @@ package final class APICreditDisplayCache {
                 }
                 if let grant = model.grant, let quota = CreditQuotaRow(
                     id: model.id, grant: grant, unit: model.unit, isPending: model.isPending,
-                    forecast: forecasts[grant.id], tracksForecast: tracksForecast
+                    forecast: forecasts[grant.id]
                 ) {
                     regular.append((isGrant, row(.quota(quota))))
                     // A percentage names no sum of money.
@@ -135,8 +147,12 @@ package final class APICreditDisplayCache {
         let key = Key(credits: credits, tracksForecast: tracksForecast)
         if let cached = cachedReading(for: key, now: now) { return cached }
         let projection = APICreditCardProjection(credits: credits, now: now)
-        let forecastEnds = forecasts.isEmpty ? nil : now.addingTimeInterval(Self.forecastInterval)
-        let result = Reading(projection: projection, forecasts: forecasts, tracksForecast: tracksForecast,
+        // The next recalculation, or sooner, the moment a balance is too old
+        // to forecast from.
+        let forecastEnds = forecasts.isEmpty ? nil : (credits.wallets
+            .map { $0.observedAt.addingTimeInterval(APICreditForecast.day) }
+            .filter { $0 > now } + [now.addingTimeInterval(Self.forecastInterval)]).min()
+        let result = Reading(projection: projection, forecasts: forecasts,
                              nextChangeAt: [projection.nextChangeAt, forecastEnds].compactMap { $0 }.min())
         if readings[key] == nil, readings.count >= 64 { readings.removeAll(keepingCapacity: true) }
         readings[key] = result

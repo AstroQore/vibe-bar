@@ -48,7 +48,8 @@ final class APICreditForecastTests: XCTestCase {
                                    remaining: 54, limit: 200, issuedAt: now.addingTimeInterval(-5 * day), expiresAt: expiry)
         let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, grants: [grant])], source: .consoleSession)
 
-        let row = try XCTUnwrap(quota(rows(credits).regular.initial.first))
+        let forecasts = [grant.id: try XCTUnwrap(project(grant, []))]
+        let row = try XCTUnwrap(quota(rows(credits, forecasts: forecasts).regular.initial.first))
         XCTAssertEqual(row.title, L10n.Quota.Grant.promotional)
         XCTAssertEqual(row.bucket.usedPercent, 73, accuracy: 1e-9)
         XCTAssertEqual(row.bucket.resetAt, expiry)
@@ -60,7 +61,7 @@ final class APICreditForecastTests: XCTestCase {
         XCTAssertTrue(status.label.hasPrefix(L10n.Settings.DeviceSync.Add.expiresIn(time: L10n.Common.Duration.daysHours(days: 25, hours: 1))))
         XCTAssertTrue(status.label.hasSuffix(ResetCountdownFormatter.absoluteTime(for: expiry, now: now)))
 
-        // A misc card's row carries no pace and no forecast.
+        // A misc card's row, or one whose balance is too old, carries no pace and no forecast.
         let misc = try XCTUnwrap(quota(rows(credits, tracksForecast: false).regular.initial.first))
         XCTAssertNil(UsagePace.compute(bucket: misc.bucket, now: now))
         XCTAssertNil(misc.forecast)
@@ -113,6 +114,51 @@ final class APICreditForecastTests: XCTestCase {
         XCTAssertEqual(forecast.verdict, .atRisk)
         let runOut = try XCTUnwrap(forecast.runOutAt)
         XCTAssertLessThan(runOut, try XCTUnwrap(grant.expiresAt))
+    }
+
+    func testBalanceUnreadForADayHasNoForecast() throws {
+        let grant = APICreditGrant(provider: .claude, providerID: "fixture", kind: .promotional, state: .available, remaining: 40,
+                                   limit: 100, issuedAt: now.addingTimeInterval(-10 * day), expiresAt: now.addingTimeInterval(10 * day))
+        func forecast(age: TimeInterval) -> QuotaPaceForecast? {
+            APICreditForecast.project(grant, samples: [], observedAt: now.addingTimeInterval(-age), now: now)
+        }
+        XCTAssertNotNil(forecast(age: day - 1))
+        XCTAssertNil(forecast(age: day))
+        XCTAssertNil(forecast(age: -1))
+    }
+
+    /// The card drops the forecast the moment its balance is a day old.
+    @MainActor
+    func testReadingChangesWhenItsBalanceTurnsADayOld() throws {
+        let grant = grant(remaining: 40, expiry: now.addingTimeInterval(10 * day))
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now.addingTimeInterval(60 - day), grants: [grant])],
+                                 source: .consoleSession)
+        let forecast = try XCTUnwrap(project(grant, [sample(-day, 50)]))
+        let reading = APICreditDisplayCache().reading(for: credits, tracksForecast: true, now: now, forecasts: [grant.id: forecast])
+        XCTAssertEqual(reading.nextChangeAt, now.addingTimeInterval(60))
+    }
+
+    func testGrantStatusSpeaksOfExpiry() throws {
+        let expiry = now.addingTimeInterval(10 * day)
+        let atRisk = try XCTUnwrap(project(grant(remaining: 40, expiry: expiry), [sample(-day, 50)]))
+        XCTAssertEqual(atRisk.grantStatus, L10n.Quota.Forecast.Verdict.atRisk + " · " + L10n.Quota.Grant.Forecast.runsOut)
+        let idle = try XCTUnwrap(project(grant(remaining: 40, expiry: expiry), [sample(-2 * day, 40)]))
+        XCTAssertEqual(idle.grantStatus, idle.verdictLabel + " · "
+            + L10n.Quota.Grant.Forecast.remaining(remaining: L10n.Common.percent(value: 40)))
+    }
+
+    /// Privacy mode withholds the balances, never how the last read went.
+    @MainActor
+    func testStatusNotesOutliveThePrivateRows() {
+        let rows = rows(APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 12)], source: .consoleSession))
+        func state(_ rows: APICreditDisplayCache.Rows, hidesMoney: Bool, hasNotes: Bool) -> APICreditDisplayCache.EmptyState? {
+            rows.emptyState(hidesMoney: hidesMoney, source: .consoleSession, hasNotes: hasNotes)
+        }
+        XCTAssertNil(state(rows.regular, hidesMoney: false, hasNotes: true))
+        XCTAssertEqual(state(rows.hidden, hidesMoney: true, hasNotes: true), .notesOnly)
+        XCTAssertEqual(state(rows.hidden, hidesMoney: true, hasNotes: false), .nothing)
+        let empty = self.rows(APICredits(wallets: [], source: .consoleSession))
+        XCTAssertEqual(state(empty.regular, hidesMoney: false, hasNotes: true), .noData)
     }
 
     func testUndatedGrantNeedsADayOfReadingsThenFollowsTheirPace() throws {
@@ -178,9 +224,9 @@ final class APICreditForecastTests: XCTestCase {
 
     @MainActor
     private func rows(
-        _ credits: APICredits, tracksForecast: Bool = true
+        _ credits: APICredits, tracksForecast: Bool = true, forecasts: [String: QuotaPaceForecast] = [:]
     ) -> (regular: APICreditDisplayCache.Rows, hidden: APICreditDisplayCache.Rows) {
-        let reading = APICreditDisplayCache().reading(for: credits, tracksForecast: tracksForecast, now: now)
+        let reading = APICreditDisplayCache().reading(for: credits, tracksForecast: tracksForecast, now: now, forecasts: forecasts)
         return (reading.displayed(hidesMoney: false), reading.displayed(hidesMoney: true))
     }
 

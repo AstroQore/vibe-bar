@@ -78,7 +78,7 @@ struct CreditCaption: View {
 /// API platform balances: one group per account, its balance first, then its
 /// grants. A grant with a total goes to `row`, the card's own quota row, so
 /// it is drawn as the windows above it are.
-struct APICreditGroups<Row: View, Footer: View>: View {
+struct APICreditGroups<Row: View>: View {
     let credits: APICredits
     let density: Theme.Density
     /// Off on misc cards, whose rows carry no forecast.
@@ -86,9 +86,12 @@ struct APICreditGroups<Row: View, Footer: View>: View {
     var isCompact = false
     var showsFirstSeparator = true
     let parentSpacing: CGFloat
+    /// Tick from the card's clock.
+    let now: Date
+    /// Status lines about the whole reading, under the last group. Drawn even
+    /// when privacy mode leaves no group.
+    var notes: [String] = []
     @ViewBuilder let row: (CreditQuotaRow) -> Row
-    /// Status lines about the whole reading, under the last group.
-    @ViewBuilder let footer: Footer
 
     @EnvironmentObject private var settingsStore: SettingsStore
     @State private var prepared: APICreditDisplayCache.Reading?
@@ -105,12 +108,13 @@ struct APICreditGroups<Row: View, Footer: View>: View {
             ?? APICreditDisplayCache.shared.preparedReading(for: credits, tracksForecast: tracksForecast)
         let rows = reading?.displayed(hidesMoney: hidesMoney)
         let groups = (expanded ? rows?.expanded : rows?.collapsed) ?? []
-        let saysNoData = rows != nil && groups.isEmpty && !hidesMoney && credits.source == .consoleSession
+        let emptyState = rows == nil
+            ? .nothing : rows?.emptyState(hidesMoney: hidesMoney, source: credits.source, hasNotes: !notes.isEmpty)
         VStack(alignment: .leading, spacing: parentSpacing) {
-            if saysNoData {
+            if emptyState == .noData || emptyState == .notesOnly {
                 section(L10n.Quota.Wallet.apiBalance, isFirst: true) {
-                    CreditCaption(text: L10n.Common.noData, density: density)
-                    footer
+                    if emptyState == .noData { CreditCaption(text: L10n.Common.noData, density: density) }
+                    noteLines
                 }
             }
             ForEach(groups) { group in
@@ -118,14 +122,18 @@ struct APICreditGroups<Row: View, Footer: View>: View {
                     ForEach(group.rows) { content($0) }
                     if group.id == groups.last?.id {
                         if let more = rows?.more, !more.isEmpty { moreButton(count: more.count) }
-                        footer
+                        noteLines
                     }
                 }
             }
         }
         // With nothing to say, take back the gap the parent stack leaves.
-        .padding(.top, groups.isEmpty && !saysNoData ? -parentSpacing : 0)
+        .padding(.top, emptyState == .nothing ? -parentSpacing : 0)
         .task(id: RefreshKey(credits: credits, tracksForecast: tracksForecast)) { await prepare() }
+    }
+
+    private var noteLines: some View {
+        ForEach(notes, id: \.self) { CreditCaption(text: $0, density: density) }
     }
 
     private func section<Content: View>(
@@ -168,7 +176,7 @@ struct APICreditGroups<Row: View, Footer: View>: View {
                 }
                 if amount.isPending {
                     CreditCaption(text: L10n.Quota.Window.notStartedShort, density: density)
-                } else if let expiry = ResetCountdownFormatter.expiryStatus(expiresAt: amount.expiresAt) {
+                } else if let expiry = ResetCountdownFormatter.expiryStatus(expiresAt: amount.expiresAt, now: now) {
                     CreditCaption(text: expiry.label, density: density)
                 }
             }
@@ -194,15 +202,5 @@ struct APICreditGroups<Row: View, Footer: View>: View {
                 return
             }
         }
-    }
-}
-
-extension APICreditGroups where Footer == EmptyView {
-    init(
-        credits: APICredits, density: Theme.Density, tracksForecast: Bool, isCompact: Bool = false,
-        showsFirstSeparator: Bool = true, parentSpacing: CGFloat, @ViewBuilder row: @escaping (CreditQuotaRow) -> Row
-    ) {
-        self.init(credits: credits, density: density, tracksForecast: tracksForecast, isCompact: isCompact,
-                  showsFirstSeparator: showsFirstSeparator, parentSpacing: parentSpacing, row: row) { EmptyView() }
     }
 }

@@ -75,7 +75,6 @@ final class ProviderIconResourcesTests: XCTestCase {
     /// outermost ring of a tinted glyph holds nothing the artwork itself does
     /// not put there. A tint step that fills first leaves a faint line along
     /// the top and right of each misc mark at the fractional sizes.
-    @MainActor
     func testTintedMarksLeaveNoFrame() throws {
         let directory = try repoRoot().appendingPathComponent("Resources/ProviderIcons")
         var marks: [String: CGFloat] = [:]
@@ -94,12 +93,14 @@ final class ProviderIconResourcesTests: XCTestCase {
                 let inset = side * (1 - overscan) / 2
                 let rect = canvas.insetBy(dx: inset, dy: inset)
                 for scale in [1, 2] as [CGFloat] {
-                    let artwork = try edgeAlpha(canvas, scale: scale) {
+                    let artwork = try edgeAlpha(canvas, scale: scale) { _ in
                         source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
                     }
                     for tint in [NSColor.black, .white] {
-                        let glyph = try edgeAlpha(canvas, scale: scale) {
-                            BrandGlyphRenderer.draw(source, in: rect, canvas: canvas, tint: tint)
+                        let glyph = try edgeAlpha(canvas, scale: scale) { context in
+                            BrandGlyphCompositor.draw(in: context, canvas: canvas, tint: tint.cgColor) {
+                                source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                            }
                         }
                         let excess = zip(glyph, artwork).map { $0 - $1 }.max() ?? 0
                         XCTAssertLessThanOrEqual(excess, 1.5 / 255, "\(name) at \(side) pt, \(scale)x")
@@ -111,7 +112,7 @@ final class ProviderIconResourcesTests: XCTestCase {
 
     /// Opacity of the outermost pixels of what `draw` puts on a clear canvas,
     /// whose bitmap covers a fractional size as a backing store does.
-    private func edgeAlpha(_ canvas: NSRect, scale: CGFloat, draw: () -> Void) throws -> [Double] {
+    private func edgeAlpha(_ canvas: NSRect, scale: CGFloat, draw: (CGContext) -> Void) throws -> [Double] {
         let pixels = Int((canvas.width * scale).rounded(.up))
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
@@ -120,8 +121,9 @@ final class ProviderIconResourcesTests: XCTestCase {
         bitmap.size = NSSize(width: CGFloat(pixels) / scale, height: CGFloat(pixels) / scale)
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
-        draw()
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.current = context
+        draw(context.cgContext)
         let last = pixels - 1
         let edge = (0...last).flatMap { [($0, 0), ($0, last), (0, $0), (last, $0)] }
         return edge.map { Double(bitmap.colorAt(x: $0.0, y: $0.1)?.alphaComponent ?? 0) }

@@ -9,7 +9,9 @@ enum APICreditForecast {
     static func project(
         _ grant: APICreditGrant, samples: [APICreditBalanceSample], observedAt: Date, now: Date
     ) -> QuotaPaceForecast? {
-        guard grant.state(at: now) == .available, let limit = grant.limit, observedAt <= now,
+        guard grant.state(at: now) == .available, let limit = grant.limit,
+              // Nothing is said about a balance nobody has read for a day.
+              observedAt <= now, now.timeIntervalSince(observedAt) < day,
               let expiry = grant.expiresAt,
               var bucket = CreditQuotaRow.bucket(id: grant.id, grant: grant, unit: APICreditWallet.creditsUnit)
         else { return nil }
@@ -42,6 +44,19 @@ enum APICreditForecast {
             bucket.rawWindowSeconds = Int(expiry.timeIntervalSince(start))
         }
         return QuotaPaceForecast.compute(bucket: bucket, observations: points, cycles: [], now: now)
+    }
+}
+
+extension QuotaPaceForecast {
+    /// The verdict line of a grant: a quota's verdict, then what is left when
+    /// the grant expires.
+    package var grantStatus: String {
+        let outcome = verdict == .atRisk
+            ? L10n.Quota.Grant.Forecast.runsOut
+            : L10n.Quota.Grant.Forecast.remaining(
+                remaining: L10n.Common.percent(value: Int(projectedRemainingPercent.rounded()))
+            )
+        return verdictLabel + " · " + outcome
     }
 }
 

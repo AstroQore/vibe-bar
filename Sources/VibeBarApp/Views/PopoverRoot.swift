@@ -2989,7 +2989,8 @@ struct ProviderBucketRow: View {
                     forecast: forecast,
                     now: now,
                     fontSize: density.resetCountdownFontSize,
-                    displayMode: mode
+                    displayMode: mode,
+                    endsAtExpiry: credit != nil
                 )
             } else if let pace {
                 UsagePaceRow(pace: pace, now: now, fontSize: density.resetCountdownFontSize)

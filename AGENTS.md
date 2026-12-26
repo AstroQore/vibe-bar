@@ -3237,7 +3237,9 @@ the heading and separator the bucket groups use: "Subscription credits", then
 one "API balance" group per account or organization, whose currencies are named
 on their rows. On company cards a grant's forecast is `QuotaPaceForecast` over
 its recorded balances (`APICreditForecastStore`). Without a start date it needs
-a day of readings, and until then the row is a plain bar. Misc cards forecast
+a day of readings, and until then, or once the balance is a day old, the row
+is a plain bar. A grant expires, so its forecast lines never say "reset"
+(`QuotaForecastRow.endsAtExpiry`). Misc cards forecast
 no quota, so their grants carry neither pace nor forecast.
 
 Usage-limit reset credits are one provider-neutral model, `ResetCredits`

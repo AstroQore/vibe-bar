@@ -133,6 +133,8 @@ private struct OpenAIPlatformTokenField: View {
 struct ConsoleCreditResultRows<Row: View>: View {
     let provider: ConsoleCreditProvider
     let density: Theme.Density
+    /// Tick from the card's clock.
+    let now: Date
     /// The card's own quota row, for a grant with a total.
     @ViewBuilder let row: (CreditQuotaRow) -> Row
 
@@ -144,11 +146,8 @@ struct ConsoleCreditResultRows<Row: View>: View {
             let reading = environment.consoleCreditReadings[provider]
             if let credits = reading?.credits {
                 APICreditGroups(credits: credits, density: density, tracksForecast: true,
-                                parentSpacing: density.cardSpacing, row: row) {
-                    ForEach(notes(credits, failure: reading?.failure), id: \.self) {
-                        CreditCaption(text: $0, density: density)
-                    }
-                }
+                                parentSpacing: density.cardSpacing, now: now,
+                                notes: notes(credits, failure: reading?.failure), row: row)
             } else if let status = reading?.failure.map(consoleCreditFailureMessage)
                 ?? (environment.consoleCreditTasks[provider] == nil ? L10n.Common.Updated.never : nil) {
                 QuotaGroupSection(title: L10n.Quota.Wallet.apiBalance, density: density, parentSpacing: density.cardSpacing) {
@@ -178,17 +177,6 @@ struct ConsoleCreditResultRows<Row: View>: View {
         }
         if let failure { notes.append(consoleCreditFailureMessage(failure)) }
         return notes
-    }
-}
-
-extension ConsoleCreditResultRows where Row == PageClock<ProviderBucketRow> {
-    /// On an Overview card, which owns no clock here.
-    init(provider: ConsoleCreditProvider, density: Theme.Density, mode: DisplayMode) {
-        self.init(provider: provider, density: density) { credit in
-            PageClock(interval: 30) { now in
-                ProviderBucketRow(tool: provider.tool, credit: credit, mode: mode, density: density, now: now)
-            }
-        }
     }
 }
 
@@ -234,8 +222,15 @@ struct ProviderConsoleCreditRows: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
-        if let provider = ConsoleCreditProvider.allCases.first(where: { $0.tool == tool }) {
-            ConsoleCreditResultRows(provider: provider, density: density, mode: settingsStore.displayMode)
+        if let provider = ConsoleCreditProvider.allCases.first(where: { $0.tool == tool }),
+           settingsStore.displayVisibility.showsAPICredits(provider) {
+            // These rows sit outside the quota rows' clock, so the group owns
+            // one, on the same schedule and paused with the popover.
+            PageClock(interval: 30) { now in
+                ConsoleCreditResultRows(provider: provider, density: density, now: now) { credit in
+                    ProviderBucketRow(tool: tool, credit: credit, mode: settingsStore.displayMode, density: density, now: now)
+                }
+            }
         }
     }
 }

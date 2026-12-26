@@ -48,7 +48,7 @@ struct SubscriptionCreditRows<Row: View>: View {
         if let credits = quota.apiCredits {
             APICreditGroups(credits: credits, density: density, tracksForecast: true,
                             showsFirstSeparator: showsFirstSeparator || !lines.isEmpty,
-                            parentSpacing: density.cardSpacing, row: row)
+                            parentSpacing: density.cardSpacing, now: now, row: row)
         }
     }
 

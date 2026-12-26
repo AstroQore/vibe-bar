@@ -21,16 +21,14 @@ package struct CreditQuotaRow: Identifiable, Sendable {
         return .reset(status)
     }
 
-    /// `tracksForecast` is off where a row shows no pace or forecast: the
-    /// bucket then has no window, and the shared row draws the plain bar.
+    /// Without a forecast (a misc card, a balance too old to judge) the
+    /// bucket has no window either, and the shared row draws the plain bar.
     init?(
-        id: String, grant: APICreditGrant, unit: String, isPending: Bool,
-        forecast: QuotaPaceForecast?, tracksForecast: Bool
+        id: String, grant: APICreditGrant, unit: String, isPending: Bool, forecast: QuotaPaceForecast?
     ) {
         guard var bucket = Self.bucket(id: id, grant: grant, unit: unit) else { return nil }
-        if !tracksForecast { bucket.rawWindowSeconds = nil }
-        self.init(id: id, bucket: bucket, kind: grant.kind, isPending: isPending,
-                  forecast: tracksForecast ? forecast : nil)
+        if forecast == nil { bucket.rawWindowSeconds = nil }
+        self.init(id: id, bucket: bucket, kind: grant.kind, isPending: isPending, forecast: forecast)
     }
 
     /// Claude Cloud: a one-off balance whose start the provider leaves out.

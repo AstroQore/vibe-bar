@@ -9,6 +9,8 @@ struct QuotaForecastRow: View {
     let fontSize: CGFloat
     var showGuidance = false
     var displayMode: DisplayMode = .remaining
+    /// A credit grant expires; it never resets.
+    var endsAtExpiry = false
 
     var body: some View {
         // At the cap the bar already shows exhaustion. Predicting a future
@@ -35,10 +37,12 @@ struct QuotaForecastRow: View {
             } else {
                 statusLabel
             }
-            Text(useUpText)
-                .font(.system(size: max(8, fontSize - 1), weight: .medium))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let useUpText {
+                Text(useUpText)
+                    .font(.system(size: max(8, fontSize - 1), weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if showGuidance {
                 Text(guidanceText)
                     .font(.system(size: max(8, fontSize - 1)))
@@ -70,6 +74,7 @@ struct QuotaForecastRow: View {
     private var primaryText: String {
         let left = Int(forecast.projectedRemainingPercent.rounded())
         let used = Int(forecast.projectedUsedPercent.rounded())
+        if endsAtExpiry { return forecast.grantStatus }
         // One nested fragment rather than four sentences × two modes: the
         // figure is the only part that changes between Remaining and Used,
         // and both languages put it in the same slot.
@@ -90,7 +95,7 @@ struct QuotaForecastRow: View {
         }
     }
 
-    private var useUpText: String {
+    private var useUpText: String? {
         // A whole line to itself, so the words get spelled out: "Estimated to
         // run out in 2 days and 19 hours" is a sentence, "in 2d 19h" is a
         // readout. Every other countdown stays compact, because every other
@@ -105,11 +110,12 @@ struct QuotaForecastRow: View {
         }
         switch forecast.verdict {
         case .watch:
-            return L10n.Quota.Forecast.UseUp.uncertain
+            return endsAtExpiry ? GrantForecastCopy.uncertainBeforeExpiry : L10n.Quota.Forecast.UseUp.uncertain
         case .atRisk:
-            return L10n.Quota.Forecast.UseUp.beforeReset
+            // The line above already says so for a grant.
+            return endsAtExpiry ? nil : L10n.Quota.Forecast.UseUp.beforeReset
         case .enough, .surplus, .learning:
-            return L10n.Quota.Forecast.UseUp.lastsUntilReset
+            return endsAtExpiry ? GrantForecastCopy.lastsUntilExpiry : L10n.Quota.Forecast.UseUp.lastsUntilReset
         }
     }
 
