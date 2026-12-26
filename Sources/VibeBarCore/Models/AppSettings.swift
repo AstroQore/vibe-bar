@@ -390,7 +390,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// selection is intentionally automatic and not exposed in the UI;
     /// region / enterprise host remain as provider-specific knobs.
     /// Linked partial-primary tools (`.gemini`, `.antigravity`, `.cursor`) are
-    /// excluded — they live on the Google AI / SpaceXAI company surfaces instead.
+    /// excluded — they live on the Google AI / SpaceXSI company surfaces instead.
     public static var defaultMiscProviders: [ToolType: MiscProviderSettings] {
         var out: [ToolType: MiscProviderSettings] = [:]
         for tool in ToolType.miscPageProviders {

@@ -11,7 +11,7 @@ final class PageLayoutDefaultsMigrationTests: XCTestCase {
     private let page = PageLayoutPageID.detail(.grok)
     private let resetHistory = PageLayoutModuleID(rawValue: "reset-history-compare:grok")
 
-    /// Exactly what 1.6.1 materialized for a SpaceXAI page: status closing the
+    /// Exactly what 1.6.1 materialized for a SpaceXSI page: status closing the
     /// narrow column, the reset table opening the wide one.
     private func previousDefault() -> StoredPageLayout {
         StoredPageLayout(

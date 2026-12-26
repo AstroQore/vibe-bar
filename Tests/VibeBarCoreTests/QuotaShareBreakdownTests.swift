@@ -15,7 +15,7 @@ final class QuotaShareBreakdownTests: XCTestCase {
         XCTAssertEqual(breakdown.rows[0].fraction, 0.66, accuracy: 0.0001)
     }
 
-    /// SpaceXAI on 2026-10-21, whole points from xAI.
+    /// SpaceXSI on 2026-10-21, whole points as the provider sends them.
     func testGrokWholePointsStayAsTheyAreInTheUsagePagesOrder() throws {
         let breakdown = try XCTUnwrap(QuotaShareBreakdown(shares: [
             QuotaBucketShare(label: "Chat", usedPercent: 1), QuotaBucketShare(label: "Grok Bot", usedPercent: 8),
