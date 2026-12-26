@@ -16,7 +16,7 @@ private extension ConsoleCreditProvider {
     var signIns: [ConsoleSignIn] {
         switch self {
         case .openAI: [.browserImport, .pastedToken]
-        case .anthropic: [.browserImport]
+        case .anthropic, .googleCloud: [.browserImport]
         }
     }
 }
@@ -55,6 +55,8 @@ struct ConsoleCreditControls: View {
     private func message(for failure: APICreditReadFailure) -> String {
         switch (provider, failure) {
         case (.openAI, .noCredential): consoleCreditFailureMessage(.browserSignInNeeded)
+        case (.googleCloud, .noCredential), (.googleCloud, .sessionExpired):
+            L10n.Settings.Cookies.Import.noSession(site: GoogleCloudCreditReader.site)
         default: consoleCreditFailureMessage(failure)
         }
     }
@@ -149,13 +151,14 @@ struct ConsoleCreditResultRows<Row: View>: View {
     var body: some View {
         if settingsStore.displayVisibility.showsAPICredits(provider) {
             let reading = environment.consoleCreditReadings[provider]
+            let title = DisplayItemCatalog.item(provider)?.name ?? L10n.Quota.Wallet.apiBalance
             if let credits = reading?.credits {
-                APICreditGroups(credits: credits, density: density, tracksForecast: true,
+                APICreditGroups(credits: credits, title: title, density: density, tracksForecast: true,
                                 parentSpacing: density.cardSpacing, now: now,
                                 notes: notes(credits, failure: reading?.failure), row: row)
             } else if let status = reading?.failure.map(consoleCreditFailureMessage)
                 ?? (environment.consoleCreditTasks[provider] == nil ? L10n.Common.Updated.never : nil) {
-                QuotaGroupSection(title: L10n.Quota.Wallet.apiBalance, density: density, parentSpacing: density.cardSpacing) {
+                QuotaGroupSection(title: title, density: density, parentSpacing: density.cardSpacing) {
                     CreditCaption(text: status, density: density)
                 }
             }
@@ -217,6 +220,7 @@ extension ConsoleCreditProvider {
         switch self {
         case .openAI: .codex
         case .anthropic: .claude
+        case .googleCloud: .gemini
         }
     }
 }

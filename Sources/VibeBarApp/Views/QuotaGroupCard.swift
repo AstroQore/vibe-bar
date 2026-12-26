@@ -197,8 +197,11 @@ enum QuotaGroupModuleBuilder {
     /// `gemini-chat`). Reading it from that one function rather than hardcoding
     /// `nil` is what keeps a layout arranged while signed out from being
     /// discarded as a stale identifier once buckets arrive.
+    ///
+    /// Without `namesProduct` the card stands for a balance alone: no product
+    /// heading, and no account whose sign-in it would warn about.
     static func placeholderModule(
-        pageTool: ToolType, tool: ToolType? = nil, accountId: String?
+        pageTool: ToolType, tool: ToolType? = nil, accountId: String?, namesProduct: Bool = true
     ) -> QuotaGroupModule {
         let tool = tool ?? pageTool
         let title = QuotaBucketGrouping.forcedTitle(pageTool: pageTool, itemTool: tool)
@@ -207,12 +210,13 @@ enum QuotaGroupModuleBuilder {
             groupKey: QuotaBucketGrouping.slug(title: title),
             pageTool: pageTool,
             tool: tool,
-            accountId: accountId,
+            accountId: namesProduct ? accountId : nil,
             title: title,
-            showsGroupTitle: true,
+            showsGroupTitle: namesProduct,
             chartKey: QuotaBucketGrouping.key(accountId: nil, itemTool: tool, title: title),
             rows: [],
-            linkedSectionTitle: pageTool == .codex ? ToolType.chatGPTQuotaTitle : tool.quotaSubProviderName(),
+            linkedSectionTitle: !namesProduct ? nil
+                : pageTool == .codex ? ToolType.chatGPTQuotaTitle : tool.quotaSubProviderName(),
             showsSourceMetadata: true,
             linkedSectionIconTool: tool,
             showsProviderHeader: true

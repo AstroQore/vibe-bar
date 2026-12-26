@@ -10,8 +10,11 @@ public struct ConsoleBrowserCreditAccess: Sendable {
     }
 }
 
-private func readBrowserCredits(
+/// `identity` tells one sign-in from another. A provider that rotates cookies
+/// within a session names the part that stays.
+func readBrowserCredits(
     candidates: [ConsoleCreditBrowserSession.CandidateBatch],
+    identity: (String) -> Int = { $0.hashValue },
     read: (String) async throws(APICreditReadFailure) -> APICredits
 ) async -> ConsoleCreditObservation {
     var attempted: Set<String> = []
@@ -29,11 +32,11 @@ private func readBrowserCredits(
             if Task.isCancelled { break }
             do {
                 let credits = try await read(header)
-                return ConsoleCreditObservation(result: .success(credits), session: .identified(header.hashValue))
+                return ConsoleCreditObservation(result: .success(credits), session: .identified(identity(header)))
             } catch .sessionExpired {
                 continue
             } catch {
-                return ConsoleCreditObservation(result: .failure(error), session: .identified(header.hashValue))
+                return ConsoleCreditObservation(result: .failure(error), session: .identified(identity(header)))
             }
         }
     }

@@ -1121,6 +1121,7 @@ final class AppEnvironment: ObservableObject {
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
         if tools.contains(.codex) { refreshConsoleCredits(.openAI) }
         if tools.contains(.claude) { refreshConsoleCredits(.anthropic) }
+        if tools.contains(.gemini) { refreshConsoleCredits(.googleCloud) }
         refreshWebCookiePresence()
         for tool in tools {
             recheckPrimaryRouteHealth(provider: tool)

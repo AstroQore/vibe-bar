@@ -19,8 +19,7 @@ public enum APICreditReadFailure: Error, Equatable, Sendable {
 /// - TypeSafe: its own misc provider, with one wallet set per organization.
 /// - Google Cloud: a billing-account section on the Google company card,
 ///   beside Gemini and AntiGravity. Projects sharing a billing account share
-///   its wallets. Attach to Gemini's account extras only for a verified
-///   one-to-one binding.
+///   its wallets.
 public protocol APICreditReader: Sendable {
     associatedtype CredentialHandle: Sendable
 
