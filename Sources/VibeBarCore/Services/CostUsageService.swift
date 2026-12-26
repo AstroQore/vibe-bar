@@ -13,7 +13,13 @@ public final class CostUsageService: ObservableObject {
     @Published public private(set) var extrasByTool: [ToolType: ProviderExtras] = [:]
     @Published public private(set) var isRefreshing: Bool = false
     @Published public private(set) var isClearingLocalCostData = false
-    private var clearWaiters: [CheckedContinuation<Bool, Never>] = []
+    private struct ClearRequest {
+        let requiresPrivacyMode: Bool
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private var clearWaiters: [ClearRequest] = []
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var snapshotLoadGeneration: UInt64 = 0
     private var isErasingCostData = false
     @Published public private(set) var lastRefreshedAt: Date?
@@ -173,7 +179,7 @@ public final class CostUsageService: ObservableObject {
     func hydratePersistedSnapshots() async {
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
-            await clearLocalCostData()
+            await clearCostData(requiresPrivacyMode: true)
             return
         }
         await restorePersistedSnapshots(
@@ -363,11 +369,18 @@ public final class CostUsageService: ObservableObject {
     func withCostRefresh(_ refresh: () async -> Void) async {
         guard !isRefreshing else { return }
         isRefreshing = true
+        defer { finishRefresh() }
         await refresh()
         if !clearWaiters.isEmpty {
-            await finishClear()
+            await finishClear(required: clearWaiters.contains { !$0.requiresPrivacyMode })
         }
+    }
+
+    private func finishRefresh() {
         isRefreshing = false
+        let waiters = refreshWaiters
+        refreshWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     private func refreshCostData() async {
@@ -687,9 +700,14 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func applyCostDataSettings() async {
+        // Disabling privacy mode must apply settings and rescan after any
+        // active refresh or erase releases the stores.
+        while isRefreshing && !costDataSettingsProvider().privacyModeEnabled {
+            await withCheckedContinuation { refreshWaiters.append($0) }
+        }
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
-            await clearLocalCostData()
+            await clearCostData(requiresPrivacyMode: true)
             return
         }
         let generation = snapshotLoadGeneration
@@ -713,27 +731,37 @@ public final class CostUsageService: ObservableObject {
     /// Wait for any refresh already writing to these stores. Multiple
     /// confirmations during the same clear receive the same result.
     public func clearLocalCostData() async -> Bool {
+        await clearCostData(requiresPrivacyMode: false)
+    }
+
+    @discardableResult
+    private func clearCostData(requiresPrivacyMode: Bool) async -> Bool {
         if isRefreshing {
             return await withCheckedContinuation { continuation in
-                clearWaiters.append(continuation)
+                clearWaiters.append(.init(requiresPrivacyMode: requiresPrivacyMode, continuation: continuation))
                 isClearingLocalCostData = true
             }
         }
         isRefreshing = true
+        defer { finishRefresh() }
         isClearingLocalCostData = true
-        let cleared = await finishClear()
-        isRefreshing = false
-        return cleared
+        return await finishClear(required: !requiresPrivacyMode)
     }
 
     @discardableResult
-    private func finishClear() async -> Bool {
-        let cleared = await eraseCostDataStores()
+    private func finishClear(required: Bool) async -> Bool {
+        // A queued privacy clear uses the current setting when it gains the
+        // stores. An explicitly confirmed clear always runs.
+        let cleared = if required || costDataSettingsProvider().privacyModeEnabled {
+            await eraseCostDataStores()
+        } else {
+            false
+        }
         let waiters = clearWaiters
         clearWaiters.removeAll()
         isClearingLocalCostData = false
         for waiter in waiters {
-            waiter.resume(returning: cleared)
+            waiter.continuation.resume(returning: cleared)
         }
         return cleared
     }

@@ -39,6 +39,79 @@ final class CostUsageServiceClearTests: XCTestCase {
         XCTAssertFalse(service.isRefreshing)
     }
 
+    func testDisablingPrivacySkipsQueuedEraseAndRefreshes() async throws {
+        try await assertPrivacyDisableRefreshes(confirmClear: false)
+    }
+
+    func testDisablingPrivacyWaitsForConfirmedClearAndRefreshes() async throws {
+        try await assertPrivacyDisableRefreshes(confirmClear: true)
+    }
+
+    private func assertPrivacyDisableRefreshes(confirmClear: Bool) async throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarPrivacyClear-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        let snapshot = CostSnapshot.empty(tool: .gemini)
+        await cache.save(snapshot)
+
+        var settings = CostDataSettings.default
+        let service = CostUsageService(
+            homeDirectory: home.path, mockProvider: { true },
+            costDataSettingsProvider: { settings }, initialSnapshots: [:]
+        )
+        let privacyClearQueued = expectation(description: "Privacy clear queued behind active refresh")
+        let observation = service.$isClearingLocalCostData.filter { $0 }.first().sink { _ in
+            privacyClearQueued.fulfill()
+        }
+        defer { observation.cancel() }
+        let disableStarted = expectation(description: "Settings handler starts after disabling privacy")
+        var privacyChange: Task<Void, Never>?
+        var userClear: Task<Bool, Never>?
+        var disable: Task<Void, Never>?
+        var refreshCompleted = false
+
+        await service.withCostRefresh {
+            settings.privacyModeEnabled = true
+            privacyChange = Task { await service.applyCostDataSettings() }
+            await fulfillment(of: [privacyClearQueued], timeout: 5)
+
+            if confirmClear {
+                let clearStarted = expectation(description: "Confirmed clear joins the pending erase")
+                userClear = Task {
+                    clearStarted.fulfill()
+                    return await service.clearLocalCostData()
+                }
+                await fulfillment(of: [clearStarted], timeout: 5)
+            }
+
+            settings.privacyModeEnabled = false
+            disable = Task {
+                disableStarted.fulfill()
+                await service.applyCostDataSettings()
+                await service.refreshAll()
+                refreshCompleted = true
+            }
+            await fulfillment(of: [disableStarted], timeout: 5)
+            XCTAssertFalse(refreshCompleted)
+        }
+
+        await privacyChange?.value
+        await disable?.value
+        if confirmClear {
+            let cleared = await userClear?.value
+            XCTAssertEqual(cleared, true)
+        }
+        let onDisk = await cache.load(tool: .gemini)
+        XCTAssertEqual(onDisk != nil, !confirmClear)
+        XCTAssertTrue(refreshCompleted)
+        XCTAssertNotNil(service.snapshot(for: .gemini))
+        XCTAssertNotNil(service.lastRefreshedAt)
+        XCTAssertFalse(service.isRefreshing)
+        XCTAssertFalse(service.isClearingLocalCostData)
+    }
+
     func testSettingsReloadCannotRestoreSnapshotsAfterConfirmedClear() async throws {
         try await assertPendingSnapshotLoadDoesNotUndoClear { service in
             await service.applyCostDataSettings()
