@@ -206,7 +206,13 @@ extension SubscriptionHistoryStore {
             if r.rolling || j <= staleThrough { continue }
             let originalClock = deadlinesMatch(old.windowEnd, r.deadline)
             if checkDip && lowRun < 3 {
-                if originalClock && abs(r.used - old.lastUsedPercent) <= abs(r.used - first.used) {
+                // Fast reuse can cross the midpoint in a single poll. Outside
+                // the old tolerance, require a plateau on the old side.
+                let distance = abs(r.used - old.lastUsedPercent)
+                let plateau = distance <= abs(r.used - first.used) && j + 1 < rows.count
+                    && !rows[j + 1].rolling && deadlinesMatch(old.windowEnd, rows[j + 1].deadline)
+                    && rows[j + 1].used <= r.used && r.used - rows[j + 1].used <= idle
+                if originalClock && (distance <= oldUsageTolerance(old.lastUsedPercent) || plateau) {
                     // A delayed clock change can corroborate the first dip.
                     // Group intervening returns only when a new anchor follows.
                     let next = rows[(j + 1)...].prefix {

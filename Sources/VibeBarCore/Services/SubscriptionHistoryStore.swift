@@ -220,8 +220,17 @@ public actor SubscriptionHistoryStore {
                     continue
                 }
                 if rewind.at <= checkpoint.through {
-                    let before = Date(timeIntervalSinceReferenceDate: rewind.at.timeIntervalSinceReferenceDate.nextDown)
-                    checkpoint = Checkpoint(through: before, open: nil)
+                    // The old summary includes invalid future observations.
+                    // Rebuild only the open cycle from the journal overlap.
+                    // The closing read of the last frozen cycle also opens
+                    // its successor. Leave the correction itself in the tail.
+                    let start = positions.compactMap { storage.samples[$0].completedAt }
+                        .filter { $0 < rewind.at }.max() ?? .distantPast
+                    let opening = rows.first {
+                        $0.at == start && !$0.rolling && checkpoint.ignoredFuture?.contains($0.id) != true
+                    }
+                    let seed = opening.flatMap { row in row.deadline.map { row.open($0) } }
+                    checkpoint = Checkpoint(through: start, open: seed, ignoredFuture: checkpoint.ignoredFuture)
                 }
             }
             if !corrections.isEmpty {
