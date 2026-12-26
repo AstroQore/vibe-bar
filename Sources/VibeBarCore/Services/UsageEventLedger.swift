@@ -4666,6 +4666,29 @@ public actor UsageEventLedger: CostUsageEventSink {
         let peers = selectedPeers(attribution.devices).filter { $0 != scope?.localDevice && scope?.excludedDevices.contains($0) != true }
         var indexedDevices = peers
         if let scope, scope.published, !peers.isEmpty { indexedDevices.append(scope.localDevice) }
+        let deviceRows = indexedDevices.map { _ in "(?)" }.joined(separator: ", ")
+        let deviceCTE = "WITH capacity_devices(device) AS (VALUES \(deviceRows))"
+        let deviceBindings = indexedDevices.map(Binding.text)
+        // Re-rank only when a global winner exists outside the selection.
+        // A request with no winner may be suppressed by unpublished local
+        // detail or a replacement, so a losing copy is not sufficient.
+        // Keep the outer scan on the time range rather than the device index.
+        let selectedWinner = """
+            EXISTS (SELECT 1 FROM capacity_devices WHERE device=candidate.device)
+            AND (candidate.winner=1 OR (
+                EXISTS (SELECT 1 FROM device_usage.usage_remote_events AS global_winner
+                         WHERE global_winner.native_id=candidate.native_id
+                           AND global_winner.winner=1
+                           AND global_winner.device NOT IN (SELECT device FROM capacity_devices))
+                AND candidate.id=(
+                    SELECT e.id FROM device_usage.usage_remote_events AS e
+                     WHERE e.native_id=candidate.native_id
+                       AND e.device IN (SELECT device FROM capacity_devices)
+                       AND \(SyncStore.usageWinnerEligibility(replacementsTable: "device_usage.usage_replacements"))
+                     ORDER BY \(SyncStore.usageWinnerOrder) LIMIT 1
+                )
+            ))
+            """
         let nextLocal = try scalarText(
             "SELECT MIN(ts) FROM main.usage_events WHERE tool = ? AND ts >= ?",
             [.text(tool.rawValue), .integer(endSecond)]
@@ -4676,10 +4699,11 @@ public actor UsageEventLedger: CostUsageEventSink {
         } else {
             nextRemote = try scalarText(
                 """
-                SELECT MIN(ts) FROM device_usage.usage_remote_events
-                 WHERE ts >= ? AND tool = ? AND winner=1 AND device IN (\(placeholders(indexedDevices.count)))
+                \(deviceCTE)
+                SELECT MIN(ts) FROM device_usage.usage_remote_events AS candidate
+                 WHERE ts >= ? AND tool = ? AND \(selectedWinner)
                 """,
-                [.integer(endSecond), .text(tool.rawValue)] + indexedDevices.map { .text($0) }
+                deviceBindings + [.integer(endSecond), .text(tool.rawValue)]
             ).flatMap(Int64.init)
         }
         if let next = [nextLocal, nextRemote].compactMap({ $0 }).min() {
@@ -4695,8 +4719,9 @@ public actor UsageEventLedger: CostUsageEventSink {
             sqlite3_column_type(row, index) == SQLITE_NULL ? nil : sqlite3_column_int64(row, index)
         }
 
-        // The published view uses the index's actual winner, including this
-        // Mac's published copy when its original row is no longer present.
+        // The published view can count this Mac's indexed copy even when its
+        // original row is no longer present. Rank only among selected devices
+        // when the global winner is outside the capacity estimate.
         // Raw rows can still supply unpublished detail and local-only IDs.
         var ids: Set<String> = []
         var indexedStarts: [String: Date] = [:]
@@ -4708,14 +4733,14 @@ public actor UsageEventLedger: CostUsageEventSink {
             indexedBindings[1] = .integer(Int64(min(windowStart ?? from, from).timeIntervalSince1970.rounded(.down)))
             let remote = try prepare(
                 """
+                \(deviceCTE)
                 SELECT native_id, fresh_input + output + cache_read + cache_creation, cost_micros, device, ts
-                  FROM device_usage.usage_remote_events
-                 WHERE \(predicate) AND winner=1 AND native_id IS NOT NULL
-                   AND device IN (\(placeholders(indexedDevices.count)))
+                  FROM device_usage.usage_remote_events AS candidate
+                 WHERE \(predicate) AND native_id IS NOT NULL AND \(selectedWinner)
                 """
             )
             defer { sqlite3_finalize(remote) }
-            bindAll(indexedBindings + indexedDevices.map { .text($0) }, to: remote)
+            bindAll(deviceBindings + indexedBindings, to: remote)
             while true {
                 let step = sqlite3_step(remote)
                 if step == SQLITE_DONE { return }
