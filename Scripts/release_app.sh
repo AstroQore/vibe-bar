@@ -2,7 +2,7 @@
 # Produce a verified GitHub Release asset for the version in Info.plist.
 #
 # Usage:
-#   ./Scripts/release_app.sh [--channel main|dev] [--base-appcast <path>] [tag]
+#   ./Scripts/release_app.sh [--check-only] [--channel main|dev] [--base-appcast <path>] [tag]
 #
 # Default output:
 #   .build/release/Vibe-Bar-<version>[-dev.<build>]-macOS-<arch>.zip
@@ -31,12 +31,13 @@ SPARKLE_KEY_ACCOUNT="${VIBEBAR_SPARKLE_KEY_ACCOUNT:-astroqore-vibe-bar}"
 RELEASE_CHANNEL="${VIBEBAR_RELEASE_CHANNEL:-main}"
 BASE_APPCAST="${VIBEBAR_BASE_APPCAST:-}"
 POSITIONAL_TAG=""
+CHECK_ONLY=0
 
 usage() {
     printf '%s\n' \
         "Produce a verified GitHub Release asset for the version in Info.plist." \
         "" \
-        "Usage: ./Scripts/release_app.sh [--channel main|dev] [--base-appcast <path>] [tag]" \
+        "Usage: ./Scripts/release_app.sh [--check-only] [--channel main|dev] [--base-appcast <path>] [tag]" \
         "" \
         "Main tag: v<version>" \
         "Dev tag:  v<version>-dev.<CFBundleVersion>" \
@@ -54,6 +55,10 @@ while [[ $# -gt 0 ]]; do
             fi
             RELEASE_CHANNEL="$2"
             shift 2
+            ;;
+        --check-only)
+            CHECK_ONLY=1
+            shift
             ;;
         --base-appcast)
             if [[ $# -lt 2 ]]; then
@@ -117,6 +122,12 @@ else
         echo "Dev tags include CFBundleVersion so every preview has a unique build." >&2
         exit 1
     fi
+fi
+
+python3 "$ROOT/Scripts/next_version.py" --check
+if [[ "$CHECK_ONLY" == 1 ]]; then
+    echo "Validated $RELEASE_TAG ($RELEASE_CHANNEL)"
+    exit 0
 fi
 
 if [[ "${VIBEBAR_SKIP_TESTS:-0}" != "1" ]]; then

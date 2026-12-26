@@ -16,34 +16,55 @@ provider integrations require the current unsandboxed runtime.
 
 ## Prepare a version
 
-1. Update both values in `Resources/Info.plist`:
-   - `CFBundleShortVersionString` — user-facing version, for example `0.2.0`.
-   - `CFBundleVersion` — monotonically increasing build number.
-2. Merge that version bump to `main` through a PR.
-3. Choose the channel, then create and push the matching tag from the commit
-   being released.
+The Mac app uses CalVer. Libraries consumed by other repositories
+(`vibe-bar-i18n`, `agent-session-kit`, `vibebar-protocol` and
+`VibeBarSyncKit`) keep SemVer for their APIs. Consumers of
+the in-tree SyncKit should pin a revision until a separate SemVer release
+is available. A zero-padded month such as `0105` is invalid in SemVer.
 
-For Main:
+- `CFBundleShortVersionString` is `YY.MMDD.R` in Asia/Shanghai (UTC+8).
+  January 5 starts at `26.0105.1` in 2026. Main releases and Dev prereleases
+  share one counter. Only publication counts. Local builds, bare tags and
+  abandoned drafts leave the next number available.
+- `CFBundleVersion` stays a globally increasing integer. Sparkle compares
+  this value with `sparkle:version`. Build 129 follows 1.12.1 build 128.
+  Putting 26.1226.1 in the build field would compare below 128.
+
+Use Python 3.9+ and an authenticated GitHub CLI. The helper reads published
+GitHub release tags across both channels. Dev tags carry the build number.
+For Main the helper reads the plist at the highest numeric Main tag.
 
 ```sh
-git tag -a v1.0.0 -m "Vibe Bar 1.0.0"
-git push origin v1.0.0
+./Scripts/next_version.py          # preview both values
+./Scripts/next_version.py --apply  # write Resources/Info.plist
 ```
 
-The Main tag must be exactly `v` plus `CFBundleShortVersionString`.
-
-For Dev, keep the same user-facing version and append the monotonically
-increasing `CFBundleVersion` to the tag:
+Merge the version bump through a PR, then tag that commit. For example,
+a first Dev release on December 26, 2026 uses build 129:
 
 ```sh
-git tag -a v1.0.0-dev.100 -m "Vibe Bar 1.0.0 Dev build 100"
-git push origin v1.0.0-dev.100
+git tag -a v26.1226.1-dev.129 -m "Vibe Bar 26.1226.1 Dev build 129"
+git push origin v26.1226.1-dev.129
 ```
 
-Here `CFBundleShortVersionString` is `1.0.0` and `CFBundleVersion` is `100`.
-Every later release, including the eventual Main promotion, must have a
-higher build number so Sparkle never treats it as a downgrade. Tag/channel
-mismatches fail before an asset is uploaded.
+After publishing it, run the helper again and merge the new bump. A Main
+release later that day uses build 130:
+
+```sh
+git tag -a v26.1226.2 -m "Vibe Bar 26.1226.2"
+git push origin v26.1226.2
+```
+
+Run `./Scripts/release_app.sh --check-only --channel main v26.1226.2`
+with the intended channel and tag before tagging and again before publishing.
+The same check runs in CI before certificate import and during packaging.
+It requires a real date through today, the next serial without gaps, a
+numeric version above all published tags and a higher integer build.
+An older draft can be rerun while it still meets those checks. Publish one
+draft at a time. If an abandoned tag occupies the proposed name, resolve
+that conflict before proceeding. The helper never moves Git refs.
+Ordinary builds can still use the checked-in 1.x plist. Release validation
+requires CalVer immediately.
 
 ## What the workflow does
 
@@ -81,15 +102,15 @@ feed.
 The reusable local entry point is:
 
 ```sh
-./Scripts/release_app.sh --channel main v1.0.0
-./Scripts/release_app.sh --channel dev v1.0.0-dev.100
+./Scripts/release_app.sh --channel main v26.1226.2
+./Scripts/release_app.sh --channel dev v26.1226.1-dev.129
 ```
 
 It writes architecture-labelled files under `.build/release/`, for example:
 
 ```text
-Vibe-Bar-1.0.0-macOS-arm64.zip
-Vibe-Bar-1.0.0-dev.100-macOS-arm64.zip
+Vibe-Bar-26.1226.2-macOS-arm64.zip
+Vibe-Bar-26.1226.1-dev.129-macOS-arm64.zip
 appcast.xml
 ```
 
@@ -175,7 +196,7 @@ Keychain and store notarization credentials once:
 xcrun notarytool store-credentials "vibebar-release"
 VIBEBAR_CODESIGN_IDENTITY="Developer ID Application: Example (TEAMID)" \
 VIBEBAR_NOTARY_KEYCHAIN_PROFILE="vibebar-release" \
-./Scripts/release_app.sh --channel main v1.0.0
+./Scripts/release_app.sh --channel main v26.1226.2
 ```
 
 Never commit certificates, passwords, Apple IDs, team IDs, or notarization
