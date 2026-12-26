@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 import Combine
 
 /// Owns per-tool CostSnapshot + ProviderExtras. Fresh JSONL scans max-merge
@@ -13,8 +14,18 @@ public final class CostUsageService: ObservableObject {
     @Published public private(set) var extrasByTool: [ToolType: ProviderExtras] = [:]
     @Published public private(set) var isRefreshing: Bool = false
     @Published public private(set) var isClearingLocalCostData = false
+    @Published package private(set) var privacyRecovery: GrokDesktopHook.PrivacyRecovery = .inactive
+    @Published package private(set) var privacyCleanupFailed = false
+    private var privacyTransitionInFlight = false
+    private var privacyRecheck: Task<Void, Never>?
+
+    private enum ClearScope: Equatable {
+        case confirmed
+        case privacy(GrokDesktopHook.PrivacyCleanup?)
+    }
+
     private struct ClearRequest {
-        let requiresPrivacyMode: Bool
+        let scope: ClearScope
         let continuation: CheckedContinuation<Bool, Never>
     }
 
@@ -22,11 +33,12 @@ public final class CostUsageService: ObservableObject {
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var snapshotLoadGeneration: UInt64 = 0
     private var isErasingCostData = false
+    var didErasePrivateInbox: (() async throws -> Void)?
     @Published public private(set) var lastRefreshedAt: Date?
     /// Set by callers (e.g. AppEnvironment) to surface Claude extras parsed
     /// from the OAuth response. Updated each time QuotaService refreshes.
     public func setLiveExtras(_ extras: ProviderExtras?, for tool: ToolType) {
-        guard !costDataSettingsProvider().privacyModeEnabled else {
+        guard !isCostCollectionPaused else {
             extrasByTool.removeValue(forKey: tool)
             return
         }
@@ -60,6 +72,60 @@ public final class CostUsageService: ObservableObject {
     }()
     private let mockProvider: () -> Bool
     private let costDataSettingsProvider: () -> CostDataSettings
+
+    package var isCostCollectionPaused: Bool {
+        costDataSettingsProvider().privacyModeEnabled || privacyRecovery != .inactive
+    }
+
+    package func setPrivacyTransitionInFlight(_ inFlight: Bool) {
+        privacyTransitionInFlight = inFlight
+        updatePrivacyRecovery()
+    }
+
+    @discardableResult
+    package func updatePrivacyRecovery() -> Bool {
+        let observed: GrokDesktopHook.PrivacyRecovery = privacyTransitionInFlight
+            ? .transitioning : GrokDesktopHook.privacyRecoveryPending(home: homeDirectory)
+        let recovery = observed == .pending(nil)
+            ? GrokDesktopHook.recoverRevokedPrivacy(home: homeDirectory) : observed
+        if recovery != privacyRecovery { privacyRecovery = recovery }
+        if recovery == .busy {
+            schedulePrivacyRecheck()
+            return true
+        }
+        if isCostCollectionPaused {
+            snapshotLoadGeneration &+= 1
+            discardPublishedCosts()
+        }
+        if recovery == .unknown || recovery == .pending(nil) ||
+            recovery == .interruptedResume || recovery == .failedTransition {
+            privacyCleanupFailed = true
+        } else if !isCostCollectionPaused {
+            privacyCleanupFailed = false
+        }
+        return isCostCollectionPaused
+    }
+    // Typical lock collisions clear quickly. Keep one bounded recheck per
+    // service, with a manual retry available if the other owner stays busy.
+    private func schedulePrivacyRecheck() {
+        guard privacyRecheck == nil else { return }
+        privacyRecheck = Task { [weak self] in
+            for delay in [50, 150, 500] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard let self, !Task.isCancelled, self.privacyRecovery == .busy else { break }
+                self.updatePrivacyRecovery()
+                if self.privacyRecovery != .busy {
+                    self.privacyRecheck = nil
+                    if self.privacyRecovery != .transitioning {
+                        await self.hydratePersistedSnapshots()
+                    }
+                    return
+                }
+            }
+            self?.privacyRecheck = nil
+        }
+    }
+
     /// Optional per-request event ledger. When present it receives every
     /// event behind each scan, so a usage UI can query request-level
     /// history without re-walking the JSONL. Nil keeps the scan pipeline
@@ -132,7 +198,7 @@ public final class CostUsageService: ObservableObject {
     private var localCostForSync: DeviceSyncLocalCost?
 
     public func deviceSyncLocalCost() -> DeviceSyncLocalCost? {
-        costDataSettingsProvider().privacyModeEnabled ? nil : localCostForSync
+        isCostCollectionPaused ? nil : localCostForSync
     }
     public var hasPublishedDeviceUsage: Bool { publishedDeviceTotal != nil }
     private let deviceLocalAggregation = CostAggregationCache()
@@ -169,6 +235,7 @@ public final class CostUsageService: ObservableObject {
             publishMergedSnapshots()
             return
         }
+        updatePrivacyRecovery()
         // Surface the most recent persisted snapshot per tool immediately so
         // the popover doesn't render an empty Cost panel while the first
         // background scan is still running. The fresh scan replaces this when
@@ -177,11 +244,11 @@ public final class CostUsageService: ObservableObject {
     }
 
     func hydratePersistedSnapshots() async {
-        let costData = costDataSettingsProvider()
-        guard !costData.privacyModeEnabled else {
-            await clearCostData(requiresPrivacyMode: true)
+        guard !updatePrivacyRecovery() else {
+            await clearCostData(.privacy(privacyRecovery.cleanupOperation))
             return
         }
+        let costData = costDataSettingsProvider()
         await restorePersistedSnapshots(
             for: costData, generation: snapshotLoadGeneration, preservingExisting: true
         )
@@ -194,7 +261,7 @@ public final class CostUsageService: ObservableObject {
         let cached = await loadCachedSnapshots(settings.retentionDays)
         // Disk can return a pre-clear result even after the clear has finished.
         // Check and publish on the main actor without another suspension.
-        guard canRestoreSnapshots(for: settings, generation: generation) else { return }
+        guard !updatePrivacyRecovery(), canRestoreSnapshots(for: settings, generation: generation) else { return }
 
         let restored = Self.partitionPersistedSnapshots(
             cached,
@@ -221,7 +288,7 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func quotaActivitySnapshot(for tool: ToolType) -> CostSnapshot? {
-        guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
+        guard !isCostCollectionPaused else { return nil }
         return mockProvider() ? snapshot(for: tool) : preSyncAggregations.snapshot(for: tool)
     }
 
@@ -246,7 +313,7 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func deviceSyncOverview(tools: [ToolType], localDeviceID: String?) -> DeviceSyncCostOverview {
-        guard !costDataSettingsProvider().privacyModeEnabled else { return .init(total: .empty, byDevice: [:]) }
+        guard !isCostCollectionPaused else { return .init(total: .empty, byDevice: [:]) }
         if mockProvider() { return .init(total: totals(of: tools), byDevice: [:]) }
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
         let standalone = preSyncAggregations.totals(of: tools)
@@ -259,13 +326,13 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func standaloneProbeTotals(of tools: [ToolType]) -> CostTotals {
-        guard !costDataSettingsProvider().privacyModeEnabled, !mockProvider() else { return .empty }
+        guard !isCostCollectionPaused, !mockProvider() else { return .empty }
         return deviceProbeAggregation.totals(of: tools)
     }
 
     /// Token and cost contribution from selected Probes and sync devices.
     public func remoteTotals(of tools: [ToolType]) -> CostTotals {
-        guard !costDataSettingsProvider().privacyModeEnabled, !mockProvider() else { return .empty }
+        guard !isCostCollectionPaused, !mockProvider() else { return .empty }
         return remoteAggregations.totals(of: tools)
     }
 
@@ -309,7 +376,7 @@ public final class CostUsageService: ObservableObject {
 
     public func deviceScopedSnapshot(for tool: ToolType, devices: UsageDeviceSelection,
                                      localID: String?, now: Date = Date()) -> CostSnapshot? {
-        guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
+        guard !isCostCollectionPaused else { return nil }
         if mockProvider() { return snapshot(for: tool) }
         if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
         if devices == .all, hasPublishedDeviceUsage || !dashboardDays.isEmpty {
@@ -349,11 +416,13 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func drainGrokDesktopBeforeDisabling() async -> Bool {
-        let settings = costDataSettingsProvider()
-        if settings.privacyModeEnabled {
-            GrokDesktopHook.erase(home: homeDirectory)
-            return true
+        if updatePrivacyRecovery() {
+            guard let operation = privacyRecovery.cleanupOperation else { return false }
+            return (try? await Self.retryPrivacyLock {
+                try GrokDesktopHook.eraseInbox(home: homeDirectory, privacyOperation: operation)
+            }) ?? false
         }
+        let settings = costDataSettingsProvider()
         guard !mockProvider(), !DemoMode.isEnabled, let usageLedger,
               GrokDesktopHook.drainPending(home: homeDirectory) else { return false }
         return await CostUsageScanner.drainBeforeDisabling(home: homeDirectory, ledger: usageLedger,
@@ -371,9 +440,7 @@ public final class CostUsageService: ObservableObject {
         isRefreshing = true
         defer { finishRefresh() }
         await refresh()
-        if !clearWaiters.isEmpty {
-            await finishClear(required: clearWaiters.contains { !$0.requiresPrivacyMode })
-        }
+        await finishClear()
     }
 
     private func finishRefresh() {
@@ -385,11 +452,11 @@ public final class CostUsageService: ObservableObject {
 
     private func refreshCostData() async {
         let now = Date()
-        let costData = costDataSettingsProvider()
-        guard !costData.privacyModeEnabled else {
-            await eraseCostDataStores()
+        guard !updatePrivacyRecovery() else {
+            await eraseCostDataStores(.privacy(privacyRecovery.cleanupOperation))
             return
         }
+        let costData = costDataSettingsProvider()
         // A demo home carries its cost snapshots and ledger ready-made, and
         // has no session logs worth scanning; a rescan would replace the
         // snapshot it shipped with by an empty one.
@@ -477,8 +544,8 @@ public final class CostUsageService: ObservableObject {
                         eventSink: sink
                     )
                 }
-                guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseCostDataStores()
+                guard !updatePrivacyRecovery() else {
+                    await eraseCostDataStores(.privacy(privacyRecovery.cleanupOperation))
                     return
                 }
                 switch outcome {
@@ -561,8 +628,8 @@ public final class CostUsageService: ObservableObject {
                 continue
             }
             if let scanned {
-                guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseCostDataStores()
+                guard !updatePrivacyRecovery() else {
+                    await eraseCostDataStores(.privacy(privacyRecovery.cleanupOperation))
                     return
                 }
                 // A pending history correction replaces stored days, so it
@@ -584,8 +651,8 @@ public final class CostUsageService: ObservableObject {
         }
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
         dashboardLedgerDays = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
-        guard !costDataSettingsProvider().privacyModeEnabled else {
-            await eraseCostDataStores()
+        guard !updatePrivacyRecovery() else {
+            await eraseCostDataStores(.privacy(privacyRecovery.cleanupOperation))
             return
         }
         localSnapshots = results
@@ -615,7 +682,7 @@ public final class CostUsageService: ObservableObject {
 
     public func costHistory(for tool: ToolType, timeframe: CostTimeframe) async -> CostHistory {
         let costData = costDataSettingsProvider()
-        guard !costData.privacyModeEnabled else {
+        guard !isCostCollectionPaused else {
             return CostHistory(tool: tool, days: [], updatedAt: Date())
         }
         if mockProvider() {
@@ -647,7 +714,7 @@ public final class CostUsageService: ObservableObject {
     public func deviceScopedHistory(for tool: ToolType, timeframe: CostTimeframe,
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date()) async -> CostHistory {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
-        guard !costDataSettingsProvider().privacyModeEnabled else { return base }
+        guard !isCostCollectionPaused else { return base }
         if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
             let snapshot = deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             let calendar = Calendar.current
@@ -702,14 +769,14 @@ public final class CostUsageService: ObservableObject {
     public func applyCostDataSettings() async {
         // Disabling privacy mode must apply settings and rescan after any
         // active refresh or erase releases the stores.
-        while isRefreshing && !costDataSettingsProvider().privacyModeEnabled {
+        while !updatePrivacyRecovery() && isRefreshing {
             await withCheckedContinuation { refreshWaiters.append($0) }
         }
-        let costData = costDataSettingsProvider()
-        guard !costData.privacyModeEnabled else {
-            await clearCostData(requiresPrivacyMode: true)
+        guard !isCostCollectionPaused else {
+            await clearCostData(.privacy(privacyRecovery.cleanupOperation))
             return
         }
+        let costData = costDataSettingsProvider()
         let generation = snapshotLoadGeneration
         guard canRestoreSnapshots(for: costData, generation: generation) else { return }
         await costHistoryStore.prune(retentionDays: costData.retentionDays)
@@ -728,44 +795,48 @@ public final class CostUsageService: ObservableObject {
         }.value
     }
 
-    /// Wait for any refresh already writing to these stores. Multiple
-    /// confirmations during the same clear receive the same result.
+    /// Wait for any refresh already writing to these stores. Bind the privacy
+    /// request before it queues so it cannot inherit a later operation.
+    package func clearPrivateCostData(operation: GrokDesktopHook.PrivacyCleanup? = nil) async -> Bool {
+        updatePrivacyRecovery()
+        return await clearCostData(.privacy(operation ?? privacyRecovery.cleanupOperation))
+    }
+
     public func clearLocalCostData() async -> Bool {
-        await clearCostData(requiresPrivacyMode: false)
+        await clearCostData(.confirmed)
     }
 
     @discardableResult
-    private func clearCostData(requiresPrivacyMode: Bool) async -> Bool {
+    private func clearCostData(_ scope: ClearScope) async -> Bool {
         if isRefreshing {
-            // Preserve the immediate privacy discard while accounting cleanup waits for the refresh.
-            if requiresPrivacyMode { GrokDesktopHook.erase(home: homeDirectory) }
+            if case .privacy(let operation?) = scope {
+                GrokDesktopHook.erase(home: homeDirectory, privacyOperation: operation)
+            }
             return await withCheckedContinuation { continuation in
-                clearWaiters.append(.init(requiresPrivacyMode: requiresPrivacyMode, continuation: continuation))
+                clearWaiters.append(.init(scope: scope, continuation: continuation))
                 isClearingLocalCostData = true
             }
         }
         isRefreshing = true
         defer { finishRefresh() }
-        isClearingLocalCostData = true
-        return await finishClear(required: !requiresPrivacyMode)
+        return await finishClear(startingWith: scope)
     }
 
     @discardableResult
-    private func finishClear(required: Bool) async -> Bool {
-        // A queued privacy clear uses the current setting when it gains the
-        // stores. An explicitly confirmed clear always runs.
-        let cleared = if required || costDataSettingsProvider().privacyModeEnabled {
-            await eraseCostDataStores()
-        } else {
-            false
+    private func finishClear(startingWith first: ClearScope? = nil) async -> Bool {
+        var firstResult: Bool?
+        var next = first ?? clearWaiters.first?.scope
+        while let scope = next {
+            isClearingLocalCostData = true
+            let cleared = await eraseCostDataStores(scope)
+            if firstResult == nil { firstResult = cleared }
+            let completed = clearWaiters.filter { $0.scope == scope }
+            clearWaiters.removeAll { $0.scope == scope }
+            for request in completed { request.continuation.resume(returning: cleared) }
+            next = clearWaiters.first?.scope
         }
-        let waiters = clearWaiters
-        clearWaiters.removeAll()
         isClearingLocalCostData = false
-        for waiter in waiters {
-            waiter.continuation.resume(returning: cleared)
-        }
-        return cleared
+        return firstResult ?? false
     }
 
     @discardableResult
@@ -773,25 +844,79 @@ public final class CostUsageService: ObservableObject {
         await clearLocalCostData()
     }
 
-    private func eraseCostDataStores() async -> Bool {
+    // Resume and final inbox drain can briefly own LOCK_EX. Wait off the
+    // actor for ordinary contention, keeping the same cleanup ticket.
+    package static func retryPrivacyLock<T>(_ action: () async throws -> T) async throws -> T {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while true {
+            do { return try await action() }
+            catch is GrokDesktopHook.PrivacyLockBusy {
+                guard ContinuousClock.now < deadline else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+
+    @discardableResult
+    private func eraseCostDataStores(_ scope: ClearScope) async -> Bool {
+        let operation: GrokDesktopHook.PrivacyCleanup?
+        switch scope {
+        case .confirmed:
+            operation = nil
+        case .privacy(let captured):
+            guard let captured else { return false }
+            operation = captured
+        }
+
         snapshotLoadGeneration &+= 1
         isErasingCostData = true
         defer { isErasingCostData = false }
 
-        GrokDesktopHook.erase(home: homeDirectory)
-        let historyCleared = await costHistoryStore.eraseAll()
-        let snapshotsCleared = await costSnapshotCache.eraseAll()
-        let ledgerCleared: Bool
+        let cleared: Bool
         do {
-            try await usageLedger?.eraseAll()
-            ledgerCleared = true
+            let inboxCleared = try await Self.retryPrivacyLock {
+                try GrokDesktopHook.eraseInbox(home: homeDirectory, privacyOperation: operation)
+            }
+            if operation != nil {
+                guard inboxCleared else { throw CancellationError() }
+                try await didErasePrivateInbox?()
+            }
+            let historyCleared = try await Self.retryPrivacyLock {
+                try await costHistoryStore.eraseAll(privacyOperation: operation)
+            }
+            let snapshotsCleared = try await Self.retryPrivacyLock {
+                try await costSnapshotCache.eraseAll(privacyOperation: operation)
+            }
+            let ledgerCleared: Bool
+            do {
+                try await Self.retryPrivacyLock {
+                    try await usageLedger?.eraseAll(privacyOperation: operation)
+                }
+                ledgerCleared = true
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                ledgerCleared = false
+            }
+            let accountingCleared = historyCleared && snapshotsCleared && ledgerCleared
+            let scanCacheCleared = try await Self.retryPrivacyLock {
+                try GrokDesktopHook.withPrivacyCleanup(operation) {
+                    CostUsageScanCache.eraseAll(homeDirectory: homeDirectory, includingWitnesses: accountingCleared)
+                }
+            }
+            discardPublishedCosts()
+            cleared = inboxCleared && accountingCleared && scanCacheCleared
         } catch {
-            ledgerCleared = false
+            cleared = false
         }
-        let accountingCleared = historyCleared && snapshotsCleared && ledgerCleared
-        let scanCacheCleared = CostUsageScanCache.eraseAll(
-            homeDirectory: homeDirectory, includingWitnesses: accountingCleared
-        )
+        if operation != nil {
+            updatePrivacyRecovery()
+            if isCostCollectionPaused && privacyRecovery != .busy { privacyCleanupFailed = !cleared }
+        }
+        return cleared
+    }
+
+    private func discardPublishedCosts() {
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []
@@ -802,11 +927,10 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
         extrasByTool = [:]
         lastRefreshedAt = nil
-        return accountingCleared && scanCacheCleared
     }
 
     private func publishMergedSnapshots(now: Date = Date()) {
-        guard !costDataSettingsProvider().privacyModeEnabled else {
+        guard !isCostCollectionPaused else {
             snapshots = [:]
             return
         }

@@ -177,14 +177,16 @@ final class GrokDesktopHookTests: XCTestCase {
         let epoch = GrokDesktopHook.epoch(home.path)
         let record = try XCTUnwrap(GrokDesktopHook.pending(home: home.path).records.first)
         let rows = [PricedUsageEvent(event: record.turn.event(at: record.date), costUSD: nil)]
-        GrokDesktopHook.privacyChanged(home: home.path, enabled: true)
+        let operation = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
         let current = GrokDesktopHook.epoch(home.path)
         XCTAssertThrowsError(try GrokDesktopHook.commit(home: home.path, epoch: current) { XCTFail() })
-        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
-        try enable(privacy: true)
         for phase in 0...2 {
-            if phase == 1 { GrokDesktopHook.erase(home: home.path) }
-            if phase == 2 { try enable() }
+            if phase == 1 { XCTAssertTrue(GrokDesktopHook.erase(home: home.path)) }
+            if phase == 2 {
+                XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: operation) {
+                    (try? self.enable()) != nil
+                })
+            }
             do {
                 _ = try await ledger.reconcileGrokDesktop(rows, home: home.path, epoch: phase == 0 ? current : epoch,
                                                            now: Date(), cutoff: nil, version: 1)
@@ -193,6 +195,350 @@ final class GrokDesktopHookTests: XCTestCase {
         }
         let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: Date()))
         XCTAssertEqual(summary.requests, 0)
+    }
+
+    func testPrivacyOperationFencesStaleResumeAndRecoversInterruptedClear() throws {
+        try enable()
+        try invoke(payload("before"))
+        let first = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        // Disk still says false. Only the current operation may reopen.
+        let second = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertFalse(GrokDesktopHook.finishPrivacy(home: home.path, operation: first) {
+            XCTFail("stale operation wrote settings")
+            return true
+        })
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertFalse(GrokDesktopHook.finishPrivacy(home: home.path, operation: second) { false })
+        try invoke(payload("after-failed-settings"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        // Simulate a crash after saving false but before removing the marker.
+        try enable()
+        XCTAssertEqual(GrokDesktopHook.privacyRecoveryPending(home: home.path), .pending(second.cleanup))
+        try invoke(payload("after-saved-settings-before-release"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: second) { true })
+        try invoke(payload("first-after-release"))
+        XCTAssertFalse(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id),
+                       ["first-after-release"])
+    }
+
+    func testUnreadablePrivacyInputsBlockCollectionWithoutErasingInbox() throws {
+        try enable()
+        try invoke(payload("saved"))
+        let inbox = base.appendingPathComponent(GrokDesktopHook.file)
+        for name in [GrokDesktopHook.privacyMarker, GrokDesktopHook.privacyAuthority, "settings.json"] {
+            let file = base.appendingPathComponent(name)
+            let original = try? Data(contentsOf: file)
+            try Data("invalid".utf8).write(to: file)
+            try invoke(payload("blocked"))
+            XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty, name)
+            XCTAssertFalse(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true), name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.path), name)
+            if let original { try original.write(to: file) }
+            else { try FileManager.default.removeItem(at: file) }
+        }
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["saved"])
+    }
+
+    @MainActor
+    func testUnknownPrivacyRecoveryPreservesSettingsOnLaunchAndAdoption() async throws {
+        try enable()
+        let settingsURL = base.appendingPathComponent("settings.json")
+        try Data("invalid".utf8).write(to: base.appendingPathComponent(GrokDesktopHook.privacyAuthority))
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let store = SettingsStore(userDefaults: defaults, settingsURL: settingsURL, privacyHome: home.path)
+        XCTAssertEqual(store.costPrivacyRecovery, .unknown)
+        XCTAssertFalse(store.settings.costData.privacyModeEnabled)
+        store.settings.costData.retentionDays = 90
+        XCTAssertTrue(store.flush())
+        var disk = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsURL))
+        XCTAssertFalse(disk.costData.privacyModeEnabled)
+        disk.costData.retentionDays = 30
+        try JSONEncoder().encode(disk).write(to: settingsURL, options: .atomic)
+        store.adoptExternalChange()
+        XCTAssertEqual(store.settings.costData.retentionDays, 30)
+        XCTAssertFalse(store.settings.costData.privacyModeEnabled)
+
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        await cache.save(.empty(tool: .gemini), retentionDays: 30)
+        let service = CostUsageService(homeDirectory: home.path, costDataSettingsProvider: { store.settings.costData },
+                                       initialSnapshots: [:])
+        await service.hydratePersistedSnapshots()
+        await service.applyCostDataSettings()
+        XCTAssertTrue(service.isCostCollectionPaused)
+        XCTAssertTrue(service.privacyCleanupFailed)
+        XCTAssertTrue(service.snapshots.isEmpty)
+        let preserved = await cache.load(tool: .gemini, retentionDays: 30)
+        XCTAssertNotNil(preserved)
+
+        // The next successful observation unpauses and hydrates normally.
+        try UUID().uuidString.write(to: base.appendingPathComponent(GrokDesktopHook.privacyAuthority),
+                                    atomically: false, encoding: .utf8)
+        await service.hydratePersistedSnapshots()
+        XCTAssertFalse(service.isCostCollectionPaused)
+        XCTAssertFalse(service.privacyCleanupFailed)
+        XCTAssertNotNil(service.snapshots[.gemini])
+    }
+
+    @MainActor
+    func testResumedDataSurvivesPrivacyCleanupPausedAfterInbox() async throws {
+        try enable()
+        try invoke(payload("before"))
+        let operation = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        let openSettings = try Data(contentsOf: base.appendingPathComponent("settings.json"))
+        try enable(privacy: true)
+        let ledgerURL = base.appendingPathComponent("ledger.sqlite3")
+        let ledger = try UsageEventLedger(url: ledgerURL)
+        let historyURL = base.appendingPathComponent("cost_history.json")
+        let history = CostHistoryStore(fileURL: historyURL)
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        let witness = base.appendingPathComponent("scan-cache-gemini.seen")
+        let scanCache = base.appendingPathComponent("scan_cache", isDirectory: true)
+        let scanFile = scanCache.appendingPathComponent("new-scan")
+        var settings = CostDataSettings.default
+        settings.privacyModeEnabled = true
+        let service = CostUsageService(homeDirectory: home.path, costDataSettingsProvider: { settings },
+                                       usageLedger: ledger, initialSnapshots: [:])
+        let now = Date()
+        service.didErasePrivateInbox = {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: self.base.appendingPathComponent(GrokDesktopHook.file).path))
+            // Resume in a separate process, through the same durable lock
+            // and generation protocol as the app.
+            let incoming = self.base.appendingPathComponent("resumed-settings.json")
+            try openSettings.write(to: incoming)
+            let peer = Process()
+            peer.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            peer.arguments = [
+                "python3", "-c",
+                """
+                import fcntl, os, sys, uuid
+                authority, marker, incoming, settings, cache, scan = sys.argv[1:]
+                with open(authority, "r+b") as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.replace(incoming, settings)
+                    fd.write(str(uuid.uuid4()).upper().encode("ascii"))
+                    fd.truncate()
+                    fd.flush()
+                    os.fsync(fd.fileno())
+                    os.unlink(marker)
+                os.mkdir(cache)
+                with open(scan, "wb") as sample:
+                    sample.write(b"new scan")
+                """,
+                self.base.appendingPathComponent(GrokDesktopHook.privacyAuthority).path,
+                self.base.appendingPathComponent(GrokDesktopHook.privacyMarker).path,
+                incoming.path, self.base.appendingPathComponent("settings.json").path,
+                scanCache.path, scanFile.path
+            ]
+            try peer.run()
+            peer.waitUntilExit()
+            XCTAssertEqual(peer.terminationStatus, 0)
+            let peerLedger = try UsageEventLedger(url: ledgerURL)
+            let priced = PricedUsageEvent(event: try self.turn("resumed-ledger").event(at: now), costUSD: 0.01)
+            _ = try await peerLedger.reconcileGrokDesktop([priced], home: self.home.path,
+                epoch: GrokDesktopHook.epoch(self.home.path), now: now, cutoff: nil, version: 1)
+            try self.invoke(self.payload("resumed-inbox"))
+            await history.mergeSeries([DailyCostPoint(date: now, costUSD: 1, totalTokens: 7)], tool: .gemini)
+            await history.flushPendingWrites()
+            await cache.save(CostSnapshot.empty(tool: .gemini))
+            try Data().write(to: witness)
+        }
+
+        let cleared = await service.clearPrivateCostData(operation: operation.cleanup)
+        XCTAssertFalse(cleared)
+        let snapshot = await cache.load(tool: .gemini)
+        XCTAssertNotNil(snapshot)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scanFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: witness.path))
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["resumed-inbox"])
+    }
+
+    @MainActor
+    func testLegacySettingsKeepCostCollectionAvailable() async throws {
+        let url = base.appendingPathComponent("settings.json")
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        await cache.save(.empty(tool: .gemini))
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [:])
+        for json in ["{}", #"{"costData":{}}"#] {
+            try Data(json.utf8).write(to: url)
+            await service.hydratePersistedSnapshots()
+            XCTAssertFalse(service.isCostCollectionPaused, json)
+            XCTAssertFalse(service.privacyCleanupFailed, json)
+            XCTAssertNotNil(service.snapshots[.gemini], json)
+        }
+        try Data(#"{"costData":{"privacyModeEnabled":"invalid"}}"#.utf8).write(to: url)
+        await service.hydratePersistedSnapshots()
+        XCTAssertTrue(service.isCostCollectionPaused)
+        XCTAssertTrue(service.privacyCleanupFailed)
+    }
+
+    @MainActor
+    func testConsentContentionPreservesSnapshotsAndErrorState() async throws {
+        try enable()
+        try invoke(payload())
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let fd = open(authority.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [.gemini: .empty(tool: .gemini)])
+
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        XCTAssertTrue(service.updatePrivacyRecovery())
+        XCTAssertNotNil(service.snapshots[.gemini])
+        XCTAssertFalse(service.privacyCleanupFailed)
+
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while service.isCostCollectionPaused && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(service.isCostCollectionPaused)
+        XCTAssertNotNil(service.snapshot(for: .gemini))
+    }
+
+    @MainActor
+    func testStartingPrivacyHidesPublishedCostsWhileWaitingForConsentLock() async throws {
+        try enable()
+        try invoke(payload())
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let fd = open(authority.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_SH), 0)
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [.gemini: .empty(tool: .gemini)])
+        let homePath = home.path
+        let transition = Task.detached { GrokDesktopHook.beginPrivacy(home: homePath) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !service.updatePrivacyRecovery() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(service.isCostCollectionPaused)
+        XCTAssertTrue(service.snapshots.isEmpty)
+        XCTAssertFalse(service.privacyCleanupFailed)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        let operation = await transition.value
+        XCTAssertNotNil(operation)
+    }
+
+    func testInterruptedResumeRequiresAnExplicitFreshTicket() throws {
+        try enable()
+        try invoke(payload("before"))
+        let original = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        try UUID().uuidString.write(to: authority, atomically: false, encoding: .utf8)
+        let recovery = GrokDesktopHook.privacyRecoveryPending(home: home.path)
+        XCTAssertEqual(recovery, .interruptedResume)
+        XCTAssertNil(recovery.cleanupOperation)
+        XCTAssertFalse(GrokDesktopHook.erase(home: home.path, privacyOperation: original.cleanup))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: base.appendingPathComponent(GrokDesktopHook.file).path))
+        let replacement = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, privacyOperation: replacement.cleanup))
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: replacement) { true })
+        try invoke(payload("resumed"))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["resumed"])
+    }
+
+    @MainActor
+    func testPrivacyClearRetriesTransientConsentContention() async throws {
+        try enable()
+        try invoke(payload())
+        let operation = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        await cache.save(.empty(tool: .gemini))
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [:])
+        service.didErasePrivateInbox = {
+            let fd = open(self.base.appendingPathComponent(GrokDesktopHook.privacyAuthority).path, O_RDWR)
+            guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                close(fd)
+                throw CocoaError(.fileLocking)
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(80))
+                close(fd)
+            }
+        }
+        let cleared = await service.clearPrivateCostData(operation: operation.cleanup)
+        XCTAssertTrue(cleared)
+        XCTAssertFalse(service.privacyCleanupFailed)
+        let removed = await cache.load(tool: .gemini)
+        XCTAssertNil(removed)
+    }
+
+    @MainActor
+    func testOnlyVerifiedRevocationCanRecoverMissingPrivacyMarker() async throws {
+        try enable()
+        try invoke(payload("before"))
+        try enable(privacy: true)
+        var settings = CostDataSettings(privacyModeEnabled: true)
+        let service = CostUsageService(homeDirectory: home.path, costDataSettingsProvider: { settings },
+                                       initialSnapshots: [:])
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let marker = base.appendingPathComponent(GrokDesktopHook.privacyMarker)
+        let inbox = base.appendingPathComponent(GrokDesktopHook.file)
+        await service.applyCostDataSettings()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+
+        // A crashed writer revoked the authority durably before it could
+        // install the marker or save the privacy setting.
+        try enable()
+        settings.privacyModeEnabled = false
+        try Data().write(to: authority)
+        await service.applyCostDataSettings()
+        XCTAssertTrue(service.isCostCollectionPaused)
+        XCTAssertFalse(service.privacyCleanupFailed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+        XCTAssertNotNil(GrokDesktopHook.privacyRecoveryPending(home: home.path).cleanupOperation)
+    }
+
+    func testFinalDrainWaitsForProducerThatAlreadySawConsent() throws {
+        try enable()
+        try invoke(payload())
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let producer = open(authority.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(producer, 0)
+        defer { close(producer) }
+        XCTAssertEqual(flock(producer, LOCK_SH), 0)
+        var settings = AppSettings.default
+        settings.grokDesktopHookEnabled = true
+        settings.grokDesktopHookDrainPending = true
+        try JSONEncoder().encode(settings).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
+        XCTAssertFalse(GrokDesktopHook.pending(home: home.path).complete)
+        XCTAssertEqual(flock(producer, LOCK_UN), 0)
+        let page = GrokDesktopHook.pending(home: home.path)
+        XCTAssertTrue(page.complete)
+        XCTAssertEqual(page.records.map(\.turn.generation_id), ["turn"])
+    }
+
+    func testMarkerFailureRevokesPreviouslyValidConsent() throws {
+        try enable()
+        try invoke(payload("before"))
+        let epoch = GrokDesktopHook.epoch(home.path)
+        let marker = base.appendingPathComponent(GrokDesktopHook.privacyMarker)
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        let fd = open(base.path, O_DIRECTORY | O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        XCTAssertNil(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        try FileManager.default.removeItem(at: marker)
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        XCTAssertEqual(try Data(contentsOf: authority).count, 0)
+        try invoke(payload("after-marker-failure"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        XCTAssertThrowsError(try GrokDesktopHook.commit(home: home.path, epoch: epoch) { XCTFail() })
+        XCTAssertEqual(GrokDesktopHook.privacyRecoveryPending(home: home.path), .failedTransition)
+        let retry = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: retry) { true })
+        try invoke(payload("after-retry"))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["after-retry"])
     }
 
     func testCapacityCompactionAndRevisionAck() throws {
@@ -212,7 +558,7 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
     }
 
-    func testExhaustedReservesClearWarningOnlyAfterDrain() throws {
+    func testBusyDatabaseDoesNotExhaustTheLegacyReserveLimit() throws {
         try enable()
         try invoke(payload())
         let db = try XCTUnwrap(TimelineSQLite(url: base.appendingPathComponent(GrokDesktopHook.file)))
@@ -221,8 +567,8 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertTrue(db.exec("ROLLBACK"))
         db.close()
         let page = GrokDesktopHook.pending(home: home.path)
-        XCTAssertEqual(page.records.count, 65)
-        XCTAssertTrue(GrokDesktopHook.truncated(home: home.path))
+        XCTAssertEqual(page.records.count, 66)
+        XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
         GrokDesktopHook.acknowledge(page, home: home.path)
         XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
     }
@@ -234,7 +580,8 @@ final class GrokDesktopHookTests: XCTestCase {
         for _ in 0..<5 {
             try Data("bad database".utf8).write(to: url)
             try invoke(payload())
-            let slot = base.appendingPathComponent(file + ".reserve-0")
+            let slot = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix(file + ".queued-") })
             try FileManager.default.moveItem(at: slot, to: base.appendingPathComponent(file + ".tmp-" + UUID().uuidString))
             let partial = base.appendingPathComponent(file + ".tmp-" + UUID().uuidString)
             try Data("{".utf8).write(to: partial)
