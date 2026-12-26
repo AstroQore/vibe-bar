@@ -1,6 +1,6 @@
 import Foundation
 
-/// How the SpaceXAI family is presented once xAI bills the Grok account on
+/// How the SpaceXSI family is presented once SpaceXSI bills the Grok account on
 /// The X Subscription: one weekly pool shared by Grok (Chat, Imagine, Voice,
 /// Bot, Build) and Cursor ("Cursor is now Grok Build"). Grok Bot and Cursor
 /// then have no quota of their own — the Grok account's Weekly bucket is the

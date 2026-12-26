@@ -357,7 +357,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
     }
 
     /// A sub-provider whose components are published on another provider's
-    /// status page but which this app treats as its own row. SpaceXAI's
+    /// status page but which this app treats as its own row. SpaceXSI's
     /// "Grok Bot" ships on Cursor's status page, so without a breakout it
     /// would read as a Cursor feature instead of a sibling of Grok / Cursor.
     public struct SubProviderBreakout: Sendable, Hashable {
@@ -374,7 +374,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
     }
 
     /// Adds a linked provider as one component group while preserving this
-    /// snapshot's L1 company identity. Used by the SpaceXAI card to include
+    /// snapshot's L1 company identity. Used by the SpaceXSI card to include
     /// Cursor Status without implying a second top-level company row.
     /// Any `breakouts` claim their named components into their own trailing
     /// groups, which render with the same styling as the primary group.
@@ -421,7 +421,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
         )
     }
 
-    /// One canonical SpaceXAI status projection shared by the Workbench card
+    /// One canonical SpaceXSI status projection shared by the Workbench card
     /// and the menu-bar context menu.
     public static func mergedSpaceXAI(
         grok: ServiceStatusSnapshot?,

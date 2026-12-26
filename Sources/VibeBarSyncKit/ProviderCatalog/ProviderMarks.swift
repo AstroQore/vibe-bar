@@ -20,12 +20,12 @@ import Foundation
 /// A brand the `ToolType` axis cannot name.
 ///
 /// That axis is L2 — the thing whose quota is being read. Two kinds of brand
-/// sit off it. An **L1 company** above a pair of tools: SpaceXAI over Grok and
+/// sit off it. An **L1 company** above a pair of tools: SpaceXSI over Grok and
 /// Cursor, Google AI over Gemini and AntiGravity. And an **L2 SubProvider that
 /// shares another tool's account**: Grok Bot's quota arrives inside Cursor's,
 /// so the tool axis says Cursor and only the bucket says otherwise.
 ///
-/// Drawing those from a member is how the SpaceXAI tab wore Grok's slash, the
+/// Drawing those from a member is how the SpaceXSI tab wore Grok's slash, the
 /// Google AI tab wore Gemini's spark, and Grok Bot wore Cursor's cursor.
 public enum BrandMark: String, CaseIterable, Hashable, Sendable {
     case spaceXAI
@@ -35,7 +35,7 @@ public enum BrandMark: String, CaseIterable, Hashable, Sendable {
     case cognition
     case mistralAI
     case grokBot
-    /// The X Subscription — SpaceXAI's bundle of Grok, Grok Bot, Cursor and
+    /// The X Subscription — SpaceXSI's bundle of Grok, Grok Bot, Cursor and
     /// X Premium. Worn by the family card's plan row when an account is on
     /// it, where the product row used to read "Grok".
     case xSubscription

@@ -2853,7 +2853,7 @@ Grok Build's row), and `ToolType.storedSubProviderName(_:)` (Overview card ids
 and custom SubProvider labels, whose keys carry a name). "Cursor" stays where
 it means the app, its domain or its files.
 
-**The X Subscription.** xAI bills Grok (Chat, Imagine, Voice, Bot, Build)
+**The X Subscription.** SpaceXSI bills Grok (Chat, Imagine, Voice, Bot, Build)
 and Cursor from one weekly pool. When the **Grok account** is on it, the
 SpaceXSI family shows exactly one SubProvider, "X Subscription": Grok's
 Weekly bucket with its per-product `shares`, and no Cursor or Grok Bot row
@@ -3077,7 +3077,7 @@ sourcing Cursor from the dashboard — do not "fix" that by inventing local
 counters.
 
 Grok Bot is a **cloud cache**, and the coverage matrix means it
-literally. The conversations run on xAI's servers; the directory is only
+literally. The conversations run on SpaceXSI's servers; the directory is only
 what the client happened to replicate, so history may be partial, may be
 pruned, and may change underneath a scan. One `<base32>.blob` per key:
 the `roster.last-roster` slice holds the bot names (its `title` field is

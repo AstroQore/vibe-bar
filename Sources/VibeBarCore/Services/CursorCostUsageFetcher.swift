@@ -219,7 +219,7 @@ struct CursorCostUsageFetcher: Sendable {
         let eventBatch: UsageEventFileBatch? = if includeEventBatch {
             UsageEventFileBatch(
                 // Preserve Cursor as an L2 SubProvider in the request ledger.
-                // Provider Mix folds it into SpaceXAI, while the outer cost
+                // Provider Mix folds it into SpaceXSI, while the outer cost
                 // card independently combines Grok + Cursor snapshots.
                 tool: .cursor,
                 filePath: "cursor-dashboard://\(sourceID)",

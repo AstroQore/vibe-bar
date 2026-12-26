@@ -19,7 +19,7 @@ struct ServiceStatusCard: View {
         // an explicit subset (e.g. just `.codex` or `.claude`).
         var filtered = tools.filter(\.supportsStatusPage)
         if filtered.contains(.grok) {
-            // Cursor is a SubProvider group inside SpaceXAI, not a duplicate
+            // Cursor is a SubProvider group inside SpaceXSI, not a duplicate
             // top-level company row.
             filtered.removeAll { $0 == .cursor }
         }
@@ -146,7 +146,7 @@ private struct ServiceStatusRow: View {
         // Codex / FedRAMP groups, and AQ only cares about Codex on
         // this app, so we open just that one and let the user click
         // through to APIs / ChatGPT / FedRAMP if they want. Claude /
-        // Google AI / SpaceXAI keep the all-expanded behaviour.
+        // Google AI / SpaceXSI keep the all-expanded behaviour.
         if snapshot.groups.isEmpty {
             ComponentGroupBlock(
                 title: L10n.Status.Card.components,
@@ -171,7 +171,7 @@ private struct ServiceStatusRow: View {
                             componentAverage: tool != .codex && !group.id.hasPrefix("availability/"),
                             // A merged company row carries one link, its own.
                             // A sub-provider folded into it (Cursor under
-                            // SpaceXAI) publishes its own page, so its section
+                            // SpaceXSI) publishes its own page, so its section
                             // links there rather than leaving it unreachable.
                             statusPageTool: group.subProviderTool.flatMap {
                                 $0 != tool && $0.supportsStatusPage ? $0 : nil
