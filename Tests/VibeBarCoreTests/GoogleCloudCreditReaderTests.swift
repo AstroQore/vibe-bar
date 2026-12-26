@@ -173,6 +173,10 @@ final class GoogleCloudCreditReaderTests: XCTestCase {
         XCTAssertEqual(derived.first?.grants.map(\.remaining), [1300])
         XCTAssertThrowsError(try Self.parse([Self.credit(used: "null", left: #"["CNY","1oops"]"#, id: "a")]))
         XCTAssertThrowsError(try Self.parse([Self.credit(owner: Self.second, left: #"["CNY","1"]"#, id: "a")]))
+        // Present but unreadable is not the same as left out: nothing is derived.
+        for broken in [#"["CNY","1oops"]"#, #"["yuan","1"]"#, "7", #"["CNY","1",1000000000]"#, #"["CNY","1","-9223372036854775808"]"#] {
+            XCTAssertThrowsError(try Self.parse([Self.credit(left: broken, id: "a")]), broken)
+        }
         // One readable credit does not stand for the account.
         XCTAssertThrowsError(try Self.parse([
             Self.credit(left: #"["CNY","1"]"#, id: "a"), Self.credit(used: "null", left: #"["CNY","1oops"]"#, id: "b"),

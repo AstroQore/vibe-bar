@@ -239,7 +239,7 @@ public struct GoogleCloudCreditReader: APICreditReader {
         var units: [String] = []
         var grants: [String: [APICreditGrant]] = [:]
         for (index, row) in rows.enumerated() {
-            guard let (unit, grant) = grant(row, index: index, account: account, observedAt: observedAt) else { throw .decodingFailed }
+            let (unit, grant) = try grant(row, index: index, account: account, observedAt: observedAt)
             if grants[unit] == nil { units.append(unit) }
             grants[unit, default: []].append(grant)
         }
@@ -249,17 +249,19 @@ public struct GoogleCloudCreditReader: APICreditReader {
 
     private static func grant(
         _ row: [Any], index: Int, account: BillingAccount, observedAt: Date
-    ) -> (unit: String, grant: APICreditGrant)? {
-        if let owner = value(row, 1) as? String, owner != account.resource { return nil }
-        let limit = money(value(row, 2))
-        let used = money(value(row, 3))
-        let left = money(value(row, 4))
-        guard let unit = (left ?? limit)?.currency else { return nil }
+    ) throws(APICreditReadFailure) -> (unit: String, grant: APICreditGrant) {
+        // One account was asked for, so a credit of another means the answer is
+        // not what this reads.
+        if let owner = value(row, 1) as? String, owner != account.resource { throw .decodingFailed }
+        let limit = try money(value(row, 2))
+        let used = try money(value(row, 3))
+        let left = try money(value(row, 4))
+        guard let unit = (left ?? limit)?.currency else { throw .decodingFailed }
         // Every amount below is in `unit`, or is not used.
         let total = limit?.currency == unit ? limit?.amount : nil
         guard let remaining = left?.amount ?? total.flatMap({ total in
             used?.currency == unit ? used.map { max(0, total - $0.amount) } : nil
-        }) else { return nil }
+        }) else { throw .decodingFailed }
         let startsAt = date(value(row, 7))
         let expiresAt = date(value(row, 8))
         let state: APICreditGrant.State
@@ -293,12 +295,15 @@ public struct GoogleCloudCreditReader: APICreditReader {
     }
 
     /// `[currency, "units", nanos]`. A field that is zero is left out, so a
-    /// currency alone is a balance of nothing.
-    private static func money(_ field: Any?) -> (currency: String, amount: Decimal)? {
-        guard let parts = field as? [Any], let currency = currency(value(parts, 0)) else { return nil }
+    /// currency alone is a balance of nothing. Nil only when the amount itself
+    /// was left out; one that cannot be read is a failure.
+    private static func money(_ field: Any?) throws(APICreditReadFailure) -> (currency: String, amount: Decimal)? {
+        guard let field else { return nil }
+        guard let parts = field as? [Any], let currency = currency(value(parts, 0)) else { throw .decodingFailed }
         let units = value(parts, 1), nanos = value(parts, 2)
         guard let whole = units == nil ? 0 : integer(units),
-              let fraction = nanos == nil ? 0 : integer(nanos), abs(fraction) < 1_000_000_000 else { return nil }
+              let fraction = nanos == nil ? 0 : integer(nanos),
+              (-999_999_999...999_999_999).contains(fraction) else { throw .decodingFailed }
         return (currency, Decimal(whole) + Decimal(fraction) / 1_000_000_000)
     }
 
