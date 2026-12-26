@@ -353,6 +353,7 @@ final class GoogleCloudCreditReaderTests: XCTestCase {
     func testTheSourceIsOffByDefaultAndDrawsOnlyWhenOn() throws {
         let item = try XCTUnwrap(DisplayItemCatalog.item(.googleCloud))
         XCTAssertEqual(item.id.rawValue, "google-cloud/credits")
+        XCTAssertEqual(item.name, L10n.Quota.Wallet.gcpCredits)
         var settings = AppSettings.default
         settings.setCoreProviderVisible(true, for: .gemini)
         XCTAssertFalse(settings.isDisplayItemOn(item))

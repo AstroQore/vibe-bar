@@ -139,7 +139,8 @@ extension DisplayItem {
         switch id {
         case .chatGPTQuota, .claudeQuota: L10n.Settings.Sources.subscriptionQuota
         case .chatGPTCredits, .claudeCredits: L10n.Quota.Credits.subscription
-        case .openAIAPICredits, .anthropicAPICredits, .googleCloudCredits: L10n.Quota.Wallet.apiBalance
+        case .openAIAPICredits, .anthropicAPICredits: L10n.Quota.Wallet.apiBalance
+        case .googleCloudCredits: L10n.Quota.Wallet.gcpCredits
         case .claudeDuet: "Duet"
         // One switch for the family, named after the product it became.
         case .grokAll: ToolType.cursor.quotaSubProviderName()
