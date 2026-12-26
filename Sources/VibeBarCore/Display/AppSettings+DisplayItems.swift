@@ -1,12 +1,6 @@
 import Foundation
 
 extension AppSettings {
-    /// The API-credit sources that may be requested now. Cost Privacy Mode
-    /// stops the OpenAI Platform read and its browser import.
-    package var readableConsoleCredits: Set<ConsoleCreditProvider> {
-        costData.privacyModeEnabled ? enabledConsoleCredits.subtracting([.openAI]) : enabledConsoleCredits
-    }
-
     /// Whether a source's own switch is on, whatever its company's says.
     public func isDisplayItemOn(_ item: DisplayItem) -> Bool {
         if case let .apiCredits(provider) = item.kind {

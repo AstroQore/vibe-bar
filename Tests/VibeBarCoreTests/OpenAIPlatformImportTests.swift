@@ -237,13 +237,14 @@ final class OpenAIPlatformImportTests: XCTestCase {
 
     // MARK: - Switches
 
-    func testPrivacyModeAndTheSourceSwitchStopTheOpenAIRead() throws {
+    func testTheSourceSwitchStopsTheOpenAIRead() throws {
+        let source = try XCTUnwrap(DisplayItemCatalog.all.first { $0.kind == .apiCredits(.openAI) })
         var settings = AppSettings.default
-        XCTAssertTrue(settings.readableConsoleCredits.isEmpty)
-        settings.enabledConsoleCredits = [.anthropic, .openAI]
-        XCTAssertEqual(settings.readableConsoleCredits, [.anthropic, .openAI])
-        settings.costData.privacyModeEnabled = true
-        XCTAssertEqual(settings.readableConsoleCredits, [.anthropic])
+        XCTAssertFalse(settings.enabledConsoleCredits.contains(.openAI))
+        settings.setDisplayItem(source, on: true)
+        XCTAssertTrue(settings.enabledConsoleCredits.contains(.openAI))
+        settings.setDisplayItem(source, on: false)
+        XCTAssertFalse(settings.enabledConsoleCredits.contains(.openAI))
 
         // The app target has no test bundle, so the gate is checked in source:
         // it comes before the task that reads, and no other file reads.
@@ -257,10 +258,9 @@ final class OpenAIPlatformImportTests: XCTestCase {
         }
         XCTAssertEqual(readers.map(\.lastPathComponent), ["ConsoleCreditRefresh.swift"])
         let code = try String(contentsOf: XCTUnwrap(readers.first), encoding: .utf8)
-        let gate = try XCTUnwrap(code.range(of: "settings.readableConsoleCredits.contains(provider),"))
+        let gate = try XCTUnwrap(code.range(of: "settings.enabledConsoleCredits.contains(provider),"))
         let read = try XCTUnwrap(code.range(of: "OpenAIConsoleCreditReader()"))
         XCTAssertLessThan(gate.lowerBound, read.lowerBound)
-        XCTAssertFalse(code.contains("enabledConsoleCredits.contains"))
     }
 
     // MARK: - Fixtures

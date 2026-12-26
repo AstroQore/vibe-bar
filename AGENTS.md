@@ -3267,9 +3267,9 @@ wallet), and a scheduled grant is `pending`.
   Refreshes reuse the stored one. Only a rejected billing read (401) of an
   imported session exchanges again, once, for the same organization;
   `OpenAIConsoleRenewalLimit` then waits 30 minutes, doubling up to 16 hours.
-- *Gates.* `AppSettings.readableConsoleCredits` (the source's switch is on and
-  Cost Privacy Mode is off), then `ExitRegionGuard`, before the browser is
-  read. A failure keeps the last balance.
+- *Gates.* The source's switch (`enabledConsoleCredits`), then
+  `ExitRegionGuard`, before the browser is read or a request is sent. A
+  failure keeps the last balance.
 
 A credit with a total has no view of its own. `CreditQuotaRow` turns it into a
 `QuotaBucket` whose reset is the expiry, and each card draws it with the row it

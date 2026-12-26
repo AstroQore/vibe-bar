@@ -26,7 +26,6 @@ struct ConsoleCreditControls: View {
     let provider: ConsoleCreditProvider
 
     @EnvironmentObject private var environment: AppEnvironment
-    @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
         let isRefreshing = environment.consoleCreditTasks[provider] != nil
@@ -41,7 +40,7 @@ struct ConsoleCreditControls: View {
                     } label: {
                         Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
                     }
-                    .disabled(isRefreshing || !settingsStore.settings.readableConsoleCredits.contains(provider))
+                    .disabled(isRefreshing)
                 }
             }
             if isRefreshing {

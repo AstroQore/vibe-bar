@@ -5,7 +5,7 @@ extension AppEnvironment {
     func refreshEnabledConsoleCredits(automatically: Bool = false) {
         let settings = settingsStore.settings
         let now = Date()
-        for provider in settings.readableConsoleCredits {
+        for provider in settings.enabledConsoleCredits {
             if automatically,
                consoleCreditReadings[provider]?.isDueForAutomaticRefresh(
                    intervalSeconds: settings.refreshIntervalSeconds, now: now
@@ -19,7 +19,7 @@ extension AppEnvironment {
     /// `importingFromBrowser` is the person pressing Import from Browser.
     func refreshConsoleCredits(_ provider: ConsoleCreditProvider, importingFromBrowser: Bool = false) {
         guard !DemoMode.isEnabled,
-              settingsStore.settings.readableConsoleCredits.contains(provider),
+              settingsStore.settings.enabledConsoleCredits.contains(provider),
               consoleCreditTasks[provider] == nil else { return }
 
         let startedAt = Date()
@@ -44,7 +44,7 @@ extension AppEnvironment {
     private func finishConsoleCreditRefresh(
         _ provider: ConsoleCreditProvider, observation: ConsoleCreditObservation, startedAt: Date
     ) {
-        guard !Task.isCancelled, settingsStore.settings.readableConsoleCredits.contains(provider) else { return }
+        guard !Task.isCancelled, settingsStore.settings.enabledConsoleCredits.contains(provider) else { return }
         consoleCreditTasks[provider] = nil
         consoleCreditReadings[provider, default: ConsoleCreditReading()].record(observation, startedAt: startedAt)
     }
@@ -54,13 +54,9 @@ extension AppEnvironment {
         consoleCreditReadings.removeValue(forKey: provider)
     }
 
-    func applyConsoleCreditSettings(enabled: Set<ConsoleCreditProvider>, readable: Set<ConsoleCreditProvider>) {
-        for provider in ConsoleCreditProvider.allCases {
-            if !enabled.contains(provider) {
-                resetConsoleCredits(provider)
-            } else if !readable.contains(provider) {
-                consoleCreditTasks.removeValue(forKey: provider)?.cancel()
-            }
+    func applyConsoleCreditSettings(_ enabled: Set<ConsoleCreditProvider>) {
+        for provider in ConsoleCreditProvider.allCases where !enabled.contains(provider) {
+            resetConsoleCredits(provider)
         }
     }
 }
