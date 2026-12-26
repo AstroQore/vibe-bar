@@ -43,6 +43,7 @@ struct UsageAuthorityClaimRecovery: Sendable {
     // A3 restart is a wire operation. A takeover without a predecessor
     // instead lets E plan the recovery, including unrecoverable final days.
     let restart: UsageAuthorityClaimPlan?
+    var takeover: UsageAuthorityClaimPlan? = nil
     var missingParents: [String] = []
     var finalResultsUnverifiableThrough: String? = nil
     var regenerableOwners: [String] = []
@@ -185,7 +186,7 @@ extension DeviceSyncEngine {
                 return .waitingForPredecessor(owner: parent.publisher)
             }
         }
-        if (parent != nil && (predecessor == nil || lostLocalWatermark))
+        if lostLocalWatermark
             || (parent == nil && !needsRestart && !snapshot.controls.claims.isEmpty) {
             return .needsRecovery(.init(parentClaim: parent?.digest, requiredInputs: floor, waitingFor: waiting, restart: nil))
         }
@@ -233,7 +234,7 @@ extension DeviceSyncEngine {
             priceChange: priceChange, pricing: pricing, priceGeneration: priceGeneration, mark: snapshot.mark,
             localEvidence: snapshot.localEvidence, previousDigest: snapshot.lastAccepted?.manifest.digest,
             previouslyAdopted: snapshot.previouslyAdopted, claim: claim, mutations: mutations)
-        if needsRestart {
+        if needsRestart || (parent != nil && predecessor == nil) {
             let missing = Set(snapshot.controls.claims.filter { authority.orphaned.contains($0.digest) }.compactMap(\.previous))
             let date = Date(timeIntervalSince1970: Double(UsageProjection.retention(now) + 62 * 3600))
             let formatter = ISO8601DateFormatter()
@@ -244,7 +245,8 @@ extension DeviceSyncEngine {
             } else {
                 lostThrough = formatter.string(from: date)
             }
-            return .needsRecovery(.init(parentClaim: nil, requiredInputs: floor, waitingFor: [], restart: plan,
+            return .needsRecovery(.init(parentClaim: parent?.digest, requiredInputs: floor, waitingFor: [],
+                restart: needsRestart ? plan : nil, takeover: needsRestart ? nil : plan,
                 missingParents: missing.sorted(), finalResultsUnverifiableThrough: lostThrough,
                 regenerableOwners: snapshot.inputs.map(\.owner)))
         }
@@ -321,6 +323,7 @@ extension DeviceSyncEngine {
     /// The only claim write entry. Re-drain before building the envelope;
     /// bind the confirmation to the same evidence immediately before signing.
     func debugCommitUsageClaim(_ plan: UsageAuthorityClaimPlan, confirmPrice: Bool = false, confirmRestart: Bool = false,
+                               confirmLoss: Bool = false,
                                currentPricing: @escaping @Sendable () throws -> UsageSummaryInput.Pricing = {
                                    try UsageAuthorityPricing.current()
                                },
@@ -329,7 +332,8 @@ extension DeviceSyncEngine {
                                afterPreviewCheck: @escaping @Sendable () async throws -> Void = {}) async throws -> UsageProjectorRunKey {
         try await exclusive(reportFailures: false) {
             try syncRequire((plan.priceChange == nil || (confirmPrice && plan.priceChange?.difference != nil))
-                && (plan.claim.reason != "restart" || confirmRestart),
+                && (plan.claim.reason != "restart" || confirmRestart)
+                && (plan.claim.reason != "takeover" || plan.predecessor != nil || confirmLoss),
                             "usage_claim_confirmation")
             _ = try await usageClaimMember(writing: true)
             try await catchUp()
@@ -360,6 +364,12 @@ extension DeviceSyncEngine {
             })
             let pending = try await makeCommit(SyncCollection.usageSummary, work: work, stageRecord: stageRecord,
                                                authorizeUsageAuthority: authorization)
+            // Preserve the exact verified predecessor before a lost claim
+            // receipt can make the prior branch invisible to a cold reader.
+            try await store.setMetadata(plan.key.seedKey, .object([
+                "predecessor": plan.predecessor?.payload ?? .null,
+                "revision": .string(plan.pricing.revision), "price": .string(plan.pricing.digest)
+            ]))
             try await store.save(pending)
             usageClaimRetry = (pending.body, { [weak self] in
                 guard let self, let loaded = try? await self.usageClaimMember(writing: true),

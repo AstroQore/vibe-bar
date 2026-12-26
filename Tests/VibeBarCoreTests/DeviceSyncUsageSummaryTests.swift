@@ -1381,3 +1381,45 @@ extension DeviceSyncUsageSummaryTests {
         XCTAssertTrue(latched.contains(root.digest))
     }
 }
+
+extension DeviceSyncUsageSummaryTests {
+    func testCalculatedPlanSurvivesColdViewerAndPartialDelivery() async throws {
+        let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
+        let receiver = try XCTUnwrap(viewer)
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let claim = try fixture("usage_summary_authority")
+        let key = try UsageProjectorRunKey(workspace: workspace, device: owner, claimDigest: SyncUsageSummary.Claim(claim).digest)
+        let disabled = try await engine.debugPublishUsage(key, now: 1)
+        XCTAssertEqual(disabled, .suspend)
+        let batch = try parts("usage", number: 1, payloads: [costDay, XCTUnwrap(SyncCostAuthority.coverage.payload)], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let first = try parts(summary, number: 1, payloads: [claim], pin: pin, identity: identity)
+        try await apply(first, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let now: Int64 = 1_893_600_000
+        _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: Double(now)),
+                                               prepareAuthority: true)
+        let price = try UsageAuthorityPricing.snapshot()
+        let snapshot = try await engine.usageAuthoritySnapshot(now: now, pricing: price.pricing)
+        let input = try await snapshot.materialize()
+        await snapshot.close()
+        let result = try UsageProjection.run(input).get()
+        let plan = try snapshot.projectionPlan(key, output: result,
+            mirror: .init(verifiedHead: 1, verifiedHash: first.0.checkpoint.hash, records: []),
+            now: now, pricing: price.pricing, generation: price.generation)
+        let records = try plan.target.map { try SyncJSON.parse($0.payload) }
+        XCTAssertEqual(result.days.first { $0.scope == "group" }?.tokens, 1)
+        let cold = try await configured(pin, identity: receiver, as: reader, relay: CommitRelay(), extras: SyncStore.macExtras)
+        try await apply(batch, store: cold.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
+        let half = try parts(summary, number: 1, payloads: [claim] + records, pin: pin, identity: identity)
+        try await apply(half, store: cold.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
+        let view = SyncViewer(engine: cold)
+        let waiting = try await view.debugUsageSummary()
+        XCTAssertNil(waiting?.accepted)
+        let full = try parts(summary, number: 2, payloads: [SyncJSON.parse(plan.manifest)], previous: half.0,
+                             retained: half.1, pin: pin, identity: identity)
+        try await apply(full, store: cold.store, pin: pin, sequence: 3) { try receiver.decrypt($0) }
+        let accepted = try await view.debugUsageSummary()
+        XCTAssertEqual(accepted?.status, .current)
+        XCTAssertEqual(accepted?.accepted?.manifest.digest, plan.manifestDigest)
+    }
+}

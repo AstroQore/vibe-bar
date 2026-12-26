@@ -177,6 +177,8 @@ extension DeviceSyncEngine {
         guard let progress else { return .eligible }
         let (run, header) = (progress.run, progress.header)
         guard run.phase != .retired, run.phase != .adopted else { return .eligible }
+        if header.evidence.pricingGeneration != nil,
+           try controls.publicationConfigurationDigest() != header.evidence.configurationDigest { return .invalidated }
         if run.phase == .planned {
             guard let saved = try await store.usagePublicationOwnerMirror(for: header.key),
                   let mirror = try await store.verifiedUsagePublicationMirror(for: header.key, mark: mark) else {
@@ -187,6 +189,11 @@ extension DeviceSyncEngine {
             }
         }
         let index = run.phase == .manifestPending || run.phase == .verifying ? header.batches.count : progress.receivedRecords
+        switch try checkPublicationPrice(header) {
+        case .invalid: return .invalidated
+        case .waitingEvidence: return .waitingEvidence
+        case .valid: break
+        }
         let checker = try await publicationChecker(key: header.key, pin: pin, controls: controls, mark: mark, previous: previous)
         switch try checker.verdict(for: header.envelope(index: index), against: header) {
         case .valid: return .eligible
@@ -217,8 +224,21 @@ extension DeviceSyncEngine {
         guard let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: previous),
               try await store.usageSummaryReadMark() == mark,
               context?.pin?.latest?.hash == pin.latest?.hash else { return .waitingEvidence }
+        if header.evidence.pricingGeneration != nil,
+           try controls.publicationConfigurationDigest() != header.evidence.configurationDigest { return .invalid }
+        let price = try checkPublicationPrice(header)
+        guard price == .valid else { return price }
         let checker = try await publicationChecker(key: key, pin: pin, controls: controls, mark: mark, previous: previous)
         return try checker.verdict(for: link.projection, against: header)
+    }
+
+    // D2 fixture targets have no pricing generation. After relaunch the host
+    // must bind a live resolver before any automatic flush may replay D3.
+    private func checkPublicationPrice(_ header: UsagePublicationPlan.Header) throws -> UsagePublicationReplayVerdict {
+        guard header.evidence.pricingGeneration != nil else { return .valid }
+        guard let current = try publicationPrice?() else { return .waitingEvidence }
+        let manifest = try SyncUsageSummary.Manifest(SyncJSON.parse(header.manifest))
+        return current.revision == manifest.pricingRevision && current.digest == manifest.pricingDigest ? .valid : .invalid
     }
 
     private func publicationChecker(key: UsagePublicationKey, pin: SyncRosterPin, controls: SyncViewer.UsageSummaryControls,
@@ -311,3 +331,11 @@ struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
         }
     }
 }
+
+#if DEBUG
+extension SyncViewer.UsageSummaryControls {
+    package func publicationConfigurationDigest() throws -> String {
+        try Self.handoffDigest(revisions.map(\.digest).sorted())
+    }
+}
+#endif

@@ -14,7 +14,7 @@ extension SyncUsageSummary {
             self.states = states
         }
 
-        init(_ payload: SyncJSON) throws {
+        package init(_ payload: SyncJSON) throws {
             let f = Fields(payload)
             owner = try f.text("owner", uuid)
             manifest = try Manifest(f.required("manifest"))
