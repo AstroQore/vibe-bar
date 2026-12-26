@@ -14,6 +14,8 @@ public final class CostUsageService: ObservableObject {
     @Published public private(set) var isRefreshing: Bool = false
     @Published public private(set) var isClearingLocalCostData = false
     private var clearWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var snapshotLoadGeneration: UInt64 = 0
+    private var isErasingCostData = false
     @Published public private(set) var lastRefreshedAt: Date?
     /// Set by callers (e.g. AppEnvironment) to surface Claude extras parsed
     /// from the OAuth response. Updated each time QuotaService refreshes.
@@ -46,6 +48,10 @@ public final class CostUsageService: ObservableObject {
         ? CostSnapshotCache.shared
         : CostSnapshotCache(directory: VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent("cost_snapshots", isDirectory: true))
+    lazy var loadCachedSnapshots: (Int) async -> [ToolType: CostSnapshot] = {
+        let cache = costSnapshotCache
+        return { retentionDays in await cache.loadAll(retentionDays: retentionDays) }
+    }()
     private let mockProvider: () -> Bool
     private let costDataSettingsProvider: () -> CostDataSettings
     /// Optional per-request event ledger. When present it receives every
@@ -161,29 +167,47 @@ public final class CostUsageService: ObservableObject {
         // the popover doesn't render an empty Cost panel while the first
         // background scan is still running. The fresh scan replaces this when
         // it completes (typically within a second on modern hardware).
-        Task { @MainActor in
-            let costData = self.costDataSettingsProvider()
-            guard !costData.privacyModeEnabled else {
-                await self.eraseLocalCostData()
-                return
-            }
-            let cached = await self.costSnapshotCache.loadAll(retentionDays: costData.retentionDays, now: Date())
-            // One assignment, not one per tool: every write to a `@Published`
-            // dictionary is its own publish, and the popover re-renders on each.
-            let hydrated = Self.partitionPersistedSnapshots(
-                cached,
-                local: self.localSnapshots,
-                directRemote: self.directRemoteSnapshots
-            )
-            if hydrated.addedAny {
-                self.localSnapshots = hydrated.local
-                self.directRemoteSnapshots = hydrated.directRemote
-                self.publishMergedSnapshots()
-            }
-            if !cached.isEmpty {
-                self.lastRefreshedAt = cached.values.map(\.updatedAt).max()
-            }
+        Task { await hydratePersistedSnapshots() }
+    }
+
+    func hydratePersistedSnapshots() async {
+        let costData = costDataSettingsProvider()
+        guard !costData.privacyModeEnabled else {
+            await clearLocalCostData()
+            return
         }
+        await restorePersistedSnapshots(
+            for: costData, generation: snapshotLoadGeneration, preservingExisting: true
+        )
+    }
+
+    private func restorePersistedSnapshots(
+        for settings: CostDataSettings, generation: UInt64, preservingExisting: Bool
+    ) async {
+        guard canRestoreSnapshots(for: settings, generation: generation) else { return }
+        let cached = await loadCachedSnapshots(settings.retentionDays)
+        // Disk can return a pre-clear result even after the clear has finished.
+        // Check and publish on the main actor without another suspension.
+        guard canRestoreSnapshots(for: settings, generation: generation) else { return }
+
+        let restored = Self.partitionPersistedSnapshots(
+            cached,
+            local: preservingExisting ? localSnapshots : [:],
+            directRemote: preservingExisting ? directRemoteSnapshots : [:]
+        )
+        if !preservingExisting || restored.addedAny {
+            localSnapshots = restored.local
+            directRemoteSnapshots = restored.directRemote
+            publishMergedSnapshots()
+        }
+        if !preservingExisting || !cached.isEmpty {
+            lastRefreshedAt = cached.values.map(\.updatedAt).max()
+        }
+    }
+
+    private func canRestoreSnapshots(for settings: CostDataSettings, generation: UInt64) -> Bool {
+        generation == snapshotLoadGeneration && !isClearingLocalCostData && !isErasingCostData
+            && costDataSettingsProvider() == settings
     }
 
     public func snapshot(for tool: ToolType) -> CostSnapshot? {
@@ -350,7 +374,7 @@ public final class CostUsageService: ObservableObject {
         let now = Date()
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
-            await eraseLocalCostData()
+            await eraseCostDataStores()
             return
         }
         // A demo home carries its cost snapshots and ledger ready-made, and
@@ -441,7 +465,7 @@ public final class CostUsageService: ObservableObject {
                     )
                 }
                 guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseLocalCostData()
+                    await eraseCostDataStores()
                     return
                 }
                 switch outcome {
@@ -525,7 +549,7 @@ public final class CostUsageService: ObservableObject {
             }
             if let scanned {
                 guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseLocalCostData()
+                    await eraseCostDataStores()
                     return
                 }
                 // A pending history correction replaces stored days, so it
@@ -548,7 +572,7 @@ public final class CostUsageService: ObservableObject {
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
         dashboardLedgerDays = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
         guard !costDataSettingsProvider().privacyModeEnabled else {
-            await eraseLocalCostData()
+            await eraseCostDataStores()
             return
         }
         localSnapshots = results
@@ -665,21 +689,18 @@ public final class CostUsageService: ObservableObject {
     public func applyCostDataSettings() async {
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
-            await eraseLocalCostData()
+            await clearLocalCostData()
             return
         }
+        let generation = snapshotLoadGeneration
+        guard canRestoreSnapshots(for: costData, generation: generation) else { return }
         await costHistoryStore.prune(retentionDays: costData.retentionDays)
         try? await usageLedger?.rollupAndPrune(
             now: Date(),
             detailDays: UsageEventLedger.defaultDetailDays,
             retentionDays: costData.retentionDays
         )
-        let cached = await costSnapshotCache.loadAll(retentionDays: costData.retentionDays, now: Date())
-        let hydrated = Self.partitionPersistedSnapshots(cached)
-        localSnapshots = hydrated.local
-        directRemoteSnapshots = hydrated.directRemote
-        publishMergedSnapshots()
-        lastRefreshedAt = cached.values.map(\.updatedAt).max()
+        await restorePersistedSnapshots(for: costData, generation: generation, preservingExisting: false)
     }
 
     public func scanRecoveryWarnings() async -> Set<CostUsageScanCache.RecoveryWarning> {
@@ -707,7 +728,7 @@ public final class CostUsageService: ObservableObject {
 
     @discardableResult
     private func finishClear() async -> Bool {
-        let cleared = await eraseLocalCostData()
+        let cleared = await eraseCostDataStores()
         let waiters = clearWaiters
         clearWaiters.removeAll()
         isClearingLocalCostData = false
@@ -719,6 +740,14 @@ public final class CostUsageService: ObservableObject {
 
     @discardableResult
     public func eraseLocalCostData() async -> Bool {
+        await clearLocalCostData()
+    }
+
+    private func eraseCostDataStores() async -> Bool {
+        snapshotLoadGeneration &+= 1
+        isErasingCostData = true
+        defer { isErasingCostData = false }
+
         let inboxCleared = GrokDesktopHook.erase(home: homeDirectory)
         let historyCleared = await costHistoryStore.eraseAll()
         let snapshotsCleared = await costSnapshotCache.eraseAll()

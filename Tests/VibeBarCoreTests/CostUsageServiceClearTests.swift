@@ -39,6 +39,65 @@ final class CostUsageServiceClearTests: XCTestCase {
         XCTAssertFalse(service.isRefreshing)
     }
 
+    func testSettingsReloadCannotRestoreSnapshotsAfterConfirmedClear() async throws {
+        try await assertPendingSnapshotLoadDoesNotUndoClear { service in
+            await service.applyCostDataSettings()
+        }
+    }
+
+    func testLaunchHydrationCannotRestoreSnapshotsAfterConfirmedClear() async throws {
+        try await assertPendingSnapshotLoadDoesNotUndoClear { service in
+            await service.hydratePersistedSnapshots()
+        }
+    }
+
+    private func assertPendingSnapshotLoadDoesNotUndoClear(
+        _ reload: @escaping @MainActor (CostUsageService) async -> Void
+    ) async throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarCostReload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let cache = CostSnapshotCache(directory: base.appendingPathComponent("cost_snapshots"))
+        let settings = CostDataSettings(retentionDays: 30)
+        for tool in [ToolType.gemini, .cursor] {
+            let snapshot = try XCTUnwrap(MockDataProvider.sampleCostSnapshot(for: tool, now: Date()))
+            await cache.save(snapshot, retentionDays: settings.retentionDays)
+        }
+
+        // Seed explicitly so the test starts exactly one load.
+        let service = CostUsageService(
+            homeDirectory: home.path, costDataSettingsProvider: { settings }, initialSnapshots: [:]
+        )
+        let readFinished = expectation(description: "Old snapshots read from disk")
+        let (loadRelease, releaseLoad) = AsyncStream<Void>.makeStream()
+        service.loadCachedSnapshots = { retentionDays in
+            let cached = await cache.loadAll(retentionDays: retentionDays)
+            XCTAssertEqual(Set(cached.keys), [.gemini, .cursor])
+            readFinished.fulfill()
+            var gate = loadRelease.makeAsyncIterator()
+            _ = await gate.next()
+            return cached
+        }
+
+        let pendingLoad = Task { await reload(service) }
+        await fulfillment(of: [readFinished], timeout: 5)
+        let cleared = await service.clearLocalCostData()
+        XCTAssertTrue(cleared)
+        let onDisk = await cache.loadAll(retentionDays: settings.retentionDays)
+        XCTAssertTrue(onDisk.isEmpty)
+        XCTAssertTrue(service.snapshots.isEmpty)
+
+        releaseLoad.finish()
+        await pendingLoad.value
+
+        XCTAssertTrue(service.snapshots.isEmpty)
+        XCTAssertNil(service.snapshot(for: .gemini))
+        XCTAssertNil(service.snapshot(for: .cursor))
+        XCTAssertNil(service.lastRefreshedAt)
+        XCTAssertNil(service.deviceSyncLocalCost())
+    }
+
     func testClearReportsFailureAndPreservesWitnessUntilRetrySucceeds() async throws {
         let fileManager = FileManager.default
         let home = fileManager.temporaryDirectory
