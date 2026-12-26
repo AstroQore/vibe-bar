@@ -71,34 +71,60 @@ final class ProviderIconResourcesTests: XCTestCase {
         }
     }
 
-    /// A badge's fractional size used to leave a faint square of tint around
-    /// every misc mark, which are drawn edge to edge. Wherever the artwork is
-    /// clear, the tinted glyph has to be clear too.
+    /// Every mark, at the sizes the app draws, on 1x and 2x pixels: the
+    /// outermost ring of a tinted glyph holds nothing the artwork itself does
+    /// not put there. A tint step that fills first leaves a faint line along
+    /// the top and right of each misc mark at the fractional sizes.
     @MainActor
     func testTintedMarksLeaveNoFrame() throws {
         let directory = try repoRoot().appendingPathComponent("Resources/ProviderIcons")
-        for side in [17, 22, 22.1, 20.4] as [CGFloat] {
-            let size = NSSize(width: side, height: side)
-            for tool in ToolType.miscPageProviders {
-                let name = try XCTUnwrap(tool.markResourceName, tool.rawValue)
+        var marks: [String: CGFloat] = [:]
+        for tool in ToolType.allCases {
+            if let name = tool.markResourceName { marks[name] = CGFloat(tool.markDrawScale) }
+        }
+        for mark in BrandMark.allCases { marks[mark.resourceName] = CGFloat(mark.drawScale) }
+        for variant in TencentTokenPlanVariant.allCases { marks[variant.iconResourceName] = 1 }
+        XCTAssertGreaterThan(marks.count, 30)
+
+        for (name, overscan) in marks {
+            for side in [11, 12, 13, 15, 16, 17, 18, 18.7, 20, 20.4, 22, 22.1, 24] as [CGFloat] {
                 let source = try XCTUnwrap(NSImage(contentsOf: directory.appendingPathComponent(name + ".svg")), name)
-                source.size = size
-                let tinted = BrandGlyphRenderer.tinted(source, in: NSRect(origin: .zero, size: size), size: size, tint: .black)
-                let plain = NSImage(size: size)
-                plain.lockFocus()
-                source.draw(in: NSRect(origin: .zero, size: size))
-                plain.unlockFocus()
-                XCTAssertEqual(try edgeCoverage(tinted), try edgeCoverage(plain), accuracy: 0.05, "\(name) at \(side)")
+                let canvas = NSRect(x: 0, y: 0, width: side, height: side)
+                source.size = canvas.size
+                let inset = side * (1 - overscan) / 2
+                let rect = canvas.insetBy(dx: inset, dy: inset)
+                for scale in [1, 2] as [CGFloat] {
+                    let artwork = try edgeAlpha(canvas, scale: scale) {
+                        source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                    }
+                    for tint in [NSColor.black, .white] {
+                        let glyph = try edgeAlpha(canvas, scale: scale) {
+                            BrandGlyphRenderer.draw(source, in: rect, canvas: canvas, tint: tint)
+                        }
+                        let excess = zip(glyph, artwork).map { $0 - $1 }.max() ?? 0
+                        XCTAssertLessThanOrEqual(excess, 1.5 / 255, "\(name) at \(side) pt, \(scale)x")
+                    }
+                }
             }
         }
     }
 
-    /// Summed opacity of the outermost pixels.
-    private func edgeCoverage(_ image: NSImage) throws -> Double {
-        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
-        let (right, top) = (bitmap.pixelsWide - 1, bitmap.pixelsHigh - 1)
-        let edge = (0...right).flatMap { [($0, 0), ($0, top)] } + (0...top).flatMap { [(0, $0), (right, $0)] }
-        return edge.reduce(0) { $0 + Double(bitmap.colorAt(x: $1.0, y: $1.1)?.alphaComponent ?? 0) }
+    /// Opacity of the outermost pixels of what `draw` puts on a clear canvas,
+    /// whose bitmap covers a fractional size as a backing store does.
+    private func edgeAlpha(_ canvas: NSRect, scale: CGFloat, draw: () -> Void) throws -> [Double] {
+        let pixels = Int((canvas.width * scale).rounded(.up))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = NSSize(width: CGFloat(pixels) / scale, height: CGFloat(pixels) / scale)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        draw()
+        let last = pixels - 1
+        let edge = (0...last).flatMap { [($0, 0), ($0, last), (0, $0), (last, $0)] }
+        return edge.map { Double(bitmap.colorAt(x: $0.0, y: $0.1)?.alphaComponent ?? 0) }
     }
 
     func testTencentEditionArtworkFollowsSettingsAndBucketIDs() {
