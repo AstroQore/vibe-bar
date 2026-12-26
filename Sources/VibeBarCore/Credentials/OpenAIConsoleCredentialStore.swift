@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os.lock
 
 /// A Platform session bearer and the organization it reads.
 struct OpenAIConsoleSession: Sendable, Equatable {
@@ -34,11 +35,16 @@ struct OpenAIConsoleSession: Sendable, Equatable {
 
 struct OpenAIConsoleSessionStore: Sendable {
     let read: @Sendable () throws -> OpenAIConsoleSession
-    let write: @Sendable (OpenAIConsoleSession) throws -> Void
+    /// Moves with every save and clear.
+    let revision: @Sendable () -> UInt64
+    /// Saves only while the revision still holds. False means the person
+    /// pasted or cleared a session meanwhile, and that choice stands.
+    let write: @Sendable (_ session: OpenAIConsoleSession, _ revision: UInt64) throws -> Bool
 
     static let vault = Self(
         read: { try OpenAIConsoleCredentialStore.readSession() },
-        write: { try OpenAIConsoleCredentialStore.write($0) }
+        revision: { OpenAIConsoleCredentialStore.currentRevision },
+        write: { try OpenAIConsoleCredentialStore.write($0, ifRevision: $1) }
     )
 }
 
@@ -99,9 +105,17 @@ package enum OpenAIConsoleCredentialStore {
         try VibeBarCredentialVault.readString(service: service, account: account)
     }
 
+    /// Held across each save and clear, so a check and its write are one step.
+    private static let revision = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    static var currentRevision: UInt64 { revision.withLock { $0 } }
+
     package static func write(_ input: String) throws {
         let token = try validatedToken(input)
-        try VibeBarCredentialVault.writeString(service: service, account: account, value: token)
+        try revision.withLock { revision in
+            try VibeBarCredentialVault.writeString(service: service, account: account, value: token)
+            revision += 1
+        }
     }
 
     static func readSession() throws -> OpenAIConsoleSession {
@@ -121,24 +135,31 @@ package enum OpenAIConsoleCredentialStore {
         )
     }
 
-    static func write(_ session: OpenAIConsoleSession) throws {
-        if session.isImported {
-            let token = try validatedToken(session.token)
-            let record = ImportRecord(tokenDigest: digest(token), organization: session.organization)
-            try VibeBarCredentialVault.writeString(
-                service: service, account: importAccount,
-                value: String(decoding: try JSONEncoder().encode(record), as: UTF8.self)
-            )
+    /// Saves an imported session with its record, unless something else was
+    /// saved or cleared since `expected`.
+    static func write(_ session: OpenAIConsoleSession, ifRevision expected: UInt64) throws -> Bool {
+        let token = try validatedToken(session.token)
+        let record = try JSONEncoder().encode(ImportRecord(tokenDigest: digest(token), organization: session.organization))
+        return try revision.withLock { revision in
+            guard revision == expected else { return false }
+            try VibeBarCredentialVault.writeStrings(service: service, [
+                account: token, importAccount: String(decoding: record, as: UTF8.self)
+            ])
+            revision += 1
+            return true
         }
-        try write(session.token)
     }
 
     package static func clear() throws {
-        for account in [account, importAccount] {
-            do {
-                try VibeBarCredentialVault.delete(service: service, account: account)
-            } catch KeychainStore.KeychainError.itemNotFound {
-                // Already clear.
+        try revision.withLock { revision in
+            // First, so that a clear that fails halfway also stops an import.
+            revision += 1
+            for account in [account, importAccount] {
+                do {
+                    try VibeBarCredentialVault.delete(service: service, account: account)
+                } catch KeychainStore.KeychainError.itemNotFound {
+                    // Already clear.
+                }
             }
         }
     }

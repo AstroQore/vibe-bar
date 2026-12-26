@@ -3262,7 +3262,9 @@ wallet), and a scheduled grant is `pending`.
 - *What is stored.* The `sess-` session, in the credential vault behind
   `OpenAIConsoleCredentialStore`, with a second entry holding the organization
   id and a digest of the session it belongs to. A pasted session has no such
-  entry, sends no organization header, and is never replaced on its own.
+  entry, sends no organization header, and is never replaced on its own. Both
+  entries go in one vault write, and only if nothing was pasted or cleared
+  since the exchange began (`OpenAIConsoleSessionStore.revision`).
 - *Exchanges are rationed*, because each may open another session at OpenAI.
   Refreshes reuse the stored one. Only a rejected billing read (401) of an
   imported session exchanges again, once, for the same organization;

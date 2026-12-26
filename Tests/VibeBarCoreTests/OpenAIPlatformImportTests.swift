@@ -48,6 +48,12 @@ final class OpenAIPlatformImportTests: XCTestCase {
         XCTAssertEqual(try logins(elsewhere), [])
     }
 
+    func testAnUninstalledBrowsersLeftoverProfileIsNotASignIn() throws {
+        let home = try makeHome(["oai-auth:onboard": Self.onboard()])
+        XCTAssertEqual(try logins(home).count, 1)
+        XCTAssertEqual(try logins(home, installed: false), [])
+    }
+
     func testOnlyTheAccessTokenLeavesTheLoginDocument() {
         let headers = OpenAIPlatformBrowserLogin.credentials.compactMap { $0.cookieHeader(from: Self.onboard()) }
         XCTAssertTrue(headers.contains { $0.contains(Self.accessToken) })
@@ -85,7 +91,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
 
     func testImportFailuresKeepTheStoredSessionAndTheLastBalance() async throws {
         let cases: [(Int?, APICreditReadFailure)] = [
-            (401, .sessionExpired), (403, .sessionExpired), (429, .rateLimited), (nil, .temporarilyUnavailable)
+            (401, .browserSignInNeeded), (403, .browserSignInNeeded), (429, .rateLimited), (nil, .temporarilyUnavailable)
         ]
         for (status, expected) in cases {
             let server = Server()
@@ -105,7 +111,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let server = Server()
         let sut = reader(server, Store(nil), logins: [.init(accessToken: "e30.\(payload).sig", activeOrganization: nil)])
         let result = await sut.importObservation().result
-        XCTAssertEqual(result, .failure(.sessionExpired))
+        XCTAssertEqual(result, .failure(.browserSignInNeeded))
         XCTAssertTrue(server.requests.isEmpty)
     }
 
@@ -156,7 +162,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         server.acceptedTokens = []
         for _ in 0..<3 {
             let result = await reader(server, store, renewals: renewals).readStoredObservation().result
-            XCTAssertEqual(result, .failure(.sessionExpired))
+            XCTAssertEqual(result, .failure(.browserSignInNeeded))
         }
         XCTAssertEqual(server.exchanges, 1)
     }
@@ -171,12 +177,26 @@ final class OpenAIPlatformImportTests: XCTestCase {
         XCTAssertEqual(store.session?.token, "sess-pasted")
     }
 
+    func testAPasteOrClearDuringAnExchangeStands() async {
+        for (stored, choice) in [(Self.imported, OpenAIConsoleSession(token: "sess-pasted")), (Self.imported, nil), (nil, nil)] {
+            let server = Server()
+            server.acceptedTokens = ["sess-new"]
+            let store = Store(stored)
+            server.onExchange = { store.replace(with: choice) }
+            let sut = reader(server, store)
+            let observation = await stored == nil ? sut.importObservation() : sut.readStoredObservation()
+            XCTAssertEqual(server.exchanges, 1)
+            XCTAssertEqual(observation.result, .failure(.temporarilyUnavailable))
+            XCTAssertEqual(store.session, choice)
+        }
+    }
+
     func testARenewalStaysWithTheImportedOrganization() async {
         let server = Server()
         server.acceptedTokens = ["sess-new"]
         let store = Store(.init(token: "sess-old", organization: "org-elsewhere", isImported: true))
         let result = await reader(server, store).readStoredObservation().result
-        XCTAssertEqual(result, .failure(.sessionExpired))
+        XCTAssertEqual(result, .failure(.browserSignInNeeded))
         XCTAssertEqual(store.session?.token, "sess-old")
     }
 
@@ -279,9 +299,11 @@ final class OpenAIPlatformImportTests: XCTestCase {
         )
     }
 
-    private func logins(_ home: URL) throws -> [OpenAIPlatformBrowserLogin] {
-        try OpenAIPlatformBrowserLogin.batches(interactive: false, order: [.safari, .chrome], homeDirectory: home)
-            .flatMap { try $0() }
+    private func logins(_ home: URL, installed: Bool = true) throws -> [OpenAIPlatformBrowserLogin] {
+        try OpenAIPlatformBrowserLogin.batches(
+            interactive: false, order: [.safari, .chrome], homeDirectory: home,
+            detection: BrowserDetection(homeDirectory: home.path, fileExists: { _ in installed })
+        ).flatMap { try $0() }
     }
 
     private func makeHome(_ storage: [String: String], origin: String = "https://platform.openai.com") throws -> URL {
@@ -309,16 +331,25 @@ final class OpenAIPlatformImportTests: XCTestCase {
     }
 
     private final class Store: Sendable {
-        private let state: OSAllocatedUnfairLock<OpenAIConsoleSession?>
-        init(_ session: OpenAIConsoleSession?) { state = .init(initialState: session) }
-        var session: OpenAIConsoleSession? { state.withLock { $0 } }
+        private let state: OSAllocatedUnfairLock<(session: OpenAIConsoleSession?, revision: UInt64)>
+        init(_ session: OpenAIConsoleSession?) { state = .init(initialState: (session, 0)) }
+        var session: OpenAIConsoleSession? { state.withLock { $0.session } }
+        /// The person pastes (or, with nil, clears).
+        func replace(with session: OpenAIConsoleSession?) { state.withLock { $0 = (session, $0.revision + 1) } }
         var store: OpenAIConsoleSessionStore {
             .init(
-                read: { [state] in
-                    guard let session = state.withLock({ $0 }) else { throw KeychainStore.KeychainError.itemNotFound }
+                read: { [self] in
+                    guard let session else { throw KeychainStore.KeychainError.itemNotFound }
                     return session
                 },
-                write: { [state] session in state.withLock { $0 = session } }
+                revision: { [state] in state.withLock { $0.revision } },
+                write: { [state] session, revision in
+                    state.withLock {
+                        guard $0.revision == revision else { return false }
+                        $0 = (session, revision + 1)
+                        return true
+                    }
+                }
             )
         }
     }
@@ -326,6 +357,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
     private final class Server: @unchecked Sendable {
         private let lock = NSLock()
         private var log: [URLRequest] = []
+        var onExchange: @Sendable () -> Void = {}
         /// nil fails the connection.
         var exchangeStatus: Int? = 200
         var acceptedTokens: Set<String> = ["sess-old", "sess-new", "sess-pasted"]
@@ -346,6 +378,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
 
         private func answer(_ request: URLRequest) throws -> (Int, String) {
             if request.httpMethod == "POST" {
+                onExchange()
                 guard let exchangeStatus else { throw URLError(.notConnectedToInternet) }
                 return (exchangeStatus, """
                 {"user":{"session":{"sensitive_id":"sess-new"},"orgs":{"data":[

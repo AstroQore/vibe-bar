@@ -462,7 +462,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
             (Data(#"{"total_available":2}"#.utf8), Self.response(request, 200))
         }
         func read(_ stored: @escaping @Sendable () throws -> OpenAIConsoleSession) async -> ConsoleCreditObservation {
-            await OpenAIConsoleCreditReader(http: http, store: .init(read: stored, write: { _ in })).readStoredObservation()
+            await OpenAIConsoleCreditReader(http: http, store: .init(read: stored, revision: { 0 }, write: { _, _ in true })).readStoredObservation()
         }
         let credential = "sess-fixture"
         let success = await read { OpenAIConsoleSession(token: credential) }

@@ -22,7 +22,7 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
             )
         case .failure(.noCredential), .failure(.vaultUnavailable), .failure(.browserUnavailable):
             throw QuotaError.noCredential
-        case .failure(.denied), .failure(.sessionExpired), .failure(.requiresConsoleSession):
+        case .failure(.denied), .failure(.sessionExpired), .failure(.browserSignInNeeded), .failure(.requiresConsoleSession):
             throw QuotaError.credentialRejected("")
         case .failure(.decodingFailed):
             throw QuotaError.parseFailure("")

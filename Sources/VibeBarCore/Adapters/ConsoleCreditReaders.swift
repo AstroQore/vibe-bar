@@ -277,10 +277,10 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
     /// session as it was.
     package func importObservation() async -> ConsoleCreditObservation {
         let session: OpenAIConsoleSession
+        let revision = store.revision()
         do throws(APICreditReadFailure) {
             session = try await exchangeBrowserLogin(interactive: true, keeping: nil)
-            guard !Task.isCancelled else { throw .temporarilyUnavailable }
-            try save(session)
+            try save(session, ifRevision: revision)
         } catch {
             return ConsoleCreditObservation(result: .failure(error), session: .unknown)
         }
@@ -290,6 +290,7 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
 
     package func readStoredObservation() async -> ConsoleCreditObservation {
         let session: OpenAIConsoleSession
+        let revision = store.revision()
         do {
             session = try store.read()
         } catch KeychainStore.KeychainError.itemNotFound {
@@ -302,15 +303,13 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
         case .success:
             await renewals.recordHealthyRead()
             return observation
-        case .failure(.sessionExpired) where session.isImported:
+        case .failure(.browserSignInNeeded):
             // Each exchange may open another session at OpenAI, so an expired
             // one is replaced once, and not again until the limit allows it.
             guard await renewals.claim() else { return observation }
             do throws(APICreditReadFailure) {
                 let renewed = try await exchangeBrowserLogin(interactive: false, keeping: session.organization)
-                // Cleared or replaced by hand in the meantime: that choice stands.
-                guard !Task.isCancelled, (try? store.read()) == session else { throw .temporarilyUnavailable }
-                try save(renewed)
+                try save(renewed, ifRevision: revision)
                 return await observe(renewed)
             } catch .noCredential, .browserUnavailable {
                 return observation
@@ -327,16 +326,22 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
             let credits = try await readCredits(using: session)
             return ConsoleCreditObservation(result: .success(credits), session: .identified(session.identity))
         } catch {
-            return ConsoleCreditObservation(result: .failure(error), session: .identified(session.identity))
+            let failure = error == .sessionExpired && session.isImported ? .browserSignInNeeded : error
+            return ConsoleCreditObservation(result: .failure(failure), session: .identified(session.identity))
         }
     }
 
-    private func save(_ session: OpenAIConsoleSession) throws(APICreditReadFailure) {
+    private func save(_ session: OpenAIConsoleSession, ifRevision revision: UInt64) throws(APICreditReadFailure) {
+        guard !Task.isCancelled else { throw .temporarilyUnavailable }
+        let isSaved: Bool
         do {
-            try store.write(session)
+            isSaved = try store.write(session, revision)
         } catch {
             throw .vaultUnavailable
         }
+        // Pasted or cleared meanwhile. The settings row has already dropped
+        // this read, so its result is not shown.
+        guard isSaved else { throw .temporarilyUnavailable }
     }
 
     // MARK: - Browser login
@@ -361,7 +366,7 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
             }
             for login in logins where attempted.insert(login.accessToken).inserted {
                 guard !login.isExpired(at: Date()) else {
-                    rejection = .sessionExpired
+                    rejection = .browserSignInNeeded
                     continue
                 }
                 do throws(APICreditReadFailure) {
@@ -372,7 +377,7 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
                         try Self.parseLogin(data, activeOrganization: login.activeOrganization, keeping: organization)
                     }
                 } catch .sessionExpired, .denied {
-                    rejection = rejection ?? .sessionExpired
+                    rejection = .browserSignInNeeded
                 }
             }
         }

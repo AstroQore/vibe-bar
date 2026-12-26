@@ -51,9 +51,13 @@ struct OpenAIPlatformBrowserLogin: Sendable, Equatable {
     static func batches(
         interactive: Bool,
         order: [Browser] = BrowserCookieImportPreference.order,
-        homeDirectory: URL = RealHomeDirectory.url
+        homeDirectory: URL = RealHomeDirectory.url,
+        detection: BrowserDetection = BrowserDetection()
     ) -> [Batch] {
-        order.filter(\.usesChromiumProfileStore).map { browser in
+        // An uninstalled browser's leftover profile is not a sign-in. Whether
+        // an installed one can be read is found out per batch, so that a
+        // refusal by macOS is reported instead of looking like no profile.
+        order.filter { $0.usesChromiumProfileStore && detection.isAppInstalled($0) }.map { browser in
             {
                 let logins = ChromiumLocalStorageCredentialImporter.sessions(
                     credentials: credentials,

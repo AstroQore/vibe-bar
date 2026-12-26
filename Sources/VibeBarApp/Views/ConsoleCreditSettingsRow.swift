@@ -54,10 +54,8 @@ struct ConsoleCreditControls: View {
 
     private func message(for failure: APICreditReadFailure) -> String {
         switch (provider, failure) {
-        case (.openAI, .noCredential), (.openAI, .sessionExpired):
-            L10n.Settings.Cookies.Import.noSession(site: OpenAIConsoleCredentialStore.site)
-        default:
-            consoleCreditFailureMessage(failure)
+        case (.openAI, .noCredential): consoleCreditFailureMessage(.browserSignInNeeded)
+        default: consoleCreditFailureMessage(failure)
         }
     }
 }
@@ -201,6 +199,7 @@ func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> String {
     case .vaultUnavailable: L10n.Settings.Models.Reason.credentialUnavailable
     case .browserUnavailable: L10n.Settings.Browsers.cookieStoreUnavailable
     case .sessionExpired: L10n.Error.needsReLogin
+    case .browserSignInNeeded: L10n.Settings.Cookies.Import.noSession(site: OpenAIConsoleCredentialStore.site)
     case .denied: L10n.Error.credentialRejected
     case .decodingFailed: L10n.Error.parseFailure
     case .temporarilyUnavailable: L10n.Error.network

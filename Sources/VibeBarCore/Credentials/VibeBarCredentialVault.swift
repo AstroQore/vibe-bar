@@ -197,6 +197,17 @@ public enum VibeBarCredentialVault {
         try writeData(service: service, account: account, data: data)
     }
 
+    /// Values that belong together, in one vault write: all or none.
+    static func writeStrings(service: String, _ values: [String: String]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var payload = try loadFreshPayload() ?? Payload()
+        for (account, value) in values {
+            payload.set(Data(value.utf8), service: service, account: account)
+        }
+        try persist(payload)
+    }
+
     public static func delete(service: String, account: String) throws {
         lock.lock()
         defer { lock.unlock() }
