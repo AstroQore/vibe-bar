@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/AstroQore/vibe-bar/actions/workflows/ci.yml"><img src="https://github.com/AstroQore/vibe-bar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/AstroQore/vibe-bar/releases/latest"><img src="https://img.shields.io/github/v/release/AstroQore/vibe-bar?display_name=tag&sort=semver" alt="最新版本"></a>
+  <a href="https://github.com/AstroQore/vibe-bar/releases/latest"><img src="https://img.shields.io/github/v/release/AstroQore/vibe-bar?display_name=tag" alt="最新版本"></a>
   <img src="https://img.shields.io/badge/macOS-26%2B-000000?logo=apple" alt="macOS 26+">
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue" alt="AGPL-3.0-only"></a>
@@ -277,6 +277,8 @@ Swift Package 包含 `VibeBar` 可执行目标和可测试的 `VibeBarCore` 库�
 ad-hoc 签名。
 
 ## 参与贡献
+
+Mac 应用采用日历版本号 `YY.MMDD.R`，按上海时间（UTC+8）计日。Main 和 Dev 共用每天从 1 开始的序号，只计已发布的版本。例如先发布 `v26.1226.1-dev.129`，当天再发 Main 就是 `v26.1226.2`。Sparkle 用持续递增的整数构建号判断更新。共享库沿用 SemVer。详见[发版说明](RELEASING.md)。
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) —— 面向人类贡献者的精简说明。
 - [AGENTS.md](AGENTS.md) —— 面向 Coding Agent 的完整仓库规范。

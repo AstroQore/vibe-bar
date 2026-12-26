@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/AstroQore/vibe-bar/actions/workflows/ci.yml"><img src="https://github.com/AstroQore/vibe-bar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/AstroQore/vibe-bar/releases/latest"><img src="https://img.shields.io/github/v/release/AstroQore/vibe-bar?display_name=tag&sort=semver" alt="Latest release"></a>
+  <a href="https://github.com/AstroQore/vibe-bar/releases/latest"><img src="https://img.shields.io/github/v/release/AstroQore/vibe-bar?display_name=tag" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/macOS-26%2B-000000?logo=apple" alt="macOS 26+">
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue" alt="AGPL-3.0-only"></a>
@@ -326,6 +326,12 @@ library. The packaging script assembles `.build/Vibe Bar.app`, copies its
 resources and the Sparkle framework, and ad-hoc signs the bundle.
 
 ## Contributing
+
+The Mac app uses CalVer `YY.MMDD.R` (Asia/Shanghai, UTC+8). Main and Dev
+share a daily counter starting at 1. Only published releases count.
+For example, `v26.1226.1-dev.129` can be followed by `v26.1226.2`.
+Sparkle compares the increasing integer build number. Shared libraries
+keep SemVer. See [Releasing](RELEASING.md) for the release checklist.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — concise human contributor guide.
 - [AGENTS.md](AGENTS.md) — complete repository rules for coding agents.

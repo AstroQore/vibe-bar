@@ -72,6 +72,11 @@ jobs:
           fi
           echo "RELEASE_CHANNEL=$channel" >> "$GITHUB_ENV"
 
+      - name: Check CalVer, build number and channel against published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./Scripts/release_app.sh --check-only --channel "$RELEASE_CHANNEL" "$RELEASE_TAG"
+
       - name: Fetch current shared appcast
         shell: bash
         run: |
@@ -130,6 +135,7 @@ jobs:
 
       - name: Build verified release assets
         env:
+          GH_TOKEN: ${{ github.token }}
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
         shell: bash
         run: |

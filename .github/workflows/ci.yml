@@ -51,6 +51,9 @@ jobs:
           test -s "$work/compiled/Assets.car"
           test "$(plutil -extract CFBundleIconName raw -o - "$work/partial.plist")" = "AppIcon"
 
+      - name: Test release numbering
+        run: python3 Scripts/test_next_version.py
+
       - name: Build
         run: swift build
 
