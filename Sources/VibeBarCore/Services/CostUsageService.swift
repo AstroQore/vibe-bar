@@ -737,6 +737,8 @@ public final class CostUsageService: ObservableObject {
     @discardableResult
     private func clearCostData(requiresPrivacyMode: Bool) async -> Bool {
         if isRefreshing {
+            // Preserve the immediate privacy discard while accounting cleanup waits for the refresh.
+            if requiresPrivacyMode { GrokDesktopHook.erase(home: homeDirectory) }
             return await withCheckedContinuation { continuation in
                 clearWaiters.append(.init(requiresPrivacyMode: requiresPrivacyMode, continuation: continuation))
                 isClearingLocalCostData = true
@@ -776,7 +778,7 @@ public final class CostUsageService: ObservableObject {
         isErasingCostData = true
         defer { isErasingCostData = false }
 
-        let inboxCleared = GrokDesktopHook.erase(home: homeDirectory)
+        GrokDesktopHook.erase(home: homeDirectory)
         let historyCleared = await costHistoryStore.eraseAll()
         let snapshotsCleared = await costSnapshotCache.eraseAll()
         let ledgerCleared: Bool
@@ -800,7 +802,7 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
         extrasByTool = [:]
         lastRefreshedAt = nil
-        return accountingCleared && scanCacheCleared && inboxCleared
+        return accountingCleared && scanCacheCleared
     }
 
     private func publishMergedSnapshots(now: Date = Date()) {

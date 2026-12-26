@@ -457,17 +457,13 @@ final class AppEnvironment: ObservableObject {
 
         settings.$settings
             .dropFirst()
-            .removeDuplicates { $0.costData == $1.costData }
-            .sink { [weak self] snapshot in
-                guard let self else { return }
-                let costData = snapshot.costData
-                let hookPrivacyApplied = GrokDesktopHook.privacyChanged(
-                    home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled
-                ) {
-                    self.settingsStore.flush(snapshot)
-                }
-                if !hookPrivacyApplied { SafeLog.warn("Grok desktop inbox privacy cleanup is incomplete") }
-                Task { @MainActor [weak self] in
+            .map(\.costData)
+            .removeDuplicates()
+            .sink { [weak self] costData in
+                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled)
+                Task { @MainActor in
+                    // Publish the privacy switch to the separate hook process before erasure.
+                    if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {
                         await self?.costService.refreshAll()

@@ -92,14 +92,10 @@ public enum GrokDesktopHook {
     }
 
     private static func allowed(_ directory: Int32, requireEnabled: Bool = true, collecting: Bool = false) -> Bool {
-        guard !hasPrivacyFence(directory), let settings = consent(directory) else { return false }
+        let data = readFile(directory, "settings.json", maximum: 8 * limit)
+        guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
         return (!collecting || settings.grokDesktopHookDrainPending != true)
             && (!requireEnabled || settings.grokDesktopHookEnabled) && !settings.costData.privacyModeEnabled
-    }
-
-    private static func consent(_ directory: Int32) -> Consent? {
-        let data = readFile(directory, "settings.json", maximum: 8 * limit)
-        return try? JSONDecoder().decode(Consent.self, from: data)
     }
 
     // A failed settings flush must not let an active producer race the final page.
@@ -107,7 +103,8 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        guard !hasPrivacyFence(fd), let settings = consent(fd) else { return false }
+        let data = readFile(fd, "settings.json", maximum: 8 * limit)
+        guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
         return settings.grokDesktopHookDrainPending == true && settings.grokDesktopHookEnabled
             && !settings.costData.privacyModeEnabled
     }
@@ -137,7 +134,6 @@ public enum GrokDesktopHook {
     package static let retryWindow: TimeInterval = 7 * 86400
     private static let reserves = (0..<64).map { file + ".reserve-\($0)" }
     private static let marker = file + ".truncated"
-    private static let privacyFence = file + ".privacy-discard"
 
     // Privacy transitions and the ledger's final COMMIT share this gate.
     // The epoch also rejects batches from before a clear followed by re-enable.
@@ -145,135 +141,29 @@ public enum GrokDesktopHook {
     nonisolated(unsafe) private static var epochs: [String: UInt64] = [:]
 
     nonisolated(unsafe) private static var privateHomes = Set<String>()
-    nonisolated(unsafe) private static var pendingPrivacyDiscards = Set<String>()
-    nonisolated(unsafe) private static var privacyFenceLocks: [String: Int32] = [:]
-    nonisolated(unsafe) private static var privacyDirectoryLocks: [String: Int32] = [:]
 
-    // Fence in-process commits before publishing consent to the separate
-    // receiver. Discard the inbox at the transition, before cost cleanup queues.
-    @discardableResult
-    public static func privacyChanged(
-        home: String, enabled: Bool, persistPrivacySetting: () -> Void = {}
-    ) -> Bool {
-        if enabled {
-            gate.withLock {
+    // Called synchronously by the settings publisher, before its asynchronous
+    // cache cleanup. A rapid off/on cycle cannot revive a pre-clear page.
+    public static func privacyChanged(home: String, enabled: Bool) {
+        gate.withLock {
+            if enabled {
                 privateHomes.insert(home)
-                pendingPrivacyDiscards.insert(home)
                 epochs[home, default: 0] &+= 1
-            }
-        }
-        persistPrivacySetting()
-
-        inboxLock.lock()
-        defer { inboxLock.unlock() }
-        return gate.withLock {
-            if !enabled {
+            } else {
                 privateHomes.remove(home)
-                if let lock = privacyFenceLocks.removeValue(forKey: home) { close(lock) }
             }
-            if let locked = privacyDirectoryLocks[home] {
-                return enabled ? removeInbox(locked, home: home) : finishDirectoryPrivacyDiscard(home)
-            }
-            let fd = directory(home)
-            guard fd >= 0 else { return errno == ENOENT }
-            var keepLock = false
-            defer { if !keepLock { close(fd) } }
-            guard enabled else { return finishPrivacyDiscard(fd, home: home) }
-            if privacyFenceLocks[home] == nil {
-                privacyFenceLocks[home] = lockPrivacyFence(fd, mode: LOCK_SH, create: true)
-            }
-            // Establish the file fence even when a scanner currently owns
-            // the directory. It will defer further reads until discard.
-            guard lockInbox(fd, mode: LOCK_EX) else { return false }
-            if privacyFenceLocks[home] == nil, consent(fd)?.costData.privacyModeEnabled != true {
-                // Neither settings nor a file could fence the standalone
-                // receiver. Keep the exclusive directory lock through erase.
-                privacyDirectoryLocks[home] = fd
-                keepLock = true
-            }
-            return removeInbox(fd, home: home)
         }
-    }
-
-    private static func lockInbox(_ fd: Int32, mode: Int32) -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + 50_000_000
-        repeat {
-            if flock(fd, mode | LOCK_NB) == 0 { return true }
-            guard errno == EWOULDBLOCK || errno == EINTR else { return false }
-            usleep(1_000)
-        } while DispatchTime.now().uptimeNanoseconds < deadline
-        return false
-    }
-
-    // An owner with no file fence keeps the directory locked until cleanup
-    // succeeds. Scanners retry through that same descriptor.
-    private static func finishDirectoryPrivacyDiscard(_ home: String) -> Bool {
-        guard let locked = privacyDirectoryLocks[home] else { return true }
-        guard !privateHomes.contains(home), consent(locked)?.costData.privacyModeEnabled == false,
-              removeInbox(locked, home: home) else { return false }
-        privacyDirectoryLocks.removeValue(forKey: home)
-        pendingPrivacyDiscards.remove(home)
-        close(locked)
-        return true
-    }
-
-    private static func hasPrivacyFence(_ fd: Int32) -> Bool {
-        var info = stat()
-        return fstatat(fd, privacyFence, &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT
-    }
-
-    // Privacy owners share the current inode and a discarder must lock it
-    // exclusively. If it unlinked the file before we acquired our lock,
-    // reject the unlinked generation.
-    private static func lockPrivacyFence(_ fd: Int32, mode: Int32, create: Bool = false) -> Int32? {
-        let flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
-        let fence = openat(fd, privacyFence, create ? flags | O_CREAT : flags, 0o600)
-        guard fence >= 0 else { return nil }
-        var info = stat()
-        var current = stat()
-        guard fstat(fence, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              flock(fence, mode | LOCK_NB) == 0,
-              fstatat(fd, privacyFence, &current, AT_SYMLINK_NOFOLLOW) == 0,
-              current.st_dev == info.st_dev, current.st_ino == info.st_ino else {
-            close(fence)
-            return nil
-        }
-        return fence
-    }
-
-    // Called with both locks held. Regular scans retry a failed discard
-    // before reading. The receiver observes the on-disk fence until it clears.
-    private static func finishPrivacyDiscard(_ fd: Int32, home: String) -> Bool {
-        guard !privateHomes.contains(home) else { return false }
-        guard pendingPrivacyDiscards.contains(home) || hasPrivacyFence(fd) else { return true }
-        guard consent(fd)?.costData.privacyModeEnabled == false, flock(fd, LOCK_EX | LOCK_NB) == 0
-        else { return false }
-        defer { flock(fd, LOCK_UN) }
-        var fence: Int32?
-        defer { if let fence { close(fence) } }
-        if hasPrivacyFence(fd) {
-            // Another instance can still be private after its consent write
-            // failed, even though this scanner sees privacy off on disk.
-            guard let unlockedFence = lockPrivacyFence(fd, mode: LOCK_EX) else { return false }
-            fence = unlockedFence
-        }
-        guard consent(fd)?.costData.privacyModeEnabled == false, removeInbox(fd, home: home) else { return false }
-        if fence != nil, unlinkat(fd, privacyFence, 0) != 0 { return false }
-        pendingPrivacyDiscards.remove(home)
-        return true
     }
 
     package static func epoch(_ home: String) -> UInt64 { gate.withLock { epochs[home, default: 0] } }
 
     package static func commit(home: String, epoch: UInt64, requireEnabled: Bool = true, _ body: () throws -> Void) throws {
         try gate.withLock {
-            guard !privateHomes.contains(home), !pendingPrivacyDiscards.contains(home),
-                  epochs[home, default: 0] == epoch else { throw CancellationError() }
+            guard !privateHomes.contains(home), epochs[home, default: 0] == epoch else { throw CancellationError() }
             let fd = directory(home)
             guard fd >= 0 else { throw CancellationError() }
             defer { close(fd) }
-            guard flock(fd, LOCK_SH | LOCK_NB) == 0, allowed(fd, requireEnabled: requireEnabled)
-            else { throw CancellationError() }
+            guard allowed(fd, requireEnabled: requireEnabled) else { throw CancellationError() }
             try body()
         }
     }
@@ -482,8 +372,7 @@ public enum GrokDesktopHook {
         guard fd >= 0 else { return }
         defer { close(fd) }
         // Recheck consent after scanner maintenance or a privacy erase.
-        guard allowed(fd, collecting: true), lockInbox(fd, mode: LOCK_SH), allowed(fd, collecting: true)
-        else { return }
+        guard allowed(fd, collecting: true), flock(fd, LOCK_SH) == 0, allowed(fd, collecting: true) else { return }
         guard let row = try? Envelope(turn, home: home, date: date) else { mark(fd); return }
         let db = database(fd, create: true)
         defer { db?.close() }
@@ -510,10 +399,9 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return page }
         defer { close(fd) }
-        guard gate.withLock({ finishDirectoryPrivacyDiscard(home) && finishPrivacyDiscard(fd, home: home) }),
-              allowed(fd, requireEnabled: false) else { return page }
+        guard allowed(fd, requireEnabled: false) else { return page }
         let maintenance = after == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
-        guard maintenance || lockInbox(fd, mode: LOCK_SH), allowed(fd, requireEnabled: false) else { return page }
+        guard maintenance || flock(fd, LOCK_SH) == 0, allowed(fd, requireEnabled: false) else { return page }
         let enabled = allowed(fd)
         var complete = after != 0 || maintenance
         let files = maintenance ? outstanding(fd, home: home) : []
@@ -572,7 +460,7 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return 0 }
         defer { close(fd) }
-        guard lockInbox(fd, mode: LOCK_SH), let db = database(fd, create: false) else { return 0 }
+        guard flock(fd, LOCK_SH) == 0, let db = database(fd, create: false) else { return 0 }
         defer { db.close() }
         let placeholders = page.revisions.map { _ in "?" }.joined(separator: ",")
         guard let query = db.prepare("DELETE FROM inbox WHERE revision IN (\(placeholders)) RETURNING revision") else { return 0 }
@@ -604,26 +492,18 @@ public enum GrokDesktopHook {
         if sqlite3_step(query) == SQLITE_DONE { unlinkat(fd, marker, 0) }
     }
 
-    @discardableResult
-    package static func erase(home: String) -> Bool {
+    package static func erase(home: String) {
         inboxLock.lock()
         defer { inboxLock.unlock() }
-        return gate.withLock {
+        gate.withLock {
             epochs[home, default: 0] &+= 1
-            if let locked = privacyDirectoryLocks[home] { return removeInbox(locked, home: home) }
             let fd = directory(home)
-            guard fd >= 0 else { return errno == ENOENT }
+            guard fd >= 0 else { return }
             defer { close(fd) }
-            guard lockInbox(fd, mode: LOCK_EX) else { return false }
-            return removeInbox(fd, home: home)
+            guard flock(fd, LOCK_EX) == 0 else { return }
+            for name in reserves + quarantine + temporaries(home) + [file, file + "-journal", marker] {
+                unlinkat(fd, name, 0)
+            }
         }
-    }
-
-    private static func removeInbox(_ fd: Int32, home: String) -> Bool {
-        var removed = true
-        for name in reserves + quarantine + temporaries(home) + [file, file + "-journal", marker] {
-            if unlinkat(fd, name, 0) != 0 && errno != ENOENT { removed = false }
-        }
-        return removed
     }
 }
