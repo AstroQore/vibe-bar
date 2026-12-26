@@ -187,9 +187,15 @@ should live in `VibeBarCore` instead.
   eagerly instantiated. Scope live timers to the visible surface.
 - **New persistent state** goes through `VibeBarLocalStore` and lives
   under `~/.vibebar/`. Do not write to `~/` directly from new code.
-- **Bundle ID** is `com.astroqore.VibeBar`. For a release, bump
-  `CFBundleShortVersionString` and `CFBundleVersion` in
-  `Resources/Info.plist`.
+- **Bundle ID** is `com.astroqore.VibeBar`. For a release, run
+  `./Scripts/next_version.py --apply` and review both values in
+  `Resources/Info.plist` against [Releasing](RELEASING.md).
+
+The Mac app uses CalVer `YY.MMDD.R` (Asia/Shanghai, UTC+8). Main and Dev
+share a daily counter starting at 1. Only published releases count.
+For example, `v26.1226.1-dev.129` can be followed by `v26.1226.2`.
+Sparkle compares the increasing integer build number. Shared libraries
+keep SemVer. See [Releasing](RELEASING.md) for the release checklist.
 
 ## After the PR is open
 

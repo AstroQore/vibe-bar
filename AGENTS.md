@@ -4158,9 +4158,9 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `Surplus` with at least medium confidence, a materially large median surplus
   above the safety target, and a conservative forecast bound that still clears
   that target. Risk verdicts always take precedence.
-- **Bundle ID is `com.astroqore.VibeBar`.** For a release, bump
-  `CFBundleShortVersionString` and `CFBundleVersion` in
-  `Resources/Info.plist`.
+- **Bundle ID is `com.astroqore.VibeBar`.** For a release, run
+  `./Scripts/next_version.py --apply` and review both values in
+  `Resources/Info.plist` against [Releasing](RELEASING.md).
 
 ### 11.1 Adding a new Claude usage-limit model
 
@@ -4279,9 +4279,15 @@ because each one passed its first round of tests.
 
 - Follow [RELEASING.md](RELEASING.md) for the complete tag, asset, signing,
   notarization, and draft-publishing flow.
-- Bundle ID is `com.astroqore.VibeBar`. Bump
-  `CFBundleShortVersionString` and `CFBundleVersion` in
-  `Resources/Info.plist` for a new release.
+- Bundle ID is `com.astroqore.VibeBar`. Preview with
+  `./Scripts/next_version.py`, then use `--apply` for the release PR.
+  App CalVer `YY.MMDD.R` uses Asia/Shanghai (UTC+8), a four-digit month
+  and day, and a serial starting at 1 daily across published Main and Dev
+  releases only. Builds and drafts consume no serial. Shared libraries
+  keep SemVer. Sparkle orders updates by increasing integer
+  `CFBundleVersion` (129 after 128). Check the tag before publishing with
+  `./Scripts/release_app.sh --check-only --channel dev v26.1226.1-dev.129`
+  using the actual channel and tag.
 - Confirm `Resources/VibeBar.entitlements` still matches the rule in
   **§ 4.5** — empty `<dict/>`, no `app-sandbox` key.
 - Run **§ 4.3 – § 4.6** before tagging or announcing a release. The GitHub

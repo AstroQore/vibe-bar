@@ -26,6 +26,11 @@ installed, but the public build is not notarized. This guide covers the
 reproducible source path: build, verify, ad-hoc sign, and run locally. See
 `RELEASING.md` for the tag-driven release and appcast workflow.
 
+Local builds leave the CalVer counter unchanged. Only published Main and
+Dev releases advance `YY.MMDD.R` (Asia/Shanghai, starting at 1 daily).
+A Dev tag such as `v26.1226.1-dev.129` includes Sparkle's increasing
+integer build number. Shared libraries keep SemVer.
+
 ## Prerequisites
 
 All of the following must be true on the target Mac before you start:

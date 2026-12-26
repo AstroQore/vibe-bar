@@ -41,6 +41,12 @@ push.
 
 ## Development Setup
 
+The Mac app uses CalVer `YY.MMDD.R` (Asia/Shanghai, UTC+8). Main and Dev
+share a daily counter starting at 1. Only published releases count.
+For example, `v26.1226.1-dev.129` can be followed by `v26.1226.2`.
+Sparkle compares the increasing integer build number. Shared libraries
+keep SemVer. See [Releasing](RELEASING.md) for the release checklist.
+
 Vibe Bar is a Swift package with two main targets:
 
 - `VibeBarCore`: parsers, storage, privacy helpers, adapters, and usage logic.
