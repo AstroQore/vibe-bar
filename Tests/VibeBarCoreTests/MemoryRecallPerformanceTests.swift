@@ -15,7 +15,7 @@ final class MemoryRecallPerformanceTests: XCTestCase {
         let latin = ["cookie", "codex", "claude", "harness", "headless", "release", "session", "panel", "deploy", "runbook",
                      "ssh", "grok", "oauth", "quota", "worktree", "sidecar", "index", "token", "proxy", "surge", "gemini"]
         let common = "The agent ran the build and the test, then checked the app and the config for the user. "
-        var generator = SystemRandomNumberGenerator()
+        var generator = SeededGenerator(state: 0xBA2)
         func pick<T>(_ list: [T]) -> T { list[Int(generator.next() % UInt64(list.count))] }
         for n in 0..<3_500 {
             let cold = n % 10 < 3
@@ -58,36 +58,41 @@ final class MemoryRecallPerformanceTests: XCTestCase {
         let engine = try vault.engine(batchSize: 512)
         await engine.reconcile()
         _ = await engine.context(cwd: "/Users/example/Code/vibe-bar", task: Self.contextTasks[0])
+        let clock = ContinuousClock()
+        func ms(since start: ContinuousClock.Instant) -> Double {
+            let duration = start.duration(to: clock.now).components
+            return Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+        }
         var contextTimes: [Double] = []
         for task in Self.contextTasks {
-            let start = Date()
+            let start = clock.now
             _ = await engine.context(
                 cwd: "/Users/example/Code/vibe-bar", task: task,
                 maxChars: MemoryEngine.contextDefaultMaxChars, queryClient: "performance-test"
             )
-            contextTimes.append(Date().timeIntervalSince(start) * 1000)
+            contextTimes.append(ms(since: start))
         }
         var searchTimes: [Double] = []
         let longQuery = String(repeating: "Read the quota dashboard, OAuth notes and relay workstream for today's release. ", count: 5)
         for query in Self.searches + [String(longQuery.prefix(400))] {
-            let start = Date()
+            let start = clock.now
             _ = await engine.searchForTool(
                 MemorySearchRequest(query: query, onlyNamedDomains: true), client: "performance-test"
             )
-            searchTimes.append(Date().timeIntervalSince(start) * 1000)
+            searchTimes.append(ms(since: start))
         }
         // Stage costs of one heavy query, for profiling.
         let request = MemorySearchRequest(query: Self.contextTasks[2], limit: 12)
         let analysis = MemoryQueryAnalyzer.analyze(request.query)
-        var start = Date()
+        var start = clock.now
         let stats = await engine.termStatistics(analysis, classes: [.normal, .segregated], statuses: [.active, .candidate])
-        let statsTime = Date().timeIntervalSince(start) * 1000
-        start = Date()
+        let statsTime = ms(since: start)
+        start = clock.now
         _ = await engine.rankedRetrieval(request, appendSecondChunk: false, measuredNotes: 40)
-        let rankTime = Date().timeIntervalSince(start) * 1000
-        start = Date()
+        let rankTime = ms(since: start)
+        start = clock.now
         _ = await engine.rankedRetrieval(request, classes: [.cold], appendSecondChunk: false, measuredNotes: 40)
-        let coldTime = Date().timeIntervalSince(start) * 1000
+        let coldTime = ms(since: start)
         func describe(_ values: [Double]) -> String {
             String(format: "mean=%.0fms worst=%.0fms", values.reduce(0, +) / Double(values.count), values.max() ?? 0)
         }

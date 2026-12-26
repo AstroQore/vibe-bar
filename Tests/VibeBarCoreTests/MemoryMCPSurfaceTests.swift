@@ -187,6 +187,9 @@ final class MemoryMCPSurfaceTests: XCTestCase {
             }
             return contents
         }
+        // Usage database startup creates its query-log schema asynchronously.
+        // Drain its queue before comparing the sidecar's bytes.
+        _ = await engine.usageCounts()
         let beforeVault = try snapshot(vault.root)
         let beforeIndex = try snapshot(vault.sidecar)
         let syntheticCredential = "ghp_" + String(repeating: "X", count: 36)
@@ -244,6 +247,8 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         }
         let missingProject = try await call(server, "memory.wrapup", ["points": .array([.string("point")])])
         XCTAssertNotNil(missingProject["error"])
+        // Include any usage writes the calls might have enqueued.
+        _ = await engine.usageCounts()
         XCTAssertEqual(try snapshot(vault.root), beforeVault)
         XCTAssertEqual(try snapshot(vault.sidecar), beforeIndex)
     }

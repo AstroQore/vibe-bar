@@ -24,13 +24,16 @@ final class SessionIndexCompactorTests: XCTestCase {
             toolExcerptCharacters: 100,
             proseExcerptCharacters: 200,
             sessionExcerptBytes: 4_096
-        )
+        ),
+        availableDiskBytes: Int64 = 2 * 1_024 * 1_048_576
     ) -> SessionIndexCompactor {
         SessionIndexCompactor(
             databaseURL: databaseURL,
             stampURL: stampURL,
             scratchDirectoryURL: scratchURL,
-            policy: policy
+            policy: policy,
+            maintenanceGate: SessionIndexMaintenanceGate(),
+            availableDiskBytes: { _ in availableDiskBytes }
         )
     }
 
@@ -61,7 +64,7 @@ final class SessionIndexCompactorTests: XCTestCase {
     }
 
     func testCompactTrimsMergesAndVacuums() async throws {
-        let store = try await seedStore()
+        _ = try await seedStore()
         let compactor = makeCompactor()
 
         let maybeOutcome = await compactor.compact()
@@ -74,6 +77,7 @@ final class SessionIndexCompactorTests: XCTestCase {
         XCTAssertGreaterThan(outcome.mergeSteps, 0)
 
         // Content within the caps stays searchable; content beyond them is gone.
+        let store = try SessionIndexStore(url: databaseURL)
         let kept = try await store.search(text: "zebra migration")
         XCTAssertEqual(kept.count, 1)
         let trimmedAway = try await store.search(text: "QUAGGAMARKER", scopes: [.tool])
@@ -98,17 +102,29 @@ final class SessionIndexCompactorTests: XCTestCase {
         _ = try await seedStore()
         let compactor = makeCompactor()
 
-        let first = await compactor.compactIfDue()
-        XCTAssertNotNil(first)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = await compactor.compactIfDue(now: now)
+        XCTAssertEqual(first?.completed, true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: stampURL.path))
 
-        let throttled = await compactor.compactIfDue()
+        let throttled = await compactor.compactIfDue(now: now.addingTimeInterval(60))
         XCTAssertNil(throttled, "a completed pass parks the compactor for the interval")
 
-        // A stale stamp (or a bumped policy version) makes it due again.
-        try FileManager.default.removeItem(at: stampURL)
-        let rerun = await compactor.compactIfDue()
-        XCTAssertNotNil(rerun)
+        let rerun = await compactor.compactIfDue(now: now.addingTimeInterval(86_400))
+        XCTAssertEqual(rerun?.completed, true)
+    }
+
+    func testIncompleteVacuumKeepsCompactionDue() async throws {
+        _ = try await seedStore()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let limited = makeCompactor(availableDiskBytes: 0)
+        let partial = await limited.compactIfDue(now: now)
+        XCTAssertEqual(partial?.completed, false)
+        XCTAssertEqual(partial?.ranFullVacuum, false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stampURL.path))
+
+        let recovered = await makeCompactor().compactIfDue(now: now)
+        XCTAssertEqual(recovered?.completed, true)
     }
 
     func testMissingDatabaseDoesNothing() async {
