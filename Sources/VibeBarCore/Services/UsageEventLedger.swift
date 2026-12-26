@@ -475,13 +475,19 @@ public actor UsageEventLedger: CostUsageEventSink {
         // Preserve a real file floor, including one backed only by rollups.
         if storedMetaValue(database, CursorCloud.floorKey) == nil,
            storedMetaValue(database, floorKeyPrefix + "cursor") != nil {
+            // Displacement and retention remove IDs but leave the account
+            // window until erase. Either proves the preview used cloud history.
+            let preview = """
+                (EXISTS(SELECT 1 FROM cursor_cloud_ids)
+                 OR EXISTS(SELECT 1 FROM ledger_meta WHERE key GLOB 'cloud:*'))
+                """
             let split = """
                 BEGIN IMMEDIATE;
                 INSERT OR IGNORE INTO ledger_meta(key,value)
                     SELECT '\(CursorCloud.floorKey)',value FROM ledger_meta
-                    WHERE key='\(floorKeyPrefix)cursor' AND EXISTS(SELECT 1 FROM cursor_cloud_ids);
+                    WHERE key='\(floorKeyPrefix)cursor' AND \(preview);
                 DELETE FROM ledger_meta WHERE key='\(floorKeyPrefix)cursor'
-                    AND EXISTS(SELECT 1 FROM cursor_cloud_ids)
+                    AND \(preview)
                     AND NOT EXISTS(SELECT 1 FROM ingested_files WHERE tool='cursor')
                     AND NOT EXISTS(SELECT 1 FROM usage_events WHERE tool='cursor' \(excludeCloud))
                     AND NOT EXISTS(SELECT 1 FROM usage_daily_rollups WHERE tool='cursor' \(excludeCloud));
@@ -1753,6 +1759,12 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
             for key in batch.supersededSources {
                 try run("UPDATE grok_desktop_receipts SET replaced = 1 WHERE source = ?", [.text(key)])
+                // A CLI winner owns the usage, but its desktop receipt still
+                // excludes the editor product around the original civil day.
+                if batch.desktopQueue,
+                   let day = try scalarText("SELECT day FROM grok_desktop_receipts WHERE source=?", [.text(key)]) {
+                    localDays.insert(day)
+                }
             }
             if !metadataOnly, replacesSourceRows {
                 try deleteSourceRowsMissing(

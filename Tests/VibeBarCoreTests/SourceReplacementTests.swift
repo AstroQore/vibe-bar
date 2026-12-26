@@ -339,7 +339,7 @@ final class SourceReplacementTests: XCTestCase {
     }
 
     func testCloudSourcePreviewFloorMigration() async throws {
-        for local in [false, true] {
+        for (local, removed) in [(false, false), (false, true), (true, false), (true, true)] {
             let (_, directory) = try UsageLedgerFixtures.makeLedger("CloudPreview")
             defer { try? FileManager.default.removeItem(at: directory) }
             try execute(directory, """
@@ -348,6 +348,13 @@ final class SourceReplacementTests: XCTestCase {
                 INSERT INTO usage_daily_rollups(day,tool,harness,model,requests)
                 VALUES('2026-10-01','cursor','grokBuild','grok-test',1);
                 """)
+            if removed {
+                try execute(directory, """
+                    INSERT INTO ledger_meta VALUES('cloud:fixture','1,2');
+                    DELETE FROM cursor_cloud_ids;
+                    DELETE FROM usage_daily_rollups;
+                    """)
+            }
             if local {
                 try execute(directory, """
                     INSERT INTO usage_daily_rollups(day,tool,harness,model,requests)
@@ -365,7 +372,7 @@ final class SourceReplacementTests: XCTestCase {
 
     func testCloudSourceEmptyPruneAndRebuildMargin() async throws {
         let now = Date(timeIntervalSince1970: 1_900_000_000)
-        for desktop in [false, true] {
+        for (desktop, superseded) in [(false, false), (true, false), (true, true)] {
             let (ledger, directory) = try await pendingRebuildLedger(
                 "CloudMargin", tool: .grok, floor: now, rollups: []
             )
@@ -388,10 +395,11 @@ final class SourceReplacementTests: XCTestCase {
                 event(events[1].date, input: 20, model: "grok-build", messageId: "t1", sourceKey: source)
             ])
             local.desktopQueue = desktop
+            if superseded { local.supersededSources = [source] }
             try await ledger.ingest(local)
             await ledger.scanPassFinished(tool: .grok, complete: true)
             let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
-            XCTAssertEqual(summary.freshInput, desktop ? 20 : 22)
+            XCTAssertEqual(summary.freshInput, superseded ? 0 : (desktop ? 20 : 22))
             XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM cursor_cloud_ids"), [[desktop ? "0" : "2"]])
         }
     }
