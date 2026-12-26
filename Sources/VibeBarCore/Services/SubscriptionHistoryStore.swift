@@ -104,7 +104,7 @@ public actor SubscriptionHistoryStore {
     private static let currentPromotedProviderBackfillVersion = 1
     /// Which lanes each backfill version has to recover from the retained
     /// fill timeline. Version 1 is Cursor: it was promoted out of the Misc
-    /// page into the SpaceXAI family, but `supportedTools` was a hand-written
+    /// page into the SpaceXSI family, but `supportedTools` was a hand-written
     /// literal that did not follow, so every Cursor cycle since the promotion
     /// was discarded here while `UsageFillTimelineStore` — whose own list did
     /// include Cursor — kept recording the observations behind it.
@@ -124,7 +124,7 @@ public actor SubscriptionHistoryStore {
     /// Every provider that gets a dedicated card, derived rather than listed.
     ///
     /// The literal this replaced is what hid Cursor's reset history: Cursor
-    /// became a dedicated-card member of the SpaceXAI family and nobody
+    /// became a dedicated-card member of the SpaceXSI family and nobody
     /// remembered this set, so its cards said "Waiting for the first quota
     /// observation" while the fill timeline quietly banked hundreds of
     /// observations of the same buckets. Deriving it means the next promotion

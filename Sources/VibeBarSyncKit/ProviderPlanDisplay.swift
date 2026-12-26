@@ -82,7 +82,7 @@ public enum ProviderPlanDisplay {
             return grokDisplayName(rawPlan)
         case .cursor:
             // Cursor left the Misc bucket when it became a dedicated card in
-            // the SpaceXAI family, so it gets its own case rather than
+            // the SpaceXSI family, so it gets its own case rather than
             // riding on the misc fall-through. `CursorQuotaAdapter`
             // already normalizes `membershipType` (`ultra` -> `Ultra`,
             // `free_trial` -> `Free Trial`), so the generic formatter is

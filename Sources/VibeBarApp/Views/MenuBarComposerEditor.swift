@@ -89,7 +89,7 @@ struct MenuBarComposerEditor: View {
     @State private var paletteQuotaSections: [PaletteQuotaSection] = []
     @State private var paletteLogoTools: [ToolType] = []
     /// Company and SubProvider marks the quota sections wear that no tool
-    /// mark already is — Google AI, SpaceXAI, Grok Bot.
+    /// mark already is — Google AI, SpaceXSI, Grok Bot.
     @State private var paletteBrandLogos: [MenuBarBrandLogo] = []
 
     private struct PaletteQuotaSection: Identifiable {

@@ -4,7 +4,7 @@ import Foundation
 /// it is stored. Builds on `VisibleSecretRedactor` (API keys, bearer
 /// headers, JWTs, `password=`-style assignments) and adds the token shapes
 /// agents most often paste: GitHub, GitLab, Slack, AWS, Google, Stripe,
-/// Hugging Face, npm, xAI keys, PEM private keys and credentials in URLs.
+/// Hugging Face, npm, SpaceXSI keys, PEM private keys and credentials in URLs.
 ///
 /// The answer names the *kind* of match, never the matched text, so the
 /// refusal itself cannot echo the secret back into a transcript.
@@ -20,7 +20,7 @@ public enum MemorySecretScanner {
         ("Stripe key", #"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"#),
         ("Hugging Face token", #"\bhf_[A-Za-z0-9]{30,}\b"#),
         ("npm token", #"\bnpm_[A-Za-z0-9]{30,}\b"#),
-        ("xAI key", #"\bxai-[A-Za-z0-9]{30,}\b"#),
+        ("SpaceXSI key", #"\bxai-[A-Za-z0-9]{30,}\b"#),
         ("credentials in a URL", #"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#),
         ("session cookie", #"(?i)\b(?:sessionKey|__Secure-[A-Za-z0-9-]+|session_id|sid)=[A-Za-z0-9%._-]{16,}"#)
     ].compactMap { entry in

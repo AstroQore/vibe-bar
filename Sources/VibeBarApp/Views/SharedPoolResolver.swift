@@ -8,7 +8,7 @@ extension SharedPoolSummary {
     /// the legacy pairing with a unified Cursor seat, and only while Cursor's
     /// latest refresh succeeded — its last snapshot stays cached with the
     /// error recorded beside it, and a pool drawn from that stale figure
-    /// would hide both. Every surface that collapses the SpaceXAI family into
+    /// would hide both. Every surface that collapses the SpaceXSI family into
     /// one pool goes through here, so they agree.
     @MainActor
     static func resolve(environment: AppEnvironment) -> SharedPoolSummary? {

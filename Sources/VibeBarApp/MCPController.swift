@@ -755,7 +755,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let controller = environment.serviceStatus
         // Status is an L1 company fact: Google AI covers Gemini + AntiGravity
-        // and SpaceXAI covers Grok + Cursor, so a request naming a member
+        // and SpaceXSI covers Grok + Cursor, so a request naming a member
         // resolves to the company row that actually has a feed.
         let wanted = tools.map { Set($0.compactMap { $0.coreProviderRepresentative }) }
         let rows = ToolType.combinedStatusPageProviders

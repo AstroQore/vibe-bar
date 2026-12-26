@@ -252,7 +252,7 @@ extension BrandMarkID {
     public static let antigravity = BrandMarkID(rawValue: "antigravity")
     /// SubProvider Grok.
     public static let grok = BrandMarkID(rawValue: "grok")
-    /// Company SpaceXAI.
+    /// Company SpaceXSI.
     public static let spaceXAI = BrandMarkID(rawValue: "spacexai")
     /// SubProvider Grok Bot.
     public static let grokBot = BrandMarkID(rawValue: "grok-bot")

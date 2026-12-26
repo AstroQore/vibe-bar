@@ -323,7 +323,7 @@ public struct GrokQuotaAdapter: QuotaAdapter {
     /// enrichment calls that fail independently, and one of them answering
     /// "unified" is enough. `nil` when none of them answered at all, which
     /// `QuotaService` reads as "keep what the last refresh knew" so the
-    /// SpaceXAI family does not flip layouts on one failed enrichment.
+    /// SpaceXSI family does not flip layouts on one failed enrichment.
     static func xSubscriptionFlag(
         credits: GrokCreditsBillingSnapshot?,
         subscription: GrokSubscriptionSnapshot?,

@@ -136,7 +136,7 @@ extension ServiceStatusController {
     }
 
     /// The feeds that roll up into one row. Status rows render at the L1
-    /// company level, so Google AI covers Gemini + AntiGravity and SpaceXAI
+    /// company level, so Google AI covers Gemini + AntiGravity and SpaceXSI
     /// covers Grok + Cursor; every other provider is its own row.
     static func statusMembers(of tool: ToolType) -> [ToolType] {
         switch tool {
