@@ -3319,7 +3319,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.43.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.44.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app

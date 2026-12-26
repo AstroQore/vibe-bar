@@ -149,14 +149,17 @@ public struct LastGoodStateFile: Sendable {
     /// Remove the file, its backup and every quarantined copy — for an
     /// explicit "erase", where keeping a recoverable copy would defeat the
     /// point.
-    public mutating func removeAll() {
-        let fm = FileManager.default
-        try? fm.removeItem(at: url)
-        try? fm.removeItem(at: backupURL)
-        for name in quarantinedNames() {
-            try? fm.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(name))
+    @discardableResult
+    public mutating func removeAll() -> Bool {
+        let quarantined = quarantinedNames().map {
+            url.deletingLastPathComponent().appendingPathComponent($0)
+        }
+        var removed = true
+        for file in [url, backupURL] + quarantined {
+            if !VibeBarLocalStore.removeItemIfPresent(at: file) { removed = false }
         }
         verified = nil
+        return removed
     }
 
     // MARK: - Private

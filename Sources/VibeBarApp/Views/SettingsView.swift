@@ -164,29 +164,20 @@ struct SettingsView: View {
     private let popoverRefreshCooldownOptions: [Int] = [60, 120, 300, 600]
     private let costRetentionOptions = CostDataSettings.retentionOptions
     @State private var confirmCostDataClear = false
+    @State private var costDataClearResult: Bool?
     @State private var costRecoveryWarnings: Set<CostUsageScanCache.RecoveryWarning> = []
 
     private var costRecoveryNotice: some View {
-        let bundle = L10n.bundle
-        let instructionsKey = "settings.costRecovery.instructions"
-        let instructions = bundle.localizedString(forKey: instructionsKey, value: nil, table: nil)
         let readme = L10n.resolvedLocale == "zh-Hans" ? "README.zh-CN.md" : "README.md"
         let documentation = URL(string: "https://github.com/AstroQore/vibe-bar/blob/main/\(readme)#cost-data-recovery")!
         return VStack(alignment: .leading, spacing: 4) {
             if costRecoveryWarnings.contains(.geminiCoverageLost) {
-                Label(bundle.localizedString(
-                    forKey: "settings.costRecovery.gemini", value: Harness.geminiCLI.displayName, table: nil
-                ), systemImage: "exclamationmark.triangle")
+                Label(L10n.Settings.CostRecovery.gemini, systemImage: "exclamationmark.triangle")
             }
             if costRecoveryWarnings.contains(.historyEvidenceLost) {
-                Label(bundle.localizedString(
-                    forKey: "settings.costRecovery.history", value: L10n.Cost.History.title, table: nil
-                ), systemImage: "exclamationmark.triangle")
+                Label(L10n.Settings.CostRecovery.history, systemImage: "exclamationmark.triangle")
             }
-            // Keep the warning and guide available with the 0.43.0 catalog.
-            if instructions != instructionsKey {
-                Text(instructions)
-            }
+            Text(L10n.Settings.CostRecovery.instructions)
             Link(L10n.Workbench.Sessions.details, destination: documentation)
         }
         .font(.caption)
@@ -409,9 +400,19 @@ struct SettingsView: View {
                         .disabled(costService.isRefreshing)
                         .confirmationDialog(L10n.Settings.clearCostData, isPresented: $confirmCostDataClear) {
                             Button(L10n.Settings.clearCostData, role: .destructive) {
-                                Task { await costService.clearLocalCostData() }
+                                costDataClearResult = nil
+                                Task { costDataClearResult = await costService.clearLocalCostData() }
                             }
                             Button(L10n.Common.cancel, role: .cancel) {}
+                        }
+                        if costService.isClearingLocalCostData {
+                            ProgressView(L10n.Settings.clearCostData)
+                                .font(.caption)
+                        } else if let costDataClearResult {
+                            Label(costDataClearResult ? L10n.Common.done : L10n.Error.unknown,
+                                  systemImage: costDataClearResult ? "checkmark.circle" : "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         if settingsStore.settings.costData.privacyModeEnabled {
                             Text(L10n.Settings.privacyModeDetail)

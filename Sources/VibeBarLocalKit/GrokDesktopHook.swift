@@ -492,18 +492,21 @@ public enum GrokDesktopHook {
         if sqlite3_step(query) == SQLITE_DONE { unlinkat(fd, marker, 0) }
     }
 
-    package static func erase(home: String) {
+    @discardableResult
+    package static func erase(home: String) -> Bool {
         inboxLock.lock()
         defer { inboxLock.unlock() }
-        gate.withLock {
+        return gate.withLock {
             epochs[home, default: 0] &+= 1
             let fd = directory(home)
-            guard fd >= 0 else { return }
+            guard fd >= 0 else { return errno == ENOENT }
             defer { close(fd) }
-            guard flock(fd, LOCK_EX) == 0 else { return }
+            guard flock(fd, LOCK_EX) == 0 else { return false }
+            var removed = true
             for name in reserves + quarantine + temporaries(home) + [file, file + "-journal", marker] {
-                unlinkat(fd, name, 0)
+                if unlinkat(fd, name, 0) != 0 && errno != ENOENT { removed = false }
             }
+            return removed
         }
     }
 }

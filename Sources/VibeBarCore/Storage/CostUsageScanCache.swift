@@ -609,13 +609,16 @@ public struct CostUsageScanCache: Codable {
 
     /// Clear witnesses only when the accounting state that depended on the
     /// cache is also erased.
-    public static func eraseAll(homeDirectory: String, includingWitnesses: Bool = false) {
+    @discardableResult
+    public static func eraseAll(homeDirectory: String, includingWitnesses: Bool = false) -> Bool {
         let directory = cacheDirectory(homeDirectory: homeDirectory)
-        try? FileManager.default.removeItem(at: directory)
-        guard includingWitnesses else { return }
+        guard VibeBarLocalStore.removeItemIfPresent(at: directory) else { return false }
+        guard includingWitnesses else { return true }
+        var removed = true
         for tool in ToolType.allCases {
             let database = fileURL(homeDirectory: homeDirectory, tool: tool)
-            try? FileManager.default.removeItem(at: cacheWitnessURL(database))
+            if !VibeBarLocalStore.removeItemIfPresent(at: cacheWitnessURL(database)) { removed = false }
         }
+        return removed
     }
 }

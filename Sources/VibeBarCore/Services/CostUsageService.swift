@@ -12,6 +12,8 @@ public final class CostUsageService: ObservableObject {
     }
     @Published public private(set) var extrasByTool: [ToolType: ProviderExtras] = [:]
     @Published public private(set) var isRefreshing: Bool = false
+    @Published public private(set) var isClearingLocalCostData = false
+    private var clearWaiters: [CheckedContinuation<Bool, Never>] = []
     @Published public private(set) var lastRefreshedAt: Date?
     /// Set by callers (e.g. AppEnvironment) to surface Claude extras parsed
     /// from the OAuth response. Updated each time QuotaService refreshes.
@@ -36,6 +38,14 @@ public final class CostUsageService: ObservableObject {
     private static let perToolScanTimeoutSeconds: Double = 300
 
     private let homeDirectory: String
+    private lazy var costHistoryStore = homeDirectory == RealHomeDirectory.path
+        ? CostHistoryStore.shared
+        : CostHistoryStore(fileURL: VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("cost_history.json"))
+    private lazy var costSnapshotCache = homeDirectory == RealHomeDirectory.path
+        ? CostSnapshotCache.shared
+        : CostSnapshotCache(directory: VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("cost_snapshots", isDirectory: true))
     private let mockProvider: () -> Bool
     private let costDataSettingsProvider: () -> CostDataSettings
     /// Optional per-request event ledger. When present it receives every
@@ -157,7 +167,7 @@ public final class CostUsageService: ObservableObject {
                 await self.eraseLocalCostData()
                 return
             }
-            let cached = await CostSnapshotCache.shared.loadAll(retentionDays: costData.retentionDays, now: Date())
+            let cached = await self.costSnapshotCache.loadAll(retentionDays: costData.retentionDays, now: Date())
             // One assignment, not one per tool: every write to a `@Published`
             // dictionary is its own publish, and the popover re-renders on each.
             let hydrated = Self.partitionPersistedSnapshots(
@@ -321,10 +331,22 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func refreshAll() async {
+        await withCostRefresh { await refreshCostData() }
+    }
+
+    /// A confirmed clear takes ownership of the stores at the end of the
+    /// active refresh, before another refresh can start writing.
+    func withCostRefresh(_ refresh: () async -> Void) async {
         guard !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
+        await refresh()
+        if !clearWaiters.isEmpty {
+            await finishClear()
+        }
+        isRefreshing = false
+    }
 
+    private func refreshCostData() async {
         let now = Date()
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
@@ -372,7 +394,7 @@ public final class CostUsageService: ObservableObject {
         if let changes = try? await usageLedger?.repriceForPricingRevision(
             PricingResolver.activeRevision
         ), !changes.isEmpty {
-            await CostHistoryStore.shared.applyPricingRevision(changes)
+            await costHistoryStore.applyPricingRevision(changes)
         }
 
         // Historical days persisted before per-day models existed — or whose
@@ -385,14 +407,14 @@ public final class CostUsageService: ObservableObject {
             for tool in ToolType.allCases
             where tool.supportsTokenCost && !dayModelBackfillAttempted.contains(tool) {
                 dayModelBackfillAttempted.insert(tool)
-                let missing = await CostHistoryStore.shared.daysMissingModels(tool: tool)
+                let missing = await costHistoryStore.daysMissingModels(tool: tool)
                 guard !missing.isEmpty,
                       let recovered = try? await ledger.dayModelBreakdowns(
                           tool: tool, days: Set(missing)
                       ),
                       !recovered.isEmpty
                 else { continue }
-                await CostHistoryStore.shared.backfillDayModels(tool: tool, modelsByDay: recovered)
+                await costHistoryStore.backfillDayModels(tool: tool, modelsByDay: recovered)
             }
         }
 
@@ -424,13 +446,13 @@ public final class CostUsageService: ObservableObject {
                 }
                 switch outcome {
                 case .completed(.success(let snapshot)):
-                    var merged = await CostHistoryStore.shared.replaceAndAugment(
+                    var merged = await costHistoryStore.replaceAndAugment(
                         snapshot,
                         retentionDays: retentionDays
                     )
                     merged.cursorAccountDays = snapshot.cursorAccountDays
                     directRemoteResults[.cursor] = merged
-                    await CostSnapshotCache.shared.save(
+                    await costSnapshotCache.save(
                         merged,
                         retentionDays: retentionDays
                     )
@@ -447,7 +469,7 @@ public final class CostUsageService: ObservableObject {
                         let formatter = DateFormatter()
                         formatter.locale = Locale(identifier: "en_US_POSIX")
                         formatter.dateFormat = "yyyy-MM-dd"
-                        let archived = await CostHistoryStore.shared.history(
+                        let archived = await costHistoryStore.history(
                             for: .cursor, now: now, retentionDays: retentionDays)
                         var builder = RemoteCostSnapshotBuilder(tool: .cursor, now: now)
                         var hasRows = false
@@ -461,7 +483,7 @@ public final class CostUsageService: ObservableObject {
                     // Match the in-memory decision on the next launch: once
                     // every Cursor session is gone, an old hydrated dashboard
                     // snapshot must not reappear from cursor.json.
-                    await CostSnapshotCache.shared.remove(tool: .cursor)
+                    await costSnapshotCache.remove(tool: .cursor)
                 case .completed(.failed), .timedOut:
                     // A transient dashboard failure keeps the last in-memory
                     // success, just as a timed-out local scan keeps its prior
@@ -509,13 +531,13 @@ public final class CostUsageService: ObservableObject {
                 // A pending history correction replaces stored days, so it
                 // waits for a scan whose `scanCoverage` says it saw every
                 // source.
-                let merged = await CostHistoryStore.shared.mergeAndAugment(
+                let merged = await costHistoryStore.mergeAndAugment(
                     scanned, retentionDays: retentionDays
                 )
                 results[tool] = merged
                 // Persist the post-merge snapshot so a future launch can show
                 // these numbers without waiting for a fresh scan.
-                await CostSnapshotCache.shared.save(merged, retentionDays: retentionDays)
+                await costSnapshotCache.save(merged, retentionDays: retentionDays)
                 ledgerDidIngest = true
             } else if let previous = localSnapshots[tool] {
                 // A failed scan has no publishable snapshot. Keep the last
@@ -570,7 +592,7 @@ public final class CostUsageService: ObservableObject {
         case .month: dayCount = 30
         case .all:   dayCount = nil
         }
-        let history = await CostHistoryStore.shared.history(
+        let history = await costHistoryStore.history(
             for: tool,
             days: dayCount,
             retentionDays: costData.retentionDays
@@ -646,13 +668,13 @@ public final class CostUsageService: ObservableObject {
             await eraseLocalCostData()
             return
         }
-        await CostHistoryStore.shared.prune(retentionDays: costData.retentionDays)
+        await costHistoryStore.prune(retentionDays: costData.retentionDays)
         try? await usageLedger?.rollupAndPrune(
             now: Date(),
             detailDays: UsageEventLedger.defaultDetailDays,
             retentionDays: costData.retentionDays
         )
-        let cached = await CostSnapshotCache.shared.loadAll(retentionDays: costData.retentionDays, now: Date())
+        let cached = await costSnapshotCache.loadAll(retentionDays: costData.retentionDays, now: Date())
         let hydrated = Self.partitionPersistedSnapshots(cached)
         localSnapshots = hydrated.local
         directRemoteSnapshots = hydrated.directRemote
@@ -667,24 +689,50 @@ public final class CostUsageService: ObservableObject {
         }.value
     }
 
-    /// Serialize the Settings action with scans that write to the same stores.
-    public func clearLocalCostData() async {
-        guard !isRefreshing else { return }
+    /// Wait for any refresh already writing to these stores. Multiple
+    /// confirmations during the same clear receive the same result.
+    public func clearLocalCostData() async -> Bool {
+        if isRefreshing {
+            return await withCheckedContinuation { continuation in
+                clearWaiters.append(continuation)
+                isClearingLocalCostData = true
+            }
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
-        await eraseLocalCostData()
+        isClearingLocalCostData = true
+        let cleared = await finishClear()
+        isRefreshing = false
+        return cleared
     }
 
-    public func eraseLocalCostData() async {
-        GrokDesktopHook.erase(home: homeDirectory)
-        await CostHistoryStore.shared.eraseAll()
-        await CostSnapshotCache.shared.eraseAll()
+    @discardableResult
+    private func finishClear() async -> Bool {
+        let cleared = await eraseLocalCostData()
+        let waiters = clearWaiters
+        clearWaiters.removeAll()
+        isClearingLocalCostData = false
+        for waiter in waiters {
+            waiter.resume(returning: cleared)
+        }
+        return cleared
+    }
+
+    @discardableResult
+    public func eraseLocalCostData() async -> Bool {
+        let inboxCleared = GrokDesktopHook.erase(home: homeDirectory)
+        let historyCleared = await costHistoryStore.eraseAll()
+        let snapshotsCleared = await costSnapshotCache.eraseAll()
+        let ledgerCleared: Bool
         do {
             try await usageLedger?.eraseAll()
-            CostUsageScanCache.eraseAll(homeDirectory: homeDirectory, includingWitnesses: true)
+            ledgerCleared = true
         } catch {
-            CostUsageScanCache.eraseAll(homeDirectory: homeDirectory)
+            ledgerCleared = false
         }
+        let accountingCleared = historyCleared && snapshotsCleared && ledgerCleared
+        let scanCacheCleared = CostUsageScanCache.eraseAll(
+            homeDirectory: homeDirectory, includingWitnesses: accountingCleared
+        )
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []
@@ -695,6 +743,7 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
         extrasByTool = [:]
         lastRefreshedAt = nil
+        return accountingCleared && scanCacheCleared && inboxCleared
     }
 
     private func publishMergedSnapshots(now: Date = Date()) {
