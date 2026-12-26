@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 
 /// Persists the most recent `CostSnapshot` per tool to disk so the popover
 /// shows real numbers immediately on launch, before the next scan finishes.
@@ -105,6 +106,14 @@ public actor CostSnapshotCache {
 
     @discardableResult
     public func eraseAll() -> Bool {
+        eraseContents()
+    }
+
+    func eraseAll(privacyOperation: GrokDesktopHook.PrivacyCleanup?) throws -> Bool {
+        try GrokDesktopHook.withPrivacyCleanup(privacyOperation) { eraseContents() }
+    }
+
+    private func eraseContents() -> Bool {
         var removed = true
         for tool in ToolType.allCases {
             if !VibeBarLocalStore.removeItemIfPresent(at: fileURL(for: tool)) { removed = false }

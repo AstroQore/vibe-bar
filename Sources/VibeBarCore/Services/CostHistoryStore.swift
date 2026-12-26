@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalKit
 
 /// Persists daily cost samples with source-aware update semantics.
 ///
@@ -808,6 +809,14 @@ public actor CostHistoryStore {
 
     @discardableResult
     public func eraseAll() -> Bool {
+        eraseContents()
+    }
+
+    func eraseAll(privacyOperation: GrokDesktopHook.PrivacyCleanup?) throws -> Bool {
+        try GrokDesktopHook.withPrivacyCleanup(privacyOperation) { eraseContents() }
+    }
+
+    private func eraseContents() -> Bool {
         cachedStorage = Storage(entries: [])
         pendingStorage = nil
         pendingFlushTask?.cancel()

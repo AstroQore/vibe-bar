@@ -142,6 +142,13 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Publish a value already flushed by the privacy transition.
+    package func adoptFlushedPrivacySettings(_ snapshot: AppSettings) {
+        isAdoptingExternalChange = true
+        settings = snapshot
+        isAdoptingExternalChange = false
+    }
+
     /// What another writer took over, for the user to be told about.
     public struct ExternalSettingsChange: Equatable, Sendable {
         /// The settings whose values this process had changed and which now
@@ -190,9 +197,14 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
-    public init(userDefaults: UserDefaults = .standard, settingsURL: URL? = nil) {
+    public convenience init(userDefaults: UserDefaults = .standard, settingsURL: URL? = nil) {
+        self.init(userDefaults: userDefaults, settingsURL: settingsURL,
+                  privacyHome: settingsURL == nil ? RealHomeDirectory.path : nil)
+    }
+
+    init(userDefaults: UserDefaults, settingsURL: URL?, privacyHome: String?) {
         let url = settingsURL ?? VibeBarLocalStore.settingsURL
-        self.privacyHome = settingsURL == nil ? RealHomeDirectory.path : nil
+        self.privacyHome = privacyHome
         // The raw object as well as the decoded value: a write puts back only
         // what changed, so it needs to know what was there to begin with.
         var existing: SettingsDocument.Object?
@@ -224,7 +236,6 @@ public final class SettingsStore: ObservableObject {
             self.settings = .default
             adoptStartingPosition(writingOver: existing)
         }
-        settings = applyingPrivacyRecovery(settings)
         // `didSet` does not run for assignments made inside `init`, so the
         // language chosen in a previous session has to be installed here.
         applyLanguage()
@@ -306,7 +317,7 @@ public final class SettingsStore: ObservableObject {
     /// state, and the alternative — quietly keeping a value the file no longer
     /// holds — is the stale-UI bug this watching exists to end. The user is
     /// told, which is the part that makes the file winning acceptable.
-    private func adoptExternalChange() {
+    func adoptExternalChange() {
         guard let mine = SettingsDocument.object(encoding: settings) else { return }
         var adopted: (settings: AppSettings, conflicts: [String])?
 
@@ -365,7 +376,7 @@ public final class SettingsStore: ObservableObject {
         pendingPersist = nil
 
         isAdoptingExternalChange = true
-        settings = applyingPrivacyRecovery(adopted.settings)
+        settings = adopted.settings
         isAdoptingExternalChange = false
         if hadUnsavedEdits { schedulePersist() }
 
@@ -380,7 +391,7 @@ public final class SettingsStore: ObservableObject {
             let decoded = try? JSONDecoder().decode(AppSettings.self, from: data)
         else { return }
         isAdoptingExternalChange = true
-        settings = applyingPrivacyRecovery(Self.migrated(decoded))
+        settings = Self.migrated(decoded)
         isAdoptingExternalChange = false
         report(replaced: replaced)
     }
@@ -403,11 +414,10 @@ public final class SettingsStore: ObservableObject {
         replacedByAnotherWriter = nil
     }
 
-    private func applyingPrivacyRecovery(_ settings: AppSettings) -> AppSettings {
-        guard let privacyHome, GrokDesktopHook.privacyRecoveryPending(home: privacyHome) else { return settings }
-        var effective = settings
-        effective.costData.privacyModeEnabled = true
-        return effective
+    // Recovery is read separately from the editable, persisted settings.
+    package var costPrivacyRecovery: GrokDesktopHook.PrivacyRecovery {
+        guard let privacyHome else { return .inactive }
+        return GrokDesktopHook.privacyRecoveryPending(home: privacyHome)
     }
 
     private func persist() {

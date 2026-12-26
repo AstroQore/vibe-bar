@@ -11,7 +11,33 @@ extension GrokDesktopHook {
     }
 
     public struct PrivacyOperation: Sendable {
-        fileprivate let generation: UUID
+        package let cleanup: PrivacyCleanup
+
+        fileprivate init(cleanup: PrivacyCleanup) {
+            self.cleanup = cleanup
+        }
+    }
+
+    public struct PrivacyCleanup: Equatable, Sendable {
+        let home: String
+        fileprivate let marker: UUID
+        fileprivate let generation: AuthorityGeneration
+    }
+
+    fileprivate enum AuthorityGeneration: Equatable, Sendable {
+        case active(UUID)
+        case revoked
+    }
+
+    public enum PrivacyRecovery: Equatable, Sendable {
+        case inactive
+        case pending(PrivacyCleanup?)
+        case unknown
+
+        package var cleanupOperation: PrivacyCleanup? {
+            if case .pending(let operation) = self { return operation }
+            return nil
+        }
     }
 
     private static let transitions = NSLock()
@@ -90,17 +116,47 @@ extension GrokDesktopHook {
         return fd
     }
 
-    public static func privacyRecoveryPending(home: String) -> Bool {
-        if gate.withLock({ failed[home] != nil }) { return true }
+    // A successful zero-byte read is the revocation written by beginPrivacy.
+    // A malformed or unreadable authority is an unknown state.
+    private static func authorityGeneration(_ fd: Int32) -> AuthorityGeneration? {
+        var byte: UInt8 = 0
+        switch pread(fd, &byte, 1, 0) {
+        case 0: return .revoked
+        case 1: return generation(fd).map(AuthorityGeneration.active)
+        default: return nil
+        }
+    }
+
+    private static func recovery(home: String, directory: Int32, authority fd: Int32) -> PrivacyRecovery {
+        guard gate.withLock({ failed[home] == nil }), settingsPrivacy(directory) != nil,
+              let generation = authorityGeneration(fd) else { return .unknown }
+
+        if absent(directory, privacyMarker) {
+            // Revocation alone blocks collection. With no marker UUID there
+            // is no durable identity to bind a cleanup to.
+            return generation == .revoked ? .pending(nil) : .inactive
+        }
+        let data = readFile(directory, privacyMarker, maximum: 36)
+        guard let marker = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return .unknown }
+        // The marker can outlive the generation write if a transition was
+        // interrupted. Both values belong to this observation and must match
+        // again before any store is touched.
+        return .pending(PrivacyCleanup(home: home, marker: marker, generation: generation))
+    }
+
+    public static func privacyRecoveryPending(home: String) -> PrivacyRecovery {
+        guard gate.withLock({ failed[home] == nil }) else { return .unknown }
         let directory = directory(home)
-        guard directory >= 0 else { return false }
+        guard directory >= 0 else { return .unknown }
         defer { close(directory) }
-        if !absent(directory, privacyMarker) { return true }
-        guard !absent(directory, privacyAuthority) else { return false }
+        if absent(directory, privacyAuthority) {
+            return absent(directory, privacyMarker) && settingsPrivacy(directory) != nil ? .inactive : .unknown
+        }
         let fd = authority(directory, create: false)
-        guard fd >= 0 else { return true }
+        guard fd >= 0 else { return .unknown }
         defer { close(fd) }
-        return generation(fd) == nil
+        guard lockFile(fd, LOCK_SH | LOCK_NB) else { return .unknown }
+        return recovery(home: home, directory: directory, authority: fd)
     }
 
     public static func beginPrivacy(home: String) -> PrivacyOperation? {
@@ -133,12 +189,14 @@ extension GrokDesktopHook {
             }
             close(fd)
             _ = gate.withLock { failed.removeValue(forKey: home) }
-            return PrivacyOperation(generation: ticket)
+            return PrivacyOperation(cleanup: PrivacyCleanup(home: home, marker: ticket, generation: .active(ticket)))
         }
     }
 
     public static func finishPrivacy(home: String, operation: PrivacyOperation, persistDisabled: () -> Bool) -> Bool {
         transitions.withLock {
+            let cleanup = operation.cleanup
+            guard cleanup.home == home else { return false }
             let directory = directory(home)
             guard directory >= 0 else { return false }
             defer { close(directory) }
@@ -146,8 +204,9 @@ extension GrokDesktopHook {
             guard fd >= 0 else { return false }
             defer { close(fd) }
             guard gate.withLock({ failed[home] == nil }), lockFile(fd, LOCK_EX),
-                  generation(fd) == operation.generation,
-                  readFile(directory, privacyMarker, maximum: 36) == Data(operation.generation.uuidString.utf8),
+                  generation(fd) == cleanup.marker,
+                  readFile(directory, privacyMarker, maximum: 36) == Data(cleanup.marker.uuidString.utf8),
+                  settingsPrivacy(directory) != nil,
                   persistDisabled(), settingsPrivacy(directory) == false,
                   writeGeneration(UUID(), to: fd),
                   unlinkat(directory, privacyMarker, 0) == 0 else { return false }
@@ -156,18 +215,23 @@ extension GrokDesktopHook {
         }
     }
 
-    // A privacy cleanup scheduled by an older app instance must not erase
-    // newly allowed turns after the explicit resume operation has finished.
-    package static func whilePrivate<T>(home: String, _ body: () throws -> T) throws -> T {
-        let directory = directory(home)
+    // Check and execute synchronously under the same flock used to resume.
+    // Call on the actor that owns the store, after any suspension to reach it.
+    package static func whilePrivate<T>(_ operation: PrivacyCleanup, _ body: () throws -> T) throws -> T {
+        let directory = directory(operation.home)
         guard directory >= 0 else { throw CancellationError() }
         defer { close(directory) }
-        let fd = authority(directory, create: true)
+        let fd = authority(directory, create: false)
         guard fd >= 0 else { throw CancellationError() }
         defer { close(fd) }
         guard lockFile(fd, LOCK_SH | LOCK_NB),
-              !absent(directory, privacyMarker) || generation(fd) == nil || settingsPrivacy(directory) != false
+              recovery(home: operation.home, directory: directory, authority: fd) == .pending(operation)
         else { throw CancellationError() }
+        return try body()
+    }
+
+    package static func withPrivacyCleanup<T>(_ operation: PrivacyCleanup?, _ body: () throws -> T) throws -> T {
+        if let operation { return try whilePrivate(operation, body) }
         return try body()
     }
 

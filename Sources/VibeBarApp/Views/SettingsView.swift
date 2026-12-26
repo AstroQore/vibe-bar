@@ -382,7 +382,10 @@ struct SettingsView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Toggle(L10n.Settings.privacyMode, isOn: Binding(
-                            get: { settingsStore.settings.costData.privacyModeEnabled },
+                            get: {
+                                if case .pending = costService.privacyRecovery { return true }
+                                return settingsStore.settings.costData.privacyModeEnabled
+                            },
                             set: { enabled in
                                 changingCostPrivacy = true
                                 costDataClearResult = nil
@@ -394,7 +397,7 @@ struct SettingsView: View {
                             }
                         ))
                         .disabled(changingCostPrivacy)
-                        if !settingsStore.settings.costData.privacyModeEnabled, !costRecoveryWarnings.isEmpty {
+                        if !costService.isCostCollectionPaused, !costRecoveryWarnings.isEmpty {
                             costRecoveryNotice
                         }
                         HStack {
@@ -403,7 +406,7 @@ struct SettingsView: View {
                             } label: {
                                 Label(L10n.Settings.rescanCostLogs, systemImage: "arrow.triangle.2.circlepath")
                             }
-                            .disabled(settingsStore.settings.costData.privacyModeEnabled)
+                            .disabled(costService.isCostCollectionPaused)
                             Button(role: .destructive) {
                                 confirmCostDataClear = true
                             } label: {
@@ -421,9 +424,10 @@ struct SettingsView: View {
                         if costService.isClearingLocalCostData {
                             ProgressView(L10n.Settings.clearCostData)
                                 .font(.caption)
-                        } else if let costDataClearResult {
-                            Label(costDataClearResult ? L10n.Common.done : L10n.Error.unknown,
-                                  systemImage: costDataClearResult ? "checkmark.circle" : "exclamationmark.triangle")
+                        } else if costDataClearResult != nil || costService.privacyCleanupFailed {
+                            let succeeded = costDataClearResult == true && !costService.privacyCleanupFailed
+                            Label(succeeded ? L10n.Common.done : L10n.Error.unknown,
+                                  systemImage: succeeded ? "checkmark.circle" : "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

@@ -506,17 +506,25 @@ public enum GrokDesktopHook {
 
     @discardableResult
     package static func erase(home: String, onlyWhilePrivate: Bool = false) -> Bool {
+        let operation = onlyWhilePrivate ? privacyRecoveryPending(home: home).cleanupOperation : nil
+        guard !onlyWhilePrivate || operation != nil else { return false }
+        return erase(home: home, privacyOperation: operation)
+    }
+
+    @discardableResult
+    package static func erase(home: String, privacyOperation: PrivacyCleanup?) -> Bool {
+        guard privacyOperation == nil || privacyOperation?.home == home else { return false }
         inboxLock.lock()
         defer { inboxLock.unlock() }
         let fd = directory(home)
-        guard fd >= 0 else { return errno == ENOENT }
+        guard fd >= 0 else { return privacyOperation == nil && errno == ENOENT }
         defer { close(fd) }
         guard lockFile(fd, LOCK_EX), let queued = queued(fd) else { return false }
         func removeInbox() -> Bool {
             gate.withLock { epochs[home, default: 0] &+= 1 }
             var removed = true
             for name in reserves + quarantine + queued + [file, file + "-journal", file + "-wal", file + "-shm", marker] {
-                if !onlyWhilePrivate && name.hasPrefix(stagingPrefix) {
+                if privacyOperation == nil && name.hasPrefix(stagingPrefix) {
                     let writer = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC)
                     if writer < 0 {
                         if errno != ENOENT && errno != EWOULDBLOCK { removed = false }
@@ -530,7 +538,6 @@ public enum GrokDesktopHook {
             }
             return fsync(fd) == 0 && removed
         }
-        if onlyWhilePrivate { return (try? whilePrivate(home: home, removeInbox)) ?? false }
-        return removeInbox()
+        return (try? withPrivacyCleanup(privacyOperation, removeInbox)) ?? false
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import VibeBarLocalKit
+import VibeBarLocalKit
 import SQLite3
 
 public enum UsageLedgerError: Error, Sendable {
@@ -3095,10 +3096,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Wipe every ingested row. The schema (and its version stamp) stays so
     /// the next scan can start writing immediately.
     public func eraseAll() throws {
-        try eraseAll(privacyHome: nil)
+        try eraseAll(privacyOperation: nil)
     }
 
-    func eraseAll(privacyHome: String?) throws {
+    func eraseAll(privacyOperation: GrokDesktopHook.PrivacyCleanup?) throws {
         try execute("BEGIN IMMEDIATE")
         do {
             try execute("DELETE FROM usage_events")
@@ -3115,11 +3116,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_rollup_rebuild_days")
             try execute("DELETE FROM usage_source_rollups")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
-            if let privacyHome {
-                try GrokDesktopHook.whilePrivate(home: privacyHome) { try execute("COMMIT") }
-            } else {
-                try execute("COMMIT")
-            }
+            try GrokDesktopHook.withPrivacyCleanup(privacyOperation) { try execute("COMMIT") }
             completedCapacityScans.removeAll()
             incompleteCapacityScans.removeAll()
             contentRevisionValue &+= 1
