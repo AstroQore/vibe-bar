@@ -413,7 +413,7 @@ and `matchesAccountID` for shared-pool references.
 
 `shared_pool` is the writer's own decision that several of its rows read
 one pool, so a viewer draws the pool once as that Mac does instead of
-re-deriving the decision. On the Mac it is the SpaceXAI card's: on The X
+re-deriving the decision. On the Mac it is the SpaceXSI card's: on The X
 Subscription (or the legacy Grok and unified-Cursor pairing) Grok's Weekly
 is drawn once under "X Subscription" and Cursor's account is not drawn;
 otherwise, when Cursor's `grok_bot_weekly` is Grok's live Weekly, Cursor's

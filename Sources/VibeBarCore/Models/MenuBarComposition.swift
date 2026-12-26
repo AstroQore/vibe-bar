@@ -142,7 +142,7 @@ public struct MenuBarToken: Identifiable, Codable, Hashable, Sendable {
         /// selected as quota fields.
         case logo(ToolType)
         /// A brand mark that is not a tool's own: an L1 company's (Google AI
-        /// over Gemini and AntiGravity, SpaceXAI over Grok and Cursor) or an
+        /// over Gemini and AntiGravity, SpaceXSI over Grok and Cursor) or an
         /// L2 SubProvider's (Grok Bot, whose quota rides on Cursor's
         /// account). Named by the tool and the level rather than by the
         /// picture, so a build with no picture for it still knows what to

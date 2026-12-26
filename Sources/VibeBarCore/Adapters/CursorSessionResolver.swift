@@ -21,7 +21,7 @@ struct CursorSessionResolutionPlan: Sendable {
 /// Automatic mode prefers Cursor.app's active session. Browser/manual cookie
 /// slots remain a fallback for machines where Cursor.app is absent or logged
 /// out, and preserve the existing `misc-cursor` Keychain account during the
-/// move from the Misc page into the SpaceXAI provider family.
+/// move from the Misc page into the SpaceXSI provider family.
 enum CursorSessionResolver {
     /// Still built by `AccountStore.miscAccountId` even though Cursor is no
     /// longer a Misc-page provider. The value (`misc-cursor`) is the account

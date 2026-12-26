@@ -59,7 +59,7 @@ public enum UsageLedgerError: Error, Sendable {
 /// - **Cursor** — dashboard rows report fresh input, cache writes, cache reads,
 ///   output, and authoritative metered cents independently. The fetcher keeps
 ///   those token columns non-overlapping and records them under `.grok`, so the
-///   Workbench final total matches the combined SpaceXAI cost card.
+///   Workbench final total matches the combined SpaceXSI cost card.
 ///
 /// So `cache_creation` is non-zero for Claude, Grok and Cursor when their
 /// sources report writes, and the three columns sum to the real token count

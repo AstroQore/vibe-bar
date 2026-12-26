@@ -489,7 +489,7 @@ public final class QuotaService: ObservableObject {
             // letting it vanish from the card (`QuotaWindowStart`).
             // Grok's X Subscription flag comes from enrichment calls that can
             // each fail; a refresh that heard nothing either way keeps what
-            // the last one knew, so the SpaceXAI family keeps its layout
+            // the last one knew, so the SpaceXSI family keeps its layout
             // (`XSubscriptionPolicy`).
             // A cache from before the flag existed is unified by inference
             // (its Weekly carried shares); that answer is carried too.

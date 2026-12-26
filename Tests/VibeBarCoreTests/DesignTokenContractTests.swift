@@ -98,7 +98,7 @@ final class DesignTokenContractTests: XCTestCase {
             else { continue }
             found[tool] = hex(red, green, blue)
         }
-        // The SpaceXAI family's two neutrals resolve per appearance, so the
+        // The SpaceXSI family's two neutrals resolve per appearance, so the
         // contract stores both values for each rather than one hex.
         for tool in appearanceDependentAccents {
             XCTAssertNotNil(contractAccents[tool] as? [String: String],
@@ -154,7 +154,7 @@ final class DesignTokenContractTests: XCTestCase {
         XCTAssertEqual(used["warningAtOrAbove"] as? Int, 70)
     }
 
-    /// The SpaceXAI family's two neutrals resolve per appearance, so both
+    /// The SpaceXSI family's two neutrals resolve per appearance, so both
     /// halves of each must come from its own declaration rather than being
     /// typed in. The first version of this contract had a hand-written light
     /// value for Grok that did not match the source, and nothing here noticed.

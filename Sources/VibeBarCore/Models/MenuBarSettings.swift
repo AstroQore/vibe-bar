@@ -442,7 +442,7 @@ public struct MenuBarSubProviderGroup: Equatable, Sendable, Identifiable {
 
 /// One L1 company column. Consecutive tools sharing a `vendorName` fold into
 /// a single group (Gemini Web + AntiGravity → Google AI; Grok + Cursor →
-/// SpaceXAI), each contributing one or more SubProviders.
+/// SpaceXSI), each contributing one or more SubProviders.
 public struct MenuBarCompanyFieldGroup: Equatable, Sendable, Identifiable {
     public let company: String
     public let accentTool: ToolType
