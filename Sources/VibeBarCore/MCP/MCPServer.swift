@@ -147,7 +147,9 @@ public protocol MCPDataSource: AnyObject, Sendable {
     func effectivePricing() async throws -> [EffectiveModelPricingRow]
     func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic?
 
-    /// The one tool that writes. Implementations gate it on
+    func cursorHistoryBackfill(retry: Bool) async -> CursorAccountEventsDiagnostic?
+
+    /// Implementations gate skill installation on
     /// `AppSettings.mcpServer.allowSkillInstall` and route it through
     /// `SkillsService`, so the write allowlist in `AGENTS.md` § 7 holds for
     /// agents exactly as it does for the Workbench.
@@ -159,6 +161,8 @@ public protocol MCPDataSource: AnyObject, Sendable {
 }
 
 public extension MCPDataSource {
+    func cursorHistoryBackfill(retry: Bool) async -> CursorAccountEventsDiagnostic? { nil }
+
     func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? { nil }
 
     func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? { nil }
@@ -693,7 +697,9 @@ public final class MCPServer: @unchecked Sendable {
         var result = MCPServiceStatusDTO(generatedAt: status.generatedAt, lastFetched: status.lastFetched,
                                          companies: status.companies.filter { !retired.contains($0.tool) })
         result.cursorAccountEvents = status.cursorAccountEvents
-        if probe || retry {
+        if try arguments.optionalBool("cursorHistoryBackfill") == true {
+            result.cursorAccountEvents = await dataSource.cursorHistoryBackfill(retry: retry)
+        } else if probe || retry {
             result.cursorAccountEvents = await dataSource.cursorAccountEventsDiagnostic(retry: retry)
         }
         return result

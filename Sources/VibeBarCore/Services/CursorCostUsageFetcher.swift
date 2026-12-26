@@ -647,7 +647,7 @@ struct CursorCostUsageFetcher: Sendable {
     }
 }
 
-private struct CursorDiagnosticHTTPError: Error {
+struct CursorDiagnosticHTTPError: Error {
     let status: Int
 }
 
@@ -853,5 +853,43 @@ private enum CursorFlexibleNumber: Decodable, Hashable {
         case .integer(let value): return String(value)
         case .decimal(let value): return String(value)
         }
+    }
+}
+
+extension CursorCostUsageFetcher {
+    func cloudEvents(header: String, window: CursorCloudWindow,
+                     allowed: @Sendable () async -> Bool) async throws -> [CursorCloudEvent] {
+        typealias State = CursorAccountEventsDiagnostic.State
+        var remaining = min(20, maxPages)
+        var events: [String: CursorCloudEvent] = [:]
+        let clock = CursorBillingStatisticsAccumulator()
+        for range in window.ranges {
+            var seen = Set<String>()
+            var cursor: String?
+            repeat {
+                try Task.checkCancellation()
+                guard remaining > 0 else { throw State.truncated }
+                remaining -= 1
+                guard await allowed() else { throw State.disabled }
+                guard await ExitRegionGuard.shared.evaluate(.tool(.cursor)).allowsRequest else {
+                    throw State.transportError
+                }
+                let request = try billingItemsRequest(cookieHeader: header, since: range.lowerBound,
+                                                      until: range.upperBound, cursor: cursor)
+                var body: CursorDiagnosticBody?
+                let (data, _) = try await boundedDiagnosticPage(request, responseBody: &body)
+                let page = try JSONDecoder().decode(CursorBillingItemsPage.self, from: data)
+                for item in page.data {
+                    guard let event = CursorCloudEvent(item, account: window.account, range: range, clock: clock)
+                    else { continue }
+                    if let old = events.updateValue(event, forKey: event.key), old != event { throw State.decodeError }
+                }
+                guard page.pagination?.hasMore == true else { break }
+                guard let next = page.pagination?.nextCursor, Self.isSafePageCursor(next, cookieHeader: header),
+                      seen.insert(next).inserted else { throw State.decodeError }
+                cursor = next
+            } while true
+        }
+        return Array(events.values)
     }
 }
