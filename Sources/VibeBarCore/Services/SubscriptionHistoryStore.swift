@@ -229,10 +229,10 @@ public actor SubscriptionHistoryStore {
                     let ignored = checkpoint.ignoredFuture
                     if let last, last.derivedAt == start, let end = last.resetDetails?.previousResetAt,
                        rows.contains(where: { $0.at == start && !$0.rolling && ignored?.contains($0.id) != true }) {
-                        // The predecessor can begin before the journal overlap.
-                        // Its published peak includes conflicts after closure.
-                        // Replay only retained pre-close observations, using the
-                        // last accepted value as a floor if the prefix was trimmed.
+                        // The overlap may omit the true peak. Keep the saved
+                        // floor, excluding only documented conflict increases.
+                        // The tail will reapply any surviving conflicts.
+                        let floor = last.peakBeforeConflicts ?? last.peakUsedPercent
                         let retained = rows.filter {
                             $0.at >= last.firstSeenAt && $0.at <= last.lastSeenAt && ignored?.contains($0.id) != true
                         }
@@ -240,7 +240,8 @@ public actor SubscriptionHistoryStore {
                         let prior = SubscriptionWindowSample(
                             accountId: last.accountId, tool: last.tool, bucketId: last.bucketId,
                             windowEnd: end, windowStart: last.windowStart, rawWindowSeconds: last.rawWindowSeconds,
-                            peakUsedPercent: max(peak ?? 0, last.lastUsedPercent), lastUsedPercent: last.lastUsedPercent,
+                            peakUsedPercent: max(floor, peak ?? 0, last.lastUsedPercent),
+                            lastUsedPercent: last.lastUsedPercent,
                             observationCount: last.observationCount, firstSeenAt: last.firstSeenAt,
                             lastSeenAt: last.lastSeenAt)
                         checkpoint = Checkpoint(through: prior.lastSeenAt, open: prior, ignoredFuture: ignored)

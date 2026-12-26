@@ -137,8 +137,12 @@ extension SubscriptionHistoryStore {
                     old.intervalSeconds = gap ? nil : prior.map { boundary.timeIntervalSince($0) }
                     old.alertDeadline = nil
                     old.estimatePaused = nil
+                    let preClosePeak = old.peakUsedPercent
                     for j in proof.conflicts {
                         old.peakUsedPercent = max(old.peakUsedPercent, readings[j].used)
+                    }
+                    if old.peakUsedPercent > preClosePeak {
+                        old.peakBeforeConflicts = preClosePeak
                     }
                     result.append(old)
                     prior = boundary
@@ -192,12 +196,12 @@ extension SubscriptionHistoryStore {
                                         old: SubscriptionWindowSample, through cutoff: Date) -> Bool {
         let tolerance = oldUsageTolerance(old.lastUsedPercent)
         var last = rows[start]
-        var climbing = true
         for row in rows.dropFirst(start + 1) where !row.rolling {
             guard row.at <= cutoff, deadlinesMatch(old.windowEnd, row.deadline) else { break }
-            if row.used > old.lastUsedPercent + tolerance && climbing { return false }
+            // An upward exit ends a pass-through even if capacity jitter
+            // briefly lowered usage inside the band. A later visit votes anew.
+            if row.used > old.lastUsedPercent + tolerance { return false }
             guard abs(row.used - old.lastUsedPercent) <= tolerance else { break }
-            climbing = climbing && row.used >= last.used
             last = row
         }
         return last.at.timeIntervalSince(rows[start].at) >= confirmationDelay
