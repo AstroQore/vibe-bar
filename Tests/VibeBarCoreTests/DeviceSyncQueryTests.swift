@@ -771,6 +771,81 @@ extension DeviceSyncQueryTests {
         XCTAssertEqual(service.selectionProjectionCount, count + 2)
     }
 
+    @MainActor
+    func testLinkedOverviewAndIndependentFrozenDays() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [peer], requestDetail: "partial")
+        let rows = [UsageSummaryDay(scope: "device", subject: UPF.subject, tool: .codex, day: "2024-01-02",
+                                   tokens: 3, sources: ["legacy_hour"], final: "frozen"),
+                    UsageSummaryDay(scope: "device", subject: peer, tool: .codex, day: "2024-01-02",
+                                   tokens: 4, sources: ["writer_hour"], final: "frozen")]
+        let adopted = AdoptedUsage(digest: "linked", days: rows, states: [state])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        service.setRemoteSnapshots([:], contribution: adopted.contribution(now: now, calendar: .current), excluding: [])
+        let overview = service.deviceSyncOverview(tools: [.codex], localDeviceID: nil)
+        XCTAssertEqual(Set(overview.byDevice.keys), [peer])
+        XCTAssertEqual(overview.byDevice[peer]?.allTimeTokens, 7)
+        let store = SyncStore(directory: root)
+        let mark = try await store.usageSummaryReadMark()
+        let writerID = peer
+        let filtered = try await Task.detached {
+            var result = adopted
+            let input = UPF.input(devices: [UPF.writer(writerID)])
+            try result.attachSelection(.init(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:])),
+                excludingEarly: [writerID])
+            return result
+        }.value
+        XCTAssertNil(filtered.devices[peer])
+        XCTAssertEqual(filtered.devices[UPF.subject]?.count, 2)
+    }
+
+    func testEarlyFilterKeepsUnrelatedFrozenDaysWhileWaiting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let day = "2024-01-02"
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macA, tool: .codex, day: day,
+                                  tokens: 7, sources: ["full_snapshot"], final: "frozen")
+        var adopted = AdoptedUsage(digest: "old", days: [row], states: [], hidden: [UPF.subject])
+        let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(day: day)])
+        try adopted.attachSelection(.init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:])),
+            excludingEarly: [UPF.macA])
+        XCTAssertEqual(try adopted.rows(.devices([UPF.macA]), local: ""), [row])
+    }
+
+    func testEarliestRetainedDayAndRangeCache() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Retained")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        let full = UsageSummaryInput.Full(costCoverage: true, tokenCoverage: true,
+            costDays: [UPF.cost("2024-01-02", tokens: 3, micros: 3), UPF.cost(tokens: 4, micros: 4)])
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)], full: [UPF.macA: full])
+        let custom = try UsageProjection.run(UPF.input(devices: input.devices, full: input.full,
+            scope: .custom([UPF.macA, UPF.macB]))).get()
+        var adopted = AdoptedUsage(digest: "partial", days: [], states: [], custom: custom)
+        adopted.selection = .init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let contribution = adopted.contribution(now: now, calendar: .current)
+        XCTAssertNil(contribution.publishedTotal)
+        let scope = SyncUsageAttachment(url: await store.databaseURL, localDevice: UPF.macA, devices: [UPF.macB],
+                                        adopted: adopted, published: true, authoritative: true)
+        try await ledger.attachSyncedUsage(scope)
+        let selection = UsageDeviceSelection.devices([UPF.macA, UPF.macB])
+        for range in ["2026-12-01"...UPF.day, UPF.day...UPF.day] {
+            XCTAssertEqual(try adopted.rows(selection, local: UPF.macA, range: range).first?.tokens, 4)
+        }
+        let earliest = try await ledger.earliestUsageDate(devices: selection)
+        XCTAssertNotNil(earliest)
+        XCTAssertEqual(adopted.selection?.cache.calculations.withLock { $0 }, 1)
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

@@ -1,11 +1,25 @@
 import Foundation
+import Synchronization
 
 /// One immutable adoption shared by the cost service and ledger. Never
 /// synthesize a group by summing device views (different winner sets).
 struct AdoptedUsage: Equatable, Sendable {
     // Custom queries need raw contenders to elect winners again. Retain
     // only the in-memory snapshot belonging to this attachment generation.
+    final class ProjectionCache: Sendable {
+        struct Rows: Sendable {
+            let subjects: Set<String>
+            let days: [UsageSummaryDay]
+            let expired: [String]
+        }
+        let value = Mutex<Rows?>(nil)
+        #if DEBUG
+        let calculations = Mutex(0)
+        #endif
+    }
+
     struct SelectionInput: Equatable, Sendable {
+        let cache = ProjectionCache()
         let input: UsageSummaryInput
         let mark: SyncStore.UsageSummaryReadMark
         let local: UsageAuthorityLocalEvidence
@@ -14,6 +28,21 @@ struct AdoptedUsage: Equatable, Sendable {
             lhs.mark == rhs.mark && lhs.local == rhs.local && lhs.input.pricing == rhs.input.pricing
                 && lhs.excludingEarly == rhs.excludingEarly
                 && lhs.input.now / 3600 == rhs.input.now / 3600
+        }
+
+        // The ledger requests several date ranges from one immutable
+        // generation. Cache only a single successful scope, never failures.
+        func projectedRows(_ subjects: Set<String>) throws -> ProjectionCache.Rows {
+            try cache.value.withLock { entry in
+                if let entry, entry.subjects == subjects { return entry }
+                #if DEBUG
+                cache.calculations.withLock { $0 += 1 }
+                #endif
+                let projection = try project(subjects)
+                let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days, expired: projection.expiredDays)
+                entry = rows
+                return rows
+            }
         }
 
         func project(_ subjects: Set<String>) throws -> UsageProjectionResult {
@@ -73,11 +102,13 @@ struct AdoptedUsage: Equatable, Sendable {
         for day in days {
             if let subject = day.subject { cards[subject, default: []].append(day) }
         }
-        for (writer, subject) in aliases {
+        let original = cards
+        for writer in aliases.keys.sorted() {
+            guard let subject = aliases[writer] else { continue }
             guard let earlier = cards.removeValue(forKey: writer) else { continue }
             // A frozen writer record survives a later bind byte for byte.
             // Prefer the subject for the same finalized tool and day.
-            let covered = Set((cards[subject] ?? []).map { $0.tool.rawValue + "/" + $0.day })
+            let covered = Set((original[subject] ?? []).filter { $0.sources.contains("writer_hour") }.map { $0.tool.rawValue + "/" + $0.day })
             cards[subject, default: []] += earlier.filter {
                 $0.final == nil || !covered.contains($0.tool.rawValue + "/" + $0.day)
             }
@@ -89,11 +120,23 @@ struct AdoptedUsage: Equatable, Sendable {
     // Called once on the sync engine, never while rendering a card.
     mutating func attachSelection(_ input: SelectionInput?, excludingEarly: Set<String>) throws {
         selection = input
-        for owner in excludingEarly where !hidden.contains(owner) {
+        for owner in normalized(excludingEarly, local: UsageDeviceSelection.localIdentifier) where !hidden.contains(owner) {
+            // Only full Mac cost/token snapshots carry the early bit. A
+            // bound writer supplies hourly facts, never early daily rows.
+            guard !owner.hasPrefix("s-") else { continue }
             guard let input else { devices[owner] = nil; continue }
             let projected = try input.project([owner])
-            expiredByDevice[owner] = projected.expiredDays
-            devices[owner] = projected.days.map { day in
+            // Preserve finalized rows backed by retained non-early input.
+            // A custom projection deliberately omits every final day.
+            let data = input.input.full[owner]
+            let retained = Set((data?.costDays ?? []).map { $0.tool.rawValue + "/" + $0.day }
+                + (data?.tokenDays ?? []).map { $0.tool.rawValue + "/" + $0.day })
+            let frozen = (devices[owner] ?? []).filter {
+                $0.final != nil && retained.contains($0.tool.rawValue + "/" + $0.day)
+            }
+            let missing = Set(projected.expiredDays).subtracting(frozen.map(\.day))
+            if !missing.isEmpty { expiredByDevice[owner] = missing.sorted() }
+            devices[owner] = frozen + projected.days.map { day in
                 var row = day
                 row.scope = "device"
                 row.subject = owner
@@ -103,9 +146,9 @@ struct AdoptedUsage: Equatable, Sendable {
     }
 
     func rows(_ selection: UsageDeviceSelection, local: String,
-              range: ClosedRange<String>? = nil) throws -> [UsageSummaryDay] {
+              range: ClosedRange<String>? = nil, retainedOnly: Bool = false) throws -> [UsageSummaryDay] {
         func requireAvailable(_ days: [String]) throws {
-            if days.contains(where: { range?.contains($0) ?? true }) {
+            if !retainedOnly, days.contains(where: { range?.contains($0) ?? true }) {
                 throw SyncProtocolError("usage_custom_history_expired")
             }
         }
@@ -122,8 +165,8 @@ struct AdoptedUsage: Equatable, Sendable {
                 guard let selection = self.selection else {
                     throw SyncProtocolError("usage_custom_projection_required")
                 }
-                let result = try selection.project(selected)
-                try requireAvailable(result.expiredDays)
+                let result = try selection.projectedRows(selected)
+                try requireAvailable(result.expired)
                 return result.days
             }
             guard let id = selected.first else { return [] }
@@ -169,8 +212,9 @@ struct AdoptedUsage: Equatable, Sendable {
                 replacements[binding.via] = Date(timeIntervalSince1970: Double(binding.start))
             }
         }
-        var contribution = DeviceSyncCostContribution(snapshots: devices.filter { expiredByDevice[$0.key]?.isEmpty != false }.mapValues(snapshots), replacements: replacements,
-            publishedTotal: expired.isEmpty ? snapshots(group) : [:], publishedTokenDays: expired.isEmpty ? tokens : [:])
+        let complete = devices.filter { expiredByDevice[$0.key]?.isEmpty != false }
+        var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
+            publishedTotal: expired.isEmpty ? snapshots(group) : nil, publishedTokenDays: expired.isEmpty ? tokens : nil)
         contribution.adopted = self
         return contribution
     }
@@ -207,8 +251,8 @@ extension DeviceSyncEngine {
             }
         }
         var custom: UsageProjectionResult?
-        let selection = hidden.isEmpty ? (try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
-            now: now, manifest: accepted.manifest.digest)) : nil
+        let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
+            now: now, manifest: accepted.manifest.digest)
         if hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty) {
             let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
             if let selection {

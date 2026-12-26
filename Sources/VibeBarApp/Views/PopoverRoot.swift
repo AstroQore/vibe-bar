@@ -1529,42 +1529,52 @@ private struct OverviewCostSummaryCard: View {
                 }
                 .disabled(costService.isRefreshing)
             }
-            // 4 × 3 summary: durable all-time/peak context first, followed by
-            // matching cost and token timeframes. The flexible gaps use the
-            // full pinned height, instead of leaving one empty band below the
-            // third row.
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 0) {
-                    metric(label: L10n.Cost.Metric.totalCost, value: formatCost(totals.allTimeCostUSD), highlight: true)
-                    divider
-                    metric(label: L10n.Cost.Metric.totalTokens, value: formatTokens(headlineTokens.allTimeTokens), highlight: true)
-                    divider
-                    metric(label: L10n.Cost.Metric.peakDay, value: formatCost(totals.peakDayCostUSD))
-                    divider
-                    metric(label: L10n.Cost.Metric.peakTokenDay, value: formatTokens(headlineTokens.peakDayTokens))
+            if !thisMacOnly && overview.groupWaitingForRepublication {
+                Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(.secondary)
+                    .frame(maxHeight: .infinity)
+            } else if !thisMacOnly && !overview.expiredDays.isEmpty {
+                Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(.secondary)
+                    .frame(maxHeight: .infinity)
+            } else {
+                // 4 × 3 summary: durable all-time/peak context first, followed by
+                // matching cost and token timeframes. The flexible gaps use the
+                // full pinned height, instead of leaving one empty band below the
+                // third row.
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .top, spacing: 0) {
+                        metric(label: L10n.Cost.Metric.totalCost, value: formatCost(totals.allTimeCostUSD), highlight: true)
+                        divider
+                        metric(label: L10n.Cost.Metric.totalTokens, value: formatTokens(headlineTokens.allTimeTokens), highlight: true)
+                        divider
+                        metric(label: L10n.Cost.Metric.peakDay, value: formatCost(totals.peakDayCostUSD))
+                        divider
+                        metric(label: L10n.Cost.Metric.peakTokenDay, value: formatTokens(headlineTokens.peakDayTokens))
+                    }
+                    Spacer(minLength: 8)
+                    HStack(alignment: .top, spacing: 0) {
+                        metric(label: L10n.Cost.Timeframe.today, value: formatCost(totals.todayCostUSD))
+                        divider
+                        metric(label: L10n.Cost.Timeframe.yesterday, value: formatCost(totals.yesterdayCostUSD))
+                        divider
+                        metric(label: L10n.Cost.Metric.sevenDay, value: formatCost(totals.last7DaysCostUSD))
+                        divider
+                        metric(label: L10n.Cost.Metric.thirtyDay, value: formatCost(totals.last30DaysCostUSD))
+                    }
+                    Spacer(minLength: 8)
+                    HStack(alignment: .top, spacing: 0) {
+                        metric(label: L10n.Cost.Metric.todayTokens, value: formatTokens(headlineTokens.todayTokens))
+                        divider
+                        metric(label: L10n.Cost.Metric.yesterdayTokens, value: formatTokens(headlineTokens.yesterdayTokens))
+                        divider
+                        metric(label: L10n.Cost.Metric.sevenDayTokens, value: formatTokens(headlineTokens.last7DaysTokens))
+                        divider
+                        metric(label: L10n.Cost.Metric.thirtyDayTokens, value: formatTokens(headlineTokens.last30DaysTokens))
+                    }
                 }
-                Spacer(minLength: 8)
-                HStack(alignment: .top, spacing: 0) {
-                    metric(label: L10n.Cost.Timeframe.today, value: formatCost(totals.todayCostUSD))
-                    divider
-                    metric(label: L10n.Cost.Timeframe.yesterday, value: formatCost(totals.yesterdayCostUSD))
-                    divider
-                    metric(label: L10n.Cost.Metric.sevenDay, value: formatCost(totals.last7DaysCostUSD))
-                    divider
-                    metric(label: L10n.Cost.Metric.thirtyDay, value: formatCost(totals.last30DaysCostUSD))
-                }
-                Spacer(minLength: 8)
-                HStack(alignment: .top, spacing: 0) {
-                    metric(label: L10n.Cost.Metric.todayTokens, value: formatTokens(headlineTokens.todayTokens))
-                    divider
-                    metric(label: L10n.Cost.Metric.yesterdayTokens, value: formatTokens(headlineTokens.yesterdayTokens))
-                    divider
-                    metric(label: L10n.Cost.Metric.sevenDayTokens, value: formatTokens(headlineTokens.last7DaysTokens))
-                    divider
-                    metric(label: L10n.Cost.Metric.thirtyDayTokens, value: formatTokens(headlineTokens.last30DaysTokens))
-                }
+                .frame(maxHeight: .infinity)
             }
-            .frame(maxHeight: .infinity)
         }
         .padding(density.cardPadding)
         .frame(

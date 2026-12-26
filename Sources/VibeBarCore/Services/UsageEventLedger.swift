@@ -4857,7 +4857,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         if let cached = earliestUsageCache[key] { return cached }
         if let scope = syncAttachment, let adopted = scope.adopted, !devices.usesLocalLedger {
             let effective = Self.floorCheckTools(tools: tools, harnesses: harnesses)
-            return try adopted.rows(devices, local: scope.localDevice).filter { effective?.contains($0.tool) != false }
+            return try adopted.rows(devices, local: scope.localDevice, retainedOnly: true).filter { effective?.contains($0.tool) != false }
                 .map(\.day).min().flatMap(dayFormatter.date(from:))
         }
         if let table = authorityTable(devices) {

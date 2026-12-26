@@ -134,7 +134,7 @@ public final class CostUsageService: ObservableObject {
     public func deviceSyncLocalCost() -> DeviceSyncLocalCost? {
         costDataSettingsProvider().privacyModeEnabled ? nil : localCostForSync
     }
-    public var hasPublishedDeviceUsage: Bool { publishedDeviceTotal != nil }
+    public var hasPublishedDeviceUsage: Bool { publishedDeviceTotal != nil || adoptedUsage != nil }
     private let deviceLocalAggregation = CostAggregationCache()
     private let deviceProbeAggregation = CostAggregationCache()
     private var syncedDeviceAggregations: [String: CostAggregationCache] = [:]
@@ -252,8 +252,10 @@ public final class CostUsageService: ObservableObject {
         let standalone = preSyncAggregations.totals(of: tools)
         if hasPublishedDeviceUsage {
             if let adoptedUsage {
-                for (writer, subject) in adoptedUsage.aliases {
-                    devices[writer] = devices[subject]
+                for writer in adoptedUsage.aliases.keys.sorted() {
+                    if let subject = adoptedUsage.aliases[writer], let totals = devices.removeValue(forKey: subject) {
+                        devices[writer] = totals
+                    }
                 }
             }
             var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
@@ -935,6 +937,11 @@ public final class CostUsageService: ObservableObject {
         dashboardExtras.setSource(GrokDashboardUsage.supplement(
             remote, rows: dashboardDays, now: now, transfers: dashboardTransfers,
             ledgerDays: dashboardLedgerDays ?? [:], extrasOnly: true))
+        // An expired custom scope must not fall through to local/probe totals.
+        if adoptedUsage != nil && publishedDeviceTotal == nil {
+            snapshots = [:]
+            return
+        }
         snapshots = publishedDeviceTotal ?? GrokDashboardUsage.supplement(
             synced.isEmpty ? base : merged(base, with: synced), rows: dashboardDays, now: now, transfers: dashboardTransfers)
     }
