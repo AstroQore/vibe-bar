@@ -41,6 +41,7 @@ public struct UsageProjectionResult: Sendable {
     public var diagnostics: [String]
     /// `.custom` only: final day labels the selection cannot be computed for.
     public var expiredDays: [String]
+    var expiredTools: [String: Set<ToolType>] = [:]
 }
 
 public enum UsageProjectionFailure: Error, Equatable, Sendable {

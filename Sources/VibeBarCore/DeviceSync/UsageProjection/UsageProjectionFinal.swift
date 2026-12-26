@@ -100,6 +100,7 @@ extension UsageProjectionContext {
                 guard let day = computed[id] else { continue }
                 if UsageProjection.isFinal(day.day, retention: retention) {
                     expired.insert(day.day)
+                    expiredTools[day.day, default: []].insert(day.tool)
                 } else {
                     days.append(day)
                 }

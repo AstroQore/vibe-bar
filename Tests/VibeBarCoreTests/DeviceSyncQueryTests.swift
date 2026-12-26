@@ -914,6 +914,53 @@ extension DeviceSyncQueryTests {
         XCTAssertNil(contribution.snapshots[peer])
     }
 
+    @MainActor
+    func testLinkedUnavailableDayUsesRosterIdentityWithoutMaskingIndependentHistory() async throws {
+        let state = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [peer], requestDetail: "partial")
+        let day = "2024-01-02"
+        let missing = UsageSummaryDay(scope: "device", subject: peer, tool: .codex, day: day,
+                                      final: "unavailable", finalReason: "withdrawn")
+        let valid = UsageSummaryDay(scope: "device", subject: UPF.subject, tool: .codex, day: day,
+                                    tokens: 3, sources: ["legacy_hour"], final: "frozen")
+        let independent = AdoptedUsage(digest: "independent", days: [missing, valid], states: [state])
+        XCTAssertEqual(try independent.rows(.devices([peer]), local: local), [valid])
+        let other = UsageSummaryDay(scope: "device", subject: local, tool: .codex, day: day, tokens: 2)
+        let adopted = AdoptedUsage(digest: "missing", days: [missing, other], states: [state])
+        let service = CostUsageService(homeDirectory: "/synthetic", initialSnapshots: [:])
+        service.setRemoteSnapshots([:], contribution: adopted.contribution(now: Date(), calendar: .current), excluding: [])
+        let overview = service.deviceSyncOverview(tools: [.codex], localDeviceID: local)
+        XCTAssertEqual(overview.expiredDeviceDays[peer], [day])
+        XCTAssertNil(overview.expiredDeviceDays[UPF.subject])
+        let breakdown = try XCTUnwrap(OverviewDeviceBreakdown(overview, devices: []))
+        XCTAssertEqual(Set(breakdown.entries.map(\.id)), [local, peer])
+        XCTAssertEqual(breakdown.unavailableDevices, [peer])
+    }
+
+    func testUnavailableDayRespectsLedgerToolFilter() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("UnavailableTool")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        let rows = [UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day,
+                                    final: "unavailable", finalReason: "withdrawn"),
+                    UsageSummaryDay(scope: "group", subject: nil, tool: .cursor, day: UPF.day,
+                                    micros: 8, tokens: 7, ledgerTokens: 7)]
+        let adopted = AdoptedUsage(digest: "tools", days: rows, states: [])
+        try await ledger.attachSyncedUsage(SyncUsageAttachment(url: await store.databaseURL, localDevice: local,
+            devices: [peer], adopted: adopted, published: true, authoritative: true))
+        let start = Date(timeIntervalSince1970: Double(UPF.at("2026-12-19T00")))
+        let range = DateInterval(start: start, duration: 3 * 86400)
+        let value = try await ledger.summary(.init(range: range, tools: [.cursor], devices: .all))
+        XCTAssertEqual(value.costMicros, 8)
+        do {
+            _ = try await ledger.summary(.init(range: range, tools: [.codex], devices: .all))
+            XCTFail("Expected unavailable tool")
+        } catch let error as SyncProtocolError {
+            XCTAssertEqual(error.code, "usage_custom_history_expired")
+        }
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

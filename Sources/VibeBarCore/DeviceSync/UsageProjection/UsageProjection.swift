@@ -119,6 +119,7 @@ final class UsageProjectionContext {
     var scopeSnapshots: [String: [String]] = [:]
     var unrecoverableThrough: String?
     var expiredDays: [String] = []
+    var expiredTools: [String: Set<ToolType>] = [:]
     var partialDays: [String: Set<String>] = [:]
     /// Subjects (legacy and writer) with at least one counted fact or event.
     var contributing: Set<String> = []
@@ -196,6 +197,6 @@ final class UsageProjectionContext {
             dayCount: days.count, stateCount: states.count,
             trusted: trusted.keys.sorted(by: Self.less).compactMap { trusted[$0] },
             fingerprints: fingerprints, scopeSnapshots: scopeSnapshots, writerRevisionDrafts: drafts.sorted { Self.less($0.subject, $1.subject) },
-            differenceReport: report, diagnostics: diagnostics.sorted(by: Self.less), expiredDays: expiredDays)
+            differenceReport: report, diagnostics: diagnostics.sorted(by: Self.less), expiredDays: expiredDays, expiredTools: expiredTools)
     }
 }

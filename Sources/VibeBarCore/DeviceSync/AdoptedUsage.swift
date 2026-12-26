@@ -11,6 +11,7 @@ struct AdoptedUsage: Equatable, Sendable {
             let subjects: Set<String>
             let days: [UsageSummaryDay]
             let expired: [String]
+            let expiredTools: [String: Set<ToolType>]
         }
         let value = Mutex<Rows?>(nil)
         #if DEBUG
@@ -39,7 +40,7 @@ struct AdoptedUsage: Equatable, Sendable {
                 cache.calculations.withLock { $0 += 1 }
                 #endif
                 let projection = try project(subjects)
-                let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days, expired: projection.expiredDays)
+                let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days, expired: projection.expiredDays, expiredTools: projection.expiredTools)
                 entry = rows
                 return rows
             }
@@ -80,6 +81,14 @@ struct AdoptedUsage: Equatable, Sendable {
         })
     }
     let expired: [String]
+    private(set) var expiredTools: [String: Set<ToolType>] = [:]
+    private(set) var expiredCardTools: [String: [String: Set<ToolType>]] = [:]
+
+    static func affected(_ days: [String], by map: [String: Set<ToolType>], tools: [ToolType]?) -> [String] {
+        guard let tools else { return days }
+        return days.filter { map[$0]?.isDisjoint(with: tools) != true }
+    }
+
     let status: SyncUsageSummary.ReadResult.Status
     var unavailable: Bool {
         status == .recoveryRequired || (status == .waitingForEvidence && group.isEmpty && devices.isEmpty)
@@ -100,6 +109,10 @@ struct AdoptedUsage: Equatable, Sendable {
         self.hidden = hidden
         aliases = Self.writerAliases(states)
         let groupRows = custom?.days ?? days.filter { $0.subject == nil }
+        expiredTools = custom?.expiredTools ?? [:]
+        for row in groupRows where row.final == "unavailable" {
+            expiredTools[row.day, default: []].insert(row.tool)
+        }
         let unavailableDays = groupRows.compactMap { $0.final == "unavailable" ? $0.day : nil }
         expired = Set(custom?.expiredDays ?? []).union(unavailableDays).sorted()
         group = hidden.isEmpty ? groupRows.filter { $0.final != "unavailable" } : []
@@ -113,13 +126,20 @@ struct AdoptedUsage: Equatable, Sendable {
             guard let earlier = cards.removeValue(forKey: writer) else { continue }
             // A frozen writer record survives a later bind byte for byte.
             // Prefer the subject for the same finalized tool and day.
-            let covered = Set((original[subject] ?? []).filter { $0.sources.contains("writer_hour") }.map { $0.tool.rawValue + "/" + $0.day })
+            let subjectRows = original[subject] ?? []
+            let present = Set(subjectRows.map { $0.tool.rawValue + "/" + $0.day })
+            let covered = Set(subjectRows.filter { $0.sources.contains("writer_hour") }.map { $0.tool.rawValue + "/" + $0.day })
             cards[subject, default: []] += earlier.filter {
-                $0.final == nil || !covered.contains($0.tool.rawValue + "/" + $0.day)
+                let key = $0.tool.rawValue + "/" + $0.day
+                if $0.final == "unavailable" { return !present.contains(key) }
+                return $0.final == nil || !covered.contains(key)
             }
         }
         for subject in hidden { cards[subject] = nil }
         for (id, rows) in cards {
+            for row in rows where row.final == "unavailable" {
+                expiredCardTools[id, default: [:]][row.day, default: []].insert(row.tool)
+            }
             let lost = Set(rows.compactMap { $0.final == "unavailable" ? $0.day : nil })
             if !lost.isEmpty { expiredByDevice[id] = lost.sorted() }
         }
@@ -143,15 +163,12 @@ struct AdoptedUsage: Equatable, Sendable {
             let frozen = (devices[owner] ?? []).filter {
                 $0.final != nil && retained.contains($0.tool.rawValue + "/" + $0.day)
             }
-            let covered = Set(frozen.map { $0.tool.rawValue + "/" + $0.day })
-            let expiredDays = Set(projected.expiredDays)
-            var missing = expiredDays.subtracting(frozen.map(\.day))
-            for key in retained.subtracting(covered) {
-                let day = String(key.suffix(10))
-                if expiredDays.contains(day) { missing.insert(day) }
+            var uncovered = projected.expiredTools
+            for row in frozen { uncovered[row.day]?.remove(row.tool) }
+            for (day, tools) in uncovered where !tools.isEmpty {
+                expiredCardTools[owner, default: [:]][day, default: []].formUnion(tools)
             }
-            missing.formUnion(expiredByDevice[owner] ?? [])
-            if !missing.isEmpty { expiredByDevice[owner] = missing.sorted() }
+            if let missing = expiredCardTools[owner] { expiredByDevice[owner] = missing.keys.sorted() }
             devices[owner] = frozen + projected.days.map { day in
                 var row = day
                 row.scope = "device"
@@ -162,9 +179,9 @@ struct AdoptedUsage: Equatable, Sendable {
     }
 
     func rows(_ selection: UsageDeviceSelection, local: String,
-              range: ClosedRange<String>? = nil, retainedOnly: Bool = false) throws -> [UsageSummaryDay] {
-        func requireAvailable(_ days: [String]) throws {
-            if !retainedOnly, days.contains(where: { range?.contains($0) ?? true }) {
+              range: ClosedRange<String>? = nil, tools: [ToolType]? = nil, retainedOnly: Bool = false) throws -> [UsageSummaryDay] {
+        func requireAvailable(_ days: [String], _ map: [String: Set<ToolType>]) throws {
+            if !retainedOnly, Self.affected(days, by: map, tools: tools).contains(where: { range?.contains($0) ?? true }) {
                 throw SyncProtocolError("usage_custom_history_expired")
             }
         }
@@ -174,7 +191,7 @@ struct AdoptedUsage: Equatable, Sendable {
         switch selection {
         case .all:
             guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
-            try requireAvailable(expired)
+            try requireAvailable(expired, expiredTools)
             return group
         case .local: return []
         case .devices(let ids):
@@ -185,11 +202,11 @@ struct AdoptedUsage: Equatable, Sendable {
                     throw SyncProtocolError("usage_custom_projection_required")
                 }
                 let result = try selection.projectedRows(selected)
-                try requireAvailable(result.expired)
+                try requireAvailable(result.expired, result.expiredTools)
                 return result.days
             }
             guard let id = selected.first else { return [] }
-            try requireAvailable(expiredByDevice[id] ?? [])
+            try requireAvailable(expiredByDevice[id] ?? [], expiredCardTools[id] ?? [:])
             return devices[id] ?? []
         }
     }
@@ -231,10 +248,23 @@ struct AdoptedUsage: Equatable, Sendable {
                 replacements[binding.via] = Date(timeIntervalSince1970: Double(binding.start))
             }
         }
-        let available = !unavailable && expired.isEmpty
-        let complete = devices.filter { !unavailable && expiredByDevice[$0.key]?.isEmpty != false }
+        let blocked = Set(expiredTools.values.flatMap { $0 })
+        let availableGroup = group.filter { !blocked.contains($0.tool) }
+        let available = !unavailable && (expired.isEmpty || !availableGroup.isEmpty)
+        var complete: [String: [UsageSummaryDay]] = [:]
+        var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
+        if !unavailable {
+            for (id, rows) in devices {
+                let missing = Set((expiredCardTools[id] ?? [:]).values.flatMap { $0 })
+                let safe = rows.filter { !missing.contains($0.tool) }
+                if missing.isEmpty { complete[id] = safe }
+                else if !safe.isEmpty { retainedTools[id] = snapshots(safe) }
+            }
+        }
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
-            publishedTotal: available ? snapshots(group) : nil, publishedTokenDays: available ? tokens : nil)
+            publishedTotal: available ? snapshots(availableGroup) : nil,
+            publishedTokenDays: available ? tokens.filter { !blocked.contains($0.key) } : nil)
+        contribution.retainedTools = retainedTools
         contribution.adopted = self
         return contribution
     }

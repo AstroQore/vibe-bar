@@ -425,13 +425,20 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
     public let remote: CostTotals
     public let total: CostTotals
 
+    public let unavailableDevices: Set<String>
+    public let groupUnavailable: Bool
     public var deviceCount: Int { entries.count }
 
     public init?(_ overview: DeviceSyncCostOverview, devices: [DeviceSyncDevice]) {
-        guard overview.byDevice.count > 1 else { return nil }
+        let missing = Set(overview.expiredDeviceDays.keys)
+        var cards = overview.byDevice
+        for id in missing { cards[id] = .empty }
+        guard cards.count > 1 || !missing.isEmpty else { return nil }
+        unavailableDevices = missing
+        groupUnavailable = overview.groupWaitingForRepublication || !overview.expiredDays.isEmpty || overview.unavailableStatus != nil
         let localID = devices.first(where: \.isLocal)?.id
-        let localKey = overview.byDevice.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
-        var entries = overview.byDevice.map { id, totals in
+        let localKey = cards.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
+        var entries = cards.map { id, totals in
             let device = devices.first { $0.id == id }
             if let writers = overview.linkedWriters[id] {
                 let names = writers.map { writer in

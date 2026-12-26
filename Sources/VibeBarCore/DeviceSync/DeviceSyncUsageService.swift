@@ -7,6 +7,8 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     public var publishedTotal: [ToolType: CostSnapshot]? = nil
     public var publishedTokenDays: [ToolType: [Date: Int64]]? = nil
 
+    // Only scoped readers may use tools from an incomplete device card.
+    var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
     public static let empty = Self(snapshots: [:], replacements: [:])
 }

@@ -251,14 +251,20 @@ public final class CostUsageService: ObservableObject {
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
         let standalone = preSyncAggregations.totals(of: tools)
         if hasPublishedDeviceUsage {
+            var expiredCards: [String: [String]] = [:]
             var linked: [String: [String]] = [:]
             if let adoptedUsage {
+                for (id, days) in adoptedUsage.expiredByDevice where !excludedSyncDevices.contains(id) {
+                    let lost = AdoptedUsage.affected(days, by: adoptedUsage.expiredCardTools[id] ?? [:], tools: tools)
+                    if !lost.isEmpty { expiredCards[id] = lost }
+                }
                 var groups: [String: [String]] = [:]
                 for (writer, subject) in adoptedUsage.aliases { groups[subject, default: []].append(writer) }
                 for (subject, writers) in groups {
-                    if writers.count == 1, let writer = writers.first, let totals = devices.removeValue(forKey: subject) {
-                        devices[writer] = totals
-                    } else if devices[subject] != nil {
+                    if writers.count == 1, let writer = writers.first {
+                        devices[writer] = devices.removeValue(forKey: subject)
+                        expiredCards[writer] = expiredCards.removeValue(forKey: subject)
+                    } else if devices[subject] != nil || expiredCards[subject] != nil {
                         linked[subject] = writers.sorted()
                     }
                 }
@@ -267,8 +273,10 @@ public final class CostUsageService: ObservableObject {
             overview.linkedWriters = linked
             if let adoptedUsage, adoptedUsage.unavailable { overview.unavailableStatus = adoptedUsage.status }
             overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
-            overview.expiredDays = adoptedUsage?.expired ?? []
-            overview.expiredDeviceDays = adoptedUsage?.expiredByDevice ?? [:]
+            if let adoptedUsage {
+                overview.expiredDays = AdoptedUsage.affected(adoptedUsage.expired, by: adoptedUsage.expiredTools, tools: tools)
+            }
+            overview.expiredDeviceDays = expiredCards
             return overview
         }
         devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
@@ -322,9 +330,10 @@ public final class CostUsageService: ObservableObject {
     private actor SelectionWorker {
         func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
                      now: Date, calendar: Calendar) -> [ToolType: CostSnapshot]? {
-            guard !Task.isCancelled, let result = try? selection.project(subjects), result.expiredDays.isEmpty,
-                  !Task.isCancelled else { return nil }
-            return AdoptedUsage(digest: digest, days: result.days, states: [])
+            guard !Task.isCancelled, let result = try? selection.projectedRows(subjects), !Task.isCancelled else { return nil }
+            let blocked = Set(result.expiredTools.values.flatMap { $0 })
+            let available = result.days.filter { !blocked.contains($0.tool) }
+            return AdoptedUsage(digest: digest, days: available, states: [])
                 .contribution(now: now, calendar: calendar).publishedTotal
         }
     }
@@ -362,7 +371,8 @@ public final class CostUsageService: ObservableObject {
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot], contribution: DeviceSyncCostContribution,
                                    excluding: Set<String>) {
-        applyRemoteSnapshots(probes, synced: contribution.snapshots, excluding: excluding, adopted: contribution.adopted,
+        let scoped = contribution.snapshots.merging(contribution.retainedTools) { complete, _ in complete }
+        applyRemoteSnapshots(probes, synced: scoped, excluding: excluding, adopted: contribution.adopted,
                            publishedTotal: contribution.publishedTotal, publishedTokenDays: contribution.publishedTokenDays)
     }
 
