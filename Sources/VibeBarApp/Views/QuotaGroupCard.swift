@@ -839,7 +839,7 @@ struct QuotaGroupCard: View {
             referenceLegendItem(
                 color: forecastColor,
                 markerStyle: .forecast,
-                label: endsAtExpiry ? GrantForecastCopy.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
+                label: endsAtExpiry ? L10n.Quota.Forecast.Metric.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
                 value: modeValue(percent: Int(forecastExpected.rounded()))
             )
         }
@@ -997,7 +997,7 @@ struct QuotaGroupCard: View {
         endsAtExpiry: Bool
     ) -> [ForecastMetric] {
         func atEnd(_ value: String) -> String {
-            endsAtExpiry ? GrantForecastCopy.atExpiry(value) : L10n.Quota.Forecast.Value.atReset(value: value)
+            endsAtExpiry ? L10n.Quota.Forecast.Value.atExpiry(value: value) : L10n.Quota.Forecast.Value.atReset(value: value)
         }
         // A grant runs once, so it has no earlier cycles to compare. Without
         // a start date it has no schedule to be measured against either.
@@ -1082,7 +1082,7 @@ struct QuotaGroupCard: View {
             ),
             ForecastMetric(
                 id: "forecast",
-                label: endsAtExpiry ? GrantForecastCopy.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
+                label: endsAtExpiry ? L10n.Quota.Forecast.Metric.forecastAtExpiry : L10n.Quota.Forecast.Metric.forecastAtReset,
                 value: quotaValue(fromUsed: forecast.projectedUsedPercent),
                 detail: mode == .used
                     ? L10n.Quota.Forecast.Metric.expectedLeft(

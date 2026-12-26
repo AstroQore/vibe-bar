@@ -110,12 +110,12 @@ struct QuotaForecastRow: View {
         }
         switch forecast.verdict {
         case .watch:
-            return endsAtExpiry ? GrantForecastCopy.uncertainBeforeExpiry : L10n.Quota.Forecast.UseUp.uncertain
+            return endsAtExpiry ? L10n.Quota.Forecast.UseUp.uncertainBeforeExpiry : L10n.Quota.Forecast.UseUp.uncertain
         case .atRisk:
             // The line above already says so for a grant.
             return endsAtExpiry ? nil : L10n.Quota.Forecast.UseUp.beforeReset
         case .enough, .surplus, .learning:
-            return endsAtExpiry ? GrantForecastCopy.lastsUntilExpiry : L10n.Quota.Forecast.UseUp.lastsUntilReset
+            return endsAtExpiry ? L10n.Quota.Forecast.UseUp.lastsUntilExpiry : L10n.Quota.Forecast.UseUp.lastsUntilReset
         }
     }
 
