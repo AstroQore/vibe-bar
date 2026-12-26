@@ -77,6 +77,13 @@ extension DeviceSyncEngine {
               claim.publisher == key.device else { throw SyncProtocolError("usage_publication_changed") }
         let previous = snapshot.lastAccepted
         let inherited = previous?.manifest.claim != claim.digest
+        // After first adoption the seed is discarded. The verified manifest
+        // carries the confirmed table for every further refresh of this term.
+        if !inherited, let manifest = previous?.manifest {
+            try syncRequire(manifest.pricingRevision == price.pricing.revision &&
+                            manifest.pricingDigest == price.pricing.digest,
+                            "usage_publication_confirmation_required")
+        }
         var source = previous
         if inherited {
             guard let seed = try await store.metadata(key.seedKey),

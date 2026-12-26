@@ -2312,6 +2312,33 @@ extension UsageAuthorityClaimTests {
 }
 
 extension UsageAuthorityClaimTests {
+    func testAdoptedRefreshRequiresConfirmedPricing() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let engine = nodes[0]
+        guard case let .ready(plan) = try await engine.debugPrepareUsageClaim(now: now) else {
+            return XCTFail("Expected initial authority")
+        }
+        let key = try await engine.debugCommitUsageClaim(plan)
+        let first = try await engine.debugPublishUsage(key, now: now)
+        XCTAssertEqual(first, .reclaimAdopted)
+        let before = try await engine.store.usagePublicationProgress(for: key)
+        let original = PricingResolver.active
+        let alternate = PricingDataSet(schemaVersion: original.schemaVersion, updatedAt: original.updatedAt,
+            calculationVersion: original.calculationVersion + 1, providers: original.providers)
+        let database = await engine.store.databaseURL
+        let home = database.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let cache = PricingResolver.cacheFileURL(homeDirectory: home.path)
+        defer { PricingResolver.forgetCachedStateForTests() }
+        try JSONEncoder().encode(alternate).write(to: cache, options: .atomic)
+        _ = PricingResolver.reloadIfChanged(homeDirectory: home.path)
+        try await expectProtocolError("usage_publication_confirmation_required") {
+            _ = try await engine.debugPublishUsage(key, now: self.now + 1, steps: 1, refresh: true)
+        }
+        let after = try await engine.store.usagePublicationProgress(for: key)
+        XCTAssertEqual(after?.run.plan, before?.run.plan)
+    }
+
     func testFreshPhoneViewerAdoptsPublishedManifestOnLoopback() async throws {
         let (relay, nodes) = try await group(1)
         defer { relay.kill() }
