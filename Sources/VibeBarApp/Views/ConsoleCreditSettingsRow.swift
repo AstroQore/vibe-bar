@@ -129,9 +129,14 @@ private struct OpenAIPlatformTokenField: View {
     }
 }
 
-struct ConsoleCreditResultRows: View {
+/// A developer platform's balance on its company's card.
+struct ConsoleCreditResultRows<Row: View>: View {
     let provider: ConsoleCreditProvider
     let density: Theme.Density
+    /// Tick from the card's clock.
+    let now: Date
+    /// The card's own quota row, for a grant with a total.
+    @ViewBuilder let row: (CreditQuotaRow) -> Row
 
     @EnvironmentObject private var environment: AppEnvironment
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -140,37 +145,38 @@ struct ConsoleCreditResultRows: View {
         if settingsStore.displayVisibility.showsAPICredits(provider) {
             let reading = environment.consoleCreditReadings[provider]
             if let credits = reading?.credits {
-                wallets(credits, stale: reading?.failure != nil)
-            } else if reading?.failure == nil, environment.consoleCreditTasks[provider] == nil {
-                // On a card of several balances a bare status names none.
-                consoleCreditCaption(L10n.Quota.Wallet.apiBalance + " · " + L10n.Common.Updated.never)
-            }
-            if let failure = reading?.failure {
-                consoleCreditCaption(L10n.Quota.Wallet.apiBalance + " · " + consoleCreditFailureMessage(failure))
+                APICreditGroups(credits: credits, density: density, tracksForecast: true,
+                                parentSpacing: density.cardSpacing, now: now,
+                                notes: notes(credits, failure: reading?.failure), row: row)
+            } else if let status = reading?.failure.map(consoleCreditFailureMessage)
+                ?? (environment.consoleCreditTasks[provider] == nil ? L10n.Common.Updated.never : nil) {
+                QuotaGroupSection(title: L10n.Quota.Wallet.apiBalance, density: density, parentSpacing: density.cardSpacing) {
+                    CreditCaption(text: status, density: density)
+                }
             }
         }
     }
 
-    @ViewBuilder
-    private func wallets(_ credits: APICredits, stale: Bool) -> some View {
+    /// What the reading covers and how old it is, under the last balance.
+    private func notes(_ credits: APICredits, failure: APICreditReadFailure?) -> [String] {
+        var notes: [String] = []
         if let coverage = credits.organizations {
             if coverage.total == 0 {
-                consoleCreditCaption(
-                    L10n.Workbench.Usage.Quota.Column.account + " · " + AppLocale.number(0) + " · " + L10n.Common.noData
-                )
+                notes.append(L10n.Workbench.Usage.Quota.Column.account + " · " + AppLocale.number(0) + " · " + L10n.Common.noData)
             }
             if coverage.denied > 0 || coverage.failed > 0 {
-                consoleCreditCaption(L10n.Workbench.Usage.Quota.countPartial)
+                notes.append(L10n.Workbench.Usage.Quota.countPartial)
             }
             if coverage.denied > 0 {
-                consoleCreditCaption(L10n.Error.credentialRejected + " · " + AppLocale.number(coverage.denied))
+                notes.append(L10n.Error.credentialRejected + " · " + AppLocale.number(coverage.denied))
             }
         }
         if let updatedAt = credits.wallets.first?.observedAt {
-            APICreditRows(credits: credits, density: density)
             let updated = L10n.Workbench.Status.updated(time: AppLocale.string(updatedAt, template: "yMMMdjm"))
-            consoleCreditCaption(stale ? L10n.Popover.Machines.Freshness.stale + " · " + updated : updated)
+            notes.append(failure != nil ? L10n.Popover.Machines.Freshness.stale + " · " + updated : updated)
         }
+        if let failure { notes.append(consoleCreditFailureMessage(failure)) }
+        return notes
     }
 }
 
@@ -199,15 +205,32 @@ func consoleCreditFailureMessage(_ failure: APICreditReadFailure) -> String {
     }
 }
 
+extension ConsoleCreditProvider {
+    /// The subscription source whose company card carries this balance.
+    var tool: ToolType {
+        switch self {
+        case .openAI: .codex
+        case .anthropic: .claude
+        }
+    }
+}
+
+/// The API balance of the company behind `tool`, on an Overview card.
 struct ProviderConsoleCreditRows: View {
     let tool: ToolType
     let density: Theme.Density
+    @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
-        if tool == .claude {
-            ConsoleCreditResultRows(provider: .anthropic, density: density)
-        } else if tool == .codex {
-            ConsoleCreditResultRows(provider: .openAI, density: density)
+        if let provider = ConsoleCreditProvider.allCases.first(where: { $0.tool == tool }),
+           settingsStore.displayVisibility.showsAPICredits(provider) {
+            // These rows sit outside the quota rows' clock, so the group owns
+            // one, on the same schedule and paused with the popover.
+            PageClock(interval: 30) { now in
+                ConsoleCreditResultRows(provider: provider, density: density, now: now) { credit in
+                    ProviderBucketRow(tool: tool, credit: credit, mode: settingsStore.displayMode, density: density, now: now)
+                }
+            }
         }
     }
 }

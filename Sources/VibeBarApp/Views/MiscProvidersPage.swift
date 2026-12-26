@@ -363,7 +363,8 @@ private struct MiscQuotaBody: View {
         let pass = instanceID == nil ? nil : quota?.tokenPass
         let apiCredits = instanceID == nil ? nil : quota?.apiCredits
         if let quota, !quota.buckets.isEmpty || credits != nil || pass != nil || apiCredits != nil {
-            VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - (isCompact ? 2 : 0))) {
+            let spacing = max(4, density.bucketRowSpacing - (isCompact ? 2 : 0))
+            VStack(alignment: .leading, spacing: spacing) {
                 // Past the grace window an account-class failure is the
                 // card's state: the reading below it is the last one the
                 // account returned, drawn as context.
@@ -397,8 +398,11 @@ private struct MiscQuotaBody: View {
                     }
                 }
                 if let apiCredits {
-                    if !quota.buckets.isEmpty { Divider().opacity(0.2) }
-                    APICreditRows(credits: apiCredits, density: density, isCompact: isCompact)
+                    // Misc cards forecast no quota, so their grants carry none.
+                    APICreditGroups(credits: apiCredits, density: density, tracksForecast: false, isCompact: isCompact,
+                                    showsFirstSeparator: !quota.buckets.isEmpty, parentSpacing: spacing, now: now) { credit in
+                        miscBucketRow(credit.bucket, credit: credit)
+                    }
                         .quotaReading(reading)
                 }
                 if let lastUpdated {
@@ -454,7 +458,7 @@ private struct MiscQuotaBody: View {
                         density: density, isCompact: isCompact)
     }
 
-    private func miscBucketRow(_ bucket: QuotaBucket) -> some View {
+    private func miscBucketRow(_ bucket: QuotaBucket, credit: CreditQuotaRow? = nil) -> some View {
         let mode = settingsStore.settings.displayMode
         let percent = bucket.displayPercent(mode)
         // Most misc adapters (Z.ai, Volcengine, Kimi, MiniMax, …) already
@@ -471,7 +475,7 @@ private struct MiscQuotaBody: View {
         }
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
-                Text(QuotaGroupLabelLocalizer.displayComposed(bucket.title))
+                Text(credit?.title ?? QuotaGroupLabelLocalizer.displayComposed(bucket.title))
                     .font(.system(
                         size: density.bucketTitleFontSize - (isCompact ? 2 : 1),
                         weight: .medium
@@ -517,7 +521,13 @@ private struct MiscQuotaBody: View {
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)
             }
-            if bucket.notStarted {
+            if let credit {
+                if case .reset(let status) = credit.deadline(now: now) {
+                    Text(status.label)
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.tertiary)
+                }
+            } else if bucket.notStarted {
                 Text(L10n.Quota.Window.notStarted)
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

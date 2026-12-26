@@ -119,17 +119,14 @@ enum ProviderBrandIcon {
             return template
         }
         let image = drawWithAppearance(appearance) {
+            let sourceRect = sourceDrawRect(scale: mark.drawScale, in: NSRect(origin: .zero, size: size))
             let image = NSImage(size: size)
             image.lockFocus()
-            let rect = NSRect(origin: .zero, size: size)
-            let sourceRect = sourceDrawRect(scale: mark.drawScale, in: rect)
-            NSColor.clear.setFill()
-            rect.fill()
-            tint.setFill()
-            rect.fill()
-            source.draw(in: sourceRect, from: .zero, operation: .destinationIn, fraction: 1)
-            image.unlockFocus()
-            image.isTemplate = false
+            defer { image.unlockFocus() }
+            guard let context = NSGraphicsContext.current?.cgContext else { return image }
+            BrandGlyphCompositor.draw(in: context, canvas: NSRect(origin: .zero, size: size), tint: tint.cgColor) {
+                source.draw(in: sourceRect, from: .zero, operation: .sourceOver, fraction: 1)
+            }
             return image
         }
         store(image, for: key)
@@ -471,6 +468,12 @@ struct ProviderBrandIconView: View {
     }
 }
 
+/// A badge's glyph fills most of its container, on whole points so that an
+/// edge-to-edge mark ends on a pixel boundary.
+private func badgeGlyphSize(iconSize: CGFloat, containerSize: CGFloat) -> CGFloat {
+    min(containerSize, max(iconSize, containerSize * 0.85)).rounded()
+}
+
 struct ProviderBrandBadge: View {
     let kind: MenuBarItemKind
     var iconSize: CGFloat = 17
@@ -487,7 +490,7 @@ struct ProviderBrandBadge: View {
     }
 
     private var effectiveIconSize: CGFloat {
-        min(containerSize, max(iconSize, containerSize * 0.85))
+        badgeGlyphSize(iconSize: iconSize, containerSize: containerSize)
     }
 }
 
@@ -567,7 +570,7 @@ struct ToolBrandBadge: View {
     }
 
     private var effectiveIconSize: CGFloat {
-        min(containerSize, max(iconSize, containerSize * 0.85))
+        badgeGlyphSize(iconSize: iconSize, containerSize: containerSize)
     }
 }
 
@@ -650,7 +653,7 @@ struct CompanyBrandBadge: View {
     var containerSize: CGFloat = 24
 
     var body: some View {
-        CompanyBrandIconView(tool: tool, size: min(containerSize, max(iconSize, containerSize * 0.85)))
+        CompanyBrandIconView(tool: tool, size: badgeGlyphSize(iconSize: iconSize, containerSize: containerSize))
             .frame(width: containerSize, height: containerSize, alignment: .center)
             .accessibilityHidden(true)
     }

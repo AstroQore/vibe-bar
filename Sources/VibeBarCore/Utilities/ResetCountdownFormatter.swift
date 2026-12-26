@@ -144,6 +144,19 @@ public enum ResetCountdownFormatter {
         return ResetStatus(isExpired: false, label: L10n.Quota.Reset.`in`(when: detail))
     }
 
+    /// A credit's expiry where a quota row says when it resets, in the same
+    /// two parts: the countdown, then the date.
+    public static func expiryStatus(
+        expiresAt: Date?, now: Date = Date(), calendar: Calendar = .current, timeZone: TimeZone = .current
+    ) -> ResetStatus? {
+        guard let expiresAt, let countdown = string(from: expiresAt, now: now) else { return nil }
+        let absolute = absoluteTime(for: expiresAt, now: now, calendar: calendar, timeZone: timeZone)
+        // The countdown alone goes into the sentence: Chinese puts its verb
+        // after it, so a date inside the placeholder would come between them.
+        return ResetStatus(isExpired: expiresAt <= now,
+                           label: L10n.Settings.DeviceSync.Add.expiresIn(time: countdown) + " · " + absolute)
+    }
+
     /// Whether a bucket's reset already passed, plus the line to render for it.
     public struct ResetStatus: Equatable, Sendable {
         public let isExpired: Bool

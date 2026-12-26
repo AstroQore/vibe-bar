@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import VibeBarCore
+@testable import VibeBarCore
 
 final class ProviderIconResourcesTests: XCTestCase {
     func testProviderIconSVGsExistAndLoad() throws {
@@ -69,6 +69,64 @@ final class ProviderIconResourcesTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Every mark, at the sizes the app draws, on 1x and 2x pixels: the
+    /// outermost ring of a tinted glyph holds nothing the artwork itself does
+    /// not put there. A tint step that fills first leaves a faint line along
+    /// the top and right of each misc mark at the fractional sizes.
+    func testTintedMarksLeaveNoFrame() throws {
+        let directory = try repoRoot().appendingPathComponent("Resources/ProviderIcons")
+        var marks: [String: CGFloat] = [:]
+        for tool in ToolType.allCases {
+            if let name = tool.markResourceName { marks[name] = CGFloat(tool.markDrawScale) }
+        }
+        for mark in BrandMark.allCases { marks[mark.resourceName] = CGFloat(mark.drawScale) }
+        for variant in TencentTokenPlanVariant.allCases { marks[variant.iconResourceName] = 1 }
+        XCTAssertGreaterThan(marks.count, 30)
+
+        for (name, overscan) in marks {
+            for side in [11, 12, 13, 15, 16, 17, 18, 18.7, 20, 20.4, 22, 22.1, 24] as [CGFloat] {
+                let source = try XCTUnwrap(NSImage(contentsOf: directory.appendingPathComponent(name + ".svg")), name)
+                let canvas = NSRect(x: 0, y: 0, width: side, height: side)
+                source.size = canvas.size
+                let inset = side * (1 - overscan) / 2
+                let rect = canvas.insetBy(dx: inset, dy: inset)
+                for scale in [1, 2] as [CGFloat] {
+                    let artwork = try edgeAlpha(canvas, scale: scale) { _ in
+                        source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                    }
+                    for tint in [NSColor.black, .white] {
+                        let glyph = try edgeAlpha(canvas, scale: scale) { context in
+                            BrandGlyphCompositor.draw(in: context, canvas: canvas, tint: tint.cgColor) {
+                                source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                            }
+                        }
+                        let excess = zip(glyph, artwork).map { $0 - $1 }.max() ?? 0
+                        XCTAssertLessThanOrEqual(excess, 1.5 / 255, "\(name) at \(side) pt, \(scale)x")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opacity of the outermost pixels of what `draw` puts on a clear canvas,
+    /// whose bitmap covers a fractional size as a backing store does.
+    private func edgeAlpha(_ canvas: NSRect, scale: CGFloat, draw: (CGContext) -> Void) throws -> [Double] {
+        let pixels = Int((canvas.width * scale).rounded(.up))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = NSSize(width: CGFloat(pixels) / scale, height: CGFloat(pixels) / scale)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.current = context
+        draw(context.cgContext)
+        let last = pixels - 1
+        let edge = (0...last).flatMap { [($0, 0), ($0, last), (0, $0), (last, $0)] }
+        return edge.map { Double(bitmap.colorAt(x: $0.0, y: $0.1)?.alphaComponent ?? 0) }
     }
 
     func testTencentEditionArtworkFollowsSettingsAndBucketIDs() {
