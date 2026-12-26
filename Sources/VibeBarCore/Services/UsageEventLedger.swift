@@ -74,6 +74,7 @@ public enum UsageLedgerError: Error, Sendable {
 /// therefore replaces the rows it got wrong instead of adding to them. See
 /// `sourceReplacedTools` for the members and their keys.
 public actor UsageEventLedger: CostUsageEventSink {
+    private var cloudGeneration: UInt64 = 0
     private var database: OpaquePointer?
     /// In-process change token for cheap view-model cache invalidation. It
     /// advances only after a batch mutation or erase commits successfully.
@@ -129,6 +130,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let day: String
         let tokens: Int64
     }
+    private var syncTokenDaysCache: (revision: UInt64, days: [LocalTokenDay])?
     private var localTokenDaysCache: (revision: UInt64, days: [LocalTokenDay])?
 
     /// `tokenHeadlineTotals` groups the whole detail table by day and is
@@ -309,6 +311,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // Unknown historical shapes remain reconstructible from the
                 // on-disk scan cache; only those take the full reset path.
                 let reset = """
+                    DROP TABLE IF EXISTS cursor_cloud_ids;
                     DROP TABLE IF EXISTS grok_desktop_receipts;
                     DROP TABLE IF EXISTS grok_cli_turns;
                     DROP TABLE IF EXISTS grok_rebuild_turns;
@@ -388,6 +391,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                 failed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(day, tool, harness, model)
             );
+            CREATE TABLE IF NOT EXISTS cursor_cloud_ids (
+                key TEXT PRIMARY KEY, day TEXT NOT NULL, source_key TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS cursor_cloud_day ON cursor_cloud_ids(day);
             CREATE TABLE IF NOT EXISTS antigravity_folded (
                 source_key TEXT NOT NULL, request_hash TEXT NOT NULL, day TEXT NOT NULL,
                 PRIMARY KEY(source_key, request_hash)
@@ -1567,6 +1574,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             let positionalKeys = metadataOnly && (batch.tool == .codex || batch.tool == .muse)
                 ? try positionalMetadataKeys(batch: batch, fileKey: fileKey, sourceKey: batchSource)
                 : nil
+            var localDays = Set<String>()
             for (index, priced) in batch.events.enumerated() {
                 // The scan that feeds this can be abandoned by
                 // `AsyncTimeout`, and a batch can be hundreds of thousands of
@@ -1623,6 +1631,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
                         )
+                        if batch.tool == .grok && !stagesRollups { localDays.insert(day) }
                         try acceptCLI(event, day: day, staging: stagesRollups)
                         staged[key, default: StagedRollup()].add(
                             freshInput: freshInput, output: output, cacheRead: cacheRead,
@@ -1692,6 +1701,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     guard sqlite3_step(statement) == SQLITE_DONE else {
                         throw UsageLedgerError.statement
                     }
+                    if batch.tool == .cursor || batch.tool == .grok, event.requestStatus != .failed {
+                        localDays.insert(day)
+                    }
                     if grokCLI {
                         // An unchanged row may win without an UPDATE. Verify
                         // the exact persisted owner before renewing its proof.
@@ -1756,6 +1768,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     .real(batch.mtime.timeIntervalSince1970), .integer(batch.size), .integer(Int64(parserVersion))
                 ]
             )
+            for day in localDays {
+                try displaceCloud(day: day, legacy: batch.tool == .cursor, desktop: batch.desktopQueue)
+            }
             if let consent = batch.desktopConsent {
                 try GrokDesktopHook.commit(home: consent.home, epoch: consent.epoch, requireEnabled: !batch.events.isEmpty) {
                     try execute("COMMIT")
@@ -2653,7 +2668,8 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     /// Each source's share of the detail rows being folded, recorded beside
     /// the rollup they are folded into. Same predicate as `rollupSQL`.
-    private static let sourceShareFoldSQL = """
+    private static func sourceShareFoldSQL(_ scope: String) -> String {
+        """
         INSERT INTO usage_source_rollups(
                tool, source_key, day, harness, model, requests, fresh_input, output,
                cache_read, cache_creation, cost_micros, unpriced
@@ -2664,9 +2680,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                   COALESCE(SUM(cost_micros), 0),
                   SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
              FROM usage_events
-            WHERE day < ? AND source_key IS NOT NULL AND \(succeededOrUnknownSQL)
-              AND tool IN (\(foldedSourceTools.map { "'\($0.rawValue)'" }.sorted().joined(separator: ", ")))
-              AND tool NOT IN \(rebuildingToolsSQL)
+            WHERE (\(scope)) AND source_key IS NOT NULL AND \(succeededOrUnknownSQL)
+              AND (tool IN (\(foldedSourceTools.map { "'\($0.rawValue)'" }.sorted().joined(separator: ", ")))
+                   OR (tool = 'cursor' AND harness = 'grokBuild'))
             GROUP BY tool, source_key, day, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(tool, source_key, day, harness, model) DO UPDATE SET
                requests = usage_source_rollups.requests + excluded.requests,
@@ -2677,6 +2693,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                cost_micros = usage_source_rollups.cost_micros + excluded.cost_micros,
                unpriced = usage_source_rollups.unpriced + excluded.unpriced
         """
+    }
 
     /// Move the folded days of `sources` from the shares they last recorded
     /// to what this batch says they are now, and record the new shares. A
@@ -2999,15 +3016,17 @@ public actor UsageEventLedger: CostUsageEventSink {
             // and its floor until the rebuild finishes; see
             // `finishRollupRebuildIfPending`.
             try recordAntigravityFolds(before: rollupCutoffDay)
-            try run(Self.rollupSQL, [.text(rollupCutoffDay)])
+            let scope = "day < ? AND tool NOT IN \(Self.rebuildingToolsSQL)"
+            try run(Self.rollupSQL(scope), [.text(rollupCutoffDay)])
             try run("INSERT OR IGNORE INTO ledger_meta(key, value) VALUES('grok_share_floor', ?)",
                     [.text(try detailFloorDay(for: .grok) ?? "")])
-            try run(Self.sourceShareFoldSQL, [.text(rollupCutoffDay)])
+            try run(Self.sourceShareFoldSQL(scope), [.text(rollupCutoffDay)])
             try run(
                 "DELETE FROM usage_events WHERE day < ? AND tool NOT IN \(Self.rebuildingToolsSQL)",
                 [.text(rollupCutoffDay)]
             )
             if let retentionDay {
+                try run("DELETE FROM cursor_cloud_ids WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM grok_cli_turns WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM grok_rebuild_turns WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM grok_desktop_receipts WHERE day < ?", [.text(retentionDay)])
@@ -3063,7 +3082,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Failed requests fold into the day's `failed` count only: they are no
     /// request, token or cost of the day (a day of failures alone is a row
     /// with `requests = 0`).
-    private static let rollupSQL = """
+    private static func rollupSQL(_ scope: String) -> String {
+        """
         INSERT INTO usage_daily_rollups(
                day, tool, harness, model, requests, fresh_input, output,
                cache_read, cache_creation, cost_micros, unpriced, failed, cache_creation_1h
@@ -3077,7 +3097,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                   SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 0 ELSE 1 END),
                   COALESCE(SUM(MIN(COALESCE(cache_creation_1h, 0), cache_creation)), 0)
              FROM usage_events
-            WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL)
+            WHERE \(scope)
             GROUP BY day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(day, tool, harness, model) DO UPDATE SET
                requests = usage_daily_rollups.requests + excluded.requests,
@@ -3090,6 +3110,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                failed = usage_daily_rollups.failed + excluded.failed,
                cache_creation_1h = usage_daily_rollups.cache_creation_1h + excluded.cache_creation_1h
         """
+    }
 
     /// Wipe every ingested row. The schema (and its version stamp) stays so
     /// the next scan can start writing immediately.
@@ -3099,6 +3120,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_events")
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
+            try execute("DELETE FROM cursor_cloud_ids")
             try execute("DELETE FROM grok_desktop_receipts")
             try execute("DELETE FROM grok_cli_turns")
             try execute("DELETE FROM grok_rebuild_turns")
@@ -3111,6 +3133,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_source_rollups")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
             try execute("COMMIT")
+            cloudGeneration &+= 1
             completedCapacityScans.removeAll()
             incompleteCapacityScans.removeAll()
             contentRevisionValue &+= 1
@@ -3576,7 +3599,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func availableLocalSyncHarnesses() throws -> Set<Harness> {
-        let query = try prepare("SELECT DISTINCT harness FROM usage_events UNION SELECT DISTINCT harness FROM usage_daily_rollups")
+        let query = try prepare("""
+            SELECT DISTINCT harness FROM usage_events WHERE 1 \(Self.excludeCloud)
+            UNION SELECT DISTINCT harness FROM usage_daily_rollups WHERE 1 \(Self.excludeCloud)
+            """)
         defer { sqlite3_finalize(query) }
         var result: Set<Harness> = []
         while sqlite3_step(query) == SQLITE_ROW {
@@ -3596,7 +3622,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func ingestedTools() throws -> [ToolType] {
-        let statement = try prepare("SELECT DISTINCT tool FROM ingested_files")
+        let statement = try prepare("""
+            SELECT DISTINCT tool FROM ingested_files
+            UNION SELECT 'cursor' WHERE EXISTS(SELECT 1 FROM cursor_cloud_ids)
+            """)
         defer { sqlite3_finalize(statement) }
         var tools: [ToolType] = []
         while sqlite3_step(statement) == SQLITE_ROW {
@@ -3873,23 +3902,24 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     /// The exact two tables and token columns behind the standalone headline.
     /// Read only local ledger tables, regardless of the attached workspace.
-    private func localTokenDays() throws -> [LocalTokenDay] {
-        if let cache = localTokenDaysCache, cache.revision == contentRevisionValue { return cache.days }
+    private func localTokenDays(forSync: Bool = false) throws -> [LocalTokenDay] {
+        if let cache = forSync ? syncTokenDaysCache : localTokenDaysCache, cache.revision == contentRevisionValue { return cache.days }
         var result: [LocalTokenDay] = []
         try forEachDashboardRow("""
             SELECT tool,day,SUM(tokens) FROM (
                 SELECT tool,day,SUM(fresh_input+output+cache_read+cache_creation) AS tokens
-                  FROM usage_events GROUP BY tool,day
+                  FROM usage_events WHERE 1 \(forSync ? Self.excludeCloud : "") GROUP BY tool,day
                 UNION ALL
                 SELECT tool,day,SUM(fresh_input+output+cache_read+cache_creation)
-                  FROM usage_daily_rollups GROUP BY tool,day
+                  FROM usage_daily_rollups WHERE 1 \(forSync ? Self.excludeCloud : "") GROUP BY tool,day
             ) GROUP BY tool,day ORDER BY tool,day
             """, []) { row in
             if let tool = columnText(row, 0), let day = columnText(row, 1) {
                 result.append(.init(tool: tool, day: day, tokens: sqlite3_column_int64(row, 2)))
             }
         }
-        localTokenDaysCache = (contentRevisionValue, result)
+        if forSync { syncTokenDaysCache = (contentRevisionValue, result) }
+        else { localTokenDaysCache = (contentRevisionValue, result) }
         return result
     }
 
@@ -3902,12 +3932,13 @@ public actor UsageEventLedger: CostUsageEventSink {
         return days
     }
 
-    func dashboardTransfers() throws -> [GrokDashboardUsage.Transfer] {
+    func dashboardTransfers(forSync: Bool = false) throws -> [GrokDashboardUsage.Transfer] {
         var result: [GrokDashboardUsage.Transfer] = []
         try forEachDashboardRow("""
             SELECT tool,day,date(ts,'unixepoch'),SUM(fresh_input+output+cache_read+cache_creation)
               FROM usage_events
-             WHERE tool IN ('grok','cursor') AND day<>date(ts,'unixepoch') AND COALESCE(status,'')!='failed'
+             WHERE tool IN ('grok','cursor') AND day<>date(ts,'unixepoch')
+               \(forSync ? Self.excludeCloud : "") AND COALESCE(status,'')!='failed'
              GROUP BY tool,day,date(ts,'unixepoch')
             """, []) { row in
             if let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)),
@@ -3922,8 +3953,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -(Self.defaultDetailDays - 1), to: today) ?? today
         let cutoff = dayString(for: first)
-        let offsets = Dictionary(grouping: try dashboardTransfers().filter { $0.tool == .cursor }, by: \.local)
-        return try localTokenDays().compactMap { row in
+        let offsets = Dictionary(grouping: try dashboardTransfers(forSync: true).filter { $0.tool == .cursor }, by: \.local)
+        return try localTokenDays(forSync: true).compactMap { row in
             guard let tool = ToolType(rawValue: row.tool), SyncUsage.validDay(row.day) else { return nil }
             var day = SyncLedgerTokenDay(tool: tool, day: row.day, tokens: row.tokens)
             if tool == .cursor {
@@ -5993,5 +6024,86 @@ private struct DashboardInterner {
 
     func text(_ id: Int) -> String? {
         id > 0 && id < texts.count ? texts[id] : nil
+    }
+}
+
+// The account stream has no proven mapping to a desktop generation.
+// Reserve (cursor, grokBuild) for this local-only fallback, including after
+// folding. Ordinary Cursor rows use the cursor or grokBot harness.
+extension UsageEventLedger {
+    private static let excludeCloud = "AND NOT (tool='cursor' AND COALESCE(harness,'')='grokBuild')"
+
+    func cloudWindow(account: String, now: Date, retentionDays: Int, span: Int64 = 30 * 86400) throws -> CursorCloudWindow {
+        let saved = try scalarText("SELECT value FROM ledger_meta WHERE key=?", [.text("cloud:" + account)])
+        return CursorCloudWindow(account: account, now: now, retentionDays: retentionDays,
+                                 saved: saved, generation: cloudGeneration, span: span)
+    }
+
+    private func displaceCloud(day: String, legacy: Bool, desktop: Bool) throws {
+        let dates = desktop ? "day BETWEEN date(?1,'-1 day') AND date(?1,'+1 day')" : "day=?1"
+        // The legacy account feed can include hosted products. A local stop
+        // or CLI event competes only with the editor product.
+        let scope = legacy ? dates : "\(dates) AND source_key LIKE 'cursor-cloud-v1-cursor-%'"
+        let binding = [Binding.text(day)]
+        let sources = try dayColumn("SELECT DISTINCT source_key FROM cursor_cloud_ids WHERE \(scope)", binding)
+        guard !sources.isEmpty else { return }
+        try run("DELETE FROM usage_events WHERE tool='cursor' AND harness='grokBuild' AND \(scope)", binding)
+        try applyFoldedShares([:], tool: .cursor, sources: sources, retainedDay: "")
+        try run("DELETE FROM cursor_cloud_ids WHERE \(scope)", binding)
+    }
+
+    func commitCloud(_ events: [CursorCloudEvent], window: CursorCloudWindow) throws -> Int {
+        guard window.generation == cloudGeneration else { throw CancellationError() }
+        let floor = try detailFloorDay(for: .cursor) ?? ""
+        let groups = Dictionary(grouping: events) { dayString(for: $0.date) }
+        var count = 0
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for (day, rows) in groups {
+                let existing = try dayColumn("""
+                    SELECT tool FROM usage_events WHERE day=?1 AND tool IN ('grok','cursor')
+                        \(Self.excludeCloud) AND COALESCE(status,'')!='failed'
+                    UNION SELECT tool FROM usage_daily_rollups WHERE day=?1 AND tool IN ('grok','cursor')
+                        \(Self.excludeCloud) AND requests>0
+                    UNION SELECT 'grok' FROM grok_desktop_receipts
+                        WHERE day BETWEEN date(?1,'-1 day') AND date(?1,'+1 day')
+                    """, [.text(day)])
+                guard !existing.contains("cursor") else { continue }
+                for row in rows {
+                    try Task.checkCancellation()
+                    if row.product == "cursor" && existing.contains("grok") { continue }
+                    let source = "cursor-cloud-v1-\(row.product)-\(day)"
+                    try run("INSERT OR IGNORE INTO cursor_cloud_ids VALUES(?,?,?)",
+                            [.text(row.key), .text(day), .text(source)])
+                    guard sqlite3_changes(database) > 0 else { continue }
+                    // Contracted price is not a verified API cost. Keep the row unpriced.
+                    try run("""
+                        INSERT INTO usage_events(tool,harness,day,model,fresh_input,output,cache_read,cache_creation,
+                                                 ts,source_key,dedupe_key)
+                        VALUES('cursor','grokBuild',?,?,?,?,?,?,?,?,?)
+                        """, [.text(day), .text(row.model), .integer(row.input), .integer(row.output),
+                              .integer(row.read), .integer(row.write), .integer(Int64(row.date.timeIntervalSince1970)),
+                              .text(source), .text(row.key)])
+                    count += 1
+                }
+            }
+            // Late history below the detail floor must be folded immediately.
+            // Keep the product share so a later stop can withdraw just Cursor.
+            if count > 0 && !floor.isEmpty {
+                let scope = "tool='cursor' AND harness='grokBuild' AND day<=?"
+                try run(Self.rollupSQL(scope), [.text(floor)])
+                try run(Self.sourceShareFoldSQL(scope), [.text(floor)])
+                try run("DELETE FROM usage_events WHERE \(scope)", [.text(floor)])
+            }
+            try run("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)",
+                    [.text("cloud:" + window.account), .text("\(window.lower),\(window.upper)")])
+            try Task.checkCancellation()
+            try execute("COMMIT")
+            if count > 0 { contentRevisionValue &+= 1 }
+            return count
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 }

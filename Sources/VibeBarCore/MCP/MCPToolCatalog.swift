@@ -461,6 +461,10 @@ public enum MCPToolCatalog {
             """,
         inputSchema: object(properties: [
             "tools": toolFilter,
+            "cursorHistoryBackfill": boolean(
+                "Explicitly import Cursor billing history into this Mac's Grok Build usage ledger. "
+                    + "Can request Keychain access. Replaces the diagnostic for this call. Repeat to load older windows."
+            ),
             "cursorAccountEvents": boolean(
                 "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXSI "
                     + "are enabled. Can request Keychain access. Returns status and field coverage counts."

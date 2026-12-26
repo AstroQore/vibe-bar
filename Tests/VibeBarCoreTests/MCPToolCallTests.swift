@@ -732,6 +732,12 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(explicit["companies"], ordinary["companies"])
     }
 
+    func testCursorHistoryBackfillIsExplicitAndSeparateFromCoverage() async throws {
+        let result = try await call("status.get", .object(["cursorHistoryBackfill": .bool(true)]))
+        XCTAssertEqual(result["cursorAccountEvents"]?["state"]?.stringValue, "events")
+        XCTAssertNotNil(result["cursorAccountEvents"]?["importedEvents"])
+    }
+
     func testCursorRetryFlagAloneRunsExplicitProbe() async throws {
         let result = try await call("status.get", .object(["cursorAccountEventsRetry": .bool(true)]))
         XCTAssertEqual(result["cursorAccountEvents"]?["state"]?.stringValue, "empty")

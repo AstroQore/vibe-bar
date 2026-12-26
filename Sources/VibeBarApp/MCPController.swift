@@ -10,7 +10,7 @@ import VibeBarCore
 /// `MCPDataSource` implementation: every method hops to the main actor, reads
 /// already-cached state, and hands Core a value to project — no method here
 /// starts a network fetch except explicit quota refresh and the optional
-/// Cursor account-events diagnostic.
+/// Cursor account-events diagnostic or history import.
 @MainActor
 final class MCPController: ObservableObject, MCPDataSource {
     /// Live listener state, for the Settings pane.
@@ -742,6 +742,21 @@ final class MCPController: ObservableObject, MCPDataSource {
     // MARK: - MCPDataSource: status and pricing
 
     private let cursorEventsProbe = CursorAccountEventsProbe()
+
+    func cursorHistoryBackfill(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        guard let environment, let ledger = environment.usageLedger else { return nil }
+        let store = environment.settingsStore
+        let settings = store.settings
+        let target = CursorAccountEventsProbe.Backfill(ledger: ledger) { @MainActor [weak store] in
+            guard let store else { return false }
+            let current = store.settings
+            return current.mcpServer.enabled && current.mcpServer.allowRefreshTools
+                && current.isCoreProviderVisible(.cursor) && current.costData == settings.costData
+                && !current.costData.privacyModeEnabled && !store.mockEnabled && !DemoMode.isEnabled
+        }
+        return await cursorEventsProbe.run(settings: settings, mock: store.mockEnabled, demo: DemoMode.isEnabled,
+                                           retry: retry, backfill: target)
+    }
 
     func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
         guard let store = environment?.settingsStore else { return nil }

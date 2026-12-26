@@ -1389,17 +1389,16 @@ returns without creating or opening one; no Claude rows → one read-only
 the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
 Failures return 0 silently.
 
-**Privacy.** Everything is read-only except two tools and the memory write
+**Privacy.** Everything is read-only except the refresh and import paths below, skill installation and the memory write
 tools (gated as described above; they write only into the bound vault, § 7).
 `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
-one forced refresh per 20 s. The optional Cursor account-events probe in
-`status.get` is also gated on `allowRefreshTools`. It may contact Cursor
-and display the macOS Keychain prompt. It allows one probe in flight and
-uses the same 20 s minimum between its own starts, including explicit retry
+one forced refresh per 20 s. The optional Cursor account-events probe and local history import in
+`status.get` are also gated on `allowRefreshTools`. Either may contact Cursor
+and display the macOS Keychain prompt. They share one in-flight slot and
+use the same 20 s minimum between starts, including explicit retry
 requests. `skills.install` is gated on
-`AppSettings.mcpServer.allowSkillInstall` and is the only tool that
-writes: it parses its `source` into a `SkillInstallSource` (a
+`AppSettings.mcpServer.allowSkillInstall` and parses its `source` into a `SkillInstallSource` (a
 `SkillRepoRef` or an absolute local directory — a github.com URL is
 folded into the former, never fetched as an arbitrary file) and hands it
 to the app-wide `SkillsService`, so the § 7 write allowlist holds for
@@ -1431,10 +1430,10 @@ The misc-providers feature (see § 12 below) needs:
   `~/Library/Application Support/...` and decrypt them via the
   Keychain "Chrome Safe Storage" entry;
 - to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
-  in read-only mode for the explicit account-events diagnostic. Only
+  in read-only mode for the explicit account-events diagnostic or history import. Only
   when SpaceXSI and agent refresh tools are enabled, Cost Privacy Mode
   is off, and the envelope and macOS ciphertext are recognized does
-  the probe read the Keychain "Cursor Safe Storage" item. The password
+  the requested operation read the Keychain "Cursor Safe Storage" item. The password
   and plaintext token stay in memory. The app opens Cursor files and
   the Keychain item for reading. If the person chooses Always Allow,
   macOS updates the Keychain item's access control;
@@ -2590,7 +2589,7 @@ capture against § 8 before committing it — a screenshot is source content.
     and every direct caller. Paths beside it ask for themselves: console
     credit reads, the Claude routines web view, the Claude organization
     lookup, `HiddenCookieRefresher`, Gemini cookie validation, the Cursor
-    cost ledger and the account-events probe. A new one must too. Sign-in
+    cost ledger, the account-events probe and each history import page. A new one must too. Sign-in
     windows the person opens, `ChatGPTChatProbe`, status pages and the model
     layer do not ask.
   - *Passes are reused for 60 s* per host, and dropped on wake, on a network
@@ -2902,9 +2901,30 @@ bytes from the Base64 and Base64URL alphabets and checked for reflected
 credentials before they enter a request URL. Response shape reports known
 schema keys and counts unknown keys. A complete v2 run adds fixed enum
 buckets, cross-counts, timestamp format and frequency counts, and aggregate
-billing-ID, token and price checks. Billing IDs stay in memory and are used
-only to count repeats. Account events do not enter history, the usage ledger,
-or device sync.
+billing-ID, token and price checks. The diagnostic keeps billing IDs in memory and only
+counts repeats. It never changes history, the usage ledger or device sync.
+
+**Explicit Cursor history import.** `status.get` with `cursorHistoryBackfill: true`
+selects the personal v2 feed instead of the diagnostic, with the same auth,
+privacy, exit, timeout and page gates. The reply's `cursorAccountEvents.importedEvents`
+counts newly committed rows. Repeating the call extends the history by up to
+30 days and refreshes the newest interval with up to one day of overlap.
+An incomplete page chain commits nothing. After truncation, the next call
+uses a shorter interval. Server continuations never leave memory.
+
+The existing `usage_events.sqlite3` keeps per-account time bounds in
+`ledger_meta` and hashes of account fingerprint plus billing item ID in
+`cursor_cloud_ids`. Prune IDs with their days and clear both on erase.
+This network source has no file scan cache or `.seen` marker.
+Reserve tool `cursor` with harness `grokBuild` for these rows. Count metered
+`cursor`, `grok-bot` and `grok-chat` usage with a stable ID. Do not infer
+API cost from contracted pricing. A legacy Cursor day takes precedence over all
+three products. Local Grok events displace only the cursor product for
+the day, with a one-day margin around desktop receipts. Product and day
+shares in `usage_source_rollups` allow the same adjustment after folding.
+This can omit unrelated editor usage on covered days. Keep the fallback local, out of hourly requests,
+legacy summaries, token days and UTC transfers sent to peers. See
+[the history guide](docs/grok-usage.md).
 
 **Sources and their switches.** A company page in Settings
 (`CompanySettingsPage`) lists its data sources: subscription quota,
