@@ -2061,16 +2061,38 @@ capture against § 8 before committing it — a screenshot is source content.
   `python3 Scripts/measure_grok_hook.py` after a debug build to time both.
   Pass `".build/Vibe Bar.app/Contents/MacOS/VibeBarHook"` as the argument
   to measure the packaged executable with an empty object.
-  Upsert by session and generation (32,768 rows) with 64 atomic reserve
-  slots on contention. Signal truncation on overflow. Scan in 256-row pages,
-  acknowledge unchanged revisions after ledger commit, and recheck privacy
-  at commit. Resolve sealed headless stops against daemon directory names
-  for up to seven days, including expiry scans after disable. Drain verified
-  stops before disabling. Persist drain-pending to stop producers while
-  keeping verified rows readable until the ledger commits. Privacy erase
-  discards the inbox immediately. On receipt days max-merge CLI tokens and
-  cost separately, replacing only the saved desktop share, even when the
-  new share is zero and the daily series omits that day.
+  Upsert by session and generation (32,768 SQLite rows). When SQLite or
+  maintenance is busy, sync a unique envelope and publish it by atomic
+  rename. Maintenance imports those envelopes and legacy reserve slots.
+  A per-envelope lock protects a live writer's staging file. Scan in
+  256-row pages and acknowledge unchanged revisions after ledger commit.
+
+  The app and receiver open the same store root via RealHomeDirectory and
+  getpwuid respectively. A shared lock on `grok_desktop.consent` covers
+  receiver writes, scanner reads and ledger commits. Collection requires a
+  valid consent generation, readable settings allowing the operation and
+  confirmed absence of `grok_desktop.private`. An older store bootstraps a
+  generation from readable, non-private settings. The Privacy Mode toggle
+  revokes the generation and publishes the marker before saving settings.
+  Failed marker writes leave the generation invalid. If both durable
+  writes fail, retain an exclusive kernel lock where possible, keep the
+  app private and surface the existing cost-data error. Crash recovery
+  depends on a durable revocation, marker or private settings value.
+
+  Startup treats the marker or revoked generation as private and retries
+  discard. Only an explicit resume that owns the current marker ticket can
+  release it after erasing the inbox and accounting stores and persisting
+  privacy off. Resume rotates the generation before removing the marker.
+  A stale settings file or page cannot reopen collection or commit a
+  pre-discard turn. The inbox maintenance lock is independent of consent.
+
+  Resolve sealed headless stops against daemon directory names for up to
+  seven days, including expiry scans after disable. Persist drain-pending
+  to stop new producers, then drain verified stops before disabling. The
+  final drain checks that producers with earlier consent have finished.
+  On receipt days max-merge CLI tokens and cost separately, replacing only
+  the saved desktop share, even when the new share is zero and the daily
+  series omits that day.
   Import complete interrupted writes and quarantine up
   to three damaged inboxes. Log only recovery and expiry counts. Prefer CLI turns with
   committed ledger evidence. Preserve ambiguous hook copies and receipts.

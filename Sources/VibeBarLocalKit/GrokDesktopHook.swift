@@ -91,11 +91,17 @@ public enum GrokDesktopHook {
         let costData: Cost
     }
 
-    private static func allowed(_ directory: Int32, requireEnabled: Bool = true, collecting: Bool = false) -> Bool {
+    static func allowed(_ directory: Int32, requireEnabled: Bool = true, collecting: Bool = false) -> Bool {
         let data = readFile(directory, "settings.json", maximum: 8 * limit)
         guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
         return (!collecting || settings.grokDesktopHookDrainPending != true)
             && (!requireEnabled || settings.grokDesktopHookEnabled) && !settings.costData.privacyModeEnabled
+    }
+
+    static func settingsPrivacy(_ directory: Int32) -> Bool? {
+        struct Privacy: Decodable { let costData: Consent.Cost }
+        let data = readFile(directory, "settings.json", maximum: 8 * limit)
+        return (try? JSONDecoder().decode(Privacy.self, from: data))?.costData.privacyModeEnabled
     }
 
     // A failed settings flush must not let an active producer race the final page.
@@ -103,13 +109,20 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return false }
         defer { close(fd) }
+        let consent = openConsent(fd, home: home)
+        guard consent >= 0 else { return false }
+        defer { close(consent) }
+        return drainPending(fd)
+    }
+
+    private static func drainPending(_ fd: Int32) -> Bool {
         let data = readFile(fd, "settings.json", maximum: 8 * limit)
         guard let settings = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
         return settings.grokDesktopHookDrainPending == true && settings.grokDesktopHookEnabled
             && !settings.costData.privacyModeEnabled
     }
 
-    private static func readFile(_ directory: Int32, _ name: String, maximum: Int = limit) -> Data {
+    static func readFile(_ directory: Int32, _ name: String, maximum: Int = limit) -> Data {
         let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return Data() }
         defer { close(fd) }
@@ -133,42 +146,11 @@ public enum GrokDesktopHook {
     package static let capacity = 32_768
     package static let retryWindow: TimeInterval = 7 * 86400
     private static let reserves = (0..<64).map { file + ".reserve-\($0)" }
+    private static let stagingPrefix = file + ".writing-"
+    private static let queuedPrefix = file + ".queued-"
     private static let marker = file + ".truncated"
 
-    // Privacy transitions and the ledger's final COMMIT share this gate.
-    // The epoch also rejects batches from before a clear followed by re-enable.
-    private static let gate = NSLock()
-    nonisolated(unsafe) private static var epochs: [String: UInt64] = [:]
-
-    nonisolated(unsafe) private static var privateHomes = Set<String>()
-
-    // Called synchronously by the settings publisher, before its asynchronous
-    // cache cleanup. A rapid off/on cycle cannot revive a pre-clear page.
-    public static func privacyChanged(home: String, enabled: Bool) {
-        gate.withLock {
-            if enabled {
-                privateHomes.insert(home)
-                epochs[home, default: 0] &+= 1
-            } else {
-                privateHomes.remove(home)
-            }
-        }
-    }
-
-    package static func epoch(_ home: String) -> UInt64 { gate.withLock { epochs[home, default: 0] } }
-
-    package static func commit(home: String, epoch: UInt64, requireEnabled: Bool = true, _ body: () throws -> Void) throws {
-        try gate.withLock {
-            guard !privateHomes.contains(home), epochs[home, default: 0] == epoch else { throw CancellationError() }
-            let fd = directory(home)
-            guard fd >= 0 else { throw CancellationError() }
-            defer { close(fd) }
-            guard allowed(fd, requireEnabled: requireEnabled) else { throw CancellationError() }
-            try body()
-        }
-    }
-
-    private static func directory(_ home: String) -> Int32 {
+    static func directory(_ home: String) -> Int32 {
         let base = URL(fileURLWithPath: home).appendingPathComponent(".vibebar")
         if NSClassFromString("XCTestCase") != nil, let pw = getpwuid(getuid()) {
             let actual = URL(fileURLWithPath: String(cString: pw.pointee.pw_dir)).appendingPathComponent(".vibebar")
@@ -308,11 +290,21 @@ public enum GrokDesktopHook {
         return sqlite3_step(check) == SQLITE_ROW && db.columnText(check, 0) == "ok"
     }
 
-    private static func temporaries(_ home: String) -> [String] {
-        let base = URL(fileURLWithPath: home).appendingPathComponent(".vibebar")
-        let prefix = file + ".tmp-"
-        return ((try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []).filter {
-            $0.hasPrefix(prefix) && UUID(uuidString: String($0.dropFirst(prefix.count))) != nil
+    private static func queued(_ fd: Int32) -> [String]? {
+        let listing = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard listing >= 0 else { return nil }
+        guard let stream = fdopendir(listing) else { close(listing); return nil }
+        defer { closedir(stream) }
+        var files: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else { return errno == 0 ? files : nil }
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if [file + ".tmp-", queuedPrefix, stagingPrefix].contains(where: {
+                name.hasPrefix($0) && UUID(uuidString: String(name.dropFirst($0.count))) != nil
+            }) { files.append(name) }
         }
     }
 
@@ -347,21 +339,18 @@ public enum GrokDesktopHook {
         return db.exec("COMMIT") ? stored : nil
     }
 
-    // Busy database: publish a synced, complete envelope without waiting on
-    // SQLite. Readers take the directory lock exclusively only for cleanup.
+    // A busy inbox takes the same durable spool path whether SQLite or
+    // maintenance owns it. A scanner can also recover a dead writer's file.
     private static func reserve(_ row: Envelope, fd: Int32) -> Bool {
-        let tmp = file + ".tmp-" + row.revision
+        let tmp = stagingPrefix + row.revision
         guard let bytes = try? JSONEncoder().encode(row) else { return false }
-        let out = openat(fd, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        let out = openat(fd, tmp, O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard out >= 0 else { return false }
         defer { close(out); unlinkat(fd, tmp, 0) }
         guard bytes.withUnsafeBytes({ Darwin.write(out, $0.baseAddress!, $0.count) }) == bytes.count,
               fsync(out) == 0 else { return false }
-        for name in reserves {
-            if renameatx_np(fd, tmp, fd, name, UInt32(RENAME_EXCL)) == 0 { return true }
-            if errno != EEXIST { break }
-        }
-        return false
+        return renameatx_np(fd, tmp, fd, queuedPrefix + row.revision, UInt32(RENAME_EXCL)) == 0
+            && fsync(fd) == 0
     }
 
     package static func append(_ turn: GrokDesktopTurn, home: String, date: Date = Date(), maximum: Int = capacity) {
@@ -371,9 +360,15 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return }
         defer { close(fd) }
-        // Recheck consent after scanner maintenance or a privacy erase.
-        guard allowed(fd, collecting: true), flock(fd, LOCK_SH) == 0, allowed(fd, collecting: true) else { return }
+        let consent = openConsent(fd, home: home)
+        guard consent >= 0 else { return }
+        defer { close(consent) }
+        guard allowed(fd, collecting: true) else { return }
         guard let row = try? Envelope(turn, home: home, date: date) else { mark(fd); return }
+        guard lockFile(fd, LOCK_SH | LOCK_NB) else {
+            if !reserve(row, fd: fd) { mark(fd) }
+            return
+        }
         let db = database(fd, create: true)
         defer { db?.close() }
         switch db.flatMap({ store(row, db: $0, maximum: maximum) }) {
@@ -399,12 +394,18 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return page }
         defer { close(fd) }
-        guard allowed(fd, requireEnabled: false) else { return page }
-        let maintenance = after == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0
-        guard maintenance || flock(fd, LOCK_SH) == 0, allowed(fd, requireEnabled: false) else { return page }
+        let maintenance = after == 0 && lockFile(fd, LOCK_EX | LOCK_NB)
+        guard maintenance || lockFile(fd, LOCK_SH) else { return page }
+        // Final drain may declare a page complete only after every producer
+        // that saw pre-drain settings has finished publishing its envelope.
+        let draining = drainPending(fd)
+        let consent = openConsent(fd, home: home, exclusive: draining)
+        guard consent >= 0 else { return page }
+        defer { close(consent) }
+        guard allowed(fd, requireEnabled: false), draining == drainPending(fd) else { return page }
         let enabled = allowed(fd)
         var complete = after != 0 || maintenance
-        let files = maintenance ? outstanding(fd, home: home) : []
+        guard let files = maintenance ? outstanding(fd) : [] else { return page }
         guard let db = database(fd, create: !files.isEmpty, recover: maintenance,
                                 onRecovery: { page.recovered = true }) else {
             page.complete = complete && files.isEmpty && faccessat(fd, file, F_OK, 0) != 0 && errno == ENOENT
@@ -412,22 +413,10 @@ public enum GrokDesktopHook {
         }
         defer { db.close() }
         if maintenance {
-            // The exclusive snapshot excludes live temporary writers. Allow
-            // producers back in before the per-record synchronous commits.
-            guard flock(fd, LOCK_SH) == 0 else { return page }
             for name in files {
-                let bytes = readFile(fd, name, maximum: 8192)
-                guard let row = try? JSONDecoder().decode(Envelope.self, from: bytes) else {
-                    if name.hasPrefix(file + ".tmp-") { unlinkat(fd, name, 0) }
-                    continue
-                }
-                if store(row, db: db, maximum: capacity) == true { unlinkat(fd, name, 0) }
-                else { complete = false }
+                if !importQueued(name, fd: fd, db: db) { complete = false }
             }
-            if faccessat(fd, marker, F_OK, 0) == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
-                clearMarkerIfEmpty(db, fd: fd, home: home)
-                guard flock(fd, LOCK_SH) == 0 else { return page }
-            }
+            clearMarkerIfEmpty(db, fd: fd)
         }
         guard let query = db.prepare("SELECT rowid,first,payload FROM inbox WHERE rowid>? ORDER BY rowid LIMIT 256")
         else { return page }
@@ -452,6 +441,22 @@ public enum GrokDesktopHook {
         return page
     }
 
+    private static func importQueued(_ name: String, fd: Int32, db: TimelineSQLite) -> Bool {
+        // A staged envelope can still belong to a live producer when this
+        // scan owns the inbox lock. Opening with O_EXLOCK also handles a
+        // writer that was killed before its atomic rename.
+        let staged = name.hasPrefix(stagingPrefix)
+        let writer = staged ? openat(fd, name, O_RDONLY | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC) : -1
+        if staged && writer < 0 { return false }
+        defer { if writer >= 0 { close(writer) } }
+        let bytes = readFile(fd, name, maximum: 8192)
+        guard let row = try? JSONDecoder().decode(Envelope.self, from: bytes) else {
+            if staged || name.hasPrefix(file + ".tmp-") { unlinkat(fd, name, 0) }
+            return true
+        }
+        return store(row, db: db, maximum: capacity) == true && unlinkat(fd, name, 0) == 0
+    }
+
     @discardableResult
     package static func acknowledge(_ page: Page, home: String) -> Int {
         inboxLock.lock()
@@ -460,7 +465,12 @@ public enum GrokDesktopHook {
         let fd = directory(home)
         guard fd >= 0 else { return 0 }
         defer { close(fd) }
-        guard flock(fd, LOCK_SH) == 0, let db = database(fd, create: false) else { return 0 }
+        let maintenance = lockFile(fd, LOCK_EX | LOCK_NB)
+        guard maintenance || lockFile(fd, LOCK_SH) else { return 0 }
+        let consent = openConsent(fd, home: home)
+        guard consent >= 0 else { return 0 }
+        defer { close(consent) }
+        guard allowed(fd, requireEnabled: false), let db = database(fd, create: false) else { return 0 }
         defer { db.close() }
         let placeholders = page.revisions.map { _ in "?" }.joined(separator: ",")
         guard let query = db.prepare("DELETE FROM inbox WHERE revision IN (\(placeholders)) RETURNING revision") else { return 0 }
@@ -472,8 +482,8 @@ public enum GrokDesktopHook {
             case SQLITE_ROW:
                 if let id = db.columnText(query, 0), page.expired.contains(id) { count += 1 }
             case SQLITE_DONE:
-                if faccessat(fd, marker, F_OK, 0) == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
-                    clearMarkerIfEmpty(db, fd: fd, home: home)
+                if maintenance {
+                    clearMarkerIfEmpty(db, fd: fd)
                 }
                 return count
             default: return 0
@@ -481,29 +491,46 @@ public enum GrokDesktopHook {
         }
     }
 
-    private static func outstanding(_ fd: Int32, home: String) -> [String] {
-        reserves.filter { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 } + temporaries(home)
+    private static func outstanding(_ fd: Int32) -> [String]? {
+        queued(fd).map { names in
+            reserves.filter { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 } + names
+        }
     }
 
-    private static func clearMarkerIfEmpty(_ db: TimelineSQLite, fd: Int32, home: String) {
+    private static func clearMarkerIfEmpty(_ db: TimelineSQLite, fd: Int32) {
         guard faccessat(fd, marker, F_OK, 0) == 0,
-              outstanding(fd, home: home).isEmpty, let query = db.prepare("SELECT 1 FROM inbox LIMIT 1") else { return }
+              outstanding(fd)?.isEmpty == true, let query = db.prepare("SELECT 1 FROM inbox LIMIT 1") else { return }
         defer { sqlite3_finalize(query) }
         if sqlite3_step(query) == SQLITE_DONE { unlinkat(fd, marker, 0) }
     }
 
-    package static func erase(home: String) {
+    @discardableResult
+    package static func erase(home: String, onlyWhilePrivate: Bool = false) -> Bool {
         inboxLock.lock()
         defer { inboxLock.unlock() }
-        gate.withLock {
-            epochs[home, default: 0] &+= 1
-            let fd = directory(home)
-            guard fd >= 0 else { return }
-            defer { close(fd) }
-            guard flock(fd, LOCK_EX) == 0 else { return }
-            for name in reserves + quarantine + temporaries(home) + [file, file + "-journal", marker] {
-                unlinkat(fd, name, 0)
+        let fd = directory(home)
+        guard fd >= 0 else { return errno == ENOENT }
+        defer { close(fd) }
+        guard lockFile(fd, LOCK_EX), let queued = queued(fd) else { return false }
+        func removeInbox() -> Bool {
+            gate.withLock { epochs[home, default: 0] &+= 1 }
+            var removed = true
+            for name in reserves + quarantine + queued + [file, file + "-journal", file + "-wal", file + "-shm", marker] {
+                if !onlyWhilePrivate && name.hasPrefix(stagingPrefix) {
+                    let writer = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC)
+                    if writer < 0 {
+                        if errno != ENOENT && errno != EWOULDBLOCK { removed = false }
+                        continue
+                    }
+                    defer { close(writer) }
+                    if unlinkat(fd, name, 0) != 0 && errno != ENOENT { removed = false }
+                } else if unlinkat(fd, name, 0) != 0 && errno != ENOENT {
+                    removed = false
+                }
             }
+            return fsync(fd) == 0 && removed
         }
+        if onlyWhilePrivate { return (try? whilePrivate(home: home, removeInbox)) ?? false }
+        return removeInbox()
     }
 }

@@ -351,8 +351,7 @@ public final class CostUsageService: ObservableObject {
     public func drainGrokDesktopBeforeDisabling() async -> Bool {
         let settings = costDataSettingsProvider()
         if settings.privacyModeEnabled {
-            GrokDesktopHook.erase(home: homeDirectory)
-            return true
+            return GrokDesktopHook.erase(home: homeDirectory, onlyWhilePrivate: true)
         }
         guard !mockProvider(), !DemoMode.isEnabled, let usageLedger,
               GrokDesktopHook.drainPending(home: homeDirectory) else { return false }
@@ -387,7 +386,7 @@ public final class CostUsageService: ObservableObject {
         let now = Date()
         let costData = costDataSettingsProvider()
         guard !costData.privacyModeEnabled else {
-            await eraseCostDataStores()
+            await eraseCostDataStores(onlyWhilePrivate: true)
             return
         }
         // A demo home carries its cost snapshots and ledger ready-made, and
@@ -478,7 +477,7 @@ public final class CostUsageService: ObservableObject {
                     )
                 }
                 guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseCostDataStores()
+                    await eraseCostDataStores(onlyWhilePrivate: true)
                     return
                 }
                 switch outcome {
@@ -562,7 +561,7 @@ public final class CostUsageService: ObservableObject {
             }
             if let scanned {
                 guard !costDataSettingsProvider().privacyModeEnabled else {
-                    await eraseCostDataStores()
+                    await eraseCostDataStores(onlyWhilePrivate: true)
                     return
                 }
                 // A pending history correction replaces stored days, so it
@@ -585,7 +584,7 @@ public final class CostUsageService: ObservableObject {
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
         dashboardLedgerDays = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
         guard !costDataSettingsProvider().privacyModeEnabled else {
-            await eraseCostDataStores()
+            await eraseCostDataStores(onlyWhilePrivate: true)
             return
         }
         localSnapshots = results
@@ -730,6 +729,10 @@ public final class CostUsageService: ObservableObject {
 
     /// Wait for any refresh already writing to these stores. Multiple
     /// confirmations during the same clear receive the same result.
+    package func clearPrivateCostData() async -> Bool {
+        await clearCostData(requiresPrivacyMode: true)
+    }
+
     public func clearLocalCostData() async -> Bool {
         await clearCostData(requiresPrivacyMode: false)
     }
@@ -738,7 +741,7 @@ public final class CostUsageService: ObservableObject {
     private func clearCostData(requiresPrivacyMode: Bool) async -> Bool {
         if isRefreshing {
             // Preserve the immediate privacy discard while accounting cleanup waits for the refresh.
-            if requiresPrivacyMode { GrokDesktopHook.erase(home: homeDirectory) }
+            if requiresPrivacyMode { GrokDesktopHook.erase(home: homeDirectory, onlyWhilePrivate: true) }
             return await withCheckedContinuation { continuation in
                 clearWaiters.append(.init(requiresPrivacyMode: requiresPrivacyMode, continuation: continuation))
                 isClearingLocalCostData = true
@@ -755,7 +758,7 @@ public final class CostUsageService: ObservableObject {
         // A queued privacy clear uses the current setting when it gains the
         // stores. An explicitly confirmed clear always runs.
         let cleared = if required || costDataSettingsProvider().privacyModeEnabled {
-            await eraseCostDataStores()
+            await eraseCostDataStores(onlyWhilePrivate: !required)
         } else {
             false
         }
@@ -773,17 +776,18 @@ public final class CostUsageService: ObservableObject {
         await clearLocalCostData()
     }
 
-    private func eraseCostDataStores() async -> Bool {
+    private func eraseCostDataStores(onlyWhilePrivate: Bool) async -> Bool {
         snapshotLoadGeneration &+= 1
         isErasingCostData = true
         defer { isErasingCostData = false }
 
-        GrokDesktopHook.erase(home: homeDirectory)
+        let inboxCleared = GrokDesktopHook.erase(home: homeDirectory, onlyWhilePrivate: onlyWhilePrivate)
+        guard inboxCleared || !onlyWhilePrivate else { return false }
         let historyCleared = await costHistoryStore.eraseAll()
         let snapshotsCleared = await costSnapshotCache.eraseAll()
         let ledgerCleared: Bool
         do {
-            try await usageLedger?.eraseAll()
+            try await usageLedger?.eraseAll(privacyHome: onlyWhilePrivate ? homeDirectory : nil)
             ledgerCleared = true
         } catch {
             ledgerCleared = false
@@ -802,7 +806,7 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
         extrasByTool = [:]
         lastRefreshedAt = nil
-        return accountingCleared && scanCacheCleared
+        return inboxCleared && accountingCleared && scanCacheCleared
     }
 
     private func publishMergedSnapshots(now: Date = Date()) {

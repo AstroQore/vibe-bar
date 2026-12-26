@@ -177,14 +177,16 @@ final class GrokDesktopHookTests: XCTestCase {
         let epoch = GrokDesktopHook.epoch(home.path)
         let record = try XCTUnwrap(GrokDesktopHook.pending(home: home.path).records.first)
         let rows = [PricedUsageEvent(event: record.turn.event(at: record.date), costUSD: nil)]
-        GrokDesktopHook.privacyChanged(home: home.path, enabled: true)
+        let operation = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
         let current = GrokDesktopHook.epoch(home.path)
         XCTAssertThrowsError(try GrokDesktopHook.commit(home: home.path, epoch: current) { XCTFail() })
-        GrokDesktopHook.privacyChanged(home: home.path, enabled: false)
-        try enable(privacy: true)
         for phase in 0...2 {
-            if phase == 1 { GrokDesktopHook.erase(home: home.path) }
-            if phase == 2 { try enable() }
+            if phase == 1 { XCTAssertTrue(GrokDesktopHook.erase(home: home.path)) }
+            if phase == 2 {
+                XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: operation) {
+                    (try? self.enable()) != nil
+                })
+            }
             do {
                 _ = try await ledger.reconcileGrokDesktop(rows, home: home.path, epoch: phase == 0 ? current : epoch,
                                                            now: Date(), cutoff: nil, version: 1)
@@ -193,6 +195,76 @@ final class GrokDesktopHookTests: XCTestCase {
         }
         let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: Date()))
         XCTAssertEqual(summary.requests, 0)
+    }
+
+    func testPrivacyOperationFencesStaleResumeAndRecoversInterruptedClear() throws {
+        try enable()
+        try invoke(payload("before"))
+        let first = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        // Disk still says false. Only the current operation may reopen.
+        let second = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertFalse(GrokDesktopHook.finishPrivacy(home: home.path, operation: first) {
+            XCTFail("stale operation wrote settings")
+            return true
+        })
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertFalse(GrokDesktopHook.finishPrivacy(home: home.path, operation: second) { false })
+        try invoke(payload("after-failed-settings"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        // Simulate a crash after saving false but before removing the marker.
+        try enable()
+        XCTAssertTrue(GrokDesktopHook.privacyRecoveryPending(home: home.path))
+        try invoke(payload("after-saved-settings-before-release"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: second) { true })
+        try invoke(payload("first-after-release"))
+        XCTAssertFalse(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id),
+                       ["first-after-release"])
+    }
+
+    func testFinalDrainWaitsForProducerThatAlreadySawConsent() throws {
+        try enable()
+        try invoke(payload())
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        let producer = open(authority.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(producer, 0)
+        defer { close(producer) }
+        XCTAssertEqual(flock(producer, LOCK_SH), 0)
+        var settings = AppSettings.default
+        settings.grokDesktopHookEnabled = true
+        settings.grokDesktopHookDrainPending = true
+        try JSONEncoder().encode(settings).write(to: base.appendingPathComponent("settings.json"), options: .atomic)
+        XCTAssertFalse(GrokDesktopHook.pending(home: home.path).complete)
+        XCTAssertEqual(flock(producer, LOCK_UN), 0)
+        let page = GrokDesktopHook.pending(home: home.path)
+        XCTAssertTrue(page.complete)
+        XCTAssertEqual(page.records.map(\.turn.generation_id), ["turn"])
+    }
+
+    func testMarkerFailureRevokesPreviouslyValidConsent() throws {
+        try enable()
+        try invoke(payload("before"))
+        let epoch = GrokDesktopHook.epoch(home.path)
+        let marker = base.appendingPathComponent(GrokDesktopHook.privacyMarker)
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        let fd = open(base.path, O_DIRECTORY | O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        XCTAssertNil(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        try FileManager.default.removeItem(at: marker)
+        let authority = base.appendingPathComponent(GrokDesktopHook.privacyAuthority)
+        XCTAssertEqual(try Data(contentsOf: authority).count, 0)
+        try invoke(payload("after-marker-failure"))
+        XCTAssertTrue(GrokDesktopHook.pending(home: home.path).records.isEmpty)
+        XCTAssertThrowsError(try GrokDesktopHook.commit(home: home.path, epoch: epoch) { XCTFail() })
+        let retry = try XCTUnwrap(GrokDesktopHook.beginPrivacy(home: home.path))
+        XCTAssertTrue(GrokDesktopHook.erase(home: home.path, onlyWhilePrivate: true))
+        XCTAssertTrue(GrokDesktopHook.finishPrivacy(home: home.path, operation: retry) { true })
+        try invoke(payload("after-retry"))
+        XCTAssertEqual(GrokDesktopHook.pending(home: home.path).records.map(\.turn.generation_id), ["after-retry"])
     }
 
     func testCapacityCompactionAndRevisionAck() throws {
@@ -212,7 +284,7 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
     }
 
-    func testExhaustedReservesClearWarningOnlyAfterDrain() throws {
+    func testBusyDatabaseDoesNotExhaustTheLegacyReserveLimit() throws {
         try enable()
         try invoke(payload())
         let db = try XCTUnwrap(TimelineSQLite(url: base.appendingPathComponent(GrokDesktopHook.file)))
@@ -221,8 +293,8 @@ final class GrokDesktopHookTests: XCTestCase {
         XCTAssertTrue(db.exec("ROLLBACK"))
         db.close()
         let page = GrokDesktopHook.pending(home: home.path)
-        XCTAssertEqual(page.records.count, 65)
-        XCTAssertTrue(GrokDesktopHook.truncated(home: home.path))
+        XCTAssertEqual(page.records.count, 66)
+        XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
         GrokDesktopHook.acknowledge(page, home: home.path)
         XCTAssertFalse(GrokDesktopHook.truncated(home: home.path))
     }
@@ -234,7 +306,8 @@ final class GrokDesktopHookTests: XCTestCase {
         for _ in 0..<5 {
             try Data("bad database".utf8).write(to: url)
             try invoke(payload())
-            let slot = base.appendingPathComponent(file + ".reserve-0")
+            let slot = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix(file + ".queued-") })
             try FileManager.default.moveItem(at: slot, to: base.appendingPathComponent(file + ".tmp-" + UUID().uuidString))
             let partial = base.appendingPathComponent(file + ".tmp-" + UUID().uuidString)
             try Data("{".utf8).write(to: partial)

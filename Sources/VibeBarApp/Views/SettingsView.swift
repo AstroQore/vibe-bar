@@ -165,6 +165,7 @@ struct SettingsView: View {
     private let costRetentionOptions = CostDataSettings.retentionOptions
     @State private var confirmCostDataClear = false
     @State private var costDataClearResult: Bool?
+    @State private var changingCostPrivacy = false
     @State private var costRecoveryWarnings: Set<CostUsageScanCache.RecoveryWarning> = []
 
     private var costRecoveryNotice: some View {
@@ -380,7 +381,19 @@ struct SettingsView: View {
                         Text(L10n.Settings.keepHistoryDetail)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Toggle(L10n.Settings.privacyMode, isOn: $settingsStore.settings.costData.privacyModeEnabled)
+                        Toggle(L10n.Settings.privacyMode, isOn: Binding(
+                            get: { settingsStore.settings.costData.privacyModeEnabled },
+                            set: { enabled in
+                                changingCostPrivacy = true
+                                costDataClearResult = nil
+                                Task {
+                                    let completed = await environment.setCostPrivacy(enabled)
+                                    if !completed { costDataClearResult = false }
+                                    changingCostPrivacy = false
+                                }
+                            }
+                        ))
+                        .disabled(changingCostPrivacy)
                         if !settingsStore.settings.costData.privacyModeEnabled, !costRecoveryWarnings.isEmpty {
                             costRecoveryNotice
                         }
