@@ -715,6 +715,62 @@ extension DeviceSyncQueryTests {
 }
 
 extension DeviceSyncQueryTests {
+    @MainActor
+    func testCustomExpirationRetryAndEarlyHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let mark = try await store.usageSummaryReadMark()
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let subjects = UsageDeviceSelection.devices([UPF.macA, UPF.macB])
+        func make(_ full: UsageSummaryInput.Full, excluding: Set<String> = []) -> AdoptedUsage {
+            let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)],
+                                  full: [UPF.macA: full, UPF.macB: full])
+            let row = UsageSummaryDay(scope: "device", subject: UPF.macA, tool: .codex,
+                                      day: UPF.day, micros: 5, tokens: 5)
+            var adopted = AdoptedUsage(digest: UUID().uuidString, days: [row], states: [])
+            adopted.selection = .init(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]),
+                excludingEarly: excluding)
+            return adopted
+        }
+        let fixture = make(.init(costCoverage: true, tokenCoverage: true), excluding: [UPF.macA])
+        let excluded = try await Task.detached {
+            var filtered = fixture
+            try filtered.attachSelection(fixture.selection, excludingEarly: [UPF.macA])
+            return filtered
+        }.value
+        XCTAssertTrue(try excluded.rows(.devices([UPF.macA]), local: "").isEmpty)
+        XCTAssertNil(excluded.contribution(now: now, calendar: .current).snapshots[UPF.macA]?[.codex])
+
+        let old = make(.init(costCoverage: true, tokenCoverage: true,
+            costDays: [UPF.cost("2024-01-01", tokens: 5, micros: 5), UPF.cost(tokens: 2, micros: 2)]))
+        let expired = await Task.detached { () -> Bool in
+            do { _ = try old.rows(subjects, local: ""); return false }
+            catch let error as SyncProtocolError { return error.code == "usage_custom_history_expired" }
+            catch { return false }
+        }.value
+        XCTAssertTrue(expired)
+        let recent = try await Task.detached {
+            try old.rows(subjects, local: "", range: UPF.day...UPF.day)
+        }.value
+        XCTAssertEqual(recent.first?.tokens, 4)
+        service.setRemoteSnapshots([:], contribution: old.contribution(now: now, calendar: .current), excluding: [])
+        let incomplete = await service.deviceScopedSnapshot(for: .codex, devices: subjects, localID: nil, now: now)
+        XCTAssertNil(incomplete)
+
+        let broken = make(.init(costCoverage: true, tokenCoverage: true,
+            costDays: [UPF.cost(tokens: SyncCostAuthority.limit, micros: 0)]))
+        service.setRemoteSnapshots([:], contribution: broken.contribution(now: now, calendar: .current), excluding: [])
+        let count = service.selectionProjectionCount
+        for _ in 0..<2 {
+            let failed = await service.deviceScopedSnapshot(for: .codex, devices: subjects, localID: nil, now: now)
+            XCTAssertNil(failed)
+        }
+        XCTAssertEqual(service.selectionProjectionCount, count + 2)
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

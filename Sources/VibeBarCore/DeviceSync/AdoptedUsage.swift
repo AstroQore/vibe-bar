@@ -26,7 +26,8 @@ struct AdoptedUsage: Equatable, Sendable {
     var selection: SelectionInput?
     let digest: String
     let group: [UsageSummaryDay]
-    let devices: [String: [UsageSummaryDay]]
+    private(set) var devices: [String: [UsageSummaryDay]]
+    private(set) var expiredByDevice: [String: [String]] = [:]
     let states: [UsageSummaryState]
     let hidden: Set<String>
     let aliases: [String: String]
@@ -73,16 +74,45 @@ struct AdoptedUsage: Equatable, Sendable {
             if let subject = day.subject { cards[subject, default: []].append(day) }
         }
         for (writer, subject) in aliases {
-            if let earlier = cards.removeValue(forKey: writer) { cards[subject, default: []] += earlier }
+            guard let earlier = cards.removeValue(forKey: writer) else { continue }
+            // A frozen writer record survives a later bind byte for byte.
+            // Prefer the subject for the same finalized tool and day.
+            let covered = Set((cards[subject] ?? []).map { $0.tool.rawValue + "/" + $0.day })
+            cards[subject, default: []] += earlier.filter {
+                $0.final == nil || !covered.contains($0.tool.rawValue + "/" + $0.day)
+            }
         }
         for subject in hidden { cards[subject] = nil }
         devices = cards
     }
 
-    func rows(_ selection: UsageDeviceSelection, local: String) throws -> [UsageSummaryDay] {
+    // Called once on the sync engine, never while rendering a card.
+    mutating func attachSelection(_ input: SelectionInput?, excludingEarly: Set<String>) throws {
+        selection = input
+        for owner in excludingEarly where !hidden.contains(owner) {
+            guard let input else { devices[owner] = nil; continue }
+            let projected = try input.project([owner])
+            expiredByDevice[owner] = projected.expiredDays
+            devices[owner] = projected.days.map { day in
+                var row = day
+                row.scope = "device"
+                row.subject = owner
+                return row
+            }
+        }
+    }
+
+    func rows(_ selection: UsageDeviceSelection, local: String,
+              range: ClosedRange<String>? = nil) throws -> [UsageSummaryDay] {
+        func requireAvailable(_ days: [String]) throws {
+            if days.contains(where: { range?.contains($0) ?? true }) {
+                throw SyncProtocolError("usage_custom_history_expired")
+            }
+        }
         switch selection {
         case .all:
             guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
+            try requireAvailable(expired)
             return group
         case .local: return []
         case .devices(let ids):
@@ -92,9 +122,13 @@ struct AdoptedUsage: Equatable, Sendable {
                 guard let selection = self.selection else {
                     throw SyncProtocolError("usage_custom_projection_required")
                 }
-                return try selection.project(selected).days
+                let result = try selection.project(selected)
+                try requireAvailable(result.expiredDays)
+                return result.days
             }
-            return selected.first.flatMap { devices[$0] } ?? []
+            guard let id = selected.first else { return [] }
+            try requireAvailable(expiredByDevice[id] ?? [])
+            return devices[id] ?? []
         }
     }
 
@@ -135,8 +169,8 @@ struct AdoptedUsage: Equatable, Sendable {
                 replacements[binding.via] = Date(timeIntervalSince1970: Double(binding.start))
             }
         }
-        var contribution = DeviceSyncCostContribution(snapshots: devices.mapValues(snapshots), replacements: replacements,
-            publishedTotal: snapshots(group), publishedTokenDays: tokens)
+        var contribution = DeviceSyncCostContribution(snapshots: devices.filter { expiredByDevice[$0.key]?.isEmpty != false }.mapValues(snapshots), replacements: replacements,
+            publishedTotal: expired.isEmpty ? snapshots(group) : [:], publishedTokenDays: expired.isEmpty ? tokens : [:])
         contribution.adopted = self
         return contribution
     }
@@ -194,7 +228,7 @@ extension DeviceSyncEngine {
         }
         var adopted = AdoptedUsage(digest: accepted.manifest.digest, days: days,
                                 states: states, hidden: hidden, custom: custom, status: read?.status ?? .updating)
-        adopted.selection = selection
+        try adopted.attachSelection(selection, excludingEarly: preferences.excludedLegacyDevices)
         return adopted
     }
 

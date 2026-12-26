@@ -258,6 +258,8 @@ public final class CostUsageService: ObservableObject {
             }
             var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
             overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
+            overview.expiredDays = adoptedUsage?.expired ?? []
+            overview.expiredDeviceDays = adoptedUsage?.expiredByDevice ?? [:]
             return overview
         }
         devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
@@ -300,6 +302,7 @@ public final class CostUsageService: ObservableObject {
     private var adoptedUsage: AdoptedUsage?
     private var adoptionGeneration: UInt64 = 0
     private struct SelectionCache {
+        let id: UUID
         let subjects: Set<String>
         let day: Date
         let calendar: Calendar
@@ -310,8 +313,9 @@ public final class CostUsageService: ObservableObject {
     private actor SelectionWorker {
         func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
                      now: Date, calendar: Calendar) -> [ToolType: CostSnapshot]? {
-            guard !Task.isCancelled, let rows = try? selection.project(subjects).days, !Task.isCancelled else { return nil }
-            return AdoptedUsage(digest: digest, days: rows, states: [])
+            guard !Task.isCancelled, let result = try? selection.project(subjects), result.expiredDays.isEmpty,
+                  !Task.isCancelled else { return nil }
+            return AdoptedUsage(digest: digest, days: result.days, states: [])
                 .contribution(now: now, calendar: calendar).publishedTotal
         }
     }
@@ -338,9 +342,11 @@ public final class CostUsageService: ObservableObject {
             task = Task.detached(priority: .userInitiated) {
                 await worker.project(selection, subjects: subjects, digest: digest, now: now, calendar: calendar)
             }
-            selectionCache = SelectionCache(subjects: subjects, day: day, calendar: calendar, task: task)
+            selectionCache = SelectionCache(id: UUID(), subjects: subjects, day: day, calendar: calendar, task: task)
         }
+        let id = selectionCache?.id
         let result = await task.value
+        if result == nil, selectionCache?.id == id { selectionCache = nil }
         guard generation == adoptionGeneration, !costDataSettingsProvider().privacyModeEnabled else { return nil }
         return result
     }

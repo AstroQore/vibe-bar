@@ -1273,7 +1273,8 @@ public actor UsageEventLedger: CostUsageEventSink {
             let last = dayString(for: filter.range.end.addingTimeInterval(-0.000_001))
             let tools = Self.floorCheckTools(tools: filter.tools, harnesses: filter.harnesses)
             let models = filter.models.map(Set.init)
-            return try adopted.rows(filter.devices, local: scope.localDevice).compactMap { row in
+            guard first <= last else { return [] }
+            return try adopted.rows(filter.devices, local: scope.localDevice, range: first...last).compactMap { row in
                 guard row.day >= first, row.day <= last, tools?.contains(row.tool) != false else { return nil }
                 let attributed = row.models.filter { models?.contains($0.name) != false }.map {
                     SyncCostAuthority.ModelDay(name: $0.name, tokens: $0.tokens, micros: $0.micros)

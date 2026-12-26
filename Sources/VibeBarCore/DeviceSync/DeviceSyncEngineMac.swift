@@ -49,19 +49,17 @@ extension DeviceSyncEngine {
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty || prepareAuthority else { return (nil, false) }
         var bounds: UsageAuthorityBounds?
-        if legacyUsageEnabled, try await store.metadata("usage_summary_adopted") == .string(current.workspace) {
-            let state = try await usageDecisionState(current, now: Int64(now.timeIntervalSince1970), allowMissingAccepted: true)
-            bounds = UsageAuthorityBounds(state.resolved)
+        if legacyUsageEnabled {
+            let accepted = try await store.acceptedUsageSummary(workspace: current.workspace)
+            let recovery = try await store.usageAdoptionRecoveryRequired(workspace: current.workspace, result: accepted)
+            if accepted != nil || recovery {
+                let state = try await usageDecisionState(current, now: Int64(now.timeIntervalSince1970), allowMissingAccepted: true)
+                bounds = UsageAuthorityBounds(state.resolved)
+            }
         }
         let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
                                                       floors: floors, now: now, recordAuthorityRetention: prepareAuthority, bounds: bounds)
-        // A single member can have an accepted result or recovery pins
-        // even when the separate adoption marker has been lost.
-        if peers.isEmpty && bounds == nil {
-            let accepted = try await store.acceptedUsageSummary(workspace: current.workspace)
-            let recovery = try await store.usageAdoptionRecoveryRequired(workspace: current.workspace, result: accepted)
-            guard accepted != nil || recovery else { return (nil, changed) }
-        }
+        guard !peers.isEmpty || bounds != nil else { return (nil, changed) }
         let published = try await store.usesPublishedUsage(local: current.device)
         let revoked = Set(latest.devices.values.filter { !$0.active }.map(\.id))
         return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
