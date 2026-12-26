@@ -27,8 +27,26 @@ struct ConsoleCreditHTTP: Sendable {
         _ url: URL, provider: Provider, headers: [String: String], referer: String? = nil,
         parse: (Data) throws(APICreditReadFailure) -> Value
     ) async throws(APICreditReadFailure) -> Value {
+        try await load(url, body: nil, provider: provider, headers: headers, referer: referer, parse: parse)
+    }
+
+    func post<Value>(
+        _ url: URL, json body: Data, provider: Provider, headers: [String: String],
+        parse: (Data) throws(APICreditReadFailure) -> Value
+    ) async throws(APICreditReadFailure) -> Value {
+        try await load(url, body: body, provider: provider, headers: headers, referer: nil, parse: parse)
+    }
+
+    private func load<Value>(
+        _ url: URL, body: Data?, provider: Provider, headers: [String: String], referer: String?,
+        parse: (Data) throws(APICreditReadFailure) -> Value
+    ) async throws(APICreditReadFailure) -> Value {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = "GET"
+        request.httpMethod = body == nil ? "GET" : "POST"
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         for (name, value) in headers {

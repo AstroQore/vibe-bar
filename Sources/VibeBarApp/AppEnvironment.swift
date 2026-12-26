@@ -500,9 +500,9 @@ final class AppEnvironment: ObservableObject {
             .store(in: &cancellables)
 
         settings.$settings
-            .map(\.enabledConsoleCredits)
+            .map { [$0.enabledConsoleCredits, $0.readableConsoleCredits] }
             .removeDuplicates()
-            .sink { [weak self] enabled in self?.applyConsoleCreditSettings(enabled) }
+            .sink { [weak self] sets in self?.applyConsoleCreditSettings(enabled: sets[0], readable: sets[1]) }
             .store(in: &cancellables)
 
         quotaAlerts.install()

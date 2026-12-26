@@ -250,7 +250,7 @@ public actor GrokOAuthTokenRefresher {
         return now.addingTimeInterval(3_600)
     }
 
-    private static func jwtExpiry(_ token: String) -> Date? {
+    static func jwtExpiry(_ token: String) -> Date? {
         let parts = token.split(separator: ".")
         guard parts.count == 3 else { return nil }
         var payload = String(parts[1])

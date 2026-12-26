@@ -11,13 +11,11 @@ private enum ConsoleSignIn {
 }
 
 private extension ConsoleCreditProvider {
-    /// OpenAI Platform keeps its session in the browser's localStorage, which
-    /// nothing here reads yet. Its browser import plugs in by adding
-    /// `.browserImport` here and a stored credential for
-    /// `OpenAIConsoleCreditReader` to read; this view needs no other change.
+    /// In the order they are offered. Pasting is OpenAI's fallback, for a
+    /// browser whose localStorage cannot be read.
     var signIns: [ConsoleSignIn] {
         switch self {
-        case .openAI: [.pastedToken]
+        case .openAI: [.browserImport, .pastedToken]
         case .anthropic: [.browserImport]
         }
     }
@@ -28,6 +26,7 @@ struct ConsoleCreditControls: View {
     let provider: ConsoleCreditProvider
 
     @EnvironmentObject private var environment: AppEnvironment
+    @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
         let isRefreshing = environment.consoleCreditTasks[provider] != nil
@@ -38,20 +37,29 @@ struct ConsoleCreditControls: View {
                     OpenAIPlatformTokenField()
                 case .browserImport:
                     Button {
-                        environment.refreshConsoleCredits(provider, allowKeychainPrompt: true)
+                        environment.refreshConsoleCredits(provider, importingFromBrowser: true)
                     } label: {
                         Label(L10n.Onboarding.Cookies.importFromBrowser, systemImage: "safari")
                     }
-                    .disabled(isRefreshing)
+                    .disabled(isRefreshing || !settingsStore.settings.readableConsoleCredits.contains(provider))
                 }
             }
             if isRefreshing {
                 ProgressView().controlSize(.small)
             } else if let failure = environment.consoleCreditReadings[provider]?.failure {
-                consoleCreditCaption(consoleCreditFailureMessage(failure))
+                consoleCreditCaption(message(for: failure))
             }
         }
         .disabled(DemoMode.isEnabled)
+    }
+
+    private func message(for failure: APICreditReadFailure) -> String {
+        switch (provider, failure) {
+        case (.openAI, .noCredential), (.openAI, .sessionExpired):
+            L10n.Settings.Cookies.Import.noSession(site: OpenAIConsoleCredentialStore.site)
+        default:
+            consoleCreditFailureMessage(failure)
+        }
     }
 }
 

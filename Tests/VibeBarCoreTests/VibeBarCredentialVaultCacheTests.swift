@@ -114,6 +114,27 @@ final class VibeBarCredentialVaultCacheTests: XCTestCase {
         }
     }
 
+    func testImportedOpenAISessionKeepsItsOrganizationUntilAnotherTokenIsPasted() throws {
+        let fake = try FakeKeychain(entries: [entry("other", "fixture-other")])
+        try VibeBarCredentialVault.withBackendForTesting(fake.backend) {
+            let imported = OpenAIConsoleSession(token: "sess-imported", organization: "org-fixture", isImported: true)
+            try OpenAIConsoleCredentialStore.write(imported)
+            VibeBarCredentialVault.invalidateCache()
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.readSession(), imported)
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.read(), "sess-imported")
+
+            try OpenAIConsoleCredentialStore.write("sess-pasted")
+            XCTAssertEqual(try OpenAIConsoleCredentialStore.readSession(), OpenAIConsoleSession(token: "sess-pasted"))
+
+            try OpenAIConsoleCredentialStore.write(imported)
+            try OpenAIConsoleCredentialStore.clear()
+            XCTAssertThrowsError(try OpenAIConsoleCredentialStore.readSession())
+            XCTAssertThrowsError(try VibeBarCredentialVault.readString(
+                service: "com.astroqore.VibeBar.console-credits", account: "openai-platform-import"
+            ))
+        }
+    }
+
     func testReadsAfterInvalidationDecodeTheVaultOnce() throws {
         let keychain = try FakeKeychain(entries: [entry("museAgent", "m"), entry("devin", "d"), entry("cursor", "c")])
         try VibeBarCredentialVault.withBackendForTesting(keychain.backend) {
