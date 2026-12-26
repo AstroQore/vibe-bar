@@ -363,6 +363,39 @@ final class SourceReplacementTests: XCTestCase {
         }
     }
 
+    func testCloudSourceEmptyPruneAndRebuildMargin() async throws {
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        for desktop in [false, true] {
+            let (ledger, directory) = try await pendingRebuildLedger(
+                "CloudMargin", tool: .grok, floor: now, rollups: []
+            )
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try await ledger.rollupAndPrune(now: now.addingTimeInterval(40 * 86400), retentionDays: 0)
+            let window = try await ledger.cloudWindow(account: "one", now: now, retentionDays: 90)
+            let range = try XCTUnwrap(window.ranges.first)
+            let events = try [1, 2, 3].map { offset in
+                let data = Data(CursorCostUsageFetcherTests.billingRow(
+                    "editor-\(offset)", "cursor", at: 1_900_000_000 - offset * 86400
+                ).utf8)
+                let row = try JSONDecoder().decode(CursorBillingItemsPage.Item.self, from: data)
+                return try XCTUnwrap(CursorCloudEvent(row, account: window.account, range: range, clock: .init()))
+            }
+            let added = try await ledger.commitCloud(events, window: window)
+            XCTAssertEqual(added, 3)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_events"), [["0"]])
+            let source = desktop ? "grok-desktop-v1-fixture" : "grok-s1"
+            var local = batch(.grok, path: "/g/s1/updates.jsonl", size: 1, sourceKey: source, [
+                event(events[1].date, input: 20, model: "grok-build", messageId: "t1", sourceKey: source)
+            ])
+            local.desktopQueue = desktop
+            try await ledger.ingest(local)
+            await ledger.scanPassFinished(tool: .grok, complete: true)
+            let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+            XCTAssertEqual(summary.freshInput, desktop ? 20 : 22)
+            XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM cursor_cloud_ids"), [[desktop ? "0" : "2"]])
+        }
+    }
+
     func testCloudSourceRebuild() async throws {
         let now = Date(timeIntervalSince1970: 1_900_000_000)
         let at = now.addingTimeInterval(-100)

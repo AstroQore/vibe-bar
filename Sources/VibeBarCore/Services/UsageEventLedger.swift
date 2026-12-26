@@ -2875,10 +2875,11 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // A staged identity can supersede a desktop stop only when
                 // its day is actually published by this transaction.
                 if tool == .grok {
-                    if try scalarText("""
-                        SELECT day FROM usage_rollup_rebuild WHERE tool=? AND day=? AND requests>0 LIMIT 1
-                        """, [toolBinding, .text(day)]) != nil {
-                        try displaceCloud(day: day, legacy: false, desktop: false)
+                    if let hasDesktop = try scalarText("""
+                        SELECT MAX(source_key GLOB 'grok-desktop-v1-*')
+                        FROM usage_rollup_rebuild WHERE tool=? AND day=? AND requests>0
+                        """, [toolBinding, .text(day)]) {
+                        try displaceCloud(day: day, legacy: false, desktop: hasDesktop == "1")
                     }
                     try run("""
                         INSERT OR REPLACE INTO grok_cli_turns(source, owner, day)
@@ -3076,9 +3077,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 if try isRollupRebuildPending(tool) { continue }
                 try advanceFloor(Self.floorKeyPrefix + tool.rawValue, to: floorTarget)
             }
-            if try scalarText("SELECT day FROM cursor_cloud_ids LIMIT 1", []) != nil {
-                try advanceFloor(CursorCloud.floorKey, to: floorTarget)
-            }
+            // The fetch window can reach arbitrarily far back even on a
+            // first import or after the last cloud share was displaced.
+            try advanceFloor(CursorCloud.floorKey, to: floorTarget)
             try execute("COMMIT")
             // Rows moved between the two tables and retention may have
             // dropped the oldest day outright: `earliestUsageDate`, the model
@@ -5762,8 +5763,11 @@ extension UsageEventLedger {
 
         // The newest floor across tools: past it every tool still has detail.
         facts.detailFloorDay = try scalarText(
-            "SELECT MAX(value) FROM ledger_meta WHERE key LIKE ?",
-            [.text(Self.floorKeyPrefix + "%")]
+            """
+            SELECT MAX(value) FROM ledger_meta WHERE key LIKE ?
+              AND (key<>? OR EXISTS(SELECT 1 FROM usage_daily_rollups WHERE \(CursorCloud.rows)))
+            """,
+            [.text(Self.floorKeyPrefix + "%"), .text(CursorCloud.floorKey)]
         )
         return facts
     }
