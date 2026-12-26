@@ -207,8 +207,8 @@ struct MiniQuotaWindowView: View {
     /// A live `groupTitle` marks an L3 quota group — unless it merely repeats
     /// the bucket's own SubProvider name (Cursor's `grok_bot_weekly` carries
     /// "Grok Bot"), in which case the SubProvider row already says it and the
-    /// bucket is a flat primary cell: SpaceXAI → Grok Bot → Weekly, not
-    /// SpaceXAI → Grok Bot → Grok Bot → Weekly.
+    /// bucket is a flat primary cell: SpaceXSI → Grok Bot → Weekly, not
+    /// SpaceXSI → Grok Bot → Grok Bot → Weekly.
     static func hasQuotaGroup(_ bucket: QuotaBucket?, tool: ToolType, bucketId: String) -> Bool {
         guard let group = bucket?.groupTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
               !group.isEmpty
