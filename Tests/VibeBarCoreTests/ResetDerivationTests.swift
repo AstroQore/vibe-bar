@@ -370,6 +370,75 @@ final class ResetDerivationTests: XCTestCase {
         }
     }
 
+    func testCheckpointReplayMatchesBatchWithLateReturns() async throws {
+        for seed in 1...20 {
+            let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+            var store = SubscriptionHistoryStore(fileURL: file)
+            var state = UInt64(seed)
+            func random(_ n: Int) -> Int {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return Int(state >> 32) % n
+            }
+            let peak = Double(30 + random(40))
+            let late = (100 + random(44)) * 3600
+            var series: [Observation] = [(0, peak, week)]
+            for i in 0...9 {
+                series.append(((i + 1) * 300, Double(i), week))
+            }
+            series += [(76 * 3600, 10, week), (98 * 3600, 11, week),
+                       (late, peak, week), (late + 300, peak, week)]
+            let rows = series.map { row($0, window: week, tool: .antigravity) }
+            for r in rows {
+                await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+                await store.flushPendingWrites()
+                if r.at == at(98 * 3600) {
+                    await store.closeReadingJournal()
+                    let journal = ResetReadingJournal(history: file)
+                    journal.load()
+                    XCTAssertEqual(journal.rows[r.key]?.first?.at, at(76 * 3600))
+                    journal.closeDatabase()
+                    store = SubscriptionHistoryStore(fileURL: file)
+                }
+            }
+            await store.closeReadingJournal()
+            let actual = await SubscriptionHistoryStore(fileURL: file).allSamples()
+            let batch = SubscriptionHistoryStore.derive(seed: nil, readings: rows, receipts: [])
+            XCTAssertEqual(actual, batch, "seed \(seed)")
+            XCTAssertEqual(batch.count, 2)
+        }
+    }
+
+    func testCheckpointReplayMatchesBatchWithJitter() async throws {
+        for seed in 1...20 {
+            var state = UInt64(seed)
+            func random(_ n: Int) -> Int {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return Int(state >> 32) % n
+            }
+            let peak = Double(30 + random(40))
+            let jitter = Double(1 + random(15)) / 10
+            let poll = 60 + random(240)
+            for crosses in [true, false] {
+                let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+                let store = SubscriptionHistoryStore(fileURL: file)
+                var values = [peak, 0, peak * 0.3, peak * 0.7, peak, peak - jitter]
+                values += crosses ? [peak + 6, peak + 9] : [peak + jitter, peak - jitter]
+                var series: [Observation] = values.enumerated().map { ($0.offset * poll, $0.element, week) }
+                series += [(76 * 3600, peak + 10, week), (98 * 3600, peak + 11, week)]
+                let rows = series.map { row($0, window: week, tool: .antigravity) }
+                for r in rows {
+                    await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+                    await store.flushPendingWrites()
+                }
+                await store.closeReadingJournal()
+                let actual = await SubscriptionHistoryStore(fileURL: file).allSamples()
+                let batch = SubscriptionHistoryStore.derive(seed: nil, readings: rows, receipts: [])
+                XCTAssertEqual(batch.count, crosses ? 2 : 1, "seed \(seed)")
+                XCTAssertEqual(actual, batch, "seed \(seed), crosses \(crosses)")
+            }
+        }
+    }
+
     func testCheckpointReplayMatchesBatch() async throws {
         for seed in 1...300 {
             var state = UInt64(seed)
@@ -423,6 +492,26 @@ final class ResetDerivationTests: XCTestCase {
                 rows.append(r)
                 await store.observe(quota(r, credits: events), now: r.at, retentionDays: 3650, pollSeconds: poll)
                 await store.flushPendingWrites()
+            }
+            // Preserve each original random stream and exercise rapid reuse
+            // in a fresh window on a subset of lanes before reopening.
+            if seed.isMultiple(of: 3) {
+                t = max(t + poll, end)
+                end = t + window
+                let peak = 24 + random(40)
+                let shapes = [
+                    [peak, 0, peak / 2 + 1, peak * 2 / 3, peak * 4 / 5, peak, peak + 5],
+                    [peak, 0, 0, 0, peak / 3, peak, peak, peak],
+                    [peak, 0, peak / 2, peak, peak, peak]
+                ]
+                for value in shapes[(seed / 3) % shapes.count] {
+                    var r = row((t, Double(value), end), window: window, tool: .antigravity)
+                    r.pollSeconds = poll
+                    rows.append(r)
+                    await store.observe(quota(r, credits: events), now: r.at, retentionDays: 3650, pollSeconds: poll)
+                    await store.flushPendingWrites()
+                    t += poll
+                }
             }
             let batch = SubscriptionHistoryStore.derive(seed: nil, readings: rows, receipts: events)
             let actual = await SubscriptionHistoryStore(fileURL: file).allSamples()
@@ -518,6 +607,35 @@ extension ResetDerivationTests {
                          tool: ToolType = .antigravity) -> [SubscriptionWindowSample] {
         SubscriptionHistoryStore.derive(seed: nil, readings: values.map { row($0, window: window, tool: tool) },
             receipts: events.map { ResetCreditEvent(id: String($0), occurredAt: at($0)) })
+    }
+
+    func testAntigravityRapidReuseOnUnchangedDeadline() {
+        let cases: [(Int, Int, [Double])] = [
+            (300, week, [31, 0, 14, 20, 26, 31, 36]),
+            (300, week, [31, 0, 17, 17.2, 20, 24]),
+            (300, week, [23.4, 0, 12, 14, 16, 18, 20]),
+            (1800, 18000, [31, 0, 17, 20, 24, 28])
+        ]
+        for (poll, window, values) in cases {
+            let cycles = project(values.enumerated().map { ($0.offset * poll, $0.element, window) }, window: window)
+            XCTAssertEqual(cycles.compactMap(\.completedAt), [at(poll)])
+            XCTAssertEqual(cycles.first?.resetDetails?.nextUsedPercent, 0)
+            XCTAssertEqual(cycles.map(\.peakUsedPercent), [values[0], values.last!])
+        }
+    }
+
+    func testAntigravityReturnsOnUnchangedDeadline() {
+        let cases: [(Int, [Double])] = [
+            (300, [31, 31, 0, 31, 31]), (300, [31, 0, 0, 31]),
+            (300, [8, 7.5, 3.1, 4.1, 5.6, 7.0]), (300, [31, 0, 31, 0, 31]),
+            (300, [31, 0, 27, 27, 31]),
+            (1800, [31, 0, 0, 31, 31]), (1800, [31, 0, 1, 29, 31])
+        ]
+        for (poll, values) in cases {
+            let cycles = project(values.enumerated().map { ($0.offset * poll, $0.element, 18000) }, window: 18000)
+            XCTAssertEqual(cycles.count, 1, "\(values)")
+            XCTAssertNil(cycles.last?.estimatePaused)
+        }
     }
 
     func testBriefSameAnchorDips() {
@@ -767,6 +885,126 @@ extension ResetDerivationTests {
 }
 
 extension ResetDerivationTests {
+    func testSameDeadlineReturnCutoff() {
+        let prefix: [Observation] = [(0, 31, a), (300, 0, a), (600, 12, a), (5640, 31, a)]
+        XCTAssertEqual(project(prefix + [(5700, 31, a)]).count, 1)
+        XCTAssertEqual(project(prefix + [(5701, 31, a)]).count, 2)
+        XCTAssertEqual(project(prefix + [(5700, 31, a), (5701, 36, a)]).count, 1)
+    }
+
+    func testDelayedSameDeadlineReturns() {
+        for values in [[31,0,0,0,12,31,31,31], [31,0,14,31,31,31],
+                       [31,0,0,0,0,0,0,0,0,0,0,12,31,31]] {
+            let cycles = project(values.enumerated().map { ($0.offset * 300, Double($0.element), a) })
+            XCTAssertEqual(cycles.count, 1, "\(values)")
+        }
+    }
+
+    func testSameDeadlineReturnDurationAndPassThrough() {
+        let prefix: [Observation] = [(0, 31, a), (300, 0, a), (600, 14, a), (900, 22, a), (1200, 29, a)]
+        XCTAssertEqual(project(prefix + [(1259, 31, a)]).count, 2)
+        XCTAssertEqual(project(prefix + [(1260, 31, a)]).count, 1)
+        XCTAssertEqual(project(prefix + [(1260, 31, a), (1320, 36, a)]).count, 2)
+    }
+
+    func testSameDeadlineJitteredClimbAndReturns() {
+        let cases: [([Double], Int)] = [
+            ([31, 0, 9, 15, 22, 28, 30.5, 29.8, 33, 37, 41], 2),
+            ([31, 0, 0, 12, 31, 31, 31], 1),
+            ([31, 0, 14, 31, 30.6, 31.2, 30.9], 1)
+        ]
+        for (values, count) in cases {
+            XCTAssertEqual(project(values.enumerated().map { ($0.offset * 300, $0.element, a) }).count,
+                           count, "\(values)")
+        }
+    }
+
+    private func checkRewind(_ prefix: [Observation], correction: Observation, window: Int = 604800,
+                             removed: [Observation] = [], tool: ToolType = .antigravity,
+                             advance: Int = 3 * 86400 + 14400) async throws {
+        let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+        let store = SubscriptionHistoryStore(fileURL: file)
+        // Move the checkpoint past the boundary, retaining its predecessor in the overlap.
+        for value in prefix + removed + [(14400, 6, correction.2), (advance, 7, correction.2)] {
+            let r = row(value, window: window, tool: tool)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            await store.flushPendingWrites()
+        }
+        let r = row(correction, window: window, tool: tool)
+        await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+        let expected = project(prefix + [correction], window: window, tool: tool)
+        XCTAssertEqual(expected.count, 2)
+        let live = await store.allSamples()
+        XCTAssertEqual(live, expected)
+        let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(recovered, expected)
+        await store.flushPendingWrites()
+        let saved = await SubscriptionHistoryStore(fileURL: file).allSamples()
+        XCTAssertEqual(saved, expected)
+    }
+
+    func testRewindPreservesCompactedPredecessorPeak() async throws {
+        try await checkRewind([(-7200, 45, 0), (-300, 40, 0), (0, 0, week)],
+                              correction: (3600, 2, week), tool: .codex, advance: 95 * 3600)
+    }
+
+    func testRewindRestoresCompactedPeakUnderRemovedConflict() async throws {
+        try await checkRewind([(-7200, 45, 300), (0, 31, 300), (300, 0, b), (600, 1, b)],
+                              correction: (900, 2, b), removed: [(5400, 95, 300)], advance: 95 * 3600)
+    }
+
+    func testRewindDropsPostCloseConflictPeak() async throws {
+        try await checkRewind([(-300, 35, 300), (0, 31, 300), (300, 0, b), (600, 1, b)],
+                              correction: (900, 2, b), removed: [(5400, 95, 300)])
+    }
+
+    func testRewindUndatedBoundary() async throws {
+        try await checkRewind([(0, 70, 300), (300, 0, nil), (600, 0, nil)], correction: (9000, 0, nil))
+    }
+
+    func testRewindCorroboratedDip() async throws {
+        try await checkRewind([(0, 31, a), (300, 0, a), (600, 31, a), (900, 31, a),
+                               (1200, 0, b), (1800, 1, b), (2400, 2, b), (3000, 3, b),
+                               (3600, 4, b), (4200, 5, b)], correction: (9000, 5, b))
+    }
+
+    func testRewindPausedSuccessor() async throws {
+        try await checkRewind([(-24000, 70, -18000), (300, 1, 12000), (600, 2, 12000)],
+                              correction: (9000, 3, 12000), window: 18000)
+    }
+
+    func testClockRewindKeepsRetainedPrefix() async throws {
+        for correction in [9000, 14400] {
+            let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
+            let store = SubscriptionHistoryStore(fileURL: file)
+            // The final read advances the 72-hour cut to 14400. The overlap
+            // still contains the start of this open cycle.
+            var values: [Observation] = [(0, 42, a), (3600, 44, a), (14400, 41, a),
+                                         (21600, 50, a), (3 * 86400 + 14400, 60, a)]
+            // At equality also exercise a frozen predecessor whose closing
+            // observation supplies the first reading of the open cycle.
+            if correction == 14400 { values.insert((-300, 90, 0), at: 0) }
+            for value in values {
+                let r = row(value, window: week, tool: .codex)
+                await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+                await store.flushPendingWrites()
+            }
+            let r = row((correction, 41, a), window: week, tool: .codex)
+            await store.observe(quota(r, credits: []), now: r.at, retentionDays: 3650)
+            let live = await store.allSamples()
+            XCTAssertEqual(live.compactMap(\.completedAt), correction == 14400 ? [at(0)] : [])
+            XCTAssertEqual(live.last?.firstSeenAt, at(0))
+            XCTAssertEqual(live.last?.observationCount, 3)
+            XCTAssertEqual(live.last?.peakUsedPercent, 44)
+            XCTAssertEqual(live.last?.lastSeenAt, r.at)
+            let recovered = await SubscriptionHistoryStore(fileURL: file).allSamples()
+            XCTAssertEqual(recovered, live)
+            await store.flushPendingWrites()
+            let saved = await SubscriptionHistoryStore(fileURL: file).allSamples()
+            XCTAssertEqual(saved, live)
+        }
+    }
+
     func testClockRewindsPastCompactedSeed() async throws {
         let file = try makeTemporaryVibeBarHome().appendingPathComponent("history.json")
         let store = SubscriptionHistoryStore(fileURL: file)
