@@ -90,7 +90,7 @@ final class CursorServiceStatusTests: XCTestCase {
     }
 
     /// Grok Bot is published on Cursor's status page but is a first-class
-    /// SpaceXAI sub-provider here, so it must get its own group rather than
+    /// SpaceXSI sub-provider here, so it must get its own group rather than
     /// read as a Cursor feature.
     func testSpaceXAIMergeSplitsGrokBotIntoItsOwnGroup() async throws {
         let snapshot = try await cursorSnapshot()

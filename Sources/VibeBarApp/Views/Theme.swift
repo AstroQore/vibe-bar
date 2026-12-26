@@ -336,7 +336,7 @@ enum Theme {
         case .zai:         return Color(red: 0.26, green: 0.74, blue: 0.55)  // emerald
         case .minimax:     return Color(red: 0.97, green: 0.30, blue: 0.45)  // pink
         case .kimi:        return Color(red: 0.20, green: 0.20, blue: 0.20)  // ink
-        // Cursor is in the SpaceXAI family (`coreProviderRepresentative`), so
+        // Cursor is in the SpaceXSI family (`coreProviderRepresentative`), so
         // it wears that family's neutral rather than a hue of its own — which
         // also matches its real monochrome mark. Its periwinkle sat 17° from
         // AntiGravity's violet and 0° from Gemini's blue: three of the seven
@@ -398,7 +398,7 @@ enum Theme {
         )
     }
 
-    /// The SpaceXAI family's second neutral: near-ink on paper, near-paper on
+    /// The SpaceXSI family's second neutral: near-ink on paper, near-paper on
     /// ink. Far enough from `adaptiveNeutralAccent` in lightness to tell two
     /// rows of one family apart (ΔE 23 in Aqua, 17 in Dark Aqua, measured
     /// after `ProviderBrandIcon.brandAccent` lifts each to 3:1), while still

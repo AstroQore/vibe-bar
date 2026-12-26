@@ -89,7 +89,7 @@ portions is included in this repository at the local license link above.
 - Use in Vibe Bar: `Resources/ProviderIcons/ProviderIcon-xsubscription.svg` is
   the X logo taken from that project's `icons/x.svg` at release 16.35.0, with
   the viewBox padded so the mark sits in the middle 80% like the other icons.
-  It names The X Subscription on the SpaceXAI card.
+  It names The X Subscription on the SpaceXSI card.
   The OpenRouter, Xiaomi (MiMo), Warp, DeepSeek and Vercel marks use
   simplified paths from the same release, fitted to square viewBoxes.
 - License: [CC0 1.0](Resources/ThirdPartyLicenses/SimpleIcons.txt)

@@ -587,7 +587,7 @@ private struct OverviewSwitchIcon: View {
         // they aren't single-provider tabs.
         //
         // The strip labels L1 companies, so it draws L1 marks:
-        // `CompanyBrandIconView` gives Anthropic, Google AI, SpaceXAI and Meta AI
+        // `CompanyBrandIconView` gives Anthropic, Google AI, SpaceXSI and Meta AI
         // their own rather than borrowing Claude's, Gemini's and Grok's.
         Group {
             switch page {
@@ -1156,7 +1156,7 @@ private struct MetaAICombinedCard: View {
     }
 }
 
-/// Overview card for the SpaceXAI provider family. Grok, Cursor, and the
+/// Overview card for the SpaceXSI provider family. Grok, Cursor, and the
 /// cloud-only Grok Bot quota are separate SubProviders in the same card.
 private struct GrokCombinedCard: View {
     let density: Theme.Density
@@ -2495,7 +2495,7 @@ struct ProviderQuotaCard: View {
     var compact: Bool = false
     /// When true, drop the outer rounded-rectangle chrome so the card can
     /// be nested inside a larger L1 company card. The combined Google AI and
-    /// SpaceXAI cards use this for their L2 SubProvider sections.
+    /// SpaceXSI cards use this for their L2 SubProvider sections.
     var embedded: Bool = false
     var includedBucketIDs: Set<String>?
     var suppressGroupTitles: Bool = false

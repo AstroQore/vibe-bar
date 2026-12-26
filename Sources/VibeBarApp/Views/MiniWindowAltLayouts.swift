@@ -270,7 +270,7 @@ struct MiniLedgerLayout: View {
     }
 
     /// L1: the company alone. The SubProvider gets its own tier below —
-    /// "SPACEXAI · CURSOR" one-liners jammed two levels into one header.
+    /// "SPACEXSI · CURSOR" one-liners jammed two levels into one header.
     private func companyHeader(for entry: MiniEntry) -> some View {
         HStack(spacing: 5) {
             Circle()

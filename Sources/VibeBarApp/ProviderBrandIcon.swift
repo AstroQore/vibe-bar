@@ -702,7 +702,7 @@ struct QuotaBrandIconView: View {
 ///
 /// Almost every harness is drawn as its own tool: Cursor gets Cursor's mark
 /// rather than xAI's, AntiGravity its own rather than Gemini's, while the
-/// chip that *groups* them still says "SpaceXAI" / "Google AI". Grok Bot is
+/// chip that *groups* them still says "SpaceXSI" / "Google AI". Grok Bot is
 /// the one harness with no tool of its own — its quota rides in on Cursor's
 /// `grok_bot_weekly` bucket — so it is resolved to its own `BrandMark`
 /// instead of borrowing the account holder's mark or Grok Build's.
