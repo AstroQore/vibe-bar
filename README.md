@@ -18,7 +18,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AstroQore/vibe-bar/releases/latest">Download</a> · <a href="#start">Quick start</a> · <a href="#tools">Supported tools</a> · <a href="#mcp">MCP</a> · <a href="#privacy">Privacy</a> · <a href="#build">Build</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://github.com/AstroQore/vibe-bar/releases/latest">Download</a> · <a href="#start">Quick start</a> · <a href="#tools">Supported tools</a> · <a href="#mcp">MCP</a> · <a href="#privacy">Privacy</a> · <a href="#build">Build</a><br>
+  <strong>English</strong> · <a href="README.ja.md">日本語</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 For Windows and Linux, see [Vibe Bar Desktop](https://github.com/AstroQore/vibe-bar-desktop). Features and releases vary by client.

@@ -20,7 +20,7 @@ Humans are welcome here too. The shorter, human-focused version is
 | [RELEASING.md](RELEASING.md) | Maintainers | Tag → verified asset → draft GitHub Release, with optional Developer ID notarization. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Humans | Short version of this file's project rules. |
 | [SECURITY.md](SECURITY.md) | Anyone | Security disclosure policy and what not to paste in reports. |
-| [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md) | End users | What Vibe Bar is and how to install it. |
+| [README.md](README.md) / [README.ja.md](README.ja.md) / [README.zh-TW.md](README.zh-TW.md) / [README.zh-CN.md](README.zh-CN.md) | End users | What Vibe Bar is and how to install it. |
 | [CLAUDE.md](CLAUDE.md) | Claude Code | Auto-loaded entry point that points back to this file. |
 
 If this file ever conflicts with `CONTRIBUTING.md`, the human-facing doc
@@ -118,7 +118,7 @@ Single SwiftPM package, four products, one internal library and one test target:
 │   └── pull_request_template.md
 ├── AGENTS.md / AGENT-DEPLOY.md / AGENT-PR.md
 ├── CONTRIBUTING.md / SECURITY.md
-├── README.md / README.zh-CN.md
+├── README.md / README.ja.md / README.zh-TW.md / README.zh-CN.md
 ├── LICENSE                        # AGPL-3.0-only (Sources/VibeBarSyncKit/LICENSE: Apache-2.0)
 └── CLAUDE.md
 ```
@@ -2323,7 +2323,7 @@ capture against § 8 before committing it — a screenshot is source content.
   slide is posted to `dot.mindreset.tech` with the user's key and
   rendered onto the device by the vendor's service. This happens only after
   the user adds a key and switches the feature on,
-  and both READMEs say so in those words; any change that widens what a
+  and every README says so in its own language; any change that widens what a
   slide carries widens that disclosure too. The boundaries are therefore narrow and none of them
   is optional. The only code that reaches a panel is
   `EInkSyncService`, and it reaches it only through
@@ -4458,5 +4458,6 @@ because each one passed its first round of tests.
   walkthrough.
 - For human-facing rules, [CONTRIBUTING.md](CONTRIBUTING.md) wins on any
   conflict — update this file if it has drifted.
-- For end-user product information, [README.md](README.md) and
+- For end-user product information, [README.md](README.md),
+  [README.ja.md](README.ja.md), [README.zh-TW.md](README.zh-TW.md) and
   [README.zh-CN.md](README.zh-CN.md).
