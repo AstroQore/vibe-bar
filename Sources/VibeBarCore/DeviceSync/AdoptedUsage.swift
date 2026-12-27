@@ -106,7 +106,7 @@ struct AdoptedUsage: Equatable, Sendable {
             }
             result.expiredDays = Set(result.expiredDays).union(result.expiredTools.keys).sorted()
             try Task.checkCancellation()
-            var next = Int64.max
+            var next = result.nextPartialChange
             func consider(_ day: String) {
                 guard let earliest = UsageProjection.earliest(day) else { return }
                 let transition = earliest + 400 * 86400 - 48 * 3600

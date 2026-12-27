@@ -56,7 +56,9 @@ public enum UsageProjection {
             return .failure(.amountOverflow("unknown"))
         }
         context.buildStates()
-        return .success(context.summarise())
+        var result = context.summarise()
+        result.nextPartialChange = context.nextPartialChange
+        return .success(result)
     }
 }
 
@@ -69,6 +71,7 @@ final class UsageProjectionContext {
 
     let input: Input
     let now: Int64
+    var nextPartialChange: Int64 = .max
     let devices: [String: Input.Device]
     let isGroup: Bool
     var diagnostics: [String] = []

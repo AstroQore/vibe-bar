@@ -42,6 +42,8 @@ public struct UsageProjectionResult: Sendable {
     /// `.custom` only: final day labels the selection cannot be computed for.
     public var expiredDays: [String]
     var expiredTools: [String: Set<ToolType>] = [:]
+    /// Reader deadline only. It never enters a published record or digest.
+    var nextPartialChange: Int64 = .max
 }
 
 public enum UsageProjectionFailure: Error, Equatable, Sendable {

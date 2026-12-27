@@ -194,6 +194,19 @@ extension UsageProjectionContext {
             if !legacy.isEmpty {
                 for copy in writerCopies where !copy.failed {
                     writerDays[copy.subject, default: []].insert(key(copy.event.tool, copy.day))
+                    // A writer can already contribute tomorrow. Open legacy
+                    // gaps extend through the subject's current civil date,
+                    // even if their first instant is later in that date.
+                    if !isGroup, copy.event.t > now, let subject = legacy[copy.subject],
+                       let zone = subject.zone, subject.unknown.contains(where: { $0.to == nil }),
+                       let interval = calendar(zone).dateInterval(of: .day,
+                           for: Date(timeIntervalSince1970: Double(copy.event.t))) {
+                        let start = Int64(interval.start.timeIntervalSince1970)
+                        let end = Int64(interval.end.timeIntervalSince1970)
+                        if start > now, subject.unknown.contains(where: { $0.to == nil && $0.from < end }) {
+                            nextPartialChange = min(nextPartialChange, start)
+                        }
+                    }
                 }
             }
             let costBatch: Axis

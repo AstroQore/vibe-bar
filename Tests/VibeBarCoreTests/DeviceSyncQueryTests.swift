@@ -1134,6 +1134,31 @@ extension DeviceSyncQueryTests {
         XCTAssertEqual(service.selectionProjectionCount, 1)
     }
 
+    func testOpenLegacyRangeChangesAtSubjectMidnight() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let midnight = UPF.at("2026-12-22T16:00:00Z")
+        let handoff = midnight - 86400
+        let writer = UPF.writer(UPF.w1, marker: .init(via: UPF.producer, hour: handoff))
+        let event = UPF.event(UPF.w1, id: "future-writer", t: midnight + 60, tokens: 7, cost: 1)
+        let coverage = UPF.coverage([], state: "catching_up", forwarded: midnight + 3600)
+        let input = UPF.input(devices: [UPF.full(UPF.macA), writer], writers: [UPF.w1: [event]],
+            feeds: [UPF.feed([], coverage: coverage)], subjects: [UPF.revision(zone: "Asia/Shanghai")],
+            handoffs: [UPF.handoff(writer: UPF.w1, hour: handoff)], now: midnight - 3601,
+            scope: .custom([UPF.subject]))
+        let source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let before = try await UsageSelectionWorker.shared.rows(source, subjects: [UPF.subject])
+        XCTAssertEqual(before.days.first?.partial, false)
+        var later = input
+        later.now = midnight
+        let expected = try UsageProjection.run(later).get()
+        XCTAssertEqual(expected.days.first?.partial, true)
+        XCTAssertTrue(source.advance(to: midnight - 1))
+        XCTAssertFalse(source.advance(to: midnight))
+    }
+
     func testCancelledSelectionNeverInstallsRows() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
