@@ -42,6 +42,8 @@ final class CostScanNormalLifecycleTests: XCTestCase {
             var connection: OpaquePointer?
             XCTAssertEqual(sqlite3_open(ledgerURL.path, &connection), SQLITE_OK)
             defer { sqlite3_close(connection) }
+            // The open ledger may still be writing; wait instead of failing with SQLITE_BUSY.
+            sqlite3_busy_timeout(connection, 5_000)
             XCTAssertEqual(sqlite3_exec(connection, sql, nil, nil, nil), SQLITE_OK)
         }
         func scan(_ stage: String, retention: Int = 30, expected: Int, expectedRecent: Int) async throws -> CostSnapshot {
