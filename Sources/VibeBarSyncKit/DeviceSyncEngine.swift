@@ -98,6 +98,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     #if DEBUG
     package var usageClaimRetry: (body: Data, validate: @Sendable () async throws -> Bool)?
 
+    package var publicationPrice: (@Sendable () throws -> UsageSummaryInput.Pricing)?
     var usagePublicationSuspended: Bool {
         !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || rosterForked || sleeping
     }

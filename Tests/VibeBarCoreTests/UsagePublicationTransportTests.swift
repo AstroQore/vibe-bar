@@ -783,3 +783,42 @@ final class UsagePublicationTransportTests: XCTestCase {
         }
     }
 }
+
+extension UsagePublicationTransportTests {
+    func testPumpResumesOnlyNamedRefusalAndKeepsOriginalManifest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer {
+            relay.kill()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let engine = makeEngine(root.appendingPathComponent("publisher"), vault: DeviceSyncTestVault(), transport: FaultTransport())
+        let draft = try await engine.prepareBootstrap()
+        try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        try await engine.debugEnableLegacyUsage()
+        guard case let .ready(claim) = try await engine.debugPrepareUsageClaim(now: now) else {
+            return XCTFail("Expected first claim")
+        }
+        let key = try await engine.debugCommitUsageClaim(claim)
+        let mirror = try await engine.debugRebuildUsagePublicationOwnerMirror(key)
+        let plan = try makePlan(key, mirror: mirror)
+        try await engine.store.installUsagePublicationPlan(plan, fingerprints: .init(
+            targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: [:]))
+        let written = try await engine.debugPublishUsage(key, now: now, steps: 3)
+        XCTAssertEqual(written, .advanceConfirmed)
+        try constrainRelay(root, workspace: key.workspace, stopped: true)
+        let paused = try await engine.debugPublishUsage(key, now: now)
+        XCTAssertEqual(paused, .waitForStorageResume)
+        let refused = try await engine.store.usagePublicationStorageStop(for: plan.key)
+        let stop = try XCTUnwrap(refused)
+        XCTAssertEqual(stop.operation, .manifest)
+        try constrainRelay(root, workspace: key.workspace, stopped: false)
+        let stillPaused = try await engine.debugPublishUsage(key, now: now + 1)
+        XCTAssertEqual(stillPaused, .waitForStorageResume)
+        let resumed = try await engine.debugPublishUsage(key, now: now + 2, resume: stop)
+        XCTAssertEqual(resumed, .reclaimAdopted)
+        let accepted = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertEqual(accepted?.manifest.digest, plan.manifestDigest)
+    }
+}
