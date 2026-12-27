@@ -426,6 +426,7 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
     public let total: CostTotals
 
     public let unavailableDevices: Set<String>
+    public let groupWaitingForRepublication: Bool
     public let groupUnavailable: Bool
     public var deviceCount: Int { entries.count }
 
@@ -435,7 +436,8 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
         for id in missing { cards[id] = .empty }
         guard cards.count > 1 || !missing.isEmpty else { return nil }
         unavailableDevices = missing
-        groupUnavailable = overview.groupWaitingForRepublication || !overview.expiredDays.isEmpty || overview.unavailableStatus != nil
+        groupWaitingForRepublication = overview.groupWaitingForRepublication
+        groupUnavailable = overview.unrecoverableThrough != nil || !overview.expiredDays.isEmpty || overview.unavailableStatus != nil
         let localID = devices.first(where: \.isLocal)?.id
         let localKey = cards.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
         var entries = cards.map { id, totals in

@@ -48,6 +48,7 @@ public struct DeviceSyncCostOverview: Equatable, Sendable {
     public let byDevice: [String: CostTotals]
     /// Hide the group and these cards until the next verified publication.
     public var waitingForRepublication: Set<String> = []
+    public var unrecoverableThrough: String?
     public var unavailableStatus: SyncUsageSummary.ReadResult.Status?
     public var linkedWriters: [String: [String]] = [:]
     public var expiredDays: [String] = []

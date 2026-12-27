@@ -362,6 +362,43 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         print("synthetic usage bytes forwarded1000=\(forwarded) rewrite=\(replay) tombstone=\(tombstone) group=\(group) device=\(device) manifestPlain=\(manifest) checkpointPlain=\(checkpoint)")
     }
 
+    func testAdoptedReaderRetainsRecoveryLossBoundary() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
+                                          extras: SyncStore.macExtras, loopback: true)
+        let day = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: "2030-01-02",
+                                  micros: 15, tokens: 7, ledgerTokens: 5).payload
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("inputs", .array([]))
+            .setting("unrecoverable_through", .string("2029-01-01"))
+            .setting("day_count", .int(1)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [])))
+        let batch = try parts(summary, number: 1, payloads: [claim, manifest, day], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let now = Date(timeIntervalSince1970: 1_893_600_000)
+        let viewer = SyncViewer(engine: engine)
+        let off = try await viewer.usageSummary()
+        XCTAssertNil(off)
+        let verified = try await viewer.debugUsageSummary()
+        XCTAssertEqual(verified?.status, .current)
+        let disabled = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertNil(disabled)
+        try await engine.bindSyntheticSummaryReader()
+        let offline = try await engine.readAdoptedUsage(nil, now: now, preferences: .default)
+        XCTAssertEqual(offline?.group.first?.ledgerTokens, 5)
+        XCTAssertEqual(offline?.status, .updating)
+        let current = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertEqual(current?.group.first?.micros, 15)
+        let adoption = try XCTUnwrap(current)
+        for selection in [UsageDeviceSelection.all, .devices([owner])] {
+            XCTAssertThrowsError(try adoption.rows(selection, local: owner, range: "2028-01-01"..."2029-01-01"))
+            XCTAssertThrowsError(try adoption.rows(selection, local: owner, range: "2029-01-01"..."2030-01-02"))
+        }
+        XCTAssertEqual(try adoption.rows(.all, local: owner, range: "2029-01-02"..."2030-01-02").first?.tokens, 7)
+        XCTAssertNil(adoption.contribution(now: now, calendar: .current).publishedTotal)
+        XCTAssertEqual(try adoption.rows(.local, local: owner), [])
+    }
+
     func testAdoptedMacReaderKeepsTheGateAndLocalCacheSeparate() async throws {
         let (pin, identity, _) = try roster(["device", "usage", summary])
         let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),

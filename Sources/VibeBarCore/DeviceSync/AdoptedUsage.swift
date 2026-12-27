@@ -55,6 +55,7 @@ struct AdoptedUsage: Equatable, Sendable {
     }
     var selection: SelectionInput?
     let digest: String
+    let unrecoverableThrough: String?
     let group: [UsageSummaryDay]
     private(set) var devices: [String: [UsageSummaryDay]]
     private(set) var expiredByDevice: [String: [String]] = [:]
@@ -96,8 +97,9 @@ struct AdoptedUsage: Equatable, Sendable {
 
     init(digest: String, days: [UsageSummaryDay], states: [UsageSummaryState],
          hidden: Set<String> = [], custom: UsageProjectionResult? = nil,
-         status: SyncUsageSummary.ReadResult.Status = .current) {
+         status: SyncUsageSummary.ReadResult.Status = .current, unrecoverableThrough: String? = nil) {
         self.digest = digest
+        self.unrecoverableThrough = unrecoverableThrough
         self.states = states
         self.status = status
         // A republished withdrawal can keep independent writer rows and
@@ -188,6 +190,10 @@ struct AdoptedUsage: Equatable, Sendable {
         if unavailable && !selection.usesLocalLedger {
             throw SyncProtocolError("usage_summary_unavailable")
         }
+        if !selection.usesLocalLedger, !retainedOnly, let limit = unrecoverableThrough,
+           range.map({ $0.lowerBound <= limit }) ?? true {
+            throw SyncProtocolError("usage_history_unrecoverable")
+        }
         switch selection {
         case .all:
             guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
@@ -250,10 +256,10 @@ struct AdoptedUsage: Equatable, Sendable {
         }
         let blocked = Set(expiredTools.values.flatMap { $0 })
         let availableGroup = group.filter { !blocked.contains($0.tool) }
-        let available = !unavailable && (expired.isEmpty || !availableGroup.isEmpty)
+        let available = !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
         var complete: [String: [UsageSummaryDay]] = [:]
         var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
-        if !unavailable {
+        if !unavailable && unrecoverableThrough == nil {
             for (id, rows) in devices {
                 let missing = Set((expiredCardTools[id] ?? [:]).values.flatMap { $0 })
                 let safe = rows.filter { !missing.contains($0.tool) }
@@ -284,8 +290,9 @@ extension DeviceSyncEngine {
             }
             return nil
         }
+        let loss = accepted.manifest.payload["unrecoverable_through"]?.text
         if read?.status == .recoveryRequired {
-            return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: [], status: .recoveryRequired)
+            return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: [], status: .recoveryRequired, unrecoverableThrough: loss)
         }
         let states = try accepted.states.map(SyncUsageSummary.state)
         let closed = try await store.closedUsageGrants(workspace: workspace)
@@ -317,7 +324,7 @@ extension DeviceSyncEngine {
                 custom = try selection.project(included.subtracting(excluded))
             } else {
                 // Never substitute an unfiltered group for a custom scope.
-                return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states, status: .waitingForEvidence)
+                return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states, status: .waitingForEvidence, unrecoverableThrough: loss)
             }
         }
         guard legacyUsageEnabled, context?.workspace == workspace,
@@ -326,7 +333,7 @@ extension DeviceSyncEngine {
             throw UsageAuthoritySnapshotError.changing
         }
         var adopted = AdoptedUsage(digest: accepted.manifest.digest, days: days,
-                                states: states, hidden: hidden, custom: custom, status: read?.status ?? .updating)
+                                states: states, hidden: hidden, custom: custom, status: read?.status ?? .updating, unrecoverableThrough: loss)
         try adopted.attachSelection(selection, excludingEarly: preferences.excludedLegacyDevices)
         return adopted
     }

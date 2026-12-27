@@ -577,7 +577,9 @@ struct OverviewDeviceBreakdownView: View {
                 GridRow {
                     Text(scope == .thisMac ? L10n.Settings.DeviceSync.thisMac : L10n.Common.allDevices)
                         .font(.system(size: 11.5, weight: .semibold))
-                    if scope != .thisMac && breakdown.groupUnavailable {
+                    if scope != .thisMac && breakdown.groupWaitingForRepublication {
+                        Text(L10n.Settings.DeviceSync.State.syncing).gridCellColumns(3)
+                    } else if scope != .thisMac && breakdown.groupUnavailable {
                         Text(L10n.Quota.Forecast.Metric.unavailable).gridCellColumns(3)
                     } else {
                         let shown = scope == .thisMac ? breakdown.local : breakdown.total

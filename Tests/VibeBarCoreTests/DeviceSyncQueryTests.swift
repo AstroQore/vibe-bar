@@ -961,6 +961,18 @@ extension DeviceSyncQueryTests {
         }
     }
 
+    func testBreakdownDistinguishesPendingFromUnavailable() throws {
+        var scope = DeviceSyncCostOverview(total: .empty, byDevice: [local: .empty, peer: .empty])
+        scope.waitingForRepublication = [UPF.subject]
+        let pending = try XCTUnwrap(OverviewDeviceBreakdown(scope, devices: []))
+        XCTAssertTrue(pending.groupWaitingForRepublication)
+        XCTAssertFalse(pending.groupUnavailable)
+        scope.waitingForRepublication = []
+        scope.expiredDays = [UPF.day]
+        let expired = try XCTUnwrap(OverviewDeviceBreakdown(scope, devices: []))
+        XCTAssertTrue(expired.groupUnavailable)
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

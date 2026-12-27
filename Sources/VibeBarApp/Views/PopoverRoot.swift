@@ -1533,7 +1533,7 @@ private struct OverviewCostSummaryCard: View {
                 Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)
-            } else if !thisMacOnly && (overview.unavailableStatus != nil || !overview.expiredDays.isEmpty) {
+            } else if !thisMacOnly && (overview.unrecoverableThrough != nil || overview.unavailableStatus != nil || !overview.expiredDays.isEmpty) {
                 Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "clock.badge.exclamationmark")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)

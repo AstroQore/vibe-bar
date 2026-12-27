@@ -271,6 +271,7 @@ public final class CostUsageService: ObservableObject {
             }
             var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
             overview.linkedWriters = linked
+            overview.unrecoverableThrough = adoptedUsage?.unrecoverableThrough
             if let adoptedUsage, adoptedUsage.unavailable { overview.unavailableStatus = adoptedUsage.status }
             overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
             if let adoptedUsage {
@@ -328,6 +329,27 @@ public final class CostUsageService: ObservableObject {
     // Serialize distinct scopes too. Two concurrent projections can each
     // require several GiB of temporary winner tables on long histories.
     private actor SelectionWorker {
+        func history(_ adoption: AdoptedUsage, devices: UsageDeviceSelection, local: String,
+                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) -> CostSnapshot? {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.dateFormat = "yyyy-MM-dd"
+            let first = formatter.string(from: start)
+            let last = formatter.string(from: end.addingTimeInterval(-0.000001))
+            guard first <= last, let rows = try? adoption.rows(devices, local: local,
+                range: first...last, tools: [tool]) else { return nil }
+            let group = rows.filter { $0.tool == tool && $0.day >= first && $0.day <= last }.map { row in
+                var copy = row
+                copy.scope = "group"
+                copy.subject = nil
+                return copy
+            }
+            return AdoptedUsage(digest: adoption.digest, days: group, states: [])
+                .contribution(now: now, calendar: calendar).publishedTotal?[tool]
+        }
+
         func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
                      now: Date, calendar: Calendar) -> [ToolType: CostSnapshot]? {
             guard !Task.isCancelled, let result = try? selection.projectedRows(subjects), !Task.isCancelled else { return nil }
@@ -414,7 +436,7 @@ public final class CostUsageService: ObservableObject {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
         if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
-        if adoptedUsage?.unavailable == true { return nil }
+        if adoptedUsage?.unavailable == true || adoptedUsage?.unrecoverableThrough != nil { return nil }
         if devices == .all, hasPublishedDeviceUsage || !dashboardDays.isEmpty {
             return aggregations.snapshot(for: tool, now: now)
         }
@@ -756,7 +778,6 @@ public final class CostUsageService: ObservableObject {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !costDataSettingsProvider().privacyModeEnabled else { return base }
         if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
-            let snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             let calendar = Calendar.current
             let today = calendar.startOfDay(for: now)
             let offset: Int? = switch timeframe {
@@ -768,6 +789,17 @@ public final class CostUsageService: ObservableObject {
             }
             let start = offset.flatMap { calendar.date(byAdding: .day, value: $0, to: today) } ?? .distantPast
             let end = timeframe == .yesterday ? today : now
+            let snapshot: CostSnapshot?
+            if let adoption = adoptedUsage, timeframe != .all, end > start {
+                // Historical loss invalidates lifetime sums, not later intervals.
+                let generation = adoptionGeneration
+                let worker = selectionWorker
+                snapshot = await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
+                                                start: start, end: end, now: now, calendar: calendar)
+                guard generation == adoptionGeneration, !costDataSettingsProvider().privacyModeEnabled else { return base }
+            } else {
+                snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
+            }
             return CostHistory(tool: tool, days: (snapshot?.dailyHistory ?? []).filter { $0.date >= start && $0.date < end },
                                updatedAt: snapshot?.updatedAt ?? now)
         }
