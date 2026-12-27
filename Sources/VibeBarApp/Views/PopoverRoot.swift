@@ -667,24 +667,10 @@ private struct OverviewWaterfall: View {
         // re-derived per card — and the module catalog above derived them a
         // fourth time — which is why an unrelated quota publish could cost the
         // Overview several full cross-provider combines per re-render.
-        let rollup = PageModuleCatalog.overviewRollup(
-            environment: environment,
-            settings: settings
-        )
+        let issue = PageModuleCatalog.overviewCostIssue(environment: environment, settings: settings)
         let context = OverviewModuleContext(
-            history: rollup.dailyHistory,
-            heatmap: rollup.heatmap,
-            models: rollup.modelBreakdowns,
-            combinedSnapshot: rollup.combinedSnapshot,
-            // Product-family snapshots are requested only when their matching
-            // Overview modules are visible; the aggregation cache makes these
-            // reads share the rollup's already-computed inputs.
-            googleAISnapshot: ToolType.googleAIPair.contains(where: settingsStore.displayVisibility.showsUsage)
-                ? PageModuleCatalog.googleAICostSnapshot(environment: environment)
-                : .empty(tool: .antigravity),
-            grokSnapshot: settingsStore.displayVisibility.showsUsage(.grok)
-                ? PageModuleCatalog.grokCostSnapshot(environment: environment)
-                : .empty(tool: .grok)
+            issue: issue,
+            rollup: issue == nil ? PageModuleCatalog.overviewRollup(environment: environment, settings: settings) : nil
         )
 
         // `auto` is the only mode the balancer runs in. `compact` and `manual`
@@ -822,15 +808,18 @@ private struct OverviewWaterfall: View {
             // runs out first".
             OverviewQuotaHistoryCard(density: density)
         case .overviewCostAll:
-            CostHistoryView(
-                tool: .codex,
-                snapshot: context.combinedSnapshot,
-                density: density,
-                chartHeight: density.overviewCostChartHeight,
-                titleOverride: L10n.Cost.History.allProviders
-            )
+            if let issue = context.issue {
+                UsageHistoryNotice(issue: issue, title: L10n.Cost.History.allProviders)
+            } else if let rollup = context.rollup {
+                CostHistoryView(
+                    tool: .codex, snapshot: rollup.combinedSnapshot, density: density,
+                    chartHeight: density.overviewCostChartHeight, titleOverride: L10n.Cost.History.allProviders
+                )
+            }
         case let .overviewCost(tool):
-            if tool == .gemini {
+            if let issue = PageModuleCatalog.costIssue(tool, environment: environment) {
+                UsageHistoryNotice(issue: issue, title: tool.vendorName)
+            } else if tool == .gemini {
                 // Google AI (Gemini + AntiGravity) cost, surfaced as the
                 // single Google AI platform aligned with the other three.
                 // AntiGravity is now the only live Google/Gemini usage
@@ -840,7 +829,7 @@ private struct OverviewWaterfall: View {
                 OverviewCostCard(
                     tool: .antigravity,
                     density: density,
-                    snapshotOverride: context.googleAISnapshot,
+                    snapshotOverride: PageModuleCatalog.googleAICostSnapshot(environment: environment),
                     titleOverride: L10n.Cost.GoogleAI.title,
                     emptyMessageOverride: L10n.Cost.GoogleAI.empty,
                     // The tool name is a quota-axis company name, not copy.
@@ -851,7 +840,7 @@ private struct OverviewWaterfall: View {
                 OverviewCostCard(
                     tool: .grok,
                     density: density,
-                    snapshotOverride: context.grokSnapshot,
+                    snapshotOverride: PageModuleCatalog.grokCostSnapshot(environment: environment),
                     titleOverride: L10n.Cost.SpaceXAI.title,
                     emptyMessageOverride: L10n.Cost.SpaceXAI.empty,
                     toolNameOverride: ToolType.grok.vendorName,
@@ -867,23 +856,29 @@ private struct OverviewWaterfall: View {
         case .overviewResetHistoryCompare:
             ResetHistoryCompareCard(density: density)
         case .overviewModelRanking:
-            ModelRankingList(
-                breakdowns: context.models,
-                density: density,
-                subtitle: L10n.Cost.ModelRanking.allProvidersAllTime
-            )
+            if let context = context.rollup {
+                ModelRankingList(
+                    breakdowns: context.modelBreakdowns,
+                    density: density,
+                    subtitle: L10n.Cost.ModelRanking.allProvidersAllTime
+                )
+            }
         case .overviewYearHeatmap:
-            YearlyContributionHeatmapView(
-                history: context.history,
-                density: density,
-                toolName: L10n.Cost.allProviders
-            )
+            if let context = context.rollup {
+                YearlyContributionHeatmapView(
+                    history: context.dailyHistory,
+                    density: density,
+                    toolName: L10n.Cost.allProviders
+                )
+            }
         case .overviewActivityHeatmap:
-            UsageActivityView(
-                heatmap: context.heatmap,
-                density: density,
-                titleOverride: L10n.Usage.WhenYouUse.everything
-            )
+            if let context = context.rollup {
+                UsageActivityView(
+                    heatmap: context.heatmap,
+                    density: density,
+                    titleOverride: L10n.Usage.WhenYouUse.everything
+                )
+            }
         case .quotaGroup, .serviceStatus, .resetHistoryCompare, .costHeader,
              .costHistory, .modelRanking, .yearHeatmap, .activityHeatmap,
              .costEmpty:
@@ -898,12 +893,33 @@ private struct OverviewWaterfall: View {
 /// Cross-provider rollups the Overview computes once per pass and hands to
 /// whichever modules need them.
 private struct OverviewModuleContext {
-    let history: [DailyCostPoint]
-    let heatmap: UsageHeatmap
-    let models: [CostSnapshot.ModelBreakdown]
-    let combinedSnapshot: CostSnapshot
-    let googleAISnapshot: CostSnapshot
-    let grokSnapshot: CostSnapshot
+    let issue: UsageHistoryIssue?
+    let rollup: CostRollup?
+}
+
+private struct UsageHistoryNotice: View {
+    let issue: UsageHistoryIssue
+    let title: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            Group {
+                switch issue {
+                case .waitingForRepublication:
+                    Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
+                case .expired:
+                    Label(L10n.Quota.Grant.expired, systemImage: "clock.badge.exclamationmark")
+                case .unrecoverable:
+                    Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "externaldrive.badge.xmark")
+                case .unavailable:
+                    Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "exclamationmark.triangle")
+                }
+            }
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
 
 private struct GrokPage: View {
@@ -1531,7 +1547,10 @@ private struct OverviewCostSummaryCard: View {
                 }
                 .disabled(costService.isRefreshing)
             }
-            if !thisMacOnly && overview.groupWaitingForRepublication {
+            if !thisMacOnly, let issue = costService.historyIssue(for: visibleCostProviders),
+               issue != .unrecoverable || overview.unavailableStatus != nil {
+                UsageHistoryNotice(issue: issue, title: L10n.Cost.History.allProviders)
+            } else if !thisMacOnly && overview.groupWaitingForRepublication {
                 Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)
@@ -2360,7 +2379,9 @@ private struct ProviderPageModule: View {
                 )
             }
         case .costEmpty:
-            if context.pageTool == .gemini {
+            if let issue = PageModuleCatalog.costIssue(context.pageTool, environment: environment) {
+                UsageHistoryNotice(issue: issue, title: context.pageTool.vendorName)
+            } else if context.pageTool == .gemini {
                 GeminiCostEmptyCard(density: density)
             } else if let message = Self.emptyCostMessage(for: context.pageTool) {
                 Text(message)

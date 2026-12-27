@@ -109,12 +109,23 @@ public struct HourlyCostPoint: Sendable, Equatable, Codable, Identifiable {
     }
 }
 
+/// A missing value means the requested interval is readable, even if
+/// there were no requests. Raw values are part of the MCP contract.
+public enum UsageHistoryIssue: String, Codable, Sendable {
+    case waitingForRepublication = "waiting_for_republication"
+    case expired
+    case unrecoverable
+    case unavailable
+}
+
 public struct CostHistory: Sendable, Equatable {
+    public let issue: UsageHistoryIssue?
     public let tool: ToolType
     public let days: [DailyCostPoint]
     public let updatedAt: Date
 
-    public init(tool: ToolType, days: [DailyCostPoint], updatedAt: Date = Date()) {
+    public init(tool: ToolType, days: [DailyCostPoint], updatedAt: Date = Date(), issue: UsageHistoryIssue? = nil) {
+        self.issue = issue
         self.tool = tool
         self.days = days
         self.updatedAt = updatedAt

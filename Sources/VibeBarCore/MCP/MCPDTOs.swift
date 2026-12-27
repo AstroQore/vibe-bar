@@ -851,6 +851,7 @@ public struct MCPCostHistoryPointDTO: Codable, Equatable, Sendable {
 }
 
 public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
+    public let issue: UsageHistoryIssue?
     public let tool: String
     public let timeframe: String
     public let updatedAt: Date
@@ -860,6 +861,7 @@ public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
 
     public init(timeframe: String, history: CostHistory, devices: [String]? = nil) {
         self.devices = devices
+        self.issue = history.issue
         self.tool = history.tool.rawValue
         self.timeframe = timeframe
         self.updatedAt = history.updatedAt

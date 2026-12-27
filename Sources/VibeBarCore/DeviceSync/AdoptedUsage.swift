@@ -238,7 +238,8 @@ struct AdoptedUsage: Equatable, Sendable {
         }
     }
 
-    func contribution(now: Date, calendar: Calendar) -> DeviceSyncCostContribution {
+    func contribution(now: Date, calendar reader: Calendar) -> DeviceSyncCostContribution {
+        let calendar = UsageAccountingDay.calendar(reader)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
@@ -403,5 +404,16 @@ extension DeviceSyncEngine {
             input.full[owner]?.tokenDays.removeAll { $0.early }
         }
         return .init(input: input, mark: snapshot.mark, local: snapshot.localEvidence, excludingEarly: excludingEarly)
+    }
+}
+
+/// A full Mac publishes a civil date, and a writer uses its subject's
+/// fixed zone. Match these labels against the reader's Gregorian dates.
+/// No instant or sub-day distribution can be recovered from a daily row.
+enum UsageAccountingDay {
+    static func calendar(_ reader: Calendar) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = reader.timeZone
+        return calendar
     }
 }
