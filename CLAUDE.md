@@ -16,7 +16,8 @@ home-directory rule, PR workflow, and release checklist — is in
 `AGENTS.md` is self-contained and authoritative. The companion docs
 ([AGENT-DEPLOY.md](AGENT-DEPLOY.md), [AGENT-PR.md](AGENT-PR.md),
 [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md),
-[README.md](README.md), [README.zh-CN.md](README.zh-CN.md)) are focused
+[README.md](README.md), [README.ja.md](README.ja.md),
+[README.zh-TW.md](README.zh-TW.md), [README.zh-CN.md](README.zh-CN.md)) are focused
 or human-facing subsets — `AGENTS.md` is the version Claude should
 default to.
 
