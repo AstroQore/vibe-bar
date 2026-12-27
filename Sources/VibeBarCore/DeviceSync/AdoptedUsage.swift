@@ -59,11 +59,13 @@ struct AdoptedUsage: Equatable, Sendable {
             // accepted device day proves coverage, but its aggregate cannot
             // be deduplicated against an arbitrary subset of other writers.
             let aliases = AdoptedUsage.writerAliases(input.reference.states)
+            // Match finalise() on the reader. A publisher with a later
+            // clock may already have frozen a day we can still recompute.
             let retention = UsageProjection.retention(input.now)
             for row in input.reference.days {
                 guard let owner = row.subject, subjects.contains(aliases[owner] ?? owner),
                       row.sources.contains("writer_hour") || row.sources.contains("legacy_hour"),
-                      row.final != nil || UsageProjection.isFinal(row.day, retention: retention) else { continue }
+                      UsageProjection.isFinal(row.day, retention: retention) else { continue }
                 result.expiredTools[row.day, default: []].insert(row.tool)
             }
             result.expiredDays = Set(result.expiredDays).union(result.expiredTools.keys).sorted()

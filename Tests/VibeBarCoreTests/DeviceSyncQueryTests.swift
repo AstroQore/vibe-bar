@@ -845,6 +845,26 @@ extension DeviceSyncQueryTests {
     }
 
     @MainActor
+    func testPublisherFreezeDoesNotInvalidateRecomputedReaderDay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let event = UPF.event(UPF.w1, id: "recent", t: UPF.at(UPF.day + "T12:00:00Z"), tokens: 8, cost: 5)
+        let cutoff = try XCTUnwrap(UsageProjection.earliest(UPF.day)) - 48 * 3600
+        let readerNow = cutoff + 400 * 86400 - 3600
+        var input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                              writers: [UPF.w1: [event]], now: readerNow)
+        input.reference.days = [UsageSummaryDay(scope: "device", subject: UPF.w1, tool: .codex,
+            day: UPF.day, tokens: 8, sources: ["writer_hour"], final: "frozen")]
+        let selection = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let result = try await Task.detached { try selection.projectedRows([UPF.w1, UPF.w2]) }.value
+        XCTAssertEqual(result.days.first?.tokens, 8)
+        XCTAssertTrue(result.expired.isEmpty)
+        XCTAssertTrue(result.expiredTools.isEmpty)
+    }
+
+    @MainActor
     func testLinkedOverviewAndIndependentFrozenDays() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
