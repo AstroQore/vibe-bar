@@ -16,6 +16,7 @@ struct AdoptedUsage: Equatable, Sendable {
         let value = Mutex<Rows?>(nil)
         #if DEBUG
         let calculations = Mutex(0)
+        let runs = Mutex(0)
         #endif
     }
 
@@ -48,12 +49,17 @@ struct AdoptedUsage: Equatable, Sendable {
 
         func project(_ subjects: Set<String>) throws -> UsageProjectionResult {
             dispatchPrecondition(condition: .notOnQueue(.main))
+            #if DEBUG
+            cache.runs.withLock { $0 += 1 }
+            #endif
             var copy = input
             copy.scope = .custom(subjects)
             return try UsageProjection.run(copy).get()
         }
     }
     var selection: SelectionInput?
+    var excludedCostDevices: Set<String> = []
+
     let digest: String
     let unrecoverableThrough: String?
     let group: [UsageSummaryDay]
@@ -259,17 +265,21 @@ struct AdoptedUsage: Equatable, Sendable {
         let available = !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
         var complete: [String: [UsageSummaryDay]] = [:]
         var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
-        if !unavailable && unrecoverableThrough == nil {
+        if !unavailable {
             for (id, rows) in devices {
                 let missing = Set((expiredCardTools[id] ?? [:]).values.flatMap { $0 })
                 let safe = rows.filter { !missing.contains($0.tool) }
-                if missing.isEmpty { complete[id] = safe }
+                if missing.isEmpty && unrecoverableThrough == nil { complete[id] = safe }
                 else if !safe.isEmpty { retainedTools[id] = snapshots(safe) }
             }
         }
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
             publishedTotal: available ? snapshots(availableGroup) : nil,
             publishedTokenDays: available ? tokens.filter { !blocked.contains($0.key) } : nil)
+        if unrecoverableThrough != nil && !unavailable && hidden.isEmpty {
+            contribution.recentGroup = snapshots(availableGroup)
+            contribution.recentLedger = tokens.filter { !blocked.contains($0.key) }
+        }
         contribution.retainedTools = retainedTools
         contribution.adopted = self
         return contribution
@@ -315,6 +325,17 @@ extension DeviceSyncEngine {
         let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
             now: now, manifest: accepted.manifest.digest, closed: closed,
             previous: previous?.digest == accepted.manifest.digest ? previous?.selection : nil)
+        let status = read?.status ?? .updating
+        if let previous, let selection, previous.selection?.cache === selection.cache,
+           previous.hidden == hidden, previous.status == status,
+           previous.excludedCostDevices == preferences.excludedCostDevices {
+            guard legacyUsageEnabled, context?.workspace == workspace,
+                  try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+                  try await store.closedUsageGrants(workspace: workspace) == closed else {
+                throw UsageAuthoritySnapshotError.changing
+            }
+            return previous
+        }
         if hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty) {
             let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
             if let selection {
@@ -334,6 +355,7 @@ extension DeviceSyncEngine {
         }
         var adopted = AdoptedUsage(digest: accepted.manifest.digest, days: days,
                                 states: states, hidden: hidden, custom: custom, status: read?.status ?? .updating, unrecoverableThrough: loss)
+        adopted.excludedCostDevices = preferences.excludedCostDevices
         try adopted.attachSelection(selection, excludingEarly: preferences.excludedLegacyDevices)
         return adopted
     }

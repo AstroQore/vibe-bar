@@ -269,7 +269,8 @@ public final class CostUsageService: ObservableObject {
                     }
                 }
             }
-            var overview = DeviceSyncCostOverview(total: totals(of: tools), byDevice: devices, local: standalone)
+            let visible = adoptedUsage?.unrecoverableThrough == nil ? totals(of: tools) : recentAggregation.totals(of: tools)
+            var overview = DeviceSyncCostOverview(total: visible, byDevice: devices, local: standalone)
             overview.linkedWriters = linked
             overview.unrecoverableThrough = adoptedUsage?.unrecoverableThrough
             if let adoptedUsage, adoptedUsage.unavailable { overview.unavailableStatus = adoptedUsage.status }
@@ -317,6 +318,7 @@ public final class CostUsageService: ObservableObject {
         publishMergedSnapshots()
     }
 
+    private let recentAggregation = CostAggregationCache()
     private var adoptedUsage: AdoptedUsage?
     private var adoptionGeneration: UInt64 = 0
     private struct SelectionCache {
@@ -387,15 +389,16 @@ public final class CostUsageService: ObservableObject {
         let id = selectionCache?.id
         let result = await task.value
         if result == nil, selectionCache?.id == id { selectionCache = nil }
-        guard generation == adoptionGeneration, !costDataSettingsProvider().privacyModeEnabled else { return nil }
+        guard generation == adoptionGeneration, !mockProvider(), !costDataSettingsProvider().privacyModeEnabled else { return nil }
         return result
     }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot], contribution: DeviceSyncCostContribution,
                                    excluding: Set<String>) {
+        recentAggregation.setSource(contribution.recentGroup ?? [:])
         let scoped = contribution.snapshots.merging(contribution.retainedTools) { complete, _ in complete }
         applyRemoteSnapshots(probes, synced: scoped, excluding: excluding, adopted: contribution.adopted,
-                           publishedTotal: contribution.publishedTotal, publishedTokenDays: contribution.publishedTokenDays)
+                           publishedTotal: contribution.publishedTotal, publishedTokenDays: contribution.publishedTokenDays ?? contribution.recentLedger)
     }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
@@ -777,6 +780,7 @@ public final class CostUsageService: ObservableObject {
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date()) async -> CostHistory {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !costDataSettingsProvider().privacyModeEnabled else { return base }
+        if mockProvider() { return MockDataProvider.sampleCostHistory(for: tool, timeframe: timeframe) }
         if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
             let calendar = Calendar.current
             let today = calendar.startOfDay(for: now)
@@ -796,7 +800,7 @@ public final class CostUsageService: ObservableObject {
                 let worker = selectionWorker
                 snapshot = await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
                                                 start: start, end: end, now: now, calendar: calendar)
-                guard generation == adoptionGeneration, !costDataSettingsProvider().privacyModeEnabled else { return base }
+                guard generation == adoptionGeneration, !mockProvider(), !costDataSettingsProvider().privacyModeEnabled else { return base }
             } else {
                 snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             }

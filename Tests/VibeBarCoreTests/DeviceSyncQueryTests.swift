@@ -973,6 +973,31 @@ extension DeviceSyncQueryTests {
         XCTAssertTrue(expired.groupUnavailable)
     }
 
+    @MainActor
+    func testRecentOverviewSurvivesLossAndMockHistoryIsIsolated() async throws {
+        let now = Date()
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let day = formatter.string(from: now)
+        let limit = formatter.string(from: now.addingTimeInterval(-15 * 86400))
+        let rows = [nil, peer].map { id in
+            UsageSummaryDay(scope: id == nil ? "group" : "device", subject: id, tool: .codex, day: day,
+                            micros: 123456789, tokens: 73, ledgerTokens: 71)
+        }
+        let loss = AdoptedUsage(digest: "recent", days: rows, states: [], unrecoverableThrough: limit)
+        let service = CostUsageService(homeDirectory: "/synthetic", initialSnapshots: [:])
+        service.setRemoteSnapshots([:], contribution: loss.contribution(now: now, calendar: .current), excluding: [])
+        let overview = service.deviceSyncOverview(tools: [.codex], localDeviceID: local)
+        XCTAssertEqual(overview.total.todayTokens, 73)
+        XCTAssertEqual(overview.unavailablePeriods, [.all, .month])
+        XCTAssertEqual(overview.byDevice[peer]?.last7DaysTokens, 73)
+        let mock = CostUsageService(homeDirectory: "/synthetic", mockProvider: { true }, initialSnapshots: [:])
+        mock.setRemoteSnapshots([:], contribution: loss.contribution(now: now, calendar: .current), excluding: [])
+        let history = await mock.deviceScopedHistory(for: .codex, timeframe: .week, devices: .all, localID: local, now: now)
+        XCTAssertFalse(history.days.contains { $0.costUSD == 123.456789 })
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {

@@ -1494,7 +1494,8 @@ private struct OverviewCostSummaryCard: View {
             hasPicker: breakdown != nil, selectedLocal: deviceScope == .thisMac, tools: visibleCostProviders)
         let totals = thisMacOnly
             ? breakdown?.local ?? overview.local ?? costService.totals(of: visibleCostProviders)
-            : (breakdown == nil ? costService.totals(of: visibleCostProviders) : overview.total)
+            : (breakdown == nil && overview.unrecoverableThrough == nil ? costService.totals(of: visibleCostProviders) : overview.total)
+        let unavailable: Set<CostTimeframe> = thisMacOnly ? [] : overview.unavailablePeriods
         let remote = thisMacOnly ? costService.standaloneProbeTotals(of: visibleCostProviders)
             : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
         let headlineTokens = costService.overviewTokenHeadline(
@@ -1533,7 +1534,7 @@ private struct OverviewCostSummaryCard: View {
                 Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)
-            } else if !thisMacOnly && (overview.unrecoverableThrough != nil || overview.unavailableStatus != nil || !overview.expiredDays.isEmpty) {
+            } else if !thisMacOnly && (overview.unavailableStatus != nil || !overview.expiredDays.isEmpty) {
                 Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "clock.badge.exclamationmark")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)
@@ -1544,33 +1545,33 @@ private struct OverviewCostSummaryCard: View {
                 // third row.
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .top, spacing: 0) {
-                        metric(label: L10n.Cost.Metric.totalCost, value: formatCost(totals.allTimeCostUSD), highlight: true)
+                        metric(label: L10n.Cost.Metric.totalCost, value: unavailable.contains(.all) ? "—" : formatCost(totals.allTimeCostUSD), highlight: true)
                         divider
-                        metric(label: L10n.Cost.Metric.totalTokens, value: formatTokens(headlineTokens.allTimeTokens), highlight: true)
+                        metric(label: L10n.Cost.Metric.totalTokens, value: unavailable.contains(.all) ? "—" : formatTokens(headlineTokens.allTimeTokens), highlight: true)
                         divider
-                        metric(label: L10n.Cost.Metric.peakDay, value: formatCost(totals.peakDayCostUSD))
+                        metric(label: L10n.Cost.Metric.peakDay, value: unavailable.contains(.all) ? "—" : formatCost(totals.peakDayCostUSD))
                         divider
-                        metric(label: L10n.Cost.Metric.peakTokenDay, value: formatTokens(headlineTokens.peakDayTokens))
+                        metric(label: L10n.Cost.Metric.peakTokenDay, value: unavailable.contains(.all) ? "—" : formatTokens(headlineTokens.peakDayTokens))
                     }
                     Spacer(minLength: 8)
                     HStack(alignment: .top, spacing: 0) {
-                        metric(label: L10n.Cost.Timeframe.today, value: formatCost(totals.todayCostUSD))
+                        metric(label: L10n.Cost.Timeframe.today, value: unavailable.contains(.today) ? "—" : formatCost(totals.todayCostUSD))
                         divider
-                        metric(label: L10n.Cost.Timeframe.yesterday, value: formatCost(totals.yesterdayCostUSD))
+                        metric(label: L10n.Cost.Timeframe.yesterday, value: unavailable.contains(.yesterday) ? "—" : formatCost(totals.yesterdayCostUSD))
                         divider
-                        metric(label: L10n.Cost.Metric.sevenDay, value: formatCost(totals.last7DaysCostUSD))
+                        metric(label: L10n.Cost.Metric.sevenDay, value: unavailable.contains(.week) ? "—" : formatCost(totals.last7DaysCostUSD))
                         divider
-                        metric(label: L10n.Cost.Metric.thirtyDay, value: formatCost(totals.last30DaysCostUSD))
+                        metric(label: L10n.Cost.Metric.thirtyDay, value: unavailable.contains(.month) ? "—" : formatCost(totals.last30DaysCostUSD))
                     }
                     Spacer(minLength: 8)
                     HStack(alignment: .top, spacing: 0) {
-                        metric(label: L10n.Cost.Metric.todayTokens, value: formatTokens(headlineTokens.todayTokens))
+                        metric(label: L10n.Cost.Metric.todayTokens, value: unavailable.contains(.today) ? "—" : formatTokens(headlineTokens.todayTokens))
                         divider
-                        metric(label: L10n.Cost.Metric.yesterdayTokens, value: formatTokens(headlineTokens.yesterdayTokens))
+                        metric(label: L10n.Cost.Metric.yesterdayTokens, value: unavailable.contains(.yesterday) ? "—" : formatTokens(headlineTokens.yesterdayTokens))
                         divider
-                        metric(label: L10n.Cost.Metric.sevenDayTokens, value: formatTokens(headlineTokens.last7DaysTokens))
+                        metric(label: L10n.Cost.Metric.sevenDayTokens, value: unavailable.contains(.week) ? "—" : formatTokens(headlineTokens.last7DaysTokens))
                         divider
-                        metric(label: L10n.Cost.Metric.thirtyDayTokens, value: formatTokens(headlineTokens.last30DaysTokens))
+                        metric(label: L10n.Cost.Metric.thirtyDayTokens, value: unavailable.contains(.month) ? "—" : formatTokens(headlineTokens.last30DaysTokens))
                     }
                 }
                 .frame(maxHeight: .infinity)

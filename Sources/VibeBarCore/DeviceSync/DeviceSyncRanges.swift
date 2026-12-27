@@ -49,6 +49,23 @@ public struct DeviceSyncCostOverview: Equatable, Sendable {
     /// Hide the group and these cards until the next verified publication.
     public var waitingForRepublication: Set<String> = []
     public var unrecoverableThrough: String?
+    public var unavailablePeriods: Set<CostTimeframe> {
+        guard let limit = unrecoverableThrough else { return [] }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        var periods: Set<CostTimeframe> = [.all]
+        let offsets: [CostTimeframe: Int] = [.today: 0, .yesterday: -1, .week: -6, .month: -29]
+        for (period, offset) in offsets {
+            let start = calendar.date(byAdding: .day, value: offset, to: today) ?? today
+            if formatter.string(from: start) <= limit { periods.insert(period) }
+        }
+        return periods
+    }
     public var unavailableStatus: SyncUsageSummary.ReadResult.Status?
     public var linkedWriters: [String: [String]] = [:]
     public var expiredDays: [String] = []

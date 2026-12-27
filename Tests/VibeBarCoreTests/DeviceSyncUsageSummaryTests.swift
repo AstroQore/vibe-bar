@@ -428,6 +428,15 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let again = try await engine.readAdoptedUsage(verified, now: now, preferences: .default, reusing: current)
         let cache = try XCTUnwrap(current?.selection?.cache)
         XCTAssertTrue(again?.selection?.cache === cache)
+        var filtered = DeviceSyncPreferences.default
+        filtered.excludedLegacyDevices = [owner]
+        let firstFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered)
+        let runs = try XCTUnwrap(firstFiltered?.selection?.cache.runs.withLock { $0 })
+        XCTAssertGreaterThan(runs, 0)
+        let secondFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered, reusing: firstFiltered)
+        XCTAssertEqual(firstFiltered, secondFiltered)
+        XCTAssertTrue(firstFiltered?.selection?.cache === secondFiltered?.selection?.cache)
+        XCTAssertEqual(secondFiltered?.selection?.cache.runs.withLock { $0 }, runs)
         let later = try await engine.readAdoptedUsage(verified, now: now.addingTimeInterval(3600),
                                                        preferences: .default, reusing: current)
         let updated = try XCTUnwrap(later?.selection?.cache)

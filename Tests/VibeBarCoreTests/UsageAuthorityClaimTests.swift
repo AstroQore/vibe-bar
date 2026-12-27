@@ -29,6 +29,29 @@ final class UsageAuthorityClaimTests: XCTestCase {
         return (relay, engines)
     }
 
+    func testLossInMonthPreservesShortDeviceWindows() async throws {
+        let (relay, engines) = try await group()
+        defer { relay.kill() }
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("RecentWindow")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await engines[0].pull()
+        let store = await engines[0].store
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        let local = try await owner(engines[0])
+        let peer = try await owner(engines[1])
+        let row = UsageSummaryDay(scope: "device", subject: peer, tool: .codex, day: UPF.day,
+                                  micros: 8, tokens: 7, ledgerTokens: 7)
+        let adopted = AdoptedUsage(digest: "window", days: [row], states: [], unrecoverableThrough: "2026-12-09")
+        try await ledger.attachSyncedUsage(SyncUsageAttachment(url: await store.databaseURL, localDevice: local,
+            devices: [peer], adopted: adopted, published: true, authoritative: true))
+        let service = DeviceSyncUsageService(ledger: ledger, engine: engines[0], homeDirectory: root.path,
+            clock: { Date(timeIntervalSince1970: Double(UPF.now)) })
+        let totals = try await service.deviceTotals()
+        XCTAssertEqual(totals[peer]?.last7Days.realTotalTokens, 7)
+        XCTAssertEqual(totals[peer]?.unavailablePeriods, [.month])
+    }
+
     private func preview(_ engine: DeviceSyncEngine,
                          pricing: UsageSummaryInput.Pricing? = nil) async throws -> UsageAuthorityClaimDecision {
         try await engine.debugPrepareUsageClaim(now: now, pricing: pricing ?? price) { _, _ in

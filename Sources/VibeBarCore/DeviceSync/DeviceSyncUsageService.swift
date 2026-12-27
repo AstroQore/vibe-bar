@@ -8,12 +8,15 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     public var publishedTokenDays: [ToolType: [Date: Int64]]? = nil
 
     // Only scoped readers may use tools from an incomplete device card.
+    var recentGroup: [ToolType: CostSnapshot]?
+    var recentLedger: [ToolType: [Date: Int64]]?
     var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
 
 public struct DeviceUsageTotals: Sendable, Equatable {
+    public var unavailablePeriods: Set<CostTimeframe> = []
     public let today: UsageSummaryMetrics
     public let last7Days: UsageSummaryMetrics
     public let last30Days: UsageSummaryMetrics
@@ -153,12 +156,22 @@ public actor DeviceSyncUsageService {
         let waiting = adopted?.waitingForRepublication ?? []
         for device in await engine.devices() where !waiting.contains(device.id) {
             try Task.checkCancellation()
-            let selection: UsageDeviceSelection = device.isLocal && !published ? .local : .devices([device.id])
-            next[device.id] = try await DeviceUsageTotals(
-                today: ledger.summary(UsageQueryFilter(range: DateInterval(start: today, end: now), devices: selection)),
-                last7Days: ledger.summary(UsageQueryFilter(range: DateInterval(start: week, end: now), devices: selection)),
-                last30Days: ledger.summary(UsageQueryFilter(range: DateInterval(start: month, end: now), devices: selection))
-            )
+            let selection: UsageDeviceSelection = device.isLocal && !published && adopted == nil ? .local : .devices([device.id])
+            var missing: Set<CostTimeframe> = []
+            func period(_ start: Date, _ timeframe: CostTimeframe) async throws -> UsageSummaryMetrics {
+                do {
+                    return try await ledger.summary(UsageQueryFilter(range: DateInterval(start: start, end: now),
+                                                                     devices: selection))
+                } catch let error as SyncProtocolError where error.code == "usage_history_unrecoverable"
+                    || error.code == "usage_custom_history_expired" {
+                    missing.insert(timeframe)
+                    return .empty
+                }
+            }
+            var result = try await DeviceUsageTotals(today: period(today, .today), last7Days: period(week, .week),
+                                                     last30Days: period(month, .month))
+            result.unavailablePeriods = missing
+            next[device.id] = result
         }
         totals = next
         resultRevision = revision

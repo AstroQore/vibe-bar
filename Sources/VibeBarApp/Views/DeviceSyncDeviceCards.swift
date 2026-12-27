@@ -92,11 +92,11 @@ private struct DeviceSyncDeviceCard: View, Equatable {
             header
             Divider().opacity(0.25)
             HStack(alignment: .top, spacing: 0) {
-                period(L10n.Cost.Timeframe.today, totals?.today)
+                period(L10n.Cost.Timeframe.today, totals?.unavailablePeriods.contains(.today) == true ? nil : totals?.today)
                 separator
-                period(L10n.Cost.Timeframe.week, totals?.last7Days)
+                period(L10n.Cost.Timeframe.week, totals?.unavailablePeriods.contains(.week) == true ? nil : totals?.last7Days)
                 separator
-                period(L10n.Cost.Timeframe.month, totals?.last30Days)
+                period(L10n.Cost.Timeframe.month, totals?.unavailablePeriods.contains(.month) == true ? nil : totals?.last30Days)
             }
             // This Mac is always counted and is being looked at right now.
             if !device.isLocal {

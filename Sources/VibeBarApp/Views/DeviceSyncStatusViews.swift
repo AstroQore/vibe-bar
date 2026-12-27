@@ -564,9 +564,9 @@ struct OverviewDeviceBreakdownView: View {
                         if breakdown.unavailableDevices.contains(entry.id) {
                             Text(L10n.Quota.Forecast.Metric.unavailable).gridCellColumns(3)
                         } else {
-                            figure(entry.totals.todayCostUSD)
-                            figure(entry.totals.last7DaysCostUSD)
-                            figure(entry.totals.last30DaysCostUSD)
+                            figure(entry.totals.todayCostUSD, unavailable: breakdown.unavailablePeriods.contains(.today))
+                            figure(entry.totals.last7DaysCostUSD, unavailable: breakdown.unavailablePeriods.contains(.week))
+                            figure(entry.totals.last30DaysCostUSD, unavailable: breakdown.unavailablePeriods.contains(.month))
                         }
                     }
                     .font(.system(size: 11.5))
@@ -583,9 +583,9 @@ struct OverviewDeviceBreakdownView: View {
                         Text(L10n.Quota.Forecast.Metric.unavailable).gridCellColumns(3)
                     } else {
                         let shown = scope == .thisMac ? breakdown.local : breakdown.total
-                        figure(shown.todayCostUSD).fontWeight(.semibold)
-                        figure(shown.last7DaysCostUSD).fontWeight(.semibold)
-                        figure(shown.last30DaysCostUSD).fontWeight(.semibold)
+                        figure(shown.todayCostUSD, unavailable: scope != .thisMac && breakdown.unavailablePeriods.contains(.today)).fontWeight(.semibold)
+                        figure(shown.last7DaysCostUSD, unavailable: scope != .thisMac && breakdown.unavailablePeriods.contains(.week)).fontWeight(.semibold)
+                        figure(shown.last30DaysCostUSD, unavailable: scope != .thisMac && breakdown.unavailablePeriods.contains(.month)).fontWeight(.semibold)
                     }
                 }
                 .font(.system(size: 11.5))
@@ -600,8 +600,8 @@ struct OverviewDeviceBreakdownView: View {
         .vibeBarNoInitialFocus()
     }
 
-    private func figure(_ value: Double) -> some View {
-        Text(UsageFormatting.compactUSD(Int64((value * 1_000_000).rounded())))
+    private func figure(_ value: Double, unavailable: Bool = false) -> some View {
+        Text(unavailable ? "—" : UsageFormatting.compactUSD(Int64((value * 1_000_000).rounded())))
             .monospacedDigit()
             .lineLimit(1)
     }
