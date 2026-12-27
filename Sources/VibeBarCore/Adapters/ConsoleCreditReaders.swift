@@ -455,7 +455,12 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
         _ data: Data, observedAt: Date, balance: Decimal? = nil
     ) throws(APICreditReadFailure) -> APICredits {
         let object = try CreditJSON.decodeCreditObject(data)
-        let total = balance ?? object.amount("total_available")
+        // The wallet leaves grants out: it reads 0 while a grant still has
+        // money. The larger figure is the balance the billing page shows, and
+        // cannot count purchased credit twice.
+        let total = [balance, object.amount("total_available")].compactMap { $0 }.max()
+        // Grants carry no kind. With no paid credit left, what remains was given.
+        let nothingPaid = object.amount("total_paid_available") == 0
         let granted = object.amount("total_granted")
         let used = object.amount("total_used")
         let list = (object["grants"] as? CreditJSON)?.creditObjects("data") ?? object.creditObjects("grants")
@@ -465,10 +470,13 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
                 grant.amount("used_amount").map { max(0, amount - $0) }
             }
             guard let remaining else { return nil }
+            let isScheduled = grant["is_scheduled"] as? Bool == true
+            var kind = grant.grantKind
+            if kind == .other, nothingPaid, remaining > 0, !isScheduled { kind = .promotional }
             return grant.grant(
-                namespace: "openai-console", fallbackID: String(index), kind: grant.grantKind, remaining: remaining,
+                namespace: "openai-console", fallbackID: String(index), kind: kind, remaining: remaining,
                 limit: limit, expiresAt: grant.creditDate("expires_at"), observedAt: observedAt,
-                startsAt: grant.creditDate("effective_at"), isScheduled: grant["is_scheduled"] as? Bool == true
+                startsAt: grant.creditDate("effective_at"), isScheduled: isScheduled
             )
         }
         guard total != nil || granted != nil || used != nil || !grants.isEmpty else { throw .decodingFailed }
