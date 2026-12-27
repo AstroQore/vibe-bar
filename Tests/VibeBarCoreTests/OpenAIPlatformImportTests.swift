@@ -67,7 +67,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let store = Store(nil)
         let observation = await reader(server, store).importObservation()
         let wallet = try XCTUnwrap(try observation.result.get().wallets.first)
-        XCTAssertEqual(wallet.total, 7.5)
+        XCTAssertEqual(wallet.total, 9)
         XCTAssertEqual(store.session, .init(token: "sess-new", organization: "org-active", isImported: true))
 
         let requests = server.requests
@@ -101,7 +101,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
             server.exchangeStatus = status
             reading.record(await reader(server, store).importObservation())
             XCTAssertEqual(reading.failure, expected)
-            XCTAssertEqual(reading.credits?.wallets.first?.total, 7.5)
+            XCTAssertEqual(reading.credits?.wallets.first?.total, 9)
             XCTAssertEqual(store.session, Self.imported)
         }
     }
@@ -154,7 +154,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let store = Store(Self.imported)
         let renewals = OpenAIConsoleRenewalLimit()
         let renewed = await reader(server, store, renewals: renewals).readStoredObservation()
-        XCTAssertEqual(try renewed.result.get().wallets.first?.total, 7.5)
+        XCTAssertEqual(try renewed.result.get().wallets.first?.total, 9)
         XCTAssertEqual(store.session?.token, "sess-new")
         XCTAssertEqual(server.exchanges, 1)
 
@@ -267,6 +267,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         XCTAssertEqual(given.grants.map(\.kind), [.promotional])
         XCTAssertEqual(try wallet(paid: "0", balance: 30).total, 30)
         XCTAssertEqual(try wallet(paid: "9", balance: 9).total, 9)
+        XCTAssertEqual(try wallet(paid: "0", balance: -3).total, -3)
         XCTAssertEqual(try wallet(paid: "9", balance: 9).grants.map(\.kind), [.other])
         XCTAssertEqual(try wallet(paid: "null", balance: 0).grants.map(\.kind), [.other])
     }

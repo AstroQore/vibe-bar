@@ -3292,7 +3292,8 @@ local cost and the reset inventory.
 `/v1/dashboard/billing/credit_grants` and `…/billing/wallet` on
 `api.openai.com` with a Platform `sess-` session. The wallet's USD balance
 leaves grants out, so the total is the larger of it and `total_available`,
-which is what the billing page shows. A scheduled grant is `pending`. Grants
+which is what the billing page shows; a negative wallet (money owed) is
+shown as it is. A scheduled grant is `pending`. Grants
 carry no kind: one with money left is promotional when `total_paid_available`
 is 0.
 

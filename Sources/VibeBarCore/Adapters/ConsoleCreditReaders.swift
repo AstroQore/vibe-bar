@@ -457,8 +457,12 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
         let object = try CreditJSON.decodeCreditObject(data)
         // The wallet leaves grants out: it reads 0 while a grant still has
         // money. The larger figure is the balance the billing page shows, and
-        // cannot count purchased credit twice.
-        let total = [balance, object.amount("total_available")].compactMap { $0 }.max()
+        // cannot count purchased credit twice. A wallet below zero is money owed.
+        let total = if let balance, balance < 0 {
+            Optional(balance)
+        } else {
+            [balance, object.amount("total_available")].compactMap { $0 }.max()
+        }
         // Grants carry no kind. With no paid credit left, what remains was given.
         let nothingPaid = object.amount("total_paid_available") == 0
         let granted = object.amount("total_granted")
