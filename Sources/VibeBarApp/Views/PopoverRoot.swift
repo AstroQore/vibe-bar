@@ -1036,6 +1036,7 @@ private struct GeminiCombinedCard: View {
                     embedded: true
                 )
             }
+            ProviderConsoleCreditRows(tool: .gemini, density: density)
         }
         .padding(density.cardPadding)
         .background(

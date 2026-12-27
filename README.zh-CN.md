@@ -18,7 +18,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AstroQore/vibe-bar/releases/latest">下载</a> · <a href="#start">快速开始</a> · <a href="#tools">支持的工具</a> · <a href="#mcp">MCP</a> · <a href="#privacy">隐私</a> · <a href="#build">构建</a> · <a href="README.md">English</a>
+  <a href="https://github.com/AstroQore/vibe-bar/releases/latest">下载</a> · <a href="#start">快速开始</a> · <a href="#tools">支持的工具</a> · <a href="#mcp">MCP</a> · <a href="#privacy">隐私</a> · <a href="#build">构建</a><br>
+  <a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>简体中文</strong>
 </p>
 
 Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/vibe-bar-desktop)。各客户端的功能和发布进度有所不同。

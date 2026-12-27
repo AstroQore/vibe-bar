@@ -4,7 +4,7 @@ extension AppSettings {
     /// Whether a source's own switch is on, whatever its company's says.
     public func isDisplayItemOn(_ item: DisplayItem) -> Bool {
         if case let .apiCredits(provider) = item.kind {
-            return provider.map(enabledConsoleCredits.contains) ?? false
+            return enabledConsoleCredits.contains(provider)
         }
         return displayItems?[item.id.rawValue] ?? item.isOnByDefault
     }
@@ -14,7 +14,6 @@ extension AppSettings {
     /// read, and stays the one this build reads back.
     public mutating func setDisplayItem(_ item: DisplayItem, on: Bool) {
         if case let .apiCredits(provider) = item.kind {
-            guard let provider else { return }
             if on { enabledConsoleCredits.insert(provider) } else { enabledConsoleCredits.remove(provider) }
         }
         displayItems = displayItems ?? [:]

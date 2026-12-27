@@ -40,7 +40,8 @@ final class AppEnvironment: ObservableObject {
                 previewSessions: DeviceSyncDemo.sessionPreview)
         }
         let quotaAmountsAllowed = Mutex(preferences.includeQuotaAmounts)
-        let privacyPaused = Mutex(settingsStore.settings.costData.privacyModeEnabled)
+        let privacyPaused = Mutex(settingsStore.settings.costData.privacyModeEnabled ||
+                                  settingsStore.costPrivacyRecovery != .inactive)
         let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
                                       privacyPaused: { privacyPaused.withLock { $0 } })
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true) }
@@ -180,6 +181,8 @@ final class AppEnvironment: ObservableObject {
     private var sessionIndexStorage: SharedSessionIndex?
     private var sessionIndexPreparation: Task<SessionIndexReparse.Outcome?, Never>?
     private var sessionIndexMaintenance: Task<Void, Never>?
+    private var changingCostPrivacy = false
+    private var failedCostPrivacyIntent: Bool?
     private var cancellables: Set<AnyCancellable> = []
     private var routineBudgetInFlightAccountIds: Set<String> = []
     private var lastRoutineBudgetAttemptByAccount: [String: Date] = [:]
@@ -460,10 +463,8 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData)
             .removeDuplicates()
             .sink { [weak self] costData in
-                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled)
+                guard self?.changingCostPrivacy == false else { return }
                 Task { @MainActor in
-                    // Publish the privacy switch to the separate hook process before erasure.
-                    if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {
                         await self?.costService.refreshAll()
@@ -610,8 +611,11 @@ final class AppEnvironment: ObservableObject {
         // than behind a debounce: turning privacy mode on must stop the
         // very next call.
         let modelBox = modelGatewayEnvironment
-        settings.$settings
-            .map { ModelGatewayEnvironment(settings: $0.modelEndpoints, privacyModeEnabled: $0.costData.privacyModeEnabled) }
+        settings.$settings.combineLatest(costService.$privacyRecovery)
+            .map { settings, recovery in
+                ModelGatewayEnvironment(settings: settings.modelEndpoints,
+                    privacyModeEnabled: settings.costData.privacyModeEnabled || recovery != .inactive)
+            }
             .removeDuplicates()
             .sink { modelBox.value = $0 }
             .store(in: &cancellables)
@@ -631,15 +635,17 @@ final class AppEnvironment: ObservableObject {
         }
         scheduler.start()
         serviceStatus.start()
-        settings.$settings
-            .removeDuplicates {
-                $0.deviceSync == $1.deviceSync &&
-                    $0.costData.privacyModeEnabled == $1.costData.privacyModeEnabled &&
-                    $0.remoteCostIncludedMachineIDs == $1.remoteCostIncludedMachineIDs
+        settings.$settings.combineLatest(costService.$privacyRecovery)
+            .removeDuplicates { previous, current in
+                previous.0.deviceSync == current.0.deviceSync &&
+                    previous.0.costData.privacyModeEnabled == current.0.costData.privacyModeEnabled &&
+                    previous.0.remoteCostIncludedMachineIDs == current.0.remoteCostIncludedMachineIDs &&
+                    previous.1 == current.1
             }
-            .sink { [weak self] current in
+            .sink { [weak self] current, recovery in
                 guard let self else { return }
-                deviceSync.apply(preferences: current.deviceSync, privacyMode: current.costData.privacyModeEnabled)
+                deviceSync.apply(preferences: current.deviceSync,
+                                 privacyMode: current.costData.privacyModeEnabled || recovery != .inactive)
                 deviceSync.requestRefresh()
             }
             .store(in: &cancellables)
@@ -1052,6 +1058,53 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    func retryCostPrivacyTransition() async -> Bool {
+        guard let enabled = failedCostPrivacyIntent else { return false }
+        return await setCostPrivacy(enabled)
+    }
+
+    func setCostPrivacy(_ enabled: Bool) async -> Bool {
+        guard !changingCostPrivacy else { return false }
+        changingCostPrivacy = true
+        failedCostPrivacyIntent = enabled
+        defer { changingCostPrivacy = false }
+
+        costService.setPrivacyTransitionInFlight(true)
+        let home = RealHomeDirectory.path
+        let operation = await Task.detached(priority: .userInitiated) {
+            GrokDesktopHook.beginPrivacy(home: home)
+        }.value
+        costService.setPrivacyTransitionInFlight(false)
+        guard let operation else { return false }
+        if enabled {
+            var paused = settingsStore.settings
+            paused.costData.privacyModeEnabled = true
+            let saved = (try? await CostUsageService.retryPrivacyLock {
+                try GrokDesktopHook.whilePrivate(operation.cleanup) {
+                    settingsStore.flush(paused)
+                }
+            }) == true
+            if saved { settingsStore.adoptFlushedPrivacySettings(paused) }
+            let cleared = await costService.clearPrivateCostData(operation: operation.cleanup)
+            if saved && cleared { failedCostPrivacyIntent = nil }
+            return saved && cleared
+        }
+
+        // Stay private through a fresh clear. Only this explicit action can
+        // use its ticket to reopen collection, even if settings were stale.
+        guard await costService.clearPrivateCostData(operation: operation.cleanup) else { return false }
+        var resumed = settingsStore.settings
+        resumed.costData.privacyModeEnabled = false
+        guard GrokDesktopHook.finishPrivacy(home: home, operation: operation, persistDisabled: {
+            settingsStore.flush(resumed)
+        }) else { return false }
+        settingsStore.adoptFlushedPrivacySettings(resumed)
+        failedCostPrivacyIntent = nil
+        await costService.applyCostDataSettings()
+        await costService.refreshAll()
+        return true
+    }
+
     func refreshCostUsage() {
         Task { @MainActor in
             await costService.refreshAll()
@@ -1067,6 +1120,7 @@ final class AppEnvironment: ObservableObject {
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
         if tools.contains(.codex) { refreshConsoleCredits(.openAI) }
         if tools.contains(.claude) { refreshConsoleCredits(.anthropic) }
+        if tools.contains(.gemini) { refreshConsoleCredits(.googleCloud) }
         refreshWebCookiePresence()
         for tool in tools {
             recheckPrimaryRouteHealth(provider: tool)

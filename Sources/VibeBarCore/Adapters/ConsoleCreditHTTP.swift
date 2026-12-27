@@ -21,24 +21,28 @@ struct ConsoleCreditHTTP: Sendable {
         self.send = send
     }
 
-    enum Provider: String { case anthropic, typeSafe, openAI }
+    enum Provider: String { case anthropic, typeSafe, openAI, googleCloud }
 
     func get<Value>(
-        _ url: URL, provider: Provider, headers: [String: String], referer: String? = nil,
+        _ url: URL, provider: Provider, headers: [String: String], referer: String? = nil, expectsHTML: Bool = false,
         parse: (Data) throws(APICreditReadFailure) -> Value
     ) async throws(APICreditReadFailure) -> Value {
-        try await load(url, body: nil, provider: provider, headers: headers, referer: referer, parse: parse)
+        try await load(
+            url, body: nil, provider: provider, headers: headers, referer: referer, expectsHTML: expectsHTML, parse: parse
+        )
     }
 
     func post<Value>(
         _ url: URL, json body: Data, provider: Provider, headers: [String: String],
         parse: (Data) throws(APICreditReadFailure) -> Value
     ) async throws(APICreditReadFailure) -> Value {
-        try await load(url, body: body, provider: provider, headers: headers, referer: nil, parse: parse)
+        try await load(
+            url, body: body, provider: provider, headers: headers, referer: nil, expectsHTML: false, parse: parse
+        )
     }
 
     private func load<Value>(
-        _ url: URL, body: Data?, provider: Provider, headers: [String: String], referer: String?,
+        _ url: URL, body: Data?, provider: Provider, headers: [String: String], referer: String?, expectsHTML: Bool,
         parse: (Data) throws(APICreditReadFailure) -> Value
     ) async throws(APICreditReadFailure) -> Value {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
@@ -88,7 +92,7 @@ struct ConsoleCreditHTTP: Sendable {
         do throws(APICreditReadFailure) {
             if http.url != url { throw .decodingFailed }
             if accessProtection { throw .accessProtection(status) }
-            if loginRedirect || status == 401 || (status == 200 && html)
+            if loginRedirect || status == 401 || (status == 200 && html && !expectsHTML)
                 || (provider == .typeSafe && status == 403) { throw .sessionExpired }
             switch status {
             case 200: return try parse(data)
@@ -106,6 +110,7 @@ struct ConsoleCreditHTTP: Sendable {
         guard let location, let target = URL(string: location, relativeTo: url)?.absoluteURL else { return false }
         let signInLabels: Set<String> = ["login", "sign-in", "signin", "sign_in", "auth", "authenticate", "oauth", "oauth2", "sso", "authorize"]
         return target.path.lowercased().split(separator: "/").contains { signInLabels.contains(String($0)) }
+            || target.host?.lowercased() == "accounts.google.com"
             || target.host?.lowercased().split(separator: ".").first.map { signInLabels.contains(String($0)) } == true
     }
 

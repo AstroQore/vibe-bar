@@ -1,7 +1,7 @@
 import Foundation
 
-/// Used only by the explicit v2 diagnostic. Only the principal type is
-/// decoded. Billing IDs and meter values stay in memory for aggregate checks.
+/// Shared by the v2 diagnostic and backfill. Only the principal type is
+/// decoded. Raw billing IDs stay in memory.
 struct CursorBillingItemsPage: Decodable {
     struct Pagination: Decodable {
         let hasMore: Bool
@@ -87,7 +87,7 @@ struct CursorBillingItemsPage: Decodable {
         // These output names are fixed, even if the server adds meters.
         static let meterKeys = Set(meters.flatMap { wire, alias, _ in [wire, alias] })
 
-        private static let meters = [
+        static let meters = [
             ("prompt-text-tokens", "Prompt text tokens", "usage.inputTokens"),
             ("cached-prompt-text-tokens", "Cached prompt text tokens", "usage.cacheReadTokens"),
             ("cache-write-text-tokens", "Cache write text tokens", "usage.cacheWriteTokens"),

@@ -32,6 +32,7 @@ extension AppEnvironment {
                 case .anthropic: await AnthropicConsoleCreditReader().readObservation(using: access)
                 case .openAI where importingFromBrowser: await OpenAIConsoleCreditReader().importObservation()
                 case .openAI: await OpenAIConsoleCreditReader().readStoredObservation()
+                case .googleCloud: await GoogleCloudCreditReader().readObservation(using: access)
                 }
             }
             if !Task.isCancelled, case let .success(credits) = observation.result {

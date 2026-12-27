@@ -88,6 +88,11 @@ final class ExitRegionGuardTests: XCTestCase {
         XCTAssertEqual(stub.hosts, ["api.openai.com"])
         let anthropic = await sut.evaluate(.console(.anthropic))
         XCTAssertEqual(anthropic, .notGuarded)
+        // Google's hosts cannot say where they were reached from.
+        let google = Self.make(ExitRegionSettings(rules: ["google-ai": ["JP"]]), stub)
+        let googleCloud = await google.evaluate(.console(.googleCloud))
+        XCTAssertEqual(googleCloud, .unverified)
+        XCTAssertEqual(stub.hosts, ["api.openai.com"])
     }
 
     // MARK: - Caching
@@ -439,7 +444,7 @@ final class ExitRegionHostTableTests: XCTestCase {
         ("ConsoleCredit", ConsoleCreditProvider.allCases.map { .console($0) } + [.tool(.typeSafe)]),
         ("TypeSafe", [.tool(.typeSafe)]),
         ("Copilot", [.tool(.copilot)]), ("Cursor", [.tool(.cursor)]), ("DeepSeek", [.tool(.deepSeek)]),
-        ("Devin", [.tool(.devin)]), ("Gemini", [.tool(.gemini)]), ("Grok", [.tool(.grok)]),
+        ("Devin", [.tool(.devin)]), ("Gemini", [.tool(.gemini)]), ("GoogleCloud", [.console(.googleCloud)]), ("Grok", [.tool(.grok)]),
         ("IFlyTek", [.tool(.iflytek)]), ("Kilo", [.tool(.kilo)]), ("Kimi", [.tool(.kimi)]),
         ("Mimo", [.tool(.mimo)]), ("MiniMax", [.tool(.minimax)]), ("Mistral", [.tool(.mistralVibe)]),
         ("MuseAgent", [.tool(.museAgent)]), ("Muse", [.tool(.muse)]), ("Ollama", [.tool(.ollama)]),

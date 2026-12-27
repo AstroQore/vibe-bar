@@ -1,16 +1,26 @@
 import Foundation
 import SweetCookieKit
 
-/// One explicitly allowed cookie, scoped to a console host. The imported
-/// value lives only for the request and never enters the credential vault.
+/// The explicitly allowed cookies of one console host. The imported values
+/// live only for the request and never enter the credential vault.
 struct ConsoleCreditBrowserSession: Sendable {
     let host: String
     let parentDomain: String
-    let name: String
+    let cookies: Cookies
     let requestPath: String
 
+    enum Cookies: Sendable {
+        /// One cookie; each match is a session to try.
+        case named(String)
+        /// The Google account cookies `GeminiWebCookieStore` keeps.
+        case googleAccount
+    }
+
     static let anthropic = Self(
-        host: "platform.claude.com", parentDomain: "claude.com", name: "sessionKey", requestPath: "/api/organizations"
+        host: "platform.claude.com", parentDomain: "claude.com", cookies: .named("sessionKey"), requestPath: "/api/organizations"
+    )
+    static let googleCloud = Self(
+        host: "alkalimakersuite-pa.clients6.google.com", parentDomain: "google.com", cookies: .googleAccount, requestPath: "/$rpc/"
     )
 
     /// Load one browser at a time so a valid session avoids later imports.
@@ -71,18 +81,25 @@ struct ConsoleCreditBrowserSession: Sendable {
     }
 
     func headers(from records: [BrowserCookieRecord], now: Date) -> [String] {
-        records.filter { record in
+        let usable = records.filter { record in
             let domain = String(record.domain.drop(while: { $0 == "." })).lowercased()
             let matchesHost = domain == host
                 || (record.scope == .domain && domain == parentDomain && host.hasSuffix("." + domain))
-            return matchesHost && record.name == name
+            return matchesHost
                 && (record.expires.map { $0 > now } ?? true)
                 && record.path.hasPrefix("/")
                 && (requestPath == record.path
                     || requestPath.hasPrefix(record.path.hasSuffix("/") ? record.path : record.path + "/"))
                 && Self.isCookieValue(record.value)
-        }.sorted { $0.path.count > $1.path.count }
-            .map { "\(name)=\($0.value)" }
+        }
+        switch cookies {
+        case let .named(name):
+            return usable.filter { $0.name == name }
+                .sorted { $0.path.count > $1.path.count }
+                .map { "\(name)=\($0.value)" }
+        case .googleAccount:
+            return GeminiBrowserCookieImporter.sessionHeader(from: usable, host: host, path: requestPath).map { [$0] } ?? []
+        }
     }
 
     private static func isCookieValue(_ value: String) -> Bool {
