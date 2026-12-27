@@ -411,11 +411,11 @@ public final class CostUsageService: ObservableObject {
         let calendar: Calendar
         let task: Task<[ToolType: CostSnapshot]?, Never>
     }
-    // Serialize distinct scopes too. Two concurrent projections can each
-    // require several GiB of temporary winner tables on long histories.
+    // Formatting stays off the main actor. UsageSelectionWorker owns all elections.
     private actor SelectionWorker {
         func history(_ adoption: AdoptedUsage, devices: UsageDeviceSelection, local: String,
-                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) -> CostSnapshot? {
+                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) async -> CostSnapshot? {
+            guard let adoption = try? await adoption.preparing(devices, local: local) else { return nil }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.calendar = calendar
@@ -436,8 +436,8 @@ public final class CostUsageService: ObservableObject {
         }
 
         func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
-                     now: Date, calendar: Calendar) -> [ToolType: CostSnapshot]? {
-            guard !Task.isCancelled, let result = try? selection.projectedRows(subjects), !Task.isCancelled else { return nil }
+                     now: Date, calendar: Calendar) async -> [ToolType: CostSnapshot]? {
+            guard !Task.isCancelled, let result = try? await UsageSelectionWorker.shared.rows(selection, subjects: subjects), !Task.isCancelled else { return nil }
             let blocked = Set(result.expiredTools.values.flatMap { $0 })
             let available = result.days.filter { !blocked.contains($0.tool) }
             return AdoptedUsage(digest: digest, days: available, states: [])
@@ -470,7 +470,7 @@ public final class CostUsageService: ObservableObject {
             selectionCache = SelectionCache(id: UUID(), subjects: subjects, day: day, calendar: calendar, task: task)
         }
         let id = selectionCache?.id
-        let result = await task.value
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         if result == nil, selectionCache?.id == id { selectionCache = nil }
         guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else { return nil }
         return result

@@ -161,38 +161,11 @@ extension UsageProjectionContext {
 
     /// § 6 steps 5–11. Only subjects in scope are read: an excluded one is in
     /// no record of the result, so nothing of it may fail the run.
-    func buildDays() throws {
+    func buildDays(stream: SelectionStream? = nil) throws {
         let fullDevices = input.devices.filter { $0.kind == .full && !$0.unavailable && inScope($0.id) }.map(\.id)
             .sorted(by: Self.less)
-        var fullCopies: [Copy] = []
-        for device in fullDevices {
-            for event in input.full[device]?.events ?? [] where event.via == nil && event.tool.supportsTokenCost {
-                var event = event
-                event.owner = device
-                let day = event.sourceDay ?? ""
-                fullCopies.append(Copy(event: event, full: true, subject: device, day: day,
-                                       tokens: tokens(event, Self.recordID(device, event.tool, day)),
-                                       micros: event.basisCost ?? 0))
-            }
-        }
-        var writerCopies: [Copy] = []
-        for id in writers.keys.sorted(by: Self.less) {
-            guard let plan = writers[id], !plan.held, inScope(plan.subject) else { continue }
-            for event in input.writerEvents[id] ?? [] where event.via == nil && event.tool.supportsTokenCost {
-                if let lower = plan.lower, event.t < lower { continue }
-                var event = event
-                event.owner = id
-                let day = label(event.t, zone: plan.zone)
-                writerCopies.append(Copy(event: event, full: false, subject: plan.subject, day: day,
-                                         tokens: tokens(event, Self.recordID(plan.subject, event.tool, day)),
-                                         micros: Self.writerPrice(event)))
-                if event.status != "failed" { contributing.insert(plan.subject) }
-            }
-        }
-
         // The group or custom scope.
         let scopeFacts = counted.filter { inScope($0.subject) }
-        let copies = fullCopies + writerCopies
         // § 4.5: a group record's `ledger_tokens` is null when a full device
         // in the scope has cost coverage and a `usage_cost_day` row for the
         // tool and day but no token coverage. Known before anything is
@@ -202,33 +175,6 @@ extension UsageProjectionContext {
             guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
             for row in data.costDays { nullLedger.insert(Self.recordID(nil, row.tool, row.day)) }
         }
-        let cost = axis(copies, ledger: false)
-        let ledger = axis(copies, ledger: true)
-        let costRows = fullDevices.flatMap { adjustedCostRows($0, losses: cost.losses) }
-        let tokenRows = fullDevices.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
-        var costExtra: [String: Int64] = [:]
-        var ledgerExtra: [String: Int64] = [:]
-        for copy in writerCopies where copy.event.tool == .grok {
-            let utc = Self.utcLabel(copy.event.t)
-            let key = utc + "|grok"
-            let id = Self.recordID(nil, .grok, utc)
-            if cost.counts(copy) { costExtra[key] = sum(costExtra[key] ?? 0, copy.tokens, id) }
-            if ledger.counts(copy) { ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, copy.tokens, id, nullLedger) }
-        }
-        for fact in scopeFacts where fact.tool == .grok {
-            let utc = Self.utcLabel(fact.fact.t)
-            let key = utc + "|grok"
-            let id = Self.recordID(nil, .grok, utc)
-            costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
-            ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
-        }
-        let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
-                                     counted: fullCopies.filter(cost.counts), covered: costExtra)
-        let ledgerTable = ledgerOnly(nullLedger) {
-            accountTable(observed: costRows, combine: true, ledger: tokenRows,
-                         counted: fullCopies.filter(ledger.counts), covered: ledgerExtra)
-        }
-
         var group: [String: Accumulator] = [:]
         func key(_ tool: ToolType, _ day: String) -> String { tool.rawValue + "|" + day }
         for device in fullDevices {
@@ -237,6 +183,149 @@ extension UsageProjectionContext {
                 group[key(row.tool, row.day), default: .init()].ledgerNull = true
             }
         }
+        var costExtra: [String: Int64] = [:]
+        var ledgerExtra: [String: Int64] = [:]
+        var cost = Axis(), ledger = Axis()
+        var costShifts: [String: [String: Int64]] = [:]
+        var ledgerShifts: [String: [String: Int64]] = [:]
+        var fullCopies: [Copy] = [], writerCopies: [Copy] = []
+        var writerDays: [String: Set<String>] = [:]
+        func reduceBatch() {
+            if !legacy.isEmpty {
+                for copy in writerCopies where !copy.failed {
+                    writerDays[copy.subject, default: []].insert(key(copy.event.tool, copy.day))
+                }
+            }
+            let costBatch: Axis
+            let ledgerBatch: Axis
+            if fullCopies.isEmpty && !isGroup {
+                // Both axes have exactly the same candidates.
+                var best = Axis()
+                for copy in writerCopies where !copy.failed {
+                    guard let id = copy.event.nativeID else { continue }
+                    if let old = best.winners[id], !Self.precedes(copy, old) { continue }
+                    best.winners[id] = copy
+                }
+                costBatch = best
+                ledgerBatch = best
+            } else {
+                let copies = fullCopies + writerCopies
+                costBatch = axis(copies, ledger: false)
+                ledgerBatch = axis(copies, ledger: true)
+                mergeLosses(costBatch, into: &cost)
+                mergeLosses(ledgerBatch, into: &ledger)
+                for copy in fullCopies where copy.event.tool == .grok && Self.utcLabel(copy.event.t) != copy.day {
+                    let key = "\(copy.subject)|\(copy.day)|grok"
+                    let utc = Self.utcLabel(copy.event.t)
+                    let id = Self.recordID(nil, .grok, utc)
+                    if costBatch.counts(copy) {
+                        costShifts[key, default: [:]][utc] = sum(costShifts[key]?[utc] ?? 0, copy.tokens, id)
+                    }
+                    if ledgerBatch.counts(copy) {
+                        ledgerShifts[key, default: [:]][utc] = ledgerSum(ledgerShifts[key]?[utc] ?? 0, copy.tokens, id, nullLedger)
+                    }
+                }
+            }
+            for copy in writerCopies where copy.event.tool == .grok {
+                let utc = Self.utcLabel(copy.event.t)
+                let key = utc + "|grok"
+                let id = Self.recordID(nil, .grok, utc)
+                if costBatch.counts(copy) { costExtra[key] = sum(costExtra[key] ?? 0, copy.tokens, id) }
+                if ledgerBatch.counts(copy) { ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, copy.tokens, id, nullLedger) }
+            }
+            for copy in writerCopies where !copy.failed {
+                let inCost = costBatch.counts(copy)
+                let inLedger = ledgerBatch.counts(copy)
+                guard inCost || inLedger else { continue }
+                let k = key(copy.event.tool, copy.day)
+                var acc = group.removeValue(forKey: k) ?? Accumulator()
+                if inCost {
+                    acc.add(\.tokens, copy.tokens)
+                    acc.add(\.micros, copy.micros ?? 0)
+                    if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
+                    acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
+                }
+                if inLedger { acc.addLedger(copy.tokens) }
+                acc.sources.insert("writer_hour")
+                acc.writers.insert("\(copy.event.owner)@\(copy.subject)")
+                acc.handoffs.formUnion(writers[copy.event.owner]?.handoffs ?? [])
+                group[k] = acc
+            }
+        }
+        if let stream {
+            let allowed = Set(fullDevices)
+            var labels = [String: [Int64: String]]()
+            try stream.scan { events in
+                try Task.checkCancellation()
+                fullCopies.removeAll(keepingCapacity: true)
+                writerCopies.removeAll(keepingCapacity: true)
+                for event in events where event.via == nil && event.tool.supportsTokenCost {
+                    let id = event.owner
+                    if allowed.contains(id) {
+                        let day = event.sourceDay ?? ""
+                        fullCopies.append(Copy(event: event, full: true, subject: id, day: day,
+                            tokens: tokens(event, Self.recordID(id, event.tool, day)), micros: event.basisCost ?? 0))
+                    } else if let plan = writers[id], !plan.held, inScope(plan.subject),
+                              plan.lower.map({ event.t >= $0 }) ?? true {
+                        let day: String
+                        if plan.zone == "UTC", event.t >= 0 {
+                            let number = event.t / 86400
+                            if let cached = labels[plan.zone]?[number] { day = cached }
+                            else {
+                                day = label(event.t, zone: plan.zone)
+                                labels[plan.zone, default: [:]][number] = day
+                            }
+                        } else { day = label(event.t, zone: plan.zone) }
+                        writerCopies.append(Copy(event: event, full: false, subject: plan.subject, day: day,
+                            tokens: tokens(event, Self.recordID(plan.subject, event.tool, day)), micros: Self.writerPrice(event)))
+                        if event.status != "failed" { contributing.insert(plan.subject) }
+                    }
+                }
+                reduceBatch()
+            }
+        } else {
+            for device in fullDevices {
+                for event in input.full[device]?.events ?? [] where event.via == nil && event.tool.supportsTokenCost {
+                    var event = event
+                    event.owner = device
+                    let day = event.sourceDay ?? ""
+                    fullCopies.append(Copy(event: event, full: true, subject: device, day: day,
+                                           tokens: tokens(event, Self.recordID(device, event.tool, day)),
+                                           micros: event.basisCost ?? 0))
+                }
+            }
+            for id in writers.keys.sorted(by: Self.less) {
+                guard let plan = writers[id], !plan.held, inScope(plan.subject) else { continue }
+                for event in input.writerEvents[id] ?? [] where event.via == nil && event.tool.supportsTokenCost {
+                    if let lower = plan.lower, event.t < lower { continue }
+                    var event = event
+                    event.owner = id
+                    let day = label(event.t, zone: plan.zone)
+                    writerCopies.append(Copy(event: event, full: false, subject: plan.subject, day: day,
+                                             tokens: tokens(event, Self.recordID(plan.subject, event.tool, day)),
+                                             micros: Self.writerPrice(event)))
+                    if event.status != "failed" { contributing.insert(plan.subject) }
+                }
+            }
+
+            reduceBatch()
+        }
+        let costRows = fullDevices.flatMap { adjustedCostRows($0, losses: cost.losses) }
+        let tokenRows = fullDevices.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
+        for fact in scopeFacts where fact.tool == .grok {
+            let utc = Self.utcLabel(fact.fact.t)
+            let key = utc + "|grok"
+            let id = Self.recordID(nil, .grok, utc)
+            costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
+            ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
+        }
+        let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
+                                     counted: [], covered: costExtra, shifts: costShifts)
+        let ledgerTable = ledgerOnly(nullLedger) {
+            accountTable(observed: costRows, combine: true, ledger: tokenRows,
+                         counted: [], covered: ledgerExtra, shifts: ledgerShifts)
+        }
+
         for row in costTable {
             let k = key(row.tool, row.day)
             group[k, default: .init()].add(\.tokens, row.tokens)
@@ -251,24 +340,6 @@ extension UsageProjectionContext {
             group[k, default: .init()].addLedger(row.tokens)
             group[k]?.sources.insert("full_snapshot")
             group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
-        }
-        for copy in writerCopies where !copy.failed {
-            let inCost = cost.counts(copy)
-            let inLedger = ledger.counts(copy)
-            guard inCost || inLedger else { continue }
-            let k = key(copy.event.tool, copy.day)
-            var acc = group[k] ?? Accumulator()
-            if inCost {
-                acc.add(\.tokens, copy.tokens)
-                acc.add(\.micros, copy.micros ?? 0)
-                if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
-                acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
-            }
-            if inLedger { acc.addLedger(copy.tokens) }
-            acc.sources.insert("writer_hour")
-            acc.writers.insert("\(copy.event.owner)@\(copy.subject)")
-            acc.handoffs.formUnion(writers[copy.event.owner]?.handoffs ?? [])
-            group[k] = acc
         }
         for fact in scopeFacts {
             let k = key(fact.tool, fact.day)
@@ -361,7 +432,7 @@ extension UsageProjectionContext {
             partialDays[id] = marks.all
             guard !marks.all.isEmpty else { continue }
             var used = Set(counted.filter { $0.subject == id }.map { key($0.tool, $0.day) })
-            used.formUnion(writerCopies.filter { $0.subject == id && !$0.failed }.map { key($0.event.tool, $0.day) })
+            used.formUnion(writerDays[id] ?? [])
             for k in used {
                 guard let day = k.split(separator: "|").last.map(String.init), marks.all.contains(day) else { continue }
                 if group[k] != nil { group[k]?.partial = true }

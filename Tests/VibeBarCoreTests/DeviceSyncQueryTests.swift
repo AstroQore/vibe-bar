@@ -1095,6 +1095,50 @@ extension DeviceSyncQueryTests {
         XCTAssertFalse(history.days.contains { $0.costUSD == 123.456789 })
     }
 
+    func testCancelledSelectionNeverInstallsRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)])
+        var selection = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: "one", legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        selection.stream = SelectionStream { consume in
+            try consume([UPF.event(UPF.w1, id: "one", t: UPF.now, tokens: 1)])
+            withUnsafeCurrentTask { $0?.cancel() }
+            try consume([])
+        }
+        let source = selection
+        let task = Task { try await UsageSelectionWorker.shared.rows(source, subjects: [UPF.w1, UPF.w2]) }
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError {}
+        XCTAssertNil(source.cache.value.withLock { $0 })
+        XCTAssertNil(source.cache.prefix.withLock { $0 })
+    }
+
+    func testStreamingElectionAcrossShuffledDays() async throws {
+        let start = UPF.now - 10 * 86400
+        let subjects: Set<String> = [UPF.w1, UPF.w2]
+        for _ in 0..<8 {
+            var writers: [String: [UsageSummaryInput.Event]] = [:]
+            for owner in subjects {
+                var rows: [UsageSummaryInput.Event] = []
+                for i in 0..<600 {
+                    let offset = i % 5 + (owner == UPF.w1 ? 0 : 2)
+                    rows.append(UPF.event(owner, id: i % 13 == 0 ? nil : "id-\(i)",
+                        t: start + Int64(offset * 86400), tokens: owner == UPF.w1 ? 1 : 4,
+                        cost: 1, parser: owner == UPF.w2 && i % 2 == 0 ? 2 : 1, position: Int64(i)))
+                }
+                writers[owner] = rows.shuffled()
+            }
+            let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)].shuffled(),
+                                  writers: writers, scope: .custom(subjects))
+            let expected = try UsageProjection.run(input).get()
+            let actual = try UsageProjection.run(input, stream: .arrays(input)).get()
+            XCTAssertEqual(actual.days, expected.days)
+            XCTAssertEqual(actual.expiredTools, expected.expiredTools)
+        }
+    }
+
     // Run in a fresh test process with VIBEBAR_LARGE_SELECTION=1.
     // Darwin ru_maxrss is the process high-water mark in bytes.
     func testCustomSelectionHistoryBenchmark() async throws {
@@ -1123,13 +1167,50 @@ extension DeviceSyncQueryTests {
             let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
                                   writers: [UPF.w1: events(UPF.w1), UPF.w2: events(UPF.w2)])
             let selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
-                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+                local: .init(usageGeneration: "initial", legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            let published = (0..<days).map { i in
+                UsageSummaryDay(scope: "group", subject: nil, tool: .codex,
+                    day: UsageProjectionContext.utcLabel(start + Int64(i * 86400)),
+                    micros: Int64(perWriter), tokens: Int64(perWriter), ledgerTokens: Int64(perWriter))
+            }
+            let beforeDefault = peak()
+            let defaultStart = ContinuousClock.now
+            let adoption = AdoptedUsage(digest: "fixture", days: published, states: [])
+            let defaultElapsed = defaultStart.duration(to: .now)
+            XCTAssertEqual(adoption.group.count, days)
+            let defaultPeak = peak()
+            var latest = published
+            latest[days - 1].tokens += 1
+            let refresh = ContinuousClock.now
+            let updated = AdoptedUsage(digest: "next", days: latest, states: [])
+            let defaultUpdate = refresh.duration(to: .now)
+            XCTAssertNotEqual(adoption.group, updated.group)
+            print("Default delta=\(defaultPeak - beforeDefault) elapsed=\(defaultElapsed) update=\(defaultUpdate)")
             let loaded = peak()
             let clock = ContinuousClock()
             let begin = clock.now
             let result = try selection.project([UPF.w1, UPF.w2])
             let elapsed = begin.duration(to: clock.now)
             let high = peak()
+            let updateStart = clock.now
+            var recent = input
+            for owner in [UPF.w1, UPF.w2] {
+                recent.writerEvents[owner] = Array((input.writerEvents[owner] ?? []).suffix(perWriter))
+            }
+            recent.writerEvents[UPF.w1]?.append(UPF.event(UPF.w1, id: "extra", t: start + Int64(days * 86400 - 1),
+                                                         tokens: 1, cost: 1))
+            var next = AdoptedUsage.SelectionInput(input: recent, mark: mark,
+                local: .init(usageGeneration: "next", legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            let saved = selection.cache.prefix.withLock { $0 }
+            XCTAssertNotNil(saved)
+            next.cache.prefix.withLock { $0 = saved }
+            next.cut = published.last?.day
+            next.suffix = .arrays(recent)
+            let refreshed = try next.project([UPF.w1, UPF.w2])
+            let updateElapsed = updateStart.duration(to: clock.now)
+            XCTAssertEqual(refreshed.days.count, result.days.count)
+            XCTAssertEqual(refreshed.days.last?.tokens, Int64(perWriter + 1))
+            print("Custom update=\(updateElapsed) delta=\(peak() - loaded)")
             XCTAssertEqual(result.days.count + result.expiredDays.count, days)
             XCTAssertFalse(result.days.isEmpty)
             XCTAssertTrue(result.days.allSatisfy { $0.tokens == Int64(perWriter) })

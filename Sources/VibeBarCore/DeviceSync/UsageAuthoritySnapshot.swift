@@ -63,6 +63,7 @@ package struct UsageAuthoritySnapshot: Sendable {
     let lastAccepted: SyncUsageSummary.PublishedResult?
     let previouslyAdopted: Bool
     let localEvidence: UsageAuthorityLocalEvidence
+    let delta: SyncJSON?
 
     /// The stage 2 calculator, fixtures and reference reconciler still use
     /// array-backed input. Materialise only when invoking that interface.
@@ -77,7 +78,7 @@ package struct UsageAuthoritySnapshot: Sendable {
 }
 
 package actor UsageAuthorityFactReader {
-    private let connection: SyncUsageReadConnection
+    fileprivate let connection: SyncUsageReadConnection
     private static let pageSize: Int64 = 512
 
     fileprivate init(connection: SyncUsageReadConnection, owners: Set<String>) {
@@ -141,21 +142,68 @@ package actor UsageAuthorityFactReader {
             FROM usage_remote_events WHERE device=? \(predicate) ORDER BY record_key,id LIMIT ?
             """, [.text(owner)] + resume + [.int(pageSize)]) { row in
                 try Task.checkCancellation()
-                guard let rowID = row[0].int, let key = row[1].bytes, let id = row[2].text, let position = row[3].int,
-                      let parser = row[4].int, let tool = row[7].text.flatMap(ToolType.init(rawValue:)),
-                      let harness = row[8].text, let t = row[9].int, let model = row[10].text,
-                      let fresh = row[12].int, let output = row[13].int, let read = row[14].int,
-                      let creation = row[15].int, let long = row[16].int, let keyText = row[21].text else {
-                    throw SyncProtocolError("usage_index_row")
-                }
+                guard let rowID = row[0].int, let key = row[1].bytes else { throw SyncProtocolError("usage_index_row") }
                 last = .init(key: key, row: rowID)
-                events.append(.init(owner: owner, wireID: id, recordKey: keyText, position: position, parser: parser,
-                    via: row[5].text, nativeID: row[6].text, tool: tool, harness: harness, t: t, model: model,
-                    status: row[11].text, freshInput: fresh, output: output, cacheRead: read, cacheCreation: creation,
-                    cache1h: long, reportedCost: row[17].int, basisCost: row[18].int,
-                    sourceDay: row[19].text, tier: row[20].text))
+                events.append(try Self.decodeEvent(row, owner: owner))
             }
         return .init(events: events, next: Int64(events.count) == pageSize ? last : nil)
+    }
+
+    private static func decodeEvent(_ row: [SyncDatabase.Value], owner: String) throws -> UsageSummaryInput.Event {
+        guard let id = row[2].text, let position = row[3].int,
+              let parser = row[4].int, let tool = row[7].text.flatMap(ToolType.init(rawValue:)),
+              let harness = row[8].text, let t = row[9].int, let model = row[10].text,
+              let fresh = row[12].int, let output = row[13].int, let read = row[14].int,
+              let creation = row[15].int, let long = row[16].int, let keyText = row[21].text else {
+            throw SyncProtocolError("usage_index_row")
+        }
+        return .init(owner: owner, wireID: id, recordKey: keyText, position: position, parser: parser,
+            via: row[5].text, nativeID: row[6].text, tool: tool, harness: harness, t: t, model: model,
+            status: row[11].text, freshInput: fresh, output: output, cacheRead: read, cacheCreation: creation,
+            cache1h: long, reportedCost: row[17].int, basisCost: row[18].int,
+            sourceDay: row[19].text, tier: row[20].text)
+    }
+
+    // A clean prefix can still have a duplicate in the suffix, even
+    // when neither copy changed. Fall back to the global election.
+    func independentSuffix(_ cut: Int64) throws -> Bool {
+        try read { db in
+            try db.all("""
+                SELECT 1 FROM usage_remote_events AS recent INDEXED BY usage_remote_ts
+                WHERE recent.ts>=? AND recent.native_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM usage_remote_events AS old
+                    WHERE old.native_id=recent.native_id AND old.ts<?)
+                LIMIT 1
+                """, [.int(cut), .int(cut)]).isEmpty
+        }
+    }
+
+    nonisolated func selectionStream(from cut: Int64? = nil) -> SelectionStream {
+        SelectionStream { [connection, owners] consume in
+            try connection.read { db in
+                var batch: [UsageSummaryInput.Event] = []
+                let source = cut == nil ? "usage_remote_events" : "usage_remote_events INDEXED BY usage_remote_ts"
+                let predicate = cut == nil ? "" : "ts>=? AND "
+                for condition in ["IS NOT NULL ORDER BY native_id", "IS NULL"] {
+                    try db.rows("""
+                        SELECT device,record_key,wire_id,position,parser,via,native_id,tool,harness,ts,model,status,
+                               fresh_input,output,cache_read,cache_creation,cache_1h,reported_cost,basis_cost,source_day,service_tier,
+                               hex(record_key)
+                        FROM \(source) WHERE \(predicate)via IS NULL AND native_id \(condition)
+                        """, cut.map { [.int($0)] } ?? []) { row in
+                        try Task.checkCancellation()
+                        guard let owner = row[0].text, owners.contains(owner) else { return }
+                        let event = try Self.decodeEvent(row, owner: owner)
+                        if batch.count >= 4096, event.nativeID == nil || batch.last?.nativeID != event.nativeID {
+                            try consume(batch)
+                            batch.removeAll(keepingCapacity: true)
+                        }
+                        batch.append(event)
+                    }
+                }
+                if !batch.isEmpty { try consume(batch) }
+            }
+        }
     }
 
     package struct LegacyCursor: Sendable {
@@ -264,19 +312,36 @@ package actor UsageAuthorityFactReader {
         }
     }
 
-    fileprivate func materialize(_ metadata: UsageSummaryInput, heads: [SyncUsageSummary.InputHead])
+    func materialize(_ metadata: UsageSummaryInput, heads: [SyncUsageSummary.InputHead], streaming: Bool = false)
         throws -> UsageSummaryInput {
         try read { _ in () }
         var input = metadata
         for head in heads {
             var events: [UsageSummaryInput.Event] = []
             var cursor: EventCursor?
-            repeat {
-                try Task.checkCancellation()
-                let page = try eventPage(owner: head.owner, after: cursor)
-                events.append(contentsOf: page.events)
-                cursor = page.next
-            } while cursor != nil
+            if streaming {
+                // Handoff planning needs only the earliest eligible writer timestamp.
+                if input.full[head.owner] == nil, !input.reference.states.isEmpty || !input.handoffs.isEmpty || !input.subjects.isEmpty || input.devices.contains(where: { $0.marker != nil }) {
+                    try read { db in
+                        try db.rows("""
+                            SELECT tool, MIN(ts) FROM usage_remote_events
+                            WHERE device=? AND via IS NULL GROUP BY tool
+                            """, [.text(head.owner)]) { row in
+                            guard let tool = row[0].text.flatMap(ToolType.init(rawValue:)), tool.supportsTokenCost,
+                                  let t = row[1].int else { return }
+                            events.append(.init(owner: head.owner, wireID: "", recordKey: "", position: 0, parser: 0,
+                                nativeID: nil, tool: tool, harness: "", t: t, model: "", freshInput: 0))
+                        }
+                    }
+                }
+            } else {
+                repeat {
+                    try Task.checkCancellation()
+                    let page = try eventPage(owner: head.owner, after: cursor)
+                    events.append(contentsOf: page.events)
+                    cursor = page.next
+                } while cursor != nil
+            }
             if input.full[head.owner] != nil {
                 input.full[head.owner]?.events = events
                 for var trusted in try trustedCoverage(owner: head.owner, before: head.number) {
@@ -381,7 +446,7 @@ extension DeviceSyncEngine {
                     return UsageAuthoritySnapshot(roster: pin, inputs: heads, metadata: captured.metadata,
                                                   controls: controls, facts: facts, mark: mark,
                                                   lastAccepted: captured.previous, previouslyAdopted: captured.adopted,
-                                                  localEvidence: captured.evidence)
+                                                  localEvidence: captured.evidence, delta: captured.delta)
                 } catch {
                     captured.connection.close()
                     if let error = error as? SyncProtocolError, error.code == "usage_snapshot_closed" {
@@ -417,7 +482,7 @@ extension SyncStore {
         reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?,
         allowMissingAcceptedState: Bool, readDisabled: @escaping @Sendable () -> Bool) throws
         -> (connection: SyncUsageReadConnection, metadata: UsageAuthorityMetadata,
-            heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?, adopted: Bool, evidence: UsageAuthorityLocalEvidence) {
+            heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?, adopted: Bool, evidence: UsageAuthorityLocalEvidence, delta: SyncJSON?) {
         let configuration = try metadata("configuration")
         guard configuration?["workspace"]?.text == workspace, configuration?["device"]?.text == device else {
             throw UsageAuthoritySnapshotError.notMember
@@ -482,7 +547,8 @@ extension SyncStore {
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
             closedGrants: try closedUsageGrants(workspace: workspace))
         let evidence = try usageAuthorityLocalEvidence(roster: roster, mark: mark)
-        return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted, evidence)
+        let delta = try metadata("usage_selection_delta")
+        return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted, evidence, delta)
     }
 
     func usageAuthorityLocalEvidence(roster: SyncRoster, mark: UsageSummaryReadMark) throws -> UsageAuthorityLocalEvidence {

@@ -1313,7 +1313,18 @@ public actor UsageEventLedger: CostUsageEventSink {
         let models: [SyncCostAuthority.ModelDay]
     }
 
-    private func authorityDays(_ filter: UsageQueryFilter) throws -> [AuthorityDay]? {
+    // Pin the selected rows before opening statements. Reject an attachment swap.
+    private func prepareSelection(_ devices: UsageDeviceSelection) async throws -> AdoptedUsage? {
+        guard case .devices(let ids) = devices, ids.count > 1,
+              let scope = syncAttachment, let adoption = scope.adopted else { return nil }
+        let revision = syncRevision
+        let prepared = try await adoption.preparing(devices, local: scope.localDevice)
+        try Task.checkCancellation()
+        guard revision == syncRevision else { throw UsageAuthoritySnapshotError.changing }
+        return prepared
+    }
+
+    private func authorityDays(_ filter: UsageQueryFilter, _ preparedAdoption: AdoptedUsage?) throws -> [AuthorityDay]? {
         if let scope = syncAttachment, let adopted = scope.adopted, !filter.devices.usesLocalLedger {
             guard filter.range.duration > 0 else { return [] }
             let first = dayString(for: filter.range.start)
@@ -1321,7 +1332,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             let tools = Self.floorCheckTools(tools: filter.tools, harnesses: filter.harnesses)
             let models = filter.models.map(Set.init)
             guard first <= last else { return [] }
-            return try adopted.rows(filter.devices, local: scope.localDevice, range: first...last, tools: tools).compactMap { row in
+            return try (preparedAdoption ?? adopted).rows(filter.devices, local: scope.localDevice, range: first...last, tools: tools).compactMap { row in
                 guard row.day >= first, row.day <= last, tools?.contains(row.tool) != false else { return nil }
                 let attributed = row.models.filter { models?.contains($0.name) != false }.map {
                     SyncCostAuthority.ModelDay(name: $0.name, tokens: $0.tokens, micros: $0.micros)
@@ -3825,7 +3836,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Headline totals over `filter`, stitched across the detail/rollup
     /// boundary: request-level rows contribute for the days above each
     /// tool's floor, daily rollups contribute for the whole days below it.
-    public func summary(_ filter: UsageQueryFilter) throws -> UsageSummaryMetrics {
+    public func summary(_ filter: UsageQueryFilter) async throws -> UsageSummaryMetrics {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         var requests = 0
         var unpriced = 0
         var priced = 0
@@ -3909,7 +3921,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
 
-        if let authoritative = try authorityDays(filter) {
+        if let authoritative = try authorityDays(filter, preparedAdoption) {
             return .init(requests: requests, unpricedRequests: unpriced,
                          costMicros: authoritative.isEmpty ? nil : authoritative.reduce(0) { $0 + $1.micros },
                          freshInput: 0, output: 0, cacheRead: 0, cacheCreation: 0, failedRequests: failedRequests,
@@ -4051,9 +4063,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     public func trend(
         _ filter: UsageQueryFilter,
         bucket: UsageTrendBucket? = nil
-    ) throws -> UsageTrendSeries {
+    ) async throws -> UsageTrendSeries {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         let requested = bucket ?? UsageTrendBucket.recommended(for: filter.range)
-        let authority = try authorityDays(filter)
+        let authority = try authorityDays(filter, preparedAdoption)
         let resolved = try authority == nil ? resolvedTrendBucket(for: filter, requested: requested) : (requested == .week ? .week : .day)
         let starts = bucketStarts(for: filter.range, bucket: resolved)
         var totals: [Date: Accumulator] = [:]
@@ -4489,9 +4502,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     /// Per-provider totals, detail ∪ rollups, heaviest first.
-    public func providerStats(_ filter: UsageQueryFilter) throws -> [UsageProviderStat] {
+    public func providerStats(_ filter: UsageQueryFilter) async throws -> [UsageProviderStat] {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         var totals: [ToolType: (requests: Int, tokens: Int64, cost: Int64)] = [:]
-        try forEachGroup(filter, column: "tool") { key, requests, tokens, cost in
+        try forEachGroup(filter, preparedAdoption, column: "tool") { key, requests, tokens, cost in
             guard let tool = ToolType(rawValue: key) else { return }
             totals[tool, default: (0, 0, 0)].requests += requests
             totals[tool, default: (0, 0, 0)].tokens += tokens
@@ -4518,9 +4532,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// caller folds the groups together with
     /// `UsageHarnessStat.mergedByHarness`, which is where the display order
     /// is decided.
-    public func harnessStats(_ filter: UsageQueryFilter) throws -> [UsageHarnessStat] {
+    public func harnessStats(_ filter: UsageQueryFilter) async throws -> [UsageHarnessStat] {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         var rows: [UsageHarnessStat] = []
-        try forEachGroup(filter, columns: ["tool", "harness"]) { keys, requests, tokens, cost in
+        try forEachGroup(filter, preparedAdoption, columns: ["tool", "harness"]) { keys, requests, tokens, cost in
             guard keys.count == 2,
                   let rawTool = keys[0],
                   let tool = ToolType(rawValue: rawTool)
@@ -4539,9 +4554,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     /// Per-model totals, detail ∪ rollups, heaviest first.
-    public func modelStats(_ filter: UsageQueryFilter) throws -> [UsageModelStat] {
+    public func modelStats(_ filter: UsageQueryFilter) async throws -> [UsageModelStat] {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         var totals: [String: (requests: Int, tokens: Int64, cost: Int64)] = [:]
-        try forEachGroup(filter, column: "model") { key, requests, tokens, cost in
+        try forEachGroup(filter, preparedAdoption, column: "model") { key, requests, tokens, cost in
             guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             totals[key, default: (0, 0, 0)].requests += requests
             totals[key, default: (0, 0, 0)].tokens += tokens
@@ -4764,7 +4780,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let predicate = clauses.joined(separator: " AND ")
         var usage = QuotaWindowLedgerUsage(
             requests: 0, unpricedRequests: 0, tokens: 0, costMicros: 0,
-            earliestUsageAt: try earliestUsageDate(tools: [tool], harnesses: harnesses.isEmpty ? nil : harnesses,
+            earliestUsageAt: try earliestPrepared(tools: [tool], harnesses: harnesses.isEmpty ? nil : harnesses,
                                                    devices: .local),
             detailFloorDay: try detailFloorDay(for: tool), windowStartDay: dayString(for: from)
         )
@@ -4945,6 +4961,16 @@ public actor UsageEventLedger: CostUsageEventSink {
         tools: [ToolType]? = nil,
         harnesses: [Harness]? = nil,
         devices: UsageDeviceSelection = .all
+    ) async throws -> Date? {
+        let preparedAdoption = try await prepareSelection(devices)
+        return try earliestPrepared(preparedAdoption, tools: tools, harnesses: harnesses, devices: devices)
+    }
+
+    private func earliestPrepared(
+        _ preparedAdoption: AdoptedUsage? = nil,
+        tools: [ToolType]? = nil,
+        harnesses: [Harness]? = nil,
+        devices: UsageDeviceSelection = .all
     ) throws -> Date? {
         if let tools, tools.isEmpty { return nil }
         if let harnesses, harnesses.isEmpty { return nil }
@@ -4953,7 +4979,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         if let cached = earliestUsageCache[key] { return cached }
         if let scope = syncAttachment, let adopted = scope.adopted, !devices.usesLocalLedger {
             let effective = Self.floorCheckTools(tools: tools, harnesses: harnesses)
-            return try adopted.rows(devices, local: scope.localDevice, retainedOnly: true).filter { effective?.contains($0.tool) != false }
+            return try (preparedAdoption ?? adopted).rows(devices, local: scope.localDevice, retainedOnly: true).filter { effective?.contains($0.tool) != false }
                 .map(\.day).min().flatMap(dayFormatter.date(from:))
         }
         if let table = authorityTable(devices) {
@@ -5012,11 +5038,11 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func forEachGroup(
-        _ filter: UsageQueryFilter,
+        _ filter: UsageQueryFilter, _ preparedAdoption: AdoptedUsage?,
         column: String,
         _ body: (String, Int, Int64, Int64) -> Void
     ) throws {
-        try forEachGroup(filter, columns: [column]) { keys, requests, tokens, cost in
+        try forEachGroup(filter, preparedAdoption, columns: [column]) { keys, requests, tokens, cost in
             guard let key = keys.first ?? nil else { return }
             body(key, requests, tokens, cost)
         }
@@ -5026,7 +5052,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// each key arrives as `String?` because `harness` is nullable on detail
     /// rows written before that dimension existed.
     private func forEachGroup(
-        _ filter: UsageQueryFilter,
+        _ filter: UsageQueryFilter, _ preparedAdoption: AdoptedUsage?,
         columns: [String],
         _ body: ([String?], Int, Int64, Int64) -> Void
     ) throws {
@@ -5053,7 +5079,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         )
         defer { sqlite3_finalize(detailStatement) }
         bindAll(detail.bindings, to: detailStatement)
-        if let authoritative = try authorityDays(filter) {
+        if let authoritative = try authorityDays(filter, preparedAdoption) {
             var counts: [[String?]: Int] = [:]
             while sqlite3_step(detailStatement) == SQLITE_ROW {
                 let keys = (0..<offset).map { columnText(detailStatement, $0) }
@@ -5527,7 +5553,8 @@ extension UsageEventLedger {
     ///
     /// Session totals are a separate call (`dashboardSessionTotals`) because
     /// they do not depend on the filter, only on the ledger's content.
-    public func dashboardFacts(_ filter: UsageQueryFilter, projects: [String]? = nil) throws -> UsageLedgerDashboardFacts {
+    public func dashboardFacts(_ filter: UsageQueryFilter, projects: [String]? = nil) async throws -> UsageLedgerDashboardFacts {
+        let preparedAdoption = try await prepareSelection(filter.devices)
         var facts = UsageLedgerDashboardFacts()
         let detail = dashboardDetailPredicate(filter, projects: projects)
         let rollup = projects == nil ? rollupPredicate(filter) : nil
@@ -5754,7 +5781,7 @@ extension UsageEventLedger {
             }
         }
 
-        if projectScope == nil, let authoritative = try authorityDays(filter) {
+        if projectScope == nil, let authoritative = try authorityDays(filter, preparedAdoption) {
             facts.usesAuthoritativeDays = true
             var detailCounts: [String: [ToolType: (requests: Int, unpriced: Int)]] = [:]
             for row in facts.days {
