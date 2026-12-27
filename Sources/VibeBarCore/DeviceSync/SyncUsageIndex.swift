@@ -20,14 +20,20 @@ struct SyncUsageAttachment: Sendable, Equatable {
 }
 
 extension SyncStore {
+    static func writerBoundsSchema(attached: Bool = false) -> String {
+        """
+        CREATE TABLE IF NOT EXISTS \(attached ? "device_usage." : "")usage_writer_bounds (
+            device TEXT PRIMARY KEY, lower_ts INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        """
+    }
+
     static let usageIndexSchema = """
         CREATE TABLE IF NOT EXISTS usage_index_heads (owner TEXT PRIMARY KEY, head INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS usage_local_ids (
             id TEXT PRIMARY KEY, tool TEXT NOT NULL, ts INTEGER NOT NULL
         ) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS usage_writer_bounds (
-            device TEXT PRIMARY KEY, lower_ts INTEGER NOT NULL
-        ) WITHOUT ROWID;
+        \(writerBoundsSchema())
         CREATE TABLE IF NOT EXISTS usage_replacements (
             via TEXT PRIMARY KEY, ts INTEGER NOT NULL
         ) WITHOUT ROWID;

@@ -49,10 +49,9 @@ public struct DeviceSyncCostOverview: Equatable, Sendable {
     /// Hide the group and these cards until the next verified publication.
     public var waitingForRepublication: Set<String> = []
     public var unrecoverableThrough: String?
-    public var unavailablePeriods: Set<CostTimeframe> {
-        guard let limit = unrecoverableThrough else { return [] }
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
+    public internal(set) var unavailablePeriods: Set<CostTimeframe> = []
+
+    static func unavailablePeriods(through limit: String, today: Date, calendar: Calendar) -> Set<CostTimeframe> {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar

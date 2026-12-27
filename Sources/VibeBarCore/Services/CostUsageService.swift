@@ -312,6 +312,19 @@ public final class CostUsageService: ObservableObject {
         aggregations.totals(of: tools)
     }
 
+    private var periodCache: (limit: String, today: Date, calendar: Calendar, periods: Set<CostTimeframe>)?
+
+    private func unavailablePeriods(through limit: String) -> Set<CostTimeframe> {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if let cached = periodCache, cached.limit == limit, cached.today == today, cached.calendar == calendar {
+            return cached.periods
+        }
+        let periods = DeviceSyncCostOverview.unavailablePeriods(through: limit, today: today, calendar: calendar)
+        periodCache = (limit, today, calendar, periods)
+        return periods
+    }
+
     public func deviceSyncOverview(tools: [ToolType], localDeviceID: String?) -> DeviceSyncCostOverview {
         guard !isCostCollectionPaused else { return .init(total: .empty, byDevice: [:]) }
         if mockProvider() { return .init(total: totals(of: tools), byDevice: [:]) }
@@ -339,7 +352,10 @@ public final class CostUsageService: ObservableObject {
             let visible = adoptedUsage?.unrecoverableThrough == nil ? totals(of: tools) : recentAggregation.totals(of: tools)
             var overview = DeviceSyncCostOverview(total: visible, byDevice: devices, local: standalone)
             overview.linkedWriters = linked
-            overview.unrecoverableThrough = adoptedUsage?.unrecoverableThrough
+            if let limit = adoptedUsage?.unrecoverableThrough {
+                overview.unrecoverableThrough = limit
+                overview.unavailablePeriods = unavailablePeriods(through: limit)
+            }
             if let adoptedUsage, adoptedUsage.unavailable { overview.unavailableStatus = adoptedUsage.status }
             overview.waitingForRepublication = adoptedUsage?.waitingForRepublication ?? []
             if let adoptedUsage {

@@ -1238,7 +1238,18 @@ public actor UsageEventLedger: CostUsageEventSink {
     public func attachDemoDevices(local: String, peers: Set<String>) throws {
         let url = URL(fileURLWithPath: RealHomeDirectory.path).appendingPathComponent(".vibebar/sync/sync.sqlite3")
         guard DemoMode.isEnabled, FileManager.default.fileExists(atPath: url.path) else { return }
+        try attachDemoDevices(at: url, local: local, peers: peers)
+    }
+
+    func attachDemoDevices(at url: URL, local: String, peers: Set<String>) throws {
         try attachSyncedUsage(SyncUsageAttachment(url: url, localDevice: local, devices: peers))
+        // Older screenshot databases predate the per-writer lower bound.
+        do {
+            try execute(SyncStore.writerBoundsSchema(attached: true))
+        } catch {
+            try? attachSyncedUsage(nil)
+            throw error
+        }
     }
 
     func usageCalendar() -> Calendar { calendar }

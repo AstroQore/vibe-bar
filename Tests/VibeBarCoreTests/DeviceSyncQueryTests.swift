@@ -7,6 +7,44 @@ final class DeviceSyncQueryTests: XCTestCase {
     private let local = "00000000-0000-4000-8000-000000000010"
     private let peer = "00000000-0000-4000-8000-000000000011"
 
+    func testLegacyDemoAttachmentSupportsQuotaWindows() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("LegacyDemo")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec("DROP TABLE usage_writer_bounds")
+        try await ledger.attachDemoDevices(at: url, local: local, peers: [peer])
+        let end = Date()
+        let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
+            from: end.addingTimeInterval(-3600), to: end, devices: .devices([peer]))
+        XCTAssertEqual(usage.requests, 0)
+        XCTAssertTrue(try db.all("SELECT device FROM usage_writer_bounds").isEmpty)
+    }
+
+    @MainActor
+    func testPrivacyTransitionBlocksDeviceCostsBeforeMockFallback() async throws {
+        var mockReads = 0
+        let service = CostUsageService(homeDirectory: "/synthetic", mockProvider: {
+            mockReads += 1
+            return true
+        }, initialSnapshots: [.codex: .empty(tool: .codex)])
+        let devices = UsageDeviceSelection.devices([peer])
+        let before = await service.deviceScopedSnapshot(for: .codex, devices: devices, localID: local)
+        let history = await service.deviceScopedHistory(for: .codex, timeframe: .week, devices: devices, localID: local)
+        XCTAssertNotNil(before)
+        XCTAssertFalse(history.days.isEmpty)
+
+        service.setPrivacyTransitionInFlight(true)
+        XCTAssertEqual(service.privacyRecovery, .transitioning)
+        mockReads = 0
+        let paused = await service.deviceScopedSnapshot(for: .codex, devices: devices, localID: local)
+        let hidden = await service.deviceScopedHistory(for: .codex, timeframe: .week, devices: devices, localID: local)
+        XCTAssertNil(paused)
+        XCTAssertTrue(hidden.days.isEmpty)
+        XCTAssertEqual(mockReads, 0)
+    }
+
     func testQuotaWindowMergesSameAccountAndDeduplicatesLaggingPeer() async throws {
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("SyncedCapacity")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -992,6 +1030,10 @@ extension DeviceSyncQueryTests {
         XCTAssertEqual(overview.total.todayTokens, 73)
         XCTAssertEqual(overview.unavailablePeriods, [.all, .month])
         XCTAssertEqual(overview.byDevice[peer]?.last7DaysTokens, 73)
+        let changed = AdoptedUsage(digest: "today", days: rows, states: [], unrecoverableThrough: day)
+        service.setRemoteSnapshots([:], contribution: changed.contribution(now: now, calendar: .current), excluding: [])
+        let updated = service.deviceSyncOverview(tools: [.codex], localDeviceID: local)
+        XCTAssertEqual(updated.unavailablePeriods, [.all, .month, .week, .yesterday, .today])
         let mock = CostUsageService(homeDirectory: "/synthetic", mockProvider: { true }, initialSnapshots: [:])
         mock.setRemoteSnapshots([:], contribution: loss.contribution(now: now, calendar: .current), excluding: [])
         let history = await mock.deviceScopedHistory(for: .codex, timeframe: .week, devices: .all, localID: local, now: now)

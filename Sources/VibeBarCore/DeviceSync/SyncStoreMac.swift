@@ -44,6 +44,7 @@ extension SyncStore {
                 DELETE FROM usage_token_coverage;
                 DELETE FROM usage_local_ids;
                 DELETE FROM usage_replacements;
+                DELETE FROM usage_writer_bounds;
                 """,
         rereadIndexes: ["usage": "usage_index_heads", SyncCollection.usageSummary: "usage_legacy_index_heads",
                         SyncSession.collection: "remote_session_heads"],
