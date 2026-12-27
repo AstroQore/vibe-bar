@@ -67,7 +67,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let store = Store(nil)
         let observation = await reader(server, store).importObservation()
         let wallet = try XCTUnwrap(try observation.result.get().wallets.first)
-        XCTAssertEqual(wallet.total, 7.5)
+        XCTAssertEqual(wallet.total, 9)
         XCTAssertEqual(store.session, .init(token: "sess-new", organization: "org-active", isImported: true))
 
         let requests = server.requests
@@ -101,7 +101,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
             server.exchangeStatus = status
             reading.record(await reader(server, store).importObservation())
             XCTAssertEqual(reading.failure, expected)
-            XCTAssertEqual(reading.credits?.wallets.first?.total, 7.5)
+            XCTAssertEqual(reading.credits?.wallets.first?.total, 9)
             XCTAssertEqual(store.session, Self.imported)
         }
     }
@@ -154,7 +154,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let store = Store(Self.imported)
         let renewals = OpenAIConsoleRenewalLimit()
         let renewed = await reader(server, store, renewals: renewals).readStoredObservation()
-        XCTAssertEqual(try renewed.result.get().wallets.first?.total, 7.5)
+        XCTAssertEqual(try renewed.result.get().wallets.first?.total, 9)
         XCTAssertEqual(store.session?.token, "sess-new")
         XCTAssertEqual(server.exchanges, 1)
 
@@ -240,7 +240,7 @@ final class OpenAIPlatformImportTests: XCTestCase {
         """.utf8)
         let credits = try OpenAIConsoleCreditReader.parse(data, observedAt: now, balance: 6)
         let wallet = try XCTUnwrap(credits.wallets.first)
-        XCTAssertEqual(wallet.total, 6)
+        XCTAssertEqual(wallet.total, 21)
         XCTAssertEqual(wallet.used, 4)
         XCTAssertEqual(wallet.grants.map { $0.state(at: now) }, [.available, .expired, .pending, .pending, .pending, .usedUp])
         XCTAssertEqual(wallet.grants[0].remaining, 6)
@@ -250,6 +250,26 @@ final class OpenAIPlatformImportTests: XCTestCase {
         let shown = APICreditCardProjection(credits: credits, now: now).rows.compactMap(\.grant)
         XCTAssertEqual(shown.count, 4)
         XCTAssertEqual(try OpenAIConsoleCreditReader.parse(data, observedAt: now).wallets.first?.total, 21)
+    }
+
+    func testBalanceIncludesGrantsTheWalletLeavesOut() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func wallet(paid: String, balance: Decimal) throws -> APICreditWallet {
+            let data = Data("""
+            {"total_granted":500,"total_used":491,"total_available":9,"total_paid_available":\(paid),"grants":{"data":[
+              {"id":"a","grant_amount":500,"used_amount":491,"effective_at":1790000000,"expires_at":1810000000}
+            ]}}
+            """.utf8)
+            return try XCTUnwrap(OpenAIConsoleCreditReader.parse(data, observedAt: now, balance: balance).wallets.first)
+        }
+        let given = try wallet(paid: "0", balance: 0)
+        XCTAssertEqual(given.total, 9)
+        XCTAssertEqual(given.grants.map(\.kind), [.promotional])
+        XCTAssertEqual(try wallet(paid: "0", balance: 30).total, 30)
+        XCTAssertEqual(try wallet(paid: "9", balance: 9).total, 9)
+        XCTAssertEqual(try wallet(paid: "0", balance: -3).total, -3)
+        XCTAssertEqual(try wallet(paid: "9", balance: 9).grants.map(\.kind), [.other])
+        XCTAssertEqual(try wallet(paid: "null", balance: 0).grants.map(\.kind), [.other])
     }
 
     func testWalletFailuresEitherFallBackOrFailTheRead() async throws {

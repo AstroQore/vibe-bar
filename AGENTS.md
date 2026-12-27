@@ -3290,9 +3290,12 @@ local cost and the reset inventory.
 
 **OpenAI API balance.** `OpenAIConsoleCreditReader` reads
 `/v1/dashboard/billing/credit_grants` and `…/billing/wallet` on
-`api.openai.com` with a Platform `sess-` session: the wallet's USD balance is
-the total (`total_available` stands in when the account has no readable
-wallet), and a scheduled grant is `pending`.
+`api.openai.com` with a Platform `sess-` session. The wallet's USD balance
+leaves grants out, so the total is the larger of it and `total_available`,
+which is what the billing page shows; a negative wallet (money owed) is
+shown as it is. A scheduled grant is `pending`. Grants
+carry no kind: one with money left is promotional when `total_paid_available`
+is 0.
 
 - *Import from Browser.* `OpenAIPlatformBrowserLogin` reads two localStorage
   keys of `https://platform.openai.com` in Chromium profiles through
