@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import VibeBarLocalKit
 import Combine
 
@@ -404,7 +405,27 @@ public final class CostUsageService: ObservableObject {
     private let recentAggregation = CostAggregationCache()
     private var adoptedUsage: AdoptedUsage?
     private var adoptionGeneration: UInt64 = 0
+    private final class SelectionWaiters: Sendable {
+        private let active = Mutex<Set<UUID>>([])
+
+        func join(_ id: UUID, task: Task<[ToolType: CostSnapshot]?, Never>) -> Bool {
+            active.withLock {
+                guard !task.isCancelled else { return false }
+                $0.insert(id)
+                return true
+            }
+        }
+
+        func leave(_ id: UUID, cancelling task: Task<[ToolType: CostSnapshot]?, Never>? = nil) {
+            active.withLock {
+                guard $0.remove(id) != nil else { return }
+                if $0.isEmpty { task?.cancel() }
+            }
+        }
+    }
+
     private struct SelectionCache {
+        let waiters = SelectionWaiters()
         let id: UUID
         let subjects: Set<String>
         let day: Date
@@ -414,8 +435,7 @@ public final class CostUsageService: ObservableObject {
     // Formatting stays off the main actor. UsageSelectionWorker owns all elections.
     private actor SelectionWorker {
         func history(_ adoption: AdoptedUsage, devices: UsageDeviceSelection, local: String,
-                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) async -> CostSnapshot? {
-            guard let adoption = try? await adoption.preparing(devices, local: local) else { return nil }
+                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) -> CostSnapshot? {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.calendar = calendar
@@ -455,7 +475,10 @@ public final class CostUsageService: ObservableObject {
         let day = calendar.startOfDay(for: now)
         let generation = adoptionGeneration
         let task: Task<[ToolType: CostSnapshot]?, Never>
-        if let cached = selectionCache, cached.subjects == subjects, cached.day == day, cached.calendar == calendar {
+        let waiter = UUID()
+        guard !Task.isCancelled else { return nil }
+        if let cached = selectionCache, cached.subjects == subjects, cached.day == day, cached.calendar == calendar,
+           cached.waiters.join(waiter, task: cached.task) {
             task = cached.task
         } else {
             guard let selection = adoption.selection, adoption.hidden.isDisjoint(with: subjects) else { return nil }
@@ -467,10 +490,17 @@ public final class CostUsageService: ObservableObject {
             task = Task.detached(priority: .userInitiated) {
                 await worker.project(selection, subjects: subjects, digest: digest, now: now, calendar: calendar)
             }
-            selectionCache = SelectionCache(id: UUID(), subjects: subjects, day: day, calendar: calendar, task: task)
+            let cache = SelectionCache(id: UUID(), subjects: subjects, day: day, calendar: calendar, task: task)
+            guard cache.waiters.join(waiter, task: task) else { return nil }
+            selectionCache = cache
         }
-        let id = selectionCache?.id
-        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard let cache = selectionCache else { return nil }
+        let id = cache.id
+        let result = await withTaskCancellationHandler { await task.value } onCancel: {
+            cache.waiters.leave(waiter, cancelling: task)
+        }
+        cache.waiters.leave(waiter)
+        guard !Task.isCancelled else { return nil }
         if result == nil, selectionCache?.id == id { selectionCache = nil }
         guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else { return nil }
         return result
@@ -880,6 +910,8 @@ public final class CostUsageService: ObservableObject {
             if let adoption = adoptedUsage, timeframe != .all, end > start {
                 // Historical loss invalidates lifetime sums, not later intervals.
                 let generation = adoptionGeneration
+                guard let adoption = try? await adoption.preparing(devices, local: localID ?? ""),
+                      generation == adoptionGeneration, !Task.isCancelled else { return base }
                 let worker = selectionWorker
                 snapshot = await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
                                                 start: start, end: end, now: now, calendar: calendar)

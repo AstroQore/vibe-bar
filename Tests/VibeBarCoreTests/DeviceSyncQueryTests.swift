@@ -862,6 +862,8 @@ extension DeviceSyncQueryTests {
         XCTAssertEqual(result.days.first?.tokens, 8)
         XCTAssertTrue(result.expired.isEmpty)
         XCTAssertTrue(result.expiredTools.isEmpty)
+        XCTAssertTrue(selection.advance(to: readerNow + 3599))
+        XCTAssertFalse(selection.advance(to: readerNow + 3600))
     }
 
     @MainActor
@@ -1093,6 +1095,43 @@ extension DeviceSyncQueryTests {
         mock.setRemoteSnapshots([:], contribution: loss.contribution(now: now, calendar: .current), excluding: [])
         let history = await mock.deviceScopedHistory(for: .codex, timeframe: .week, devices: .all, localID: local, now: now)
         XCTAssertFalse(history.days.contains { $0.costUSD == 123.456789 })
+    }
+
+    @MainActor
+    func testCancellingOneCostWaiterKeepsSharedProjectionAlive() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)])
+        var adoption = AdoptedUsage(digest: "joined", days: [], states: [])
+        adoption.selection = .init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let started = expectation(description: "projection started")
+        let resume = DispatchSemaphore(value: 0)
+        adoption.selection?.stream = SelectionStream { consume in
+            started.fulfill()
+            guard resume.wait(timeout: .now() + 5) == .success else { throw CancellationError() }
+            try consume([UPF.event(UPF.w1, id: "shared", t: UPF.now - 86400, tokens: 8, cost: 3)])
+        }
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        service.setRemoteSnapshots([:], contribution: adoption.contribution(now: now, calendar: .current), excluding: [])
+        let devices = UsageDeviceSelection.devices([UPF.w1, UPF.w2])
+        let first = Task { await service.deviceScopedSnapshot(for: .codex, devices: devices, localID: nil, now: now) }
+        await fulfillment(of: [started], timeout: 3)
+        let joined = expectation(description: "second waiter entered")
+        let second = Task { @MainActor in
+            joined.fulfill()
+            return await service.deviceScopedSnapshot(for: .codex, devices: devices, localID: nil, now: now)
+        }
+        await fulfillment(of: [joined], timeout: 3)
+        first.cancel()
+        resume.signal()
+        let surviving = await second.value
+        XCTAssertEqual(surviving?.allTimeTokens, 8)
+        let cancelled = await first.value
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(service.selectionProjectionCount, 1)
     }
 
     func testCancelledSelectionNeverInstallsRows() async throws {
