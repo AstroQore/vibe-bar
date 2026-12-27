@@ -1238,7 +1238,18 @@ public actor UsageEventLedger: CostUsageEventSink {
     public func attachDemoDevices(local: String, peers: Set<String>) throws {
         let url = URL(fileURLWithPath: RealHomeDirectory.path).appendingPathComponent(".vibebar/sync/sync.sqlite3")
         guard DemoMode.isEnabled, FileManager.default.fileExists(atPath: url.path) else { return }
+        try attachDemoDevices(at: url, local: local, peers: peers)
+    }
+
+    func attachDemoDevices(at url: URL, local: String, peers: Set<String>) throws {
         try attachSyncedUsage(SyncUsageAttachment(url: url, localDevice: local, devices: peers))
+        // Older screenshot databases predate the per-writer lower bound.
+        do {
+            try execute(SyncStore.writerBoundsSchema(attached: true))
+        } catch {
+            try? attachSyncedUsage(nil)
+            throw error
+        }
     }
 
     func usageCalendar() -> Calendar { calendar }
@@ -1303,6 +1314,23 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func authorityDays(_ filter: UsageQueryFilter) throws -> [AuthorityDay]? {
+        if let scope = syncAttachment, let adopted = scope.adopted, !filter.devices.usesLocalLedger {
+            guard filter.range.duration > 0 else { return [] }
+            let first = dayString(for: filter.range.start)
+            let last = dayString(for: filter.range.end.addingTimeInterval(-0.000_001))
+            let tools = Self.floorCheckTools(tools: filter.tools, harnesses: filter.harnesses)
+            let models = filter.models.map(Set.init)
+            guard first <= last else { return [] }
+            return try adopted.rows(filter.devices, local: scope.localDevice, range: first...last, tools: tools).compactMap { row in
+                guard row.day >= first, row.day <= last, tools?.contains(row.tool) != false else { return nil }
+                let attributed = row.models.filter { models?.contains($0.name) != false }.map {
+                    SyncCostAuthority.ModelDay(name: $0.name, tokens: $0.tokens, micros: $0.micros)
+                }
+                let tokens = models == nil ? (row.ledgerTokens ?? row.tokens) : attributed.reduce(0) { $0 + $1.tokens }
+                let micros = models == nil ? row.micros : attributed.reduce(0) { $0 + $1.micros }
+                return AuthorityDay(tool: row.tool, day: row.day, tokens: tokens, micros: micros, models: attributed)
+            }
+        }
         guard let table = authorityTable(filter.devices) else { return nil }
         guard filter.range.duration > 0 else { return [] }
         let first = dayString(for: filter.range.start)
@@ -4923,6 +4951,11 @@ public actor UsageEventLedger: CostUsageEventSink {
         let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses) + String(describing: devices)
         prunePickerCacheIfStale()
         if let cached = earliestUsageCache[key] { return cached }
+        if let scope = syncAttachment, let adopted = scope.adopted, !devices.usesLocalLedger {
+            let effective = Self.floorCheckTools(tools: tools, harnesses: harnesses)
+            return try adopted.rows(devices, local: scope.localDevice, retainedOnly: true).filter { effective?.contains($0.tool) != false }
+                .map(\.day).min().flatMap(dayFormatter.date(from:))
+        }
         if let table = authorityTable(devices) {
             let effective = Self.floorCheckTools(tools: tools, harnesses: harnesses)
             let predicate = effective.map { " WHERE tool IN (\(placeholders($0.count)))" } ?? ""

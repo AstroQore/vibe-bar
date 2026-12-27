@@ -1380,6 +1380,9 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(bound.device(UPF.subject, .codex, frozenDay)?.tokens, 5)
         // The group record keeps its amounts and reports the link.
         XCTAssertEqual(bound.group(.codex, frozenDay)?.tokens, 5)
+        let adopted = AdoptedUsage(digest: "bound", days: bound.days, states: bound.states)
+        let card = adopted.devices[UPF.subject]?.filter { $0.day == frozenDay && $0.tool == .codex }
+        XCTAssertEqual(card?.map(\.tokens), [5])
         XCTAssertEqual(bound.group(.codex, frozenDay)?.final, "regenerate")
         XCTAssertEqual(bound.group(.codex, frozenDay)?.finalReason, "scope_change")
     }

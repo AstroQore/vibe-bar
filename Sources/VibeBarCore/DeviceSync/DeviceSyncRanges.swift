@@ -46,6 +46,30 @@ public struct DeviceSyncRangeStatus: Equatable, Sendable {
 public struct DeviceSyncCostOverview: Equatable, Sendable {
     public let total: CostTotals
     public let byDevice: [String: CostTotals]
+    /// Hide the group and these cards until the next verified publication.
+    public var waitingForRepublication: Set<String> = []
+    public var unrecoverableThrough: String?
+    public internal(set) var unavailablePeriods: Set<CostTimeframe> = []
+
+    static func unavailablePeriods(through limit: String, today: Date, calendar: Calendar) -> Set<CostTimeframe> {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        var periods: Set<CostTimeframe> = [.all]
+        let offsets: [CostTimeframe: Int] = [.today: 0, .yesterday: -1, .week: -6, .month: -29]
+        for (period, offset) in offsets {
+            let start = calendar.date(byAdding: .day, value: offset, to: today) ?? today
+            if formatter.string(from: start) <= limit { periods.insert(period) }
+        }
+        return periods
+    }
+    public var unavailableStatus: SyncUsageSummary.ReadResult.Status?
+    public var linkedWriters: [String: [String]] = [:]
+    public var expiredDays: [String] = []
+    public var expiredDeviceDays: [String: [String]] = [:]
+    public var groupWaitingForRepublication: Bool { !waitingForRepublication.isEmpty }
     public let legacyProbes: CostTotals
     public let local: CostTotals?
 

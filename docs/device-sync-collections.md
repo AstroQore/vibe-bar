@@ -716,3 +716,13 @@ and duplicate deductions. Projection work runs outside the main
 actor. Feed verification decodes staged records in bounded batches
 inside the existing atomic transaction. The publication hour journal is
 connection-local and a restart rebuilds it.
+
+### Unified usage reader (internal loopback gate)
+
+Before first adoption, existing totals remain authoritative. After verified
+adoption, the Mac reads group and device days independently. Usage and MCP
+use ledger tokens for each day, falling back to the cost tokens only when
+that field is null. Request counts still come from detail. A closed sharing
+grant hides the affected device and group until a replacement publication.
+Custom sets require a local projection. Local-only queries retain the local
+ledger. See [the client checklist](usage-summary-handoff.md).

@@ -328,6 +328,126 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(adoptionAfterLeave)
     }
 
+    /// Exercises the actual split, compression and encrypted record codec.
+    /// A synthetic regression sample, never a hosted-capacity sign-off.
+    func testSyntheticEncryptedUsageFootprint() throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let hour = LegacyUsageForwarding.hour(UPF.now)
+        let facts = (0..<1000).map { UPF.fact("fixture-\($0)", t: hour + Int64($0), input: Int64($0 + 1)) }
+        let batches = try LegacyUsageForwarding.parts(facts, group: .init(tool: "codex", hour: hour),
+            via: UPF.producer, subject: UPF.subject, budget: SyncUsagePublisher.partBudget)
+        func bytes(_ collection: String, _ payload: SyncJSON, number: Int64 = 1, deleted: Bool = false) throws -> Int {
+            let scope = SyncScope(workspace: workspace, collection: collection, owner: owner)
+            let key = try SyncCrypto.recordKey(identity.recordSecret, XCTUnwrap(payload["id"]?.text))
+            let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(1),
+                "key": .string(key), "deleted": .bool(deleted)]))
+            let body = deleted ? SyncJSON.object([:]) : payload
+            return try SyncRecord.make(header, recipient: pin.latest?.collections[collection]?.last, payload: body,
+                                       compress: body.encoded().count > 48_000).bytes.count
+        }
+        let payloads = try batches.map { try XCTUnwrap($0.payload) }
+        XCTAssertEqual(payloads.reduce(0) { $0 + ($1["facts"]?.items?.count ?? 0) }, 1000)
+        let forwarded = try payloads.map { try bytes("usage", $0) }.reduce(0, +)
+        let first = try XCTUnwrap(payloads.first)
+        let replay = try bytes("usage", first, number: 2)
+        let tombstone = try bytes("usage", first, number: 3, deleted: true)
+        let group = try bytes(summary, UsageSummaryDay(scope: "group", subject: nil, tool: .codex,
+            day: UPF.day, micros: 100, tokens: 100, ledgerTokens: 100).payload)
+        let device = try bytes(summary, UsageSummaryDay(scope: "device", subject: owner, tool: .codex,
+            day: UPF.day, micros: 100, tokens: 100, ledgerTokens: 100).payload)
+        let manifest = try fixture("usage_summary_manifest").encoded().count
+        let checkpoint = try fixture("usage_summary_checkpoint").encoded().count
+        XCTAssertGreaterThan(forwarded, tombstone)
+        XCTAssertGreaterThan(replay, tombstone)
+        print("synthetic usage bytes forwarded1000=\(forwarded) rewrite=\(replay) tombstone=\(tombstone) group=\(group) device=\(device) manifestPlain=\(manifest) checkpointPlain=\(checkpoint)")
+    }
+
+    func testAdoptedReaderRetainsRecoveryLossBoundary() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
+                                          extras: SyncStore.macExtras, loopback: true)
+        let day = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: "2030-01-02",
+                                  micros: 15, tokens: 7, ledgerTokens: 5).payload
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("inputs", .array([]))
+            .setting("unrecoverable_through", .string("2029-01-01"))
+            .setting("day_count", .int(1)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [])))
+        let batch = try parts(summary, number: 1, payloads: [claim, manifest, day], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let now = Date(timeIntervalSince1970: 1_893_600_000)
+        let viewer = SyncViewer(engine: engine)
+        let off = try await viewer.usageSummary()
+        XCTAssertNil(off)
+        let verified = try await viewer.debugUsageSummary()
+        XCTAssertEqual(verified?.status, .current)
+        let disabled = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertNil(disabled)
+        try await engine.bindSyntheticSummaryReader()
+        let offline = try await engine.readAdoptedUsage(nil, now: now, preferences: .default)
+        XCTAssertEqual(offline?.group.first?.ledgerTokens, 5)
+        XCTAssertEqual(offline?.status, .updating)
+        let current = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertEqual(current?.group.first?.micros, 15)
+        let adoption = try XCTUnwrap(current)
+        for selection in [UsageDeviceSelection.all, .devices([owner])] {
+            XCTAssertThrowsError(try adoption.rows(selection, local: owner, range: "2028-01-01"..."2029-01-01"))
+            XCTAssertThrowsError(try adoption.rows(selection, local: owner, range: "2029-01-01"..."2030-01-02"))
+        }
+        XCTAssertEqual(try adoption.rows(.all, local: owner, range: "2029-01-02"..."2030-01-02").first?.tokens, 7)
+        XCTAssertNil(adoption.contribution(now: now, calendar: .current).publishedTotal)
+        XCTAssertEqual(try adoption.rows(.local, local: owner), [])
+    }
+
+    func testAdoptedMacReaderKeepsTheGateAndLocalCacheSeparate() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
+                                          extras: SyncStore.macExtras, loopback: true)
+        let day = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: "2030-01-02",
+                                  micros: 15, tokens: 7, ledgerTokens: 5).payload
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("inputs", .array([]))
+            .setting("day_count", .int(1)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [])))
+        let batch = try parts(summary, number: 1, payloads: [claim, manifest, day], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let now = Date(timeIntervalSince1970: 1_893_600_000)
+        let viewer = SyncViewer(engine: engine)
+        let off = try await viewer.usageSummary()
+        XCTAssertNil(off)
+        let verified = try await viewer.debugUsageSummary()
+        XCTAssertEqual(verified?.status, .current)
+        let disabled = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertNil(disabled)
+        try await engine.bindSyntheticSummaryReader()
+        let offline = try await engine.readAdoptedUsage(nil, now: now, preferences: .default)
+        XCTAssertEqual(offline?.group.first?.ledgerTokens, 5)
+        XCTAssertEqual(offline?.status, .updating)
+        let current = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertEqual(current?.group.first?.micros, 15)
+        let again = try await engine.readAdoptedUsage(verified, now: now, preferences: .default, reusing: current)
+        let cache = try XCTUnwrap(current?.selection?.cache)
+        XCTAssertTrue(again?.selection?.cache === cache)
+        var filtered = DeviceSyncPreferences.default
+        filtered.excludedLegacyDevices = [owner]
+        let firstFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered)
+        let runs = try XCTUnwrap(firstFiltered?.selection?.cache.runs.withLock { $0 })
+        XCTAssertGreaterThan(runs, 0)
+        let secondFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered, reusing: firstFiltered)
+        XCTAssertEqual(firstFiltered, secondFiltered)
+        XCTAssertTrue(firstFiltered?.selection?.cache === secondFiltered?.selection?.cache)
+        XCTAssertEqual(secondFiltered?.selection?.cache.runs.withLock { $0 }, runs)
+        let later = try await engine.readAdoptedUsage(verified, now: now.addingTimeInterval(3600),
+                                                       preferences: .default, reusing: current)
+        let updated = try XCTUnwrap(later?.selection?.cache)
+        XCTAssertFalse(updated === cache)
+        // An accepted result can survive loss of the separate metadata marker.
+        try await engine.store.setMetadata("usage_summary_adopted", nil)
+        let (attachment, _) = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now,
+                                                                  prepareAuthority: true)
+        XCTAssertNotNil(attachment)
+    }
+
     func testViewerRequiresVerifiedActiveOwnerAfterEmptyReset() async throws {
         let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
         let receiver = try XCTUnwrap(viewer)
@@ -1332,6 +1452,15 @@ private extension SyncStore {
     }
 }
 
+
+private extension DeviceSyncEngine {
+    func bindSyntheticSummaryReader() throws {
+        guard let context, context.configuration.origin.url.host == "127.0.0.1" else {
+            throw SyncProtocolError("fixture_requires_loopback")
+        }
+        legacyUsageDebugScope = (context.workspace, context.device)
+    }
+}
 
 private func submitLegacyWireFixture(_ engine: DeviceSyncEngine, changes: [SyncMutation]) async throws {
     let work = DeviceSyncEngine.plaintext(changes, reset: false, complete: true)

@@ -425,14 +425,32 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
     public let remote: CostTotals
     public let total: CostTotals
 
+    public let unavailableDevices: Set<String>
+    public let unavailablePeriods: Set<CostTimeframe>
+    public let groupWaitingForRepublication: Bool
+    public let groupUnavailable: Bool
     public var deviceCount: Int { entries.count }
 
     public init?(_ overview: DeviceSyncCostOverview, devices: [DeviceSyncDevice]) {
-        guard overview.byDevice.count > 1 else { return nil }
+        let missing = Set(overview.expiredDeviceDays.keys)
+        var cards = overview.byDevice
+        for id in missing { cards[id] = .empty }
+        guard cards.count > 1 || !missing.isEmpty else { return nil }
+        unavailableDevices = missing
+        groupWaitingForRepublication = overview.groupWaitingForRepublication
+        unavailablePeriods = overview.unavailablePeriods
+        groupUnavailable = !overview.expiredDays.isEmpty || overview.unavailableStatus != nil
         let localID = devices.first(where: \.isLocal)?.id
-        let localKey = overview.byDevice.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
-        var entries = overview.byDevice.map { id, totals in
+        let localKey = cards.keys.first { $0 == localID || $0 == UsageDeviceSelection.localIdentifier }
+        var entries = cards.map { id, totals in
             let device = devices.first { $0.id == id }
+            if let writers = overview.linkedWriters[id] {
+                let names = writers.map { writer in
+                    devices.first { $0.id == writer }?.name
+                        ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(writer.prefix(4)).uppercased())
+                }
+                return Entry(id: id, name: names.joined(separator: " + "), isLocal: false, platform: nil, totals: totals)
+            }
             let isLocal = id == localKey
             return Entry(id: id, name: isLocal ? (device?.name ?? L10n.Settings.DeviceSync.thisMac)
                             : device?.name ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(id.prefix(4)).uppercased()),

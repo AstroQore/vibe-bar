@@ -871,9 +871,8 @@ final class AppEnvironment: ObservableObject {
                 replacements: synced.replacements
             )
             guard generation == remoteCostAggregationGeneration else { return }
-            costService.setRemoteSnapshots(snapshots, synced: synced.snapshots,
-                excluding: deviceSync.presentation.preferences.excludedCostDevices, publishedTotal: synced.publishedTotal,
-                publishedTokenDays: synced.publishedTokenDays)
+            costService.setRemoteSnapshots(snapshots, contribution: synced,
+                excluding: deviceSync.presentation.preferences.excludedCostDevices)
         }
     }
 
