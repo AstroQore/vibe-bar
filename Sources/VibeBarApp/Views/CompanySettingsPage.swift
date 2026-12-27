@@ -248,7 +248,7 @@ private enum SourceStatus: Equatable {
         _ source: DisplayItem, environment: AppEnvironment, settings: AppSettings, quotaService: QuotaService
     ) -> SourceStatus {
         if case let .apiCredits(provider) = source.kind {
-            guard let provider, settings.enabledConsoleCredits.contains(provider) else { return .off }
+            guard settings.enabledConsoleCredits.contains(provider) else { return .off }
             let reading = environment.consoleCreditReadings[provider]
             if let failure = reading?.failure {
                 return failure == .noCredential ? .needsSetup : .failed(consoleCreditFailureMessage(failure))
@@ -326,8 +326,8 @@ private struct SourceControls: View {
             case .chatGPTQuota: CodexSourceControls()
             case .claudeQuota: ClaudeSourceControls()
             case .chatGPTCredits, .claudeCredits, .claudeDuet: sharedSignIn
-            case .openAIAPICredits, .anthropicAPICredits:
-                if case let .apiCredits(provider?) = source.kind {
+            case .openAIAPICredits, .anthropicAPICredits, .googleCloudCredits:
+                if case let .apiCredits(provider) = source.kind {
                     ConsoleCreditControls(provider: provider)
                         .disabled(!isOn)
                     sourceCaption(L10n.Settings.Sources.readWhileOn)

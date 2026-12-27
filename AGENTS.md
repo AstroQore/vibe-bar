@@ -20,7 +20,7 @@ Humans are welcome here too. The shorter, human-focused version is
 | [RELEASING.md](RELEASING.md) | Maintainers | Tag → verified asset → draft GitHub Release, with optional Developer ID notarization. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Humans | Short version of this file's project rules. |
 | [SECURITY.md](SECURITY.md) | Anyone | Security disclosure policy and what not to paste in reports. |
-| [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md) | End users | What Vibe Bar is and how to install it. |
+| [README.md](README.md) / [README.ja.md](README.ja.md) / [README.zh-TW.md](README.zh-TW.md) / [README.zh-CN.md](README.zh-CN.md) | End users | What Vibe Bar is and how to install it. |
 | [CLAUDE.md](CLAUDE.md) | Claude Code | Auto-loaded entry point that points back to this file. |
 
 If this file ever conflicts with `CONTRIBUTING.md`, the human-facing doc
@@ -118,7 +118,7 @@ Single SwiftPM package, four products, one internal library and one test target:
 │   └── pull_request_template.md
 ├── AGENTS.md / AGENT-DEPLOY.md / AGENT-PR.md
 ├── CONTRIBUTING.md / SECURITY.md
-├── README.md / README.zh-CN.md
+├── README.md / README.ja.md / README.zh-TW.md / README.zh-CN.md
 ├── LICENSE                        # AGPL-3.0-only (Sources/VibeBarSyncKit/LICENSE: Apache-2.0)
 └── CLAUDE.md
 ```
@@ -1389,17 +1389,16 @@ returns without creating or opening one; no Claude rows → one read-only
 the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
 Failures return 0 silently.
 
-**Privacy.** Everything is read-only except two tools and the memory write
+**Privacy.** Everything is read-only except the refresh and import paths below, skill installation and the memory write
 tools (gated as described above; they write only into the bound vault, § 7).
 `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
-one forced refresh per 20 s. The optional Cursor account-events probe in
-`status.get` is also gated on `allowRefreshTools`. It may contact Cursor
-and display the macOS Keychain prompt. It allows one probe in flight and
-uses the same 20 s minimum between its own starts, including explicit retry
+one forced refresh per 20 s. The optional Cursor account-events probe and local history import in
+`status.get` are also gated on `allowRefreshTools`. Either may contact Cursor
+and display the macOS Keychain prompt. They share one in-flight slot and
+use the same 20 s minimum between starts, including explicit retry
 requests. `skills.install` is gated on
-`AppSettings.mcpServer.allowSkillInstall` and is the only tool that
-writes: it parses its `source` into a `SkillInstallSource` (a
+`AppSettings.mcpServer.allowSkillInstall` and parses its `source` into a `SkillInstallSource` (a
 `SkillRepoRef` or an absolute local directory — a github.com URL is
 folded into the former, never fetched as an arbitrary file) and hands it
 to the app-wide `SkillsService`, so the § 7 write allowlist holds for
@@ -1431,10 +1430,10 @@ The misc-providers feature (see § 12 below) needs:
   `~/Library/Application Support/...` and decrypt them via the
   Keychain "Chrome Safe Storage" entry;
 - to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
-  in read-only mode for the explicit account-events diagnostic. Only
+  in read-only mode for the explicit account-events diagnostic or history import. Only
   when SpaceXSI and agent refresh tools are enabled, Cost Privacy Mode
   is off, and the envelope and macOS ciphertext are recognized does
-  the probe read the Keychain "Cursor Safe Storage" item. The password
+  the requested operation read the Keychain "Cursor Safe Storage" item. The password
   and plaintext token stay in memory. The app opens Cursor files and
   the Keychain item for reading. If the person chooses Always Allow,
   macOS updates the Keychain item's access control;
@@ -2061,16 +2060,41 @@ capture against § 8 before committing it — a screenshot is source content.
   `python3 Scripts/measure_grok_hook.py` after a debug build to time both.
   Pass `".build/Vibe Bar.app/Contents/MacOS/VibeBarHook"` as the argument
   to measure the packaged executable with an empty object.
-  Upsert by session and generation (32,768 rows) with 64 atomic reserve
-  slots on contention. Signal truncation on overflow. Scan in 256-row pages,
-  acknowledge unchanged revisions after ledger commit, and recheck privacy
-  at commit. Resolve sealed headless stops against daemon directory names
-  for up to seven days, including expiry scans after disable. Drain verified
-  stops before disabling. Persist drain-pending to stop producers while
-  keeping verified rows readable until the ledger commits. Privacy erase
-  discards the inbox immediately. On receipt days max-merge CLI tokens and
-  cost separately, replacing only the saved desktop share, even when the
-  new share is zero and the daily series omits that day.
+  Upsert by session and generation (32,768 SQLite rows). When SQLite or
+  maintenance is busy, sync a unique envelope and publish it by atomic
+  rename. Maintenance imports those envelopes and legacy reserve slots.
+  A per-envelope lock protects a live writer's staging file. Scan in
+  256-row pages and acknowledge unchanged revisions after ledger commit.
+
+  The app and receiver open the same store root via RealHomeDirectory and
+  getpwuid respectively. A shared lock on `grok_desktop.consent` covers
+  receiver writes, scanner reads and ledger commits. Collection requires a
+  valid consent generation, readable settings allowing the operation and
+  confirmed absence of `grok_desktop.private`. An older store bootstraps a
+  generation from readable, non-private settings. The Privacy Mode toggle
+  revokes the generation and publishes the marker before saving settings.
+  Failed marker writes leave the generation invalid. If both durable
+  writes fail, retain an exclusive kernel lock where possible, keep the
+  app private and surface the existing cost-data error. Crash recovery
+  depends on a durable revocation or marker.
+
+  A saved privacy setting pauses collection. Startup retries discard with a
+  verified marker and matching authority, and can publish a cleanup ticket
+  after verifying a durable revocation. Unreadable state pauses collection
+  until the next successful read. Only an explicit resume that owns the
+  current marker ticket can release it after erasing the inbox and accounting
+  stores and persisting privacy off. Resume rotates the generation before
+  removing the marker.
+  A stale settings file or page cannot reopen collection or commit a
+  pre-discard turn. The inbox maintenance lock is independent of consent.
+
+  Resolve sealed headless stops against daemon directory names for up to
+  seven days, including expiry scans after disable. Persist drain-pending
+  to stop new producers, then drain verified stops before disabling. The
+  final drain checks that producers with earlier consent have finished.
+  On receipt days max-merge CLI tokens and cost separately, replacing only
+  the saved desktop share, even when the new share is zero and the daily
+  series omits that day.
   Import complete interrupted writes and quarantine up
   to three damaged inboxes. Log only recovery and expiry counts. Prefer CLI turns with
   committed ledger evidence. Preserve ambiguous hook copies and receipts.
@@ -2299,7 +2323,7 @@ capture against § 8 before committing it — a screenshot is source content.
   slide is posted to `dot.mindreset.tech` with the user's key and
   rendered onto the device by the vendor's service. This happens only after
   the user adds a key and switches the feature on,
-  and both READMEs say so in those words; any change that widens what a
+  and every README says so in its own language; any change that widens what a
   slide carries widens that disclosure too. The boundaries are therefore narrow and none of them
   is optional. The only code that reaches a panel is
   `EInkSyncService`, and it reaches it only through
@@ -2590,7 +2614,7 @@ capture against § 8 before committing it — a screenshot is source content.
     and every direct caller. Paths beside it ask for themselves: console
     credit reads, the Claude routines web view, the Claude organization
     lookup, `HiddenCookieRefresher`, Gemini cookie validation, the Cursor
-    cost ledger and the account-events probe. A new one must too. Sign-in
+    cost ledger, the account-events probe and each history import page. A new one must too. Sign-in
     windows the person opens, `ChatGPTChatProbe`, status pages and the model
     layer do not ask.
   - *Passes are reused for 60 s* per host, and dropped on wake, on a network
@@ -2902,9 +2926,30 @@ bytes from the Base64 and Base64URL alphabets and checked for reflected
 credentials before they enter a request URL. Response shape reports known
 schema keys and counts unknown keys. A complete v2 run adds fixed enum
 buckets, cross-counts, timestamp format and frequency counts, and aggregate
-billing-ID, token and price checks. Billing IDs stay in memory and are used
-only to count repeats. Account events do not enter history, the usage ledger,
-or device sync.
+billing-ID, token and price checks. The diagnostic keeps billing IDs in memory and only
+counts repeats. It never changes history, the usage ledger or device sync.
+
+**Explicit Cursor history import.** `status.get` with `cursorHistoryBackfill: true`
+selects the personal v2 feed instead of the diagnostic, with the same auth,
+privacy, exit, timeout and page gates. The reply's `cursorAccountEvents.importedEvents`
+counts newly committed rows. Repeating the call extends the history by up to
+30 days and refreshes the newest interval with up to one day of overlap.
+An incomplete page chain commits nothing. After truncation, the next call
+uses a shorter interval. Server continuations never leave memory.
+
+The existing `usage_events.sqlite3` keeps per-account time bounds in
+`ledger_meta` and hashes of account fingerprint plus billing item ID in
+`cursor_cloud_ids`. Prune IDs with their days and clear both on erase.
+This network source has no file scan cache or `.seen` marker.
+Reserve tool `cursor` with harness `grokBuild` for these rows. Count metered
+`cursor`, `grok-bot` and `grok-chat` usage with a stable ID. Do not infer
+API cost from contracted pricing. A legacy Cursor day takes precedence over all
+three products. Local Grok events displace only the cursor product for
+the day, with a one-day margin around desktop receipts. Product and day
+shares in `usage_source_rollups` allow the same adjustment after folding.
+This can omit unrelated editor usage on covered days. Keep the fallback local, out of hourly requests,
+legacy summaries, token days and UTC transfers sent to peers. See
+[the history guide](docs/grok-usage.md).
 
 **Sources and their switches.** A company page in Settings
 (`CompanySettingsPage`) lists its data sources: subscription quota,
@@ -3274,6 +3319,41 @@ wallet), and a scheduled grant is `pending`.
   `ExitRegionGuard`, before the browser is read or a request is sent. A
   failure keeps the last balance.
 
+**GCP credits.** `GoogleCloudCreditReader` (display item `google-cloud/credits`)
+reads the promotional credits of every Cloud billing account the Google account
+can see. It calls the service behind `aistudio.google.com/billing`, which is
+internal to AI Studio: undocumented, and it may change without notice. A failure
+or an answer that no longer parses keeps the last reading and shows the error.
+
+- *Requests.* `ListBillingAccounts`, then one `BatchGetCredits` per account,
+  POSTed as JSON arrays to `alkalimakersuite-pa.clients6.google.com/$rpc/…MakerSuiteService/`.
+  Fields are read by position. Amounts are `[currency, "units", nanos]` with
+  zero fields left out, so a currency alone is 0. The status field (6) is 1 for
+  spent credits too and is not read.
+- *Sign-in.* The Gemini Web session (`GeminiWebCookieStore`), then the browsers'
+  own Google cookies; Import from Browser starts with the browsers. Of the
+  cookies that store keeps, only the account-wide `.google.com` ones are sent:
+  the `SID`, `PSID` and `PAPISID` families, `HSID`, `SSID`. Never the
+  host-scoped `OSID`, `__Secure-OSID` and `COMPASS`. `SAPISID`
+  (or `__Secure-3PAPISID`) is required: `Authorization` carries Google's
+  `SAPISIDHASH`, `SAPISID1PHASH` and `SAPISID3PHASH`, SHA-1 over
+  `<seconds> <secret> https://aistudio.google.com`, so `Origin` must match.
+  `X-Goog-AuthUser` is 0, the session's first account.
+- *API key.* AI Studio gives every visitor the same browser key. It is read
+  from the configuration in `https://aistudio.google.com/welcome`, which is
+  public and is asked without cookies. No key on the page is a parse failure.
+- *What is kept.* Cookies, key and signature stay in memory, and a session found
+  in a browser is not written to the Gemini store. Billing account ids and names
+  are not in the reading, and credit ids are digests. The forecast's balances go
+  to `api_credit_history.json` with every other grant's.
+- *Currency.* A wallet's unit is the billing account's own currency, shown as it
+  is and never converted. Two currencies in one account are two wallets.
+- *Gates.* The same as the other consoles: the source's switch
+  (`enabledConsoleCredits`), then `ExitRegionGuard`, which cannot verify
+  Google's hosts and lets the read through. Like them it is not published to
+  other devices, so it has no `hidden_amounts` entry, and E-ink panels do not
+  show it.
+
 A credit with a total has no view of its own. `CreditQuotaRow` turns it into a
 `QuotaBucket` whose reset is the expiry, and each card draws it with the row it
 draws its windows with (`ProviderBucketRow`, `QuotaGroupCard`'s row, the misc
@@ -3366,7 +3446,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.45.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.46.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
@@ -4378,5 +4458,6 @@ because each one passed its first round of tests.
   walkthrough.
 - For human-facing rules, [CONTRIBUTING.md](CONTRIBUTING.md) wins on any
   conflict — update this file if it has drifted.
-- For end-user product information, [README.md](README.md) and
+- For end-user product information, [README.md](README.md),
+  [README.ja.md](README.ja.md), [README.zh-TW.md](README.zh-TW.md) and
   [README.zh-CN.md](README.zh-CN.md).

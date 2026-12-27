@@ -56,6 +56,7 @@ final class CostUsageServiceClearTests: XCTestCase {
         let snapshot = CostSnapshot.empty(tool: .gemini)
         await cache.save(snapshot)
 
+        try JSONEncoder().encode(AppSettings.default).write(to: base.appendingPathComponent("settings.json"))
         var settings = CostDataSettings.default
         let service = CostUsageService(
             homeDirectory: home.path, mockProvider: { true },
@@ -137,6 +138,8 @@ final class CostUsageServiceClearTests: XCTestCase {
             let snapshot = try XCTUnwrap(MockDataProvider.sampleCostSnapshot(for: tool, now: Date()))
             await cache.save(snapshot, retentionDays: settings.retentionDays)
         }
+
+        try JSONEncoder().encode(AppSettings.default).write(to: base.appendingPathComponent("settings.json"))
 
         // Seed explicitly so the test starts exactly one load.
         let service = CostUsageService(

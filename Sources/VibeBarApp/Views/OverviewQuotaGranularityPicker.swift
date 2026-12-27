@@ -70,11 +70,13 @@ struct OverviewQuotaPartitionCard: View {
                     environment.refresh(tools: refreshTools)
                 }
             }
-            subProviderHeading(plan: plan)
-            if accounts.isEmpty {
-                content(accountId: nil)
-            } else {
-                ForEach(accounts, id: \.id) { account in content(accountId: account.id) }
+            if settingsStore.displayVisibility.namesProduct(partition.tool) {
+                subProviderHeading(plan: plan)
+                if accounts.isEmpty {
+                    content(accountId: nil)
+                } else {
+                    ForEach(accounts, id: \.id) { account in content(accountId: account.id) }
+                }
             }
             if partition.showsSharedMetadata {
                 ProviderConsoleCreditRows(tool: partition.tool, density: density)

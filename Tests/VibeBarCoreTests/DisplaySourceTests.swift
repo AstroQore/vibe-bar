@@ -58,9 +58,9 @@ final class DisplaySourceTests: XCTestCase {
             XCTAssertNotNil(DisplayItemCatalog.item(tool: tool, bucketID: "discovered_tomorrow"), tool.rawValue)
         }
         for provider in ConsoleCreditProvider.allCases {
-            XCTAssertEqual(DisplayItemCatalog.all.filter { $0.kind == .apiCredits(provider) && $0.isSurfaced }.count, 1)
+            XCTAssertEqual(DisplayItemCatalog.all.filter { $0.kind == .apiCredits(provider) }.count, 1)
         }
-        for item in DisplayItemCatalog.all where item.isSurfaced {
+        for item in DisplayItemCatalog.all {
             let drawsBuckets = MenuBarFieldCatalog.allFields.contains {
                 DisplayItemCatalog.item(tool: $0.tool, bucketID: $0.bucketId)?.id == item.id
             }
@@ -77,15 +77,13 @@ final class DisplaySourceTests: XCTestCase {
         XCTAssertTrue(DisplayVisibility(settings: none).showsQuota(.kimi))
     }
 
-    func testCompanyPagesListTheirSourcesAndTheReservedOneHasNoSwitch() {
+    func testCompanyPagesListTheirSources() {
         func ids(_ company: ToolType) -> [String] { DisplayItemCatalog.sources(of: company).map(\.id.rawValue) }
         XCTAssertEqual(ids(.codex), ["chatgpt-agentic/quota", "chatgpt-agentic/subscription-credits", "openai/api-credits"])
         XCTAssertEqual(ids(.claude), ["claude/quota", "claude/subscription-credits", "anthropic/api-credits", "claude/duet"])
-        XCTAssertEqual(ids(.gemini), ["gemini-web/quota", "antigravity/quota"])
+        XCTAssertEqual(ids(.gemini), ["gemini-web/quota", "antigravity/quota", "google-cloud/credits"])
         XCTAssertEqual(ids(.cursor), ["grok/all"])
         XCTAssertEqual(ids(.muse), ["muse-code/quota", "muse-agent/quota"])
-        XCTAssertEqual(DisplayItemCatalog.item(.googleAPICredits)?.isSurfaced, false)
-        XCTAssertEqual(DisplayItemID.googleAPICredits.rawValue, "google-ai/api-credits")
     }
 
     /// Two figures on one card may never share a name.

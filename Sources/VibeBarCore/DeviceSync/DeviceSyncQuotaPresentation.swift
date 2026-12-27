@@ -17,7 +17,7 @@ extension AppSettings {
     ///   wire hides a subscription whose credits stay on bucket by bucket,
     ///   because hiding the provider would take its credits along.
     public func deviceSyncQuotaPresentation(registry: QuotaFieldRegistry) -> SyncQuotaPresentation {
-        let off = DisplayItemCatalog.all.filter { $0.isSurfaced && !isDisplayItemOn($0) }
+        let off = DisplayItemCatalog.all.filter { !isDisplayItemOn($0) }
         var providers = RetiredQuotaProviders.tools
         var buckets: [SyncQuotaHiddenBucket] = []
         var amounts: [SyncQuotaHiddenAmount] = []

@@ -80,6 +80,8 @@ struct CreditCaption: View {
 /// it is drawn as the windows above it are.
 struct APICreditGroups<Row: View>: View {
     let credits: APICredits
+    /// What the balances are called, over each group.
+    var title = L10n.Quota.Wallet.apiBalance
     let density: Theme.Density
     /// Off on misc cards, whose rows carry no forecast.
     let tracksForecast: Bool
@@ -112,13 +114,13 @@ struct APICreditGroups<Row: View>: View {
             ? .nothing : rows?.emptyState(hidesMoney: hidesMoney, source: credits.source, hasNotes: !notes.isEmpty)
         VStack(alignment: .leading, spacing: parentSpacing) {
             if emptyState == .noData || emptyState == .notesOnly {
-                section(L10n.Quota.Wallet.apiBalance, isFirst: true) {
+                section(title, isFirst: true) {
                     if emptyState == .noData { CreditCaption(text: L10n.Common.noData, density: density) }
                     noteLines
                 }
             }
             ForEach(groups) { group in
-                section(title(of: group), isFirst: group.id == groups.first?.id) {
+                section(heading(of: group), isFirst: group.id == groups.first?.id) {
                     ForEach(group.rows) { content($0) }
                     if group.id == groups.last?.id {
                         if let more = rows?.more, !more.isEmpty { moreButton(count: more.count) }
@@ -137,16 +139,16 @@ struct APICreditGroups<Row: View>: View {
     }
 
     private func section<Content: View>(
-        _ title: String, isFirst: Bool, @ViewBuilder content: () -> Content
+        _ heading: String, isFirst: Bool, @ViewBuilder content: () -> Content
     ) -> some View {
-        QuotaGroupSection(title: title, density: density, showsSeparator: !isFirst || showsFirstSeparator,
+        QuotaGroupSection(title: heading, density: density, showsSeparator: !isFirst || showsFirstSeparator,
                           parentSpacing: parentSpacing, content: content)
     }
 
-    private func title(of group: APICreditDisplayCache.Group) -> String {
-        guard let number = group.accountNumber else { return L10n.Quota.Wallet.apiBalance }
+    private func heading(of group: APICreditDisplayCache.Group) -> String {
+        guard let number = group.accountNumber else { return title }
         return L10n.Workbench.Usage.Quota.Column.account + " " + AppLocale.number(number)
-            + " · " + L10n.Quota.Wallet.apiBalance
+            + " · " + title
     }
 
     private func moreButton(count: Int) -> some View {
