@@ -99,6 +99,13 @@ final class APICreditForecastTests: XCTestCase {
         XCTAssertEqual(perAccount.regular.collapsed.map(\.rows.count), [2, 2])
         XCTAssertEqual(perAccount.hidden.collapsed.map(\.rows.count), [1, 1])
 
+        let oneOfFour = rows(APICredits(wallets: [
+            .init(unit: "TWD", observedAt: now, grants: [grant("only", remaining: 20)]),
+            .init(unit: "TWD", observedAt: now),
+        ], source: .consoleSession, organizations: .init(total: 4, walletNumbers: [1, 3], denied: 0, failed: 0)))
+        XCTAssertEqual(oneOfFour.regular.collapsed.map(\.accountNumber), [nil])
+        XCTAssertEqual(oneOfFour.regular.expanded.map(\.accountNumber), [nil])
+
         let currencies = APICredits(wallets: [
             .init(unit: "CNY", observedAt: now, total: 60, toppedUp: 50, granted: 10),
             .init(unit: "USD", observedAt: now, total: 0, toppedUp: 0, granted: 0),
