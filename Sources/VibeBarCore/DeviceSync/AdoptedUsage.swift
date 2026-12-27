@@ -54,7 +54,20 @@ struct AdoptedUsage: Equatable, Sendable {
             #endif
             var copy = input
             copy.scope = .custom(subjects)
-            return try UsageProjection.run(copy).get()
+            var result = try UsageProjection.run(copy).get()
+            // A writer's last hourly contender can age out entirely. The
+            // accepted device day proves coverage, but its aggregate cannot
+            // be deduplicated against an arbitrary subset of other writers.
+            let aliases = AdoptedUsage.writerAliases(input.reference.states)
+            let retention = UsageProjection.retention(input.now)
+            for row in input.reference.days {
+                guard let owner = row.subject, subjects.contains(aliases[owner] ?? owner),
+                      row.sources.contains("writer_hour") || row.sources.contains("legacy_hour"),
+                      row.final != nil || UsageProjection.isFinal(row.day, retention: retention) else { continue }
+                result.expiredTools[row.day, default: []].insert(row.tool)
+            }
+            result.expiredDays = Set(result.expiredDays).union(result.expiredTools.keys).sorted()
+            return result
         }
     }
     var selection: SelectionInput?
@@ -323,7 +336,7 @@ extension DeviceSyncEngine {
         }
         var custom: UsageProjectionResult?
         let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
-            now: now, manifest: accepted.manifest.digest, closed: closed,
+            now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
             previous: previous?.digest == accepted.manifest.digest ? previous?.selection : nil)
         let status = read?.status ?? .updating
         if let previous, let selection, previous.selection?.cache === selection.cache,
@@ -361,7 +374,7 @@ extension DeviceSyncEngine {
     }
 
     private func selectionInput(excludingEarly: Set<String>, now: Date,
-                                manifest: String, closed: Set<String>,
+                                manifest: String, acceptedDays: [UsageSummaryDay], closed: Set<String>,
                                 previous: AdoptedUsage.SelectionInput?) async throws -> AdoptedUsage.SelectionInput {
         guard legacyUsageEnabled else { throw UsageAuthoritySnapshotError.notMember }
         let timestamp = Int64(now.timeIntervalSince1970)
@@ -382,6 +395,7 @@ extension DeviceSyncEngine {
         catch { await snapshot.close(); throw error }
         await snapshot.close()
         guard snapshot.lastAccepted?.manifest.digest == manifest else { throw UsageAuthoritySnapshotError.changing }
+        input.reference.days = acceptedDays
         for owner in excludingEarly {
             input.full[owner]?.costDays.removeAll { $0.early }
             input.full[owner]?.tokenDays.removeAll { $0.early }

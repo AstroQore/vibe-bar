@@ -810,6 +810,41 @@ extension DeviceSyncQueryTests {
     }
 
     @MainActor
+    func testCustomSelectionDetectsPrunedFrozenWriterBeforeCaching() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let day = "2024-01-02"
+        let frozen = UsageSummaryDay(scope: "device", subject: UPF.w1, tool: .codex, day: day,
+                                     tokens: 4, sources: ["writer_hour"], final: "frozen")
+        let state = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [UPF.w1], requestDetail: "partial")
+        var input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.full(UPF.macA), UPF.full(UPF.macB)],
+                              full: [UPF.macA: UPF.covered(day: UPF.day), UPF.macB: UPF.covered(day: UPF.day)])
+        input.reference.days = [frozen]
+        input.reference.states = [state]
+        var adoption = AdoptedUsage(digest: "pruned", days: [frozen], states: [state])
+        try adoption.attachSelection(.init(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:])),
+            excludingEarly: [])
+        let selected = UsageDeviceSelection.devices([UPF.w1, UPF.macA])
+        let accepted = adoption
+        try await Task.detached {
+            let current = try accepted.rows(selected, local: "", range: UPF.day...UPF.day)
+            XCTAssertFalse(current.isEmpty)
+            XCTAssertThrowsError(try accepted.rows(selected, local: "", range: day...day)) {
+                XCTAssertEqual(($0 as? SyncProtocolError)?.code, "usage_custom_history_expired")
+            }
+            XCTAssertNoThrow(try accepted.rows(selected, local: "", tools: [.gemini]))
+            XCTAssertNoThrow(try accepted.rows(.devices([UPF.macA, UPF.macB]), local: ""))
+        }.value
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        service.setRemoteSnapshots([:], contribution: accepted.contribution(now: now, calendar: .current), excluding: [])
+        let lifetime = await service.deviceScopedSnapshot(for: .codex, devices: selected, localID: nil, now: now)
+        XCTAssertNil(lifetime)
+    }
+
+    @MainActor
     func testLinkedOverviewAndIndependentFrozenDays() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
