@@ -43,6 +43,7 @@ struct UsageAuthorityClaimRecovery: Sendable {
     // A3 restart is a wire operation. A takeover without a predecessor
     // instead lets E plan the recovery, including unrecoverable final days.
     let restart: UsageAuthorityClaimPlan?
+    var takeover: UsageAuthorityClaimPlan? = nil
     var missingParents: [String] = []
     var finalResultsUnverifiableThrough: String? = nil
     var regenerableOwners: [String] = []
@@ -54,7 +55,19 @@ struct UsageAuthorityInputConflict: Error, Equatable, Sendable {
     let collection = SyncCollection.usage
 }
 
+struct UsageRefreshPricePreview: Sendable {
+    let key: UsageProjectorRunKey
+    let manifest: String
+    let proposed: UsageSummaryInput.Pricing
+    let difference: UsageAuthorityPriceDifference
+    let generation: UInt64
+    let mark: SyncStore.UsageSummaryReadMark
+    let local: UsageAuthorityLocalEvidence
+    let hour: Int64
+}
+
 enum UsageAuthorityClaimDecision: Sendable {
+    case confirmRefreshPrice(UsageRefreshPricePreview)
     case ready(UsageAuthorityClaimPlan)
     case alreadyProjector(UsageProjectorRunKey)
     case confirmPrice(UsageAuthorityClaimPlan)
@@ -143,8 +156,28 @@ extension DeviceSyncEngine {
                 streams[owner]?.values.contains { $0 == "incomplete" || $0 == "conflict" } == true
             }) { return .waitingForSummary(owner: owner) }
         }
+        func unreadyPriceOwner() -> SyncRoster.Device? {
+            snapshot.roster.latest?.devices.values.sorted(by: { $0.id < $1.id }).first(where: { source in
+                guard source.active && (source.kind == .full || source.isWriter) else { return false }
+                let state = snapshot.mark.usageStates[source.id]
+                return state == "incomplete" || state == "conflict" || snapshot.mark.pendingUsageOwners.contains(source.id) ||
+                    snapshot.mark.usage[source.id] != snapshot.mark.visibleUsage[source.id]
+            })
+        }
         if let parent, parent.publisher == current.device {
-            return .alreadyProjector(.init(workspace: current.workspace, device: current.device, claimDigest: parent.digest))
+            let key = UsageProjectorRunKey(workspace: current.workspace, device: current.device, claimDigest: parent.digest)
+            if let generation = priceGeneration, let accepted = snapshot.lastAccepted,
+               accepted.manifest.claim == parent.digest,
+               accepted.manifest.pricingRevision != pricing.revision || accepted.manifest.pricingDigest != pricing.digest {
+                if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
+                guard let difference = try await priceDifference(snapshot, accepted) else {
+                    throw SyncProtocolError("usage_publication_confirmation_required")
+                }
+                return .confirmRefreshPrice(.init(key: key, manifest: accepted.manifest.digest, proposed: pricing,
+                    difference: difference, generation: generation, mark: snapshot.mark,
+                    local: snapshot.localEvidence, hour: now / 3600))
+            }
+            return .alreadyProjector(key)
         }
         let candidate = try await snapshot.facts.usageSummaryCandidate(viewer: SyncViewer(engine: self), authority: authority)
         let omittable = snapshot.controls.omittable
@@ -185,7 +218,7 @@ extension DeviceSyncEngine {
                 return .waitingForPredecessor(owner: parent.publisher)
             }
         }
-        if (parent != nil && (predecessor == nil || lostLocalWatermark))
+        if lostLocalWatermark
             || (parent == nil && !needsRestart && !snapshot.controls.claims.isEmpty) {
             return .needsRecovery(.init(parentClaim: parent?.digest, requiredInputs: floor, waitingFor: waiting, restart: nil))
         }
@@ -217,12 +250,7 @@ extension DeviceSyncEngine {
         var priceChange: UsageAuthorityClaimPlan.PriceChange?
         if let predecessor, let manifest,
            manifest.pricingRevision != pricing.revision || manifest.pricingDigest != pricing.digest {
-            if let owner = snapshot.roster.latest?.devices.values.sorted(by: { $0.id < $1.id }).first(where: { source in
-                guard source.active && (source.kind == .full || source.isWriter) else { return false }
-                let state = snapshot.mark.usageStates[source.id]
-                return state == "incomplete" || state == "conflict" || snapshot.mark.pendingUsageOwners.contains(source.id) ||
-                    snapshot.mark.usage[source.id] != snapshot.mark.visibleUsage[source.id]
-            }) { return .waitingForPriceInput(owner: owner.id) }
+            if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
             let difference = try await priceDifference(snapshot, predecessor)
             priceChange = .init(previous: .init(revision: manifest.pricingRevision, digest: manifest.pricingDigest),
                                 proposed: pricing, difference: difference)
@@ -233,7 +261,7 @@ extension DeviceSyncEngine {
             priceChange: priceChange, pricing: pricing, priceGeneration: priceGeneration, mark: snapshot.mark,
             localEvidence: snapshot.localEvidence, previousDigest: snapshot.lastAccepted?.manifest.digest,
             previouslyAdopted: snapshot.previouslyAdopted, claim: claim, mutations: mutations)
-        if needsRestart {
+        if needsRestart || (parent != nil && predecessor == nil) {
             let missing = Set(snapshot.controls.claims.filter { authority.orphaned.contains($0.digest) }.compactMap(\.previous))
             let date = Date(timeIntervalSince1970: Double(UsageProjection.retention(now) + 62 * 3600))
             let formatter = ISO8601DateFormatter()
@@ -244,7 +272,8 @@ extension DeviceSyncEngine {
             } else {
                 lostThrough = formatter.string(from: date)
             }
-            return .needsRecovery(.init(parentClaim: nil, requiredInputs: floor, waitingFor: [], restart: plan,
+            return .needsRecovery(.init(parentClaim: parent?.digest, requiredInputs: floor, waitingFor: [],
+                restart: needsRestart ? plan : nil, takeover: needsRestart ? nil : plan,
                 missingParents: missing.sorted(), finalResultsUnverifiableThrough: lostThrough,
                 regenerableOwners: snapshot.inputs.map(\.owner)))
         }
@@ -321,6 +350,7 @@ extension DeviceSyncEngine {
     /// The only claim write entry. Re-drain before building the envelope;
     /// bind the confirmation to the same evidence immediately before signing.
     func debugCommitUsageClaim(_ plan: UsageAuthorityClaimPlan, confirmPrice: Bool = false, confirmRestart: Bool = false,
+                               confirmLoss: Bool = false,
                                currentPricing: @escaping @Sendable () throws -> UsageSummaryInput.Pricing = {
                                    try UsageAuthorityPricing.current()
                                },
@@ -329,7 +359,8 @@ extension DeviceSyncEngine {
                                afterPreviewCheck: @escaping @Sendable () async throws -> Void = {}) async throws -> UsageProjectorRunKey {
         try await exclusive(reportFailures: false) {
             try syncRequire((plan.priceChange == nil || (confirmPrice && plan.priceChange?.difference != nil))
-                && (plan.claim.reason != "restart" || confirmRestart),
+                && (plan.claim.reason != "restart" || confirmRestart)
+                && (plan.claim.reason != "takeover" || plan.predecessor != nil || confirmLoss),
                             "usage_claim_confirmation")
             _ = try await usageClaimMember(writing: true)
             try await catchUp()
@@ -360,6 +391,12 @@ extension DeviceSyncEngine {
             })
             let pending = try await makeCommit(SyncCollection.usageSummary, work: work, stageRecord: stageRecord,
                                                authorizeUsageAuthority: authorization)
+            // Preserve the exact verified predecessor before a lost claim
+            // receipt can make the prior branch invisible to a cold reader.
+            try await store.setMetadata(plan.key.seedKey, .object([
+                "predecessor": plan.predecessor?.payload ?? .null,
+                "revision": .string(plan.pricing.revision), "price": .string(plan.pricing.digest)
+            ]))
             try await store.save(pending)
             usageClaimRetry = (pending.body, { [weak self] in
                 guard let self, let loaded = try? await self.usageClaimMember(writing: true),

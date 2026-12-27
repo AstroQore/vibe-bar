@@ -201,6 +201,14 @@ final class UsageAuthorityClaimTests: XCTestCase {
             return XCTFail("Expected a recovery decision")
         }
         XCTAssertEqual(recovery.parentClaim, a.claimDigest)
+        let proposal = try XCTUnwrap(recovery.takeover)
+        XCTAssertNotNil(recovery.finalResultsUnverifiableThrough)
+        do {
+            _ = try await nodes[1].debugCommitUsageClaim(proposal, currentPricing: { [price] in price })
+            XCTFail("Missing predecessor requires explicit loss confirmation")
+        } catch let error as SyncProtocolError {
+            XCTAssertEqual(error.code, "usage_claim_confirmation")
+        }
         let id = try await owner(nodes[1])
         let rows = try await nodes[1].store.visible(owner: id, collection: SyncCollection.usageSummary)
         XCTAssertTrue(rows.isEmpty)
@@ -2323,5 +2331,110 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(adopted?.status, .current)
         XCTAssertEqual(adopted?.accepted?.states.first { $0["subject"] == .string(subject) }?["history_reason"],
                        .string("sharing_paused"))
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    func testAdoptedRefreshRequiresConfirmedPricing() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let engine = nodes[0]
+        guard case let .ready(plan) = try await engine.debugPrepareUsageClaim(now: now) else {
+            return XCTFail("Expected initial authority")
+        }
+        let key = try await engine.debugCommitUsageClaim(plan)
+        let first = try await engine.debugPublishUsage(key, now: now)
+        XCTAssertEqual(first, .reclaimAdopted)
+        let before = try await engine.store.usagePublicationProgress(for: key)
+        let original = PricingResolver.active
+        let alternate = PricingDataSet(schemaVersion: original.schemaVersion, updatedAt: original.updatedAt,
+            calculationVersion: original.calculationVersion + 1, providers: original.providers)
+        let database = await engine.store.databaseURL
+        let home = database.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let cache = PricingResolver.cacheFileURL(homeDirectory: home.path)
+        defer { PricingResolver.forgetCachedStateForTests() }
+        try JSONEncoder().encode(alternate).write(to: cache, options: .atomic)
+        _ = PricingResolver.reloadIfChanged(homeDirectory: home.path)
+        try await expectProtocolError("usage_publication_confirmation_required") {
+            _ = try await engine.debugPublishUsage(key, now: self.now + 1, steps: 1, refresh: true)
+        }
+        let after = try await engine.store.usagePublicationProgress(for: key)
+        XCTAssertEqual(after?.run.plan, before?.run.plan)
+        guard case let .confirmRefreshPrice(preview) = try await engine.debugPrepareUsageClaim(now: now + 2) else {
+            return XCTFail("No confirmation path for the current projector")
+        }
+        XCTAssertNotNil(preview.difference.comparison)
+        try await expectProtocolError("usage_publication_confirmation_required") {
+            _ = try await engine.debugPublishUsage(key, now: self.now + 3600, refresh: true, confirmedPrice: preview)
+        }
+        // The later indexing pass can advance retention. Preview that new
+        // snapshot rather than attempting to reuse the expired report.
+        guard case let .confirmRefreshPrice(fresh) = try await engine.debugPrepareUsageClaim(now: now + 3601) else {
+            return XCTFail("Expected an updated difference report")
+        }
+        let refreshed = try await engine.debugPublishUsage(key, now: now + 3602, refresh: true, confirmedPrice: fresh)
+        XCTAssertEqual(refreshed, .reclaimAdopted)
+        let accepted = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertEqual(accepted?.manifest.pricingRevision, preview.proposed.revision)
+        XCTAssertEqual(accepted?.manifest.pricingDigest, preview.proposed.digest)
+        XCTAssertEqual(accepted?.manifest.claim, key.claimDigest)
+    }
+
+    func testFreshPhoneViewerAdoptsPublishedManifestOnLoopback() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let publisher = nodes[0]
+        guard case let .ready(plan) = try await publisher.debugPrepareUsageClaim(now: now) else {
+            return XCTFail("Expected initial authority")
+        }
+        let key = try await publisher.debugCommitUsageClaim(plan)
+        let action = try await publisher.debugPublishUsage(key, now: now)
+        XCTAssertEqual(action, .reclaimAdopted)
+        let expected = try await publisher.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertNotNil(expected)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let phone = DeviceSyncEngine(store: SyncStore(directory: root),
+            vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 1)
+        let code = try await publisher.announcePairing()
+        let check = try await phone.join(code: code, name: "Phone", role: .viewer)
+        _ = try await publisher.approvePairing(code: code, matchingCheck: check)
+        try await phone.completeJoin()
+        try await phone.pull()
+        let result = try await SyncViewer(engine: phone).debugUsageSummary()
+        XCTAssertEqual(result?.status, .current)
+        XCTAssertEqual(result?.accepted?.manifest.digest, expected?.manifest.digest)
+    }
+
+    func testPublicationPumpAcrossThreeTermsAndColdRevocation() async throws {
+        let (relay, nodes) = try await group(3)
+        defer { relay.kill() }
+        var digests = Set<String>()
+        var previous: String?
+        for index in [0, 1, 0] {
+            let engine = nodes[index]
+            try await engine.pull()
+            let before = try await SyncViewer(engine: engine).usageSummary()
+            XCTAssertEqual(before?.accepted?.manifest.digest, previous)
+            guard case let .ready(plan) = try await engine.debugPrepareUsageClaim(now: now) else {
+                return XCTFail("Expected a fresh term")
+            }
+            let key = try await engine.debugCommitUsageClaim(plan)
+            XCTAssertTrue(digests.insert(key.claimDigest).inserted)
+            let first = try await engine.debugPublishUsage(key, now: now, steps: 1)
+            XCTAssertEqual(first, .createPlan)
+            let finished = try await engine.debugPublishUsage(key, now: now + 1)
+            XCTAssertEqual(finished, .reclaimAdopted)
+            let result = try await SyncViewer(engine: engine).usageSummary()
+            XCTAssertEqual(result?.accepted?.manifest.claim, key.claimDigest)
+            XCTAssertEqual(result?.accepted?.manifest.payload["generated_at"], .int(now))
+            previous = result?.accepted?.manifest.digest
+        }
+        try await nodes[1].pull()
+        try await nodes[1].revoke(device: owner(nodes[0]))
+        try await nodes[2].pull()
+        let cold = try await SyncViewer(engine: nodes[2]).usageSummary()
+        XCTAssertEqual(cold?.status, .stopped)
+        XCTAssertEqual(cold?.accepted?.manifest.digest, previous)
     }
 }

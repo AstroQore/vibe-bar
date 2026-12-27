@@ -30,6 +30,7 @@ extension SyncUsageSummary {
     }
 
     public struct Claim: Sendable {
+        package let createdAt: Int64
         public let publisher: String
         public let epoch: Int64
         public let previous: String?
@@ -46,7 +47,7 @@ extension SyncUsageSummary {
             predecessorManifest = try f.nullable("predecessor_manifest", digestText)
             rosterVersion = try f.number("roster_version", 1...SyncJSON.limit)
             reason = try f.text("reason") { ["initial", "restart", "takeover"].contains($0) }
-            _ = try f.number("created_at")
+            createdAt = try f.number("created_at")
             try syncRequire(value["schema"] == .int(1) && value["kind"] == .string(Kind.authority.rawValue) &&
                             value["id"] == .string("authority/\(epoch)/\(publisher)") &&
                             (owner == nil || owner == publisher) && (previous == nil) == (epoch == 1) &&

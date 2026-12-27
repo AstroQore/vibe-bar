@@ -21,7 +21,7 @@ final class UsagePublicationJournalTests: XCTestCase {
         return store
     }
 
-    private func plan(term: UInt8 = 1, mirror: UsagePublicationOwnerMirror? = nil) throws -> UsagePublicationPlan {
+    private func plan(timestamp: Int64 = 100, term: UInt8 = 1, mirror: UsagePublicationOwnerMirror? = nil) throws -> UsagePublicationPlan {
         let days = ["2026-01-01", "2026-01-02", "2026-01-03"].map {
             UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: $0, micros: 3, tokens: 10,
                             sources: ["full_snapshot"]).payload
@@ -30,7 +30,7 @@ final class UsagePublicationJournalTests: XCTestCase {
         let manifest: SyncJSON = .object(["schema": .int(1), "id": .string("manifest"),
             "kind": .string("usage_summary_manifest"), "authority_claim": .string(digest(term)),
             "projection_version": .int(1), "pricing_revision": .string("fixture"), "pricing_digest": .string(digest(2)),
-            "inputs": .array([]), "unrecoverable_through": .null, "generated_at": .int(100),
+            "inputs": .array([]), "unrecoverable_through": .null, "generated_at": .int(timestamp),
             "day_count": .int(3), "state_count": .int(1),
             "summary_digest": .string(try SyncUsageSummary.summaryDigest(days: days, states: [state]))])
         let evidence = UsagePublicationEvidence(createdAt: 101, snapshotNow: 100, inputBases: [:],
@@ -209,6 +209,16 @@ final class UsagePublicationJournalTests: XCTestCase {
         try await store.saveUsagePublicationRun(adopted, replacing: afterCrash)
         let (final, _) = try await loaded(store)
         XCTAssertEqual(final.phase, .adopted)
+
+        let refresh = try self.plan(timestamp: 101)
+        try await store.installUsagePublicationPlan(refresh, fingerprints: fingerprints(refresh))
+        let (pending, _) = try await loaded(store)
+        var retired = pending
+        retired.phase = .retired
+        try await store.saveUsagePublicationRun(retired, replacing: pending)
+        await store.close()
+        let saved = try await store.referenceFingerprints(for: retired.plan, manifest: plan.manifestDigest)
+        XCTAssertEqual(saved, fingerprints(plan))
     }
 
     func testMissingDamagedAndUnknownVersionPlansRequireRecovery() async throws {
