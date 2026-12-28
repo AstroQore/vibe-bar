@@ -123,7 +123,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     private var syncAttachment: SyncUsageAttachment?
     private(set) var summaryEpoch: UInt64 = 0
 
-    private var needsSummaryDetach = false
+    private var retiredURL: URL?
+    private var detachAttempts = 0
+    private var detachRetryAt: ContinuousClock.Instant?
 
     func retireSummary() throws {
         summaryEpoch &+= 1
@@ -134,7 +136,9 @@ public actor UsageEventLedger: CostUsageEventSink {
             if let previous = syncAttachment {
                 previous.adopted?.selection?.cache.cancel()
                 syncAttachment = nil
-                needsSummaryDetach = true
+                retiredURL = previous.url
+                detachAttempts = 0
+                detachRetryAt = nil
                 syncRevision &+= 1
             }
             throw error
@@ -1251,15 +1255,26 @@ public actor UsageEventLedger: CostUsageEventSink {
         #if DEBUG
         if attachment == nil && failDetach { failDetach = false; throw UsageAuthoritySnapshotError.closed }
         #endif
-        if needsSummaryDetach {
-            try execute("DETACH DATABASE device_usage")
-            needsSummaryDetach = false
+        // A failed logical retirement can reuse the still-attached file.
+        // Never expose the retired selection while retrying physical cleanup.
+        let reuse = retiredURL != nil && retiredURL == attachment?.url
+        if retiredURL != nil && !reuse {
+            if attachment != nil, let detachRetryAt, .now < detachRetryAt { throw UsageAuthoritySnapshotError.closed }
+            do { try execute("DETACH DATABASE device_usage") }
+            catch {
+                detachAttempts = min(9, detachAttempts + 1)
+                detachRetryAt = .now + .seconds(1 << detachAttempts)
+                throw error
+            }
+            detachRetryAt = nil
+            retiredURL = nil
         }
         if attachment != syncAttachment {
             if attachment?.adopted?.selection?.cache.continues(syncAttachment?.adopted?.selection?.cache) != true {
                 syncAttachment?.adopted?.selection?.cache.cancel()
             }
-            if attachment?.url != syncAttachment?.url {
+            if reuse { retiredURL = nil }
+            else if attachment?.url != syncAttachment?.url {
                 if syncAttachment != nil {
                     try execute("DETACH DATABASE device_usage")
                     syncAttachment = nil

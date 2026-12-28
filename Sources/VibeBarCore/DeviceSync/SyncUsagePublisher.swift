@@ -171,7 +171,12 @@ public actor SyncUsagePublisher {
     }
 
     private func publishLegacyUsage(now: Int64) async throws {
-        guard let legacyForwarding, await engine.legacyUsageEnabled else { return }
+        guard let legacyForwarding, await engine.legacyUsageEnabled else {
+            if try await engine.store.hasLegacyUsageJournal() {
+                try await LegacyUsageForwarding.retire(engine: engine, now: now)
+            }
+            return
+        }
         do {
             try await legacyForwarding.run(now: now)
         } catch let error as SyncProtocolError where

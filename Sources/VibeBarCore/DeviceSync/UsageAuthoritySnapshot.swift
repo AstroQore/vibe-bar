@@ -71,6 +71,10 @@ package struct UsageAuthoritySnapshot: Sendable {
         try await facts.materialize(metadata.input(controls: controls), heads: inputs)
     }
 
+    func streamingInput() async throws -> UsageSummaryInput {
+        try await facts.materialize(metadata.input(controls: controls), heads: inputs, streaming: true)
+    }
+
     /// Release the read transaction promptly so the WAL can checkpoint.
     package func close() async {
         await facts.close()

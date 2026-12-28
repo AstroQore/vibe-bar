@@ -207,6 +207,30 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var startup: Task<Void, Never>?
     private var privacyPause: Task<Void, Never>?
     private let quotaConsentChoice = QuotaConsentChoice()
+    private var usageWithdrawal: Task<Void, Never>?
+
+    func stopSharing(workspace: UUID, producer: UUID) async -> SharedUsageResult {
+        guard let usage else { return .failed("usage_not_member") }
+        let result = await usage.stopSharing(workspace: workspace, producer: producer)
+        if result == .catchingUp { retryUsageWithdrawals() }
+        return result
+    }
+
+    private func retryUsageWithdrawals() {
+        guard let engine, usageWithdrawal == nil, !stopped else { return }
+        usageWithdrawal = Task { [weak self] in
+            defer { self?.usageWithdrawal = nil }
+            var delay = 5
+            while !Task.isCancelled {
+                do { try await engine.drainUsageWithdrawals(); return }
+                catch {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    delay = min(600, delay * 2)
+                }
+            }
+        }
+    }
+
     private var quotaWithdrawal: Task<Void, Never>?
     private var observations: Task<Void, Never>?
     private var refreshLoop: Task<Void, Never>?
@@ -357,6 +381,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 try Task.checkCancellation()
                 presentation.verification = verification
                 activate(engine)
+                retryUsageWithdrawals()
                 await settleFinishing(engine)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -422,6 +447,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 await prior?.value
                 await self?.pause()
                 // Finish a withdrawal interrupted before this paused launch.
+                self?.retryUsageWithdrawals()
                 self?.scheduleQuotaWithdrawal(force: false)
             }
         } else {
@@ -596,6 +622,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         summaryUpdates?.cancel()
         stopped = true
         quotaWithdrawal?.cancel()
+        usageWithdrawal?.cancel()
+        await usageWithdrawal?.value
         await quotaWithdrawal?.value
         await privacyPause?.value
         await pause()
@@ -1319,6 +1347,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
         }
         if let usage {
+            // A withdrawal can be latched on the summary service immediately
+            // before disable cancels its timer. Continue draining independently.
+            if writable, usageSummary != nil { retryUsageWithdrawals() }
             let forced = manualUsage != nil
             try await runRange(.usage) {
                 if presentation.preferences.syncUsage {

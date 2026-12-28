@@ -51,6 +51,8 @@ public enum SharedUsageResult: Equatable, Sendable {
         public let proposedMicros: Int64
         public let priceEffect: Int64?
         public let otherEffect: Int64
+        public internal(set) var partial = false
+        public internal(set) var dailyAmountsChanged = false
     }
     case completed
     case confirmPrice(UUID, Price)
@@ -85,10 +87,14 @@ extension DeviceSyncEngine {
                   let owner = scope?.owner ?? identity?.1 ?? config?["device"]?.text else {
                 throw SyncProtocolError("usage_disable_identity_missing")
             }
-            try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", nil)
+            try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", .bool(false))
             return
         }
         let (workspace, owner) = try summaryIdentity()
+        if try await summaryExplicitlyDisabled() {
+            // Settle an interrupted envelope while its no-replay fence still applies.
+            try await exclusive { try await flush("usage") }
+        }
         try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", .bool(true))
         guard context?.workspace == workspace, context?.device == owner else { throw UsageAuthoritySnapshotError.changing }
         usageAvailability = availability

@@ -110,7 +110,9 @@ extension UsageProjectionContext {
                     coverage = set.coverage
                     checkFailed = true
                 } else {
-                    subject.history = streamedRead && failed.contains(key) ? "check_failed" : "unknown"
+                    // Only unknown can carry coverage_missing on the wire.
+                    // Custom selections also expose a local verification failure.
+                    subject.history = !isGroup && streamedRead && failed.contains(key) ? "check_failed" : "unknown"
                     subject.historyReason = "coverage_missing"
                     continue
                 }

@@ -35,6 +35,7 @@ struct UsageAuthorityClaimPlan: Sendable {
     fileprivate let localEvidence: UsageAuthorityLocalEvidence
     fileprivate let previousDigest: String?
     fileprivate let previouslyAdopted: Bool
+    var createdAt: Int64 { claim.createdAt }
     fileprivate let claim: SyncUsageSummary.Claim
     fileprivate let mutations: [SyncMutation]
 }

@@ -64,6 +64,7 @@ public actor DeviceSyncUsageService {
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
                 homeDirectory: String = RealHomeDirectory.path, requiresCostAuthority: Bool = false,
                 availability: UsageSummaryAvailability = .production,
+                syncUsage: @escaping @MainActor @Sendable () -> Bool = { true },
                 clock: @escaping @Sendable () -> Date = { Date() }) {
         self.ledger = ledger
         self.engine = engine
@@ -72,7 +73,14 @@ public actor DeviceSyncUsageService {
         self.requiresCostAuthority = requiresCostAuthority
         publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: homeDirectory, clock: clock)
         summary = availability.available ? UsageSummaryService(engine: engine, publisher: publisher,
-            ledger: ledger, home: homeDirectory, availability: availability, clock: clock) : nil
+            ledger: ledger, home: homeDirectory, availability: availability, syncUsage: syncUsage, clock: clock) : nil
+    }
+
+    public func stopSharing(workspace: UUID, producer: UUID) async -> SharedUsageResult {
+        if let summary {
+            return await summary.setSharing(workspace: workspace, producer: producer, name: "", timeZone: "", enabled: false)
+        }
+        return await engine.withdrawHistory(workspace: workspace, producer: producer, now: Int64(clock().timeIntervalSince1970))
     }
 
     public func hasPendingPublication() async -> Bool { await publisher.hasPendingPublication() }
@@ -248,7 +256,11 @@ public actor DeviceSyncUsageService {
     public func detach() async {
         await summary?.suspend()
         await publisher.pause()
-        try? await ledger.retireSummary()
+        if summary == nil {
+            _ = try? await ledger.attachSyncedUsage(nil)
+        } else {
+            try? await ledger.retireSummary()
+        }
         lastLocalRevision = nil
         published = false
         resultRevision = nil

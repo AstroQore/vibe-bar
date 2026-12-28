@@ -140,7 +140,12 @@ extension DeviceSyncEngine {
 
     private func legacyForwardingMember(writing: Bool = true) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "legacy_forwarding_disabled")
+        if Self.restoringLegacyHead {
+            let stopped = try await summaryExplicitlyDisabled()
+            try syncRequire(stopped, "legacy_forwarding_disabled")
+        } else {
+            try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "legacy_forwarding_disabled")
+        }
         try Self.requireFull(current)
         return current
     }
