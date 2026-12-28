@@ -440,7 +440,24 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let later = try await engine.readAdoptedUsage(verified, now: now.addingTimeInterval(3600),
                                                        preferences: .default, reusing: current)
         let updated = try XCTUnwrap(later?.selection?.cache)
-        XCTAssertFalse(updated === cache)
+        XCTAssertTrue(updated === cache)
+        let heartbeat = try parts("device", number: 1, payloads: [], pin: pin, identity: identity)
+        try await apply(heartbeat, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let afterBeat = try await engine.readAdoptedUsage(verified, now: now.addingTimeInterval(3600),
+                                                         preferences: filtered, reusing: firstFiltered)
+        XCTAssertEqual(afterBeat, firstFiltered)
+        XCTAssertTrue(afterBeat?.selection?.cache === firstFiltered?.selection?.cache)
+        XCTAssertEqual(afterBeat?.selection?.cache.runs.withLock { $0 }, runs)
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Heartbeat")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var scope = SyncUsageAttachment(url: root.appendingPathComponent("usage.sqlite3"), localDevice: owner,
+                                        devices: [owner], adopted: firstFiltered, published: true)
+        try await ledger.attachSyncedUsage(scope)
+        let before = await ledger.publishedUsageRevision()
+        scope.adopted = afterBeat
+        try await ledger.attachSyncedUsage(scope)
+        let after = await ledger.publishedUsageRevision()
+        XCTAssertEqual(before, after)
         // An accepted result can survive loss of the separate metadata marker.
         try await engine.store.setMetadata("usage_summary_adopted", nil)
         let (attachment, _) = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now,
@@ -795,6 +812,29 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         } catch let error as UsageAuthoritySnapshotError {
             XCTAssertEqual(error, .closed)
         }
+    }
+
+    func testSelectionStreamChecksBothSidesOfTheDirtyBoundary() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let batch = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        try await indexUsage(engine)
+        try await engine.store.insertBenchmarkUsageEvents(owner: owner, count: 4)
+        try await engine.store.damageUsageRowsForTesting("""
+            UPDATE usage_remote_events SET native_id='same', ts=ts+(position-1)*86400 WHERE position<=2
+            """)
+        let snapshot = try await engine.usageAuthoritySnapshot(now: 1893553200, pricing: .init(revision: "", digest: ""))
+        let independent = try await snapshot.facts.independentSuffix(1893553300)
+        XCTAssertFalse(independent)
+        var events: [UsageSummaryInput.Event] = []
+        try snapshot.facts.selectionStream().scan { events += $0 }
+        XCTAssertEqual(events.count, 4)
+        XCTAssertEqual(events.compactMap(\.nativeID), ["same", "same"])
+        var suffix = 0
+        try snapshot.facts.selectionStream(from: 1893553300).scan { suffix += $0.count }
+        XCTAssertEqual(suffix, 1)
+        await snapshot.close()
     }
 
     func testDashboardPruningAdvancesAuthorityRetentionAtUnchangedHead() async throws {

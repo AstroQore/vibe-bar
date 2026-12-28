@@ -327,8 +327,18 @@ extension SyncStore {
             }
 
             if changed {
-                try setMetadata("usage_authority_index_generation", .string(UUID().uuidString))
+                let predecessor = try metadata("usage_authority_index_generation")?.text
+                let generation = UUID().uuidString
+                try setMetadata("usage_authority_index_generation", .string(generation))
                 try Self.markSlots(db, where: "native_id IN (SELECT id FROM usage_dirty)")
+                // Old slots are marked before deletion, new slots after
+                // insertion, and every surviving rival of a dirty ID above.
+                if recordAuthorityRetention, let predecessor,
+                   let first = try db.all("SELECT MIN(ts) FROM usage_slot_dirty").first?.first?.int {
+                    try setMetadata("usage_selection_delta", .object([
+                        "from": .string(predecessor), "to": .string(generation), "first": .int(first)
+                    ]))
+                }
                 try Self.chooseWinners(db, unpublishedLocal: published ? nil : local)
             }
             if recordAuthorityRetention || !expired.isEmpty {

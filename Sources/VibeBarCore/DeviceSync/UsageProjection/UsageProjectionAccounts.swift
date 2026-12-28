@@ -91,7 +91,8 @@ extension UsageProjectionContext {
     /// full copies that count, for the Grok cross-midnight overlap;
     /// `covered` adds writer and legacy Grok tokens per UTC day.
     func accountTable(observed: [TableRow], combine: Bool, ledger: [TableRow]?, counted: [Copy],
-                      covered extra: [String: Int64], subject: String? = nil) -> [TableRow] {
+                      covered extra: [String: Int64], subject: String? = nil,
+                      shifts: [String: [String: Int64]] = [:]) -> [TableRow] {
         /// The record a `day|tool` sum of this table feeds.
         func id(_ day: String, _ tool: String) -> String {
             ToolType(rawValue: tool).map { Self.recordID(subject, $0, day) } ?? "day/\(day)/\(tool)"
@@ -117,7 +118,7 @@ extension UsageProjectionContext {
             totals[key] = sum(totals[key] ?? 0, row.tokens, id(row.day, row.tool.rawValue))
         }
         // Shifted amounts per (device, tool, day) → [utc: amount].
-        var shifted: [String: [String: Int64]] = [:]
+        var shifted = shifts.filter { totals[$0.key] != nil }
         for copy in counted where copy.full && copy.event.tool == .grok && !copy.failed {
             let key = "\(copy.event.owner)|\(copy.day)|grok"
             guard totals[key] != nil else { continue }
