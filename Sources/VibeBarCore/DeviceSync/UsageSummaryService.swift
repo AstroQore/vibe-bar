@@ -12,6 +12,7 @@ public actor UsageSummaryService {
     private let remoteURL: URL
     private var remote: RemoteUsageLedger?
     private var job: Task<Outcome, Never>?
+    private var withdrawalTail: (id: UUID, task: Task<Outcome, Never>)?
     private var timer: Task<Void, Never>?
     private var serial: UInt64 = 0
     private var paused = false
@@ -64,6 +65,20 @@ public actor UsageSummaryService {
 
     private func remove(_ id: UUID) { subscribers[id] = nil }
 
+    #if DEBUG
+    func simulateDelayedRead() async {
+        let stale = state
+        let pass = Task { () -> Outcome in
+            try? await Task.sleep(for: .milliseconds(500))
+            emit(stale)
+            return .completed
+        }
+        job = pass
+        _ = await pass.value
+        job = nil
+    }
+    #endif
+
     private func emit(_ proposed: SharedUsageState) {
         var value = proposed
         value.revision = state.revision
@@ -95,7 +110,25 @@ public actor UsageSummaryService {
     public func confirm(_ id: UUID) async -> Outcome { await submit(.confirm(id)) }
     public func setSharing(workspace: UUID, producer: UUID, name: String, timeZone: String,
                            enabled: Bool) async -> Outcome {
-        if !enabled { return await withdraw(workspace: workspace, producer: producer) }
+        if !enabled {
+            guard availability.available, !disabling, !explicitlyOff else { return .failed("usage_disabled") }
+            // Reserve before suspending. Drain the cancelled publication,
+            // then serialize withdrawals without dropping a second subject.
+            let generation = serial
+            let id = UUID()
+            let previous = withdrawalTail?.task ?? job
+            job?.cancel()
+            let task = Task { [self] () -> Outcome in
+                _ = await previous?.value
+                guard !Task.isCancelled, serial == generation else { return .failed("cancelled") }
+                preview = nil
+                return await withdraw(workspace: workspace, producer: producer)
+            }
+            withdrawalTail = (id, task)
+            let result = await task.value
+            if withdrawalTail?.id == id { withdrawalTail = nil }
+            return result
+        }
         return await submit(.sharing(workspace, producer, name, timeZone, enabled))
     }
     // Withdrawal is independent of publication, storage backoff and relay
@@ -154,6 +187,8 @@ public actor UsageSummaryService {
         defer { disabling = false }
         serial &+= 1
         let running = job
+        let withdrawing = withdrawalTail?.task
+        withdrawing?.cancel()
         running?.cancel()
         timer?.cancel()
         timer = nil
@@ -166,6 +201,7 @@ public actor UsageSummaryService {
         do { try await engine.setSummaryEnabled(false, availability: availability) }
         catch { failure = error }
         _ = await running?.value
+        _ = await withdrawing?.value
         await publisher.configureSummaryLedger(nil)
         remote = nil
         // A failed detach must not resurrect the presentation. Retire
@@ -183,7 +219,9 @@ public actor UsageSummaryService {
         timer?.cancel()
         timer = nil
         job?.cancel()
+        withdrawalTail?.task.cancel()
         _ = await job?.value
+        _ = await withdrawalTail?.task.value
         preview = nil
         last = nil
         completed = nil
@@ -195,7 +233,7 @@ public actor UsageSummaryService {
     public func signal() {
         guard availability.available, !disabling, !explicitlyOff else { return }
         paused = false
-        if job != nil { schedule(after: 1); return }
+        if job != nil || withdrawalTail != nil { schedule(after: 1); return }
         Task { _ = await submit(.automatic) }
     }
 
@@ -218,7 +256,7 @@ public actor UsageSummaryService {
         guard !disabling else { return .catchingUp }
         if case .enable = request { explicitlyOff = false; paused = false }
         guard !paused else { return .failed("usage_paused") }
-        guard job == nil else { return .catchingUp }
+        guard job == nil, withdrawalTail == nil else { return .catchingUp }
         let generation = serial
         let task = Task(priority: .utility) { [self] in
             do { return try await perform(request) }

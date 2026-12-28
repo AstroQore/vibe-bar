@@ -2500,8 +2500,13 @@ extension UsageAuthorityClaimTests {
         let original = try await owner(nodes[0])
         let view = await b.state
         XCTAssertEqual(view.machines.first?.importer, original)
+        let delayed = Task { await b.simulateDelayedRead() }
+        try await Task.sleep(for: .milliseconds(50))
         let withdrawn = await share(b, false)
         XCTAssertEqual(withdrawn, .completed)
+        await delayed.value
+        let afterWithdrawal = await b.state
+        XCTAssertNotEqual(afterWithdrawal.machines.first?.sharing, .sharing)
         let reopened = await share(a, true)
         XCTAssertEqual(reopened, .completed)
         await a.suspend()
