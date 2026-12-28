@@ -30,6 +30,27 @@ final class WorkbenchServices: ObservableObject {
     /// The sync group: other devices' sessions, transcripts and skill states.
     let deviceSync: DeviceSyncModel?
 
+    private var usagePageSelected = false
+    private var windowPresented = false
+    private var usageRunning = false
+
+    func usagePageChanged(_ selected: Bool) {
+        usagePageSelected = selected
+        reconcileUsage()
+    }
+
+    func windowPresentationChanged(_ presented: Bool) {
+        windowPresented = presented
+        reconcileUsage()
+    }
+
+    private func reconcileUsage() {
+        let active = usagePageSelected && windowPresented
+        guard usageRunning != active else { return }
+        usageRunning = active
+        deviceSync?.showUsage(active)
+    }
+
     private var usageStatsStorage: UsageStatsViewModel?
     private var sessionsStorage: SessionManagerModel?
     private var sessionsPageStorage: SessionsPageController?
@@ -110,6 +131,7 @@ final class WorkbenchServices: ObservableObject {
     /// Wind down anything a closed window left running. The models stay, so
     /// re-opening is still instant and `activate()` restarts what it needs.
     func stopBackgroundWork() {
+        windowPresentationChanged(false)
         usageStatsStorage?.stop()
         if let sessionsPageStorage {
             sessionsPageStorage.stop()

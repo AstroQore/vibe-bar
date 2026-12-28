@@ -308,7 +308,8 @@ public enum MCPToolCatalog {
             Today / last 7 days / last 30 days / all-time cost, tokens and request counts per provider, \
             from Vibe Bar's last cost scan and all synchronized devices by default. Cheaper than usage.summary and already aggregated, so prefer \
             it for 'what have I spent'. When 'privacyModeEnabled' is true every window is empty by \
-            design — say so rather than reporting zero spend.
+            design — say so rather than reporting zero spend. An issue means the requested totals are unreadable. \
+            Missing tools then have unknown spend. When updating is true the previous totals are shown.
             """,
         inputSchema: object(properties: ["tools": toolFilter, "devices": deviceFilter])
     )

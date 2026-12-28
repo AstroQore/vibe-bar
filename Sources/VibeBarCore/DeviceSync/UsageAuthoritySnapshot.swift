@@ -179,7 +179,7 @@ package actor UsageAuthorityFactReader {
     }
 
     nonisolated func selectionStream(from cut: Int64? = nil) -> SelectionStream {
-        SelectionStream { [connection, owners] consume in
+        SelectionStream(legacyReader: self) { [connection, owners] consume in
             try connection.read { db in
                 var batch: [UsageSummaryInput.Event] = []
                 var visited = 0
@@ -356,7 +356,7 @@ package actor UsageAuthorityFactReader {
                         repeat {
                             let page = try trustedPage(owner: head.owner, subject: trusted.subject, head: trusted.head,
                                                        after: cursor, retainPayload: false)
-                            trusted.facts.append(contentsOf: page.facts)
+                            if !streaming { trusted.facts.append(contentsOf: page.facts) }
                             cursor = page.next
                         } while cursor != nil
                         // A successful terminal page verified the entire set.
@@ -375,6 +375,7 @@ package actor UsageAuthorityFactReader {
                 input.writerEvents[head.owner] = events
             }
         }
+        if streaming { return input }
         for index in input.legacyFeeds.indices {
             let feed = input.legacyFeeds[index]
             var cursor: LegacyCursor?
@@ -389,6 +390,40 @@ package actor UsageAuthorityFactReader {
             } while cursor != nil
         }
         return input
+    }
+
+    /// All writes in the visitor are provisional until the final count
+    /// and digest match. Only a completed projection can enter the cache.
+    nonisolated func streamLegacy(_ set: UsageSummaryInput.TrustedLegacySet, current: Bool,
+                                  visit: (UsageSummaryInput.LegacyFact) throws -> Void) throws {
+        let coverage = set.coverage
+        let error = SyncProtocolError("usage_legacy_digest")
+        guard !coverage.hasRejectedPart else { throw error }
+        var hash = SHA256()
+        var last: String?
+        var count: Int64 = 0
+        let sql = current ? """
+            SELECT tool,hour,fact,lid FROM usage_legacy_facts
+            WHERE owner=? AND subject=? AND via=? ORDER BY lid,record_key
+            """ : """
+            SELECT tool,hour,fact,ordinal FROM usage_legacy_trusted_facts
+            WHERE importer=? AND subject=? ORDER BY ordinal
+            """
+        let args: [SyncDatabase.Value] = [.text(set.importer), .text(set.subject), current ? .text(coverage.via) : .int(set.head)]
+        try connection.read { db in
+            try db.rows(sql, current ? args : Array(args.prefix(2))) { row in
+                if count % 128 == 0 { try connection.checkOpen() }
+                guard count < coverage.factCount,
+                      let fact = try? SyncStore.decodeIndexedLegacyFact(row, retainPayload: false),
+                      current ? row[3].text == fact.lid : row[3].int == count,
+                      last.map({ $0.utf8.lexicographicallyPrecedes(fact.lid.utf8) }) ?? true else { throw error }
+                hash.update(data: SyncCrypto.fields(.text(fact.lid), .text(fact.hash)))
+                try visit(fact)
+                count += 1
+                last = fact.lid
+            }
+        }
+        guard count == coverage.factCount, SyncCrypto.b64(Data(hash.finalize())) == coverage.factsDigest else { throw error }
     }
 
     private let owners: Set<String>

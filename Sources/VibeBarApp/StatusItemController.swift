@@ -221,6 +221,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     private func observeChanges() {
+        // All retained popover trees share one presentation and one demand.
+        popoverPresentation.$isShown
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] shown in self?.environment.deviceSync.showUsage(shown) }
+            .store(in: &cancellables)
+
         // Density changes invalidate cached popovers — keep that on its own
         // settings sink so the work happens immediately, not after the
         // throttle window.

@@ -49,7 +49,7 @@ public enum UsageDeviceSelection: Sendable, Hashable {
     /// no workspace device ID yet.
     public static let localIdentifier = "local"
 
-    var usesLocalLedger: Bool {
+    package var usesLocalLedger: Bool {
         self == .local || self == .devices([Self.localIdentifier])
     }
 }

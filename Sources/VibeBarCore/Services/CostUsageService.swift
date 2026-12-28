@@ -472,9 +472,16 @@ public final class CostUsageService: ObservableObject {
     private(set) var selectionProjectionCount = 0
     #endif
 
-    private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
+    func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: now)
+        guard adoption.hidden.isDisjoint(with: subjects), !isCostCollectionPaused else { return nil }
+        if let source = adoption.selection, source.cache.isUpdating(subjects) {
+            let generation = adoptionGeneration
+            let value = try await selectionWorker.project(source, subjects: subjects, digest: adoption.digest, now: now, calendar: calendar)
+            guard generation == adoptionGeneration, !isCostCollectionPaused else { return nil }
+            return value
+        }
         let generation = adoptionGeneration
         let task: Task<[ToolType: CostSnapshot]?, Error>
         let waiter = UUID()
@@ -532,7 +539,10 @@ public final class CostUsageService: ObservableObject {
         let normalized = adopted?.normalized(excluding, local: UsageDeviceSelection.localIdentifier) ?? excluding
         let changed = adoptedUsage != adopted
         if changed {
-            selectionCache?.task.cancel()
+            if adopted?.selection?.cache.continues(adoptedUsage?.selection?.cache) != true {
+                adoptedUsage?.selection?.cache.cancel()
+                selectionCache?.task.cancel()
+            }
             selectionCache = nil
             adoptionGeneration &+= 1
             adoptedUsage = adopted
@@ -909,6 +919,63 @@ public final class CostUsageService: ObservableObject {
         catch { return adoption.issue(for: error) }
     }
 
+    package func snapshotIssue(tools: [ToolType], devices: UsageDeviceSelection, local: String?) async -> UsageHistoryIssue? {
+        guard !isCostCollectionPaused, !mockProvider(), !devices.usesLocalLedger, !tools.isEmpty,
+              let adoption = adoptedUsage else { return nil }
+        let generation = adoptionGeneration
+        do {
+            let prepared = try await adoption.preparing(devices, local: local ?? "")
+            guard generation == adoptionGeneration, !isCostCollectionPaused else { return .unavailable }
+            _ = try prepared.rows(devices, local: local ?? "", tools: tools)
+            return nil
+        } catch { return adoption.issue(for: error) }
+    }
+
+    package var groupUpdatePending: Bool { adoptedUsage?.refreshing == true && !isCostCollectionPaused }
+    @Published package private(set) var refreshingGroup = false
+    package func setGroupComputing(_ active: Bool) {
+        refreshingGroup = active && !isCostCollectionPaused
+    }
+    package var usesUnifiedSelection: Bool { adoptedUsage != nil && !isCostCollectionPaused }
+    package func selectionUpdating(_ devices: UsageDeviceSelection, local: String?) -> Bool {
+        adoptedUsage?.updating(devices, local: local ?? "") == true && !isCostCollectionPaused
+    }
+
+    package func mcpSnapshots(_ providers: [ToolType], devices: UsageDeviceSelection, local: String?, now: Date,
+                              resolveDevices: () async -> [String]?) async -> MCPCostSnapshotsDTO {
+        for _ in 0..<3 {
+            let generation = adoptionGeneration
+            let dependsOnAdoption = !devices.usesLocalLedger && !mockProvider()
+            let revision = adoptedUsage?.selection?.cache.revision
+            let deviceIDs = await resolveDevices()
+            let updating = selectionUpdating(devices, local: local)
+            let issue = await snapshotIssue(tools: providers, devices: devices, local: local)
+            var snapshots: [CostSnapshot] = []
+            if issue == nil {
+                for tool in providers {
+                    if let snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: local, now: now) {
+                        snapshots.append(snapshot)
+                    }
+                }
+            }
+            if isCostCollectionPaused || Task.isCancelled { break }
+            if dependsOnAdoption && (generation != adoptionGeneration || revision != adoptedUsage?.selection?.cache.revision) { continue }
+            return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: false,
+                tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),
+                devices: deviceIDs, issue: issue, updating: updating ? true : nil)
+        }
+        let paused = isCostCollectionPaused
+        return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: paused, tools: [],
+                                   issue: paused ? nil : .unavailable)
+    }
+
+    package func invalidateSelection() {
+        guard adoptedUsage != nil else { return }
+        let pending = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+        setRemoteSnapshots(remoteSnapshots, contribution: pending.contribution(now: Date(), calendar: .current),
+                           excluding: excludedSyncDevices)
+    }
+
     public func deviceScopedHistory(for tool: ToolType, timeframe: CostTimeframe,
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date(),
                                     calendar reader: Calendar = .current) async -> CostHistory {
@@ -944,7 +1011,8 @@ public final class CostUsageService: ObservableObject {
                             tool: tool, start: start, end: upper, now: now, calendar: calendar)
                         guard generation == adoptionGeneration else { continue }
                         guard !Task.isCancelled, !mockProvider(), !isCostCollectionPaused else { return unavailable }
-                        return CostHistory(tool: tool, days: value?.dailyHistory ?? [], updatedAt: value?.updatedAt ?? now)
+                        return CostHistory(tool: tool, days: value?.dailyHistory ?? [], updatedAt: value?.updatedAt ?? now,
+                            updating: prepared.selection?.prepared?.stale == true || adoption.refreshing ? true : nil)
                     } catch UsageAuthoritySnapshotError.indexBehind {
                         continue
                     } catch UsageAuthoritySnapshotError.changing {
@@ -1147,6 +1215,17 @@ public final class CostUsageService: ObservableObject {
     }
 
     private func discardPublishedCosts() {
+        if refreshingGroup { refreshingGroup = false }
+        if let adoptedUsage {
+            adoptedUsage.selection?.cache.cancel()
+            selectionCache?.task.cancel()
+            selectionCache = nil
+            adoptionGeneration &+= 1
+            self.adoptedUsage = nil
+            publishedDeviceTotal = nil
+            publishedTokenDays = nil
+            syncedSnapshots = [:]
+        }
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []

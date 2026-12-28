@@ -54,11 +54,13 @@ Model names are always the raw vendor id (`claude-opus-4-7`,
 `gemini-3.5-flash-high`). Filter on those; never invent a friendly name, and
 never infer a model that a log recorded as absent.
 
-For `cost.history`, check the optional `issue` before summing days. Empty
+For `cost.snapshot` and `cost.history`, check the optional `issue` before summing days. Empty
 `days` with an issue means the interval could not be read. Never report
 zero spend for it. `waiting_for_republication` awaits fresh published data,
 `expired` lacks retained detail, `unrecoverable` indicates lost history,
-and `unavailable` indicates a failed read. Without an issue, empty history
+and `unavailable` indicates a failed read. If `cost.snapshot` has an issue,
+missing providers have unknown totals. When `updating` is true, totals are
+from the previous calculation. Without an issue, empty history
 is a valid result.
 
 ## Which tool answers what

@@ -5,7 +5,8 @@ extension UsageProjectionContext {
 
     /// § 6 step 1, the pure half: recount and redigest each feed against its
     /// coverage; a match becomes the subject's trusted set.
-    func verifyCoverage() {
+    func verifyCoverage(streamed: Bool) {
+        streamedRead = streamed
         // Facts are kept in `lid` order (UTF-8) so a trusted set never
         // depends on the order its parts arrived in.
         // Two rows for one importer and subject: the later head wins, by a
@@ -30,7 +31,9 @@ extension UsageProjectionContext {
             }
             feeds[key] = feed
             let facts = feed.facts.sorted { Self.less($0.lid, $1.lid) }
-            if SyncUsageSummary.coverageMatches(coverage, facts: facts) {
+            // In a snapshot read, classification validates the ordered
+            // feed before any provisional totals leave this context.
+            if streamed ? !coverage.hasRejectedPart : SyncUsageSummary.coverageMatches(coverage, facts: facts) {
                 verified.insert(key)
                 trusted[key] = Input.TrustedLegacySet(importer: feed.importer, subject: feed.subject, head: feed.head,
                                                       headHash: feed.headHash, coverage: coverage, facts: facts)
@@ -107,7 +110,7 @@ extension UsageProjectionContext {
                     coverage = set.coverage
                     checkFailed = true
                 } else {
-                    subject.history = "unknown"
+                    subject.history = streamedRead && failed.contains(key) ? "check_failed" : "unknown"
                     subject.historyReason = "coverage_missing"
                     continue
                 }

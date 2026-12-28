@@ -430,6 +430,10 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             payloads: [try XCTUnwrap(SyncCostAuthority.coverage.payload), costDay],
             pin: pin, identity: peer, publishingOwner: reader)
         try await apply(incoming, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        do {
+            let during = try await engine.readAdoptedUsage(verified, now: now, preferences: .default, reusing: current)
+            XCTAssertEqual(during?.group, current?.group)
+        } catch { XCTFail("Published totals lost during index catch-up: \(error)") }
         _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now, prepareAuthority: true)
         let old = try XCTUnwrap(current)
         let selection = UsageDeviceSelection.devices([owner, reader])
@@ -441,6 +445,21 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let refreshed = try XCTUnwrap(next)
         let ready = try await refreshed.preparing(selection, local: owner)
         XCTAssertEqual(try ready.rows(selection, local: owner).first?.tokens, 1)
+        let scope: Set<String> = [owner, reader]
+        var prior = refreshed
+        let source = try XCTUnwrap(refreshed.selection)
+        prior.selection = .init(input: source.input, mark: source.mark, local: .init(
+            usageGeneration: "prior", legacyGeneration: source.local.legacyGeneration,
+            retentionStart: source.local.retentionStart, devices: source.local.devices))
+        let cache = try XCTUnwrap(prior.selection?.cache)
+        try cache.publish(.init(subjects: scope, days: [], expired: [], expiredTools: [:],
+                                refreshAt: .now + .seconds(600)))
+        cache.force() // The UI can run before adoption makes the rows stale.
+        let forced = try await engine.readAdoptedUsage(verified, now: now, preferences: .default,
+                                                       reusing: prior, force: true)
+        let inherited = try XCTUnwrap(forced?.selection?.cache.lookup(scope))
+        XCTAssertTrue(inherited.stale)
+        XCTAssertLessThanOrEqual(inherited.refreshAt, .now)
     }
 
     func testAdoptedMacReaderKeepsTheGateAndLocalCacheSeparate() async throws {
@@ -474,6 +493,8 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(again?.selection?.cache === cache)
         var filtered = DeviceSyncPreferences.default
         filtered.excludedLegacyDevices = [owner]
+        let forced = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered, reusing: current, force: true)
+        XCTAssertFalse(try XCTUnwrap(forced).unavailable)
         let firstFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered)
         let runs = try XCTUnwrap(firstFiltered?.selection?.cache.runs.withLock { $0 })
         XCTAssertGreaterThan(runs, 0)

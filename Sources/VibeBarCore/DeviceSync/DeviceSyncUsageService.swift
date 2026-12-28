@@ -12,6 +12,10 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     var recentLedger: [ToolType: [Date: Int64]]?
     var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
+    package var nextSelectionRefresh: ContinuousClock.Instant? {
+        guard let adopted, adopted.refreshing else { return nil }
+        return adopted.refreshAt ?? .now
+    }
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
 
@@ -80,7 +84,10 @@ public actor DeviceSyncUsageService {
     }
 
     @discardableResult
-    public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default) async throws -> Bool {
+    public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default, demand: Bool = true, force: Bool = false,
+                                  computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+                                  onApplied: @escaping @MainActor @Sendable () -> Void = {},
+                                  onInvalidation: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
         guard !DemoMode.isEnabled, !merging else { return false }
         merging = true
         defer { merging = false }
@@ -124,7 +131,16 @@ public actor DeviceSyncUsageService {
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
-        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences, reusing: previous) {
+        let beforeAdoption = configured
+        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
+                reusing: previous, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
+                    var pending = beforeAdoption
+                    pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+                    pending?.published = true
+                    pending?.authoritative = true
+                    try await ledger.attachSyncedUsage(pending)
+                    await onInvalidation()
+                }) {
             guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
             configured?.adopted = adopted
             configured?.published = true
@@ -135,6 +151,7 @@ public actor DeviceSyncUsageService {
         try await ledger.attachSyncedUsage(configured, indexChanged: refreshed)
         lastLocalRevision = attachment == nil ? nil : revision
         published = configured?.published == true
+        if force && configured?.adopted != nil { await onApplied() }
         return refreshed
     }
 
@@ -153,8 +170,8 @@ public actor DeviceSyncUsageService {
         var next: [String: DeviceUsageTotals] = [:]
         let adopted = await ledger.publishedUsageScope()?.adopted
         if adopted?.unavailable == true { return [:] }
-        let waiting = adopted?.waitingForRepublication ?? []
-        for device in await engine.devices() where !waiting.contains(device.id) {
+        let waiting = (adopted?.waitingForRepublication ?? []).union(adopted?.deferredCards ?? [])
+        for device in await engine.devices() where !waiting.contains(adopted?.aliases[device.id] ?? device.id) {
             try Task.checkCancellation()
             let selection: UsageDeviceSelection = device.isLocal && !published && adopted == nil ? .local : .devices([device.id])
             var missing: Set<CostTimeframe> = []

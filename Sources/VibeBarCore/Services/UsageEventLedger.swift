@@ -76,6 +76,10 @@ public enum UsageLedgerError: Error, Sendable {
 /// therefore replaces the rows it got wrong instead of adding to them. See
 /// `sourceReplacedTools` for the members and their keys.
 public actor UsageEventLedger: CostUsageEventSink {
+    #if DEBUG
+    private var failDashboard = false
+    private var failEarliest = false
+    #endif
     private var cloudGeneration: UInt64 = 0
     private var database: OpaquePointer?
     /// In-process change token for cheap view-model cache invalidation. It
@@ -1142,7 +1146,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     public func contentRevision() -> UInt64 {
-        contentRevisionValue &+ syncRevision
+        if syncAttachment?.adopted?.selection?.cache.consumePublication() == true { syncRevision &+= 1 }
+        return contentRevisionValue &+ syncRevision
     }
 
     func localContentRevision() -> UInt64 { contentRevisionValue }
@@ -1217,6 +1222,9 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
         if attachment != syncAttachment {
+            if attachment?.adopted?.selection?.cache.continues(syncAttachment?.adopted?.selection?.cache) != true {
+                syncAttachment?.adopted?.selection?.cache.cancel()
+            }
             if attachment?.url != syncAttachment?.url {
                 if syncAttachment != nil {
                     try execute("DETACH DATABASE device_usage")
@@ -1315,6 +1323,13 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     /// Whether a query answers from the group's published result instead of
     /// this Mac's own ledger.
+    package func forceSelectionRefresh() { syncAttachment?.adopted?.selection?.cache.force() }
+
+    func selectionUpdating(_ devices: UsageDeviceSelection) -> Bool {
+        guard let scope = syncAttachment else { return false }
+        return scope.adopted?.updating(devices, local: scope.localDevice) == true
+    }
+
     func readsAdoptedUsage(_ devices: UsageDeviceSelection) -> Bool {
         syncAttachment?.adopted != nil && !devices.usesLocalLedger
     }
@@ -4986,6 +5001,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         harnesses: [Harness]? = nil,
         devices: UsageDeviceSelection = .all
     ) throws -> Date? {
+        #if DEBUG
+        if failEarliest { failEarliest = false; throw UsageAuthoritySnapshotError.closed }
+        #endif
         if let tools, tools.isEmpty { return nil }
         if let harnesses, harnesses.isEmpty { return nil }
         let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses) + String(describing: devices)
@@ -5567,7 +5585,30 @@ extension UsageEventLedger {
     ///
     /// Session totals are a separate call (`dashboardSessionTotals`) because
     /// they do not depend on the filter, only on the ledger's content.
+    struct AdoptedReadFailure: Error {
+        let cause: Error
+    }
+
+    // Capture origin on the ledger actor before preparation can suspend.
+    func dashboardRead(_ filter: UsageQueryFilter, projects: [String]?) async throws -> UsageLedgerDashboardFacts {
+        let unified = readsAdoptedUsage(filter.devices)
+        do { return try await dashboardFacts(filter, projects: projects) }
+        catch {
+            if unified { throw AdoptedReadFailure(cause: error) }
+            throw error
+        }
+    }
+
+    #if DEBUG
+    func failNextRead(dashboard: Bool) {
+        if dashboard { failDashboard = true } else { failEarliest = true }
+    }
+    #endif
+
     public func dashboardFacts(_ filter: UsageQueryFilter, projects: [String]? = nil) async throws -> UsageLedgerDashboardFacts {
+        #if DEBUG
+        if failDashboard { failDashboard = false; throw UsageAuthoritySnapshotError.closed }
+        #endif
         let preparedAdoption = try await prepareSelection(filter.devices)
         var facts = UsageLedgerDashboardFacts()
         let detail = dashboardDetailPredicate(filter, projects: projects)

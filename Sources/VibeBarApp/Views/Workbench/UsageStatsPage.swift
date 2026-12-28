@@ -37,6 +37,9 @@ struct UsageStatsPage: View {
                         if let issue = model.snapshot.readIssue {
                             UsageHistoryNotice(issue: issue, title: L10n.Cost.title)
                         } else {
+                            if model.snapshot.selectionUpdating {
+                                Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
+                            }
                             content(model.snapshot)
                         }
                     }

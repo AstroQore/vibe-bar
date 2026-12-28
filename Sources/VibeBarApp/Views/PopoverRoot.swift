@@ -31,20 +31,22 @@ struct PopoverRoot: View {
         let contentDensity = activeDensity
         let shellContentWidth = max(0, width - shellDensity.popoverPaddingH * 2)
         VStack(alignment: .leading, spacing: 0) {
-            HeaderView(
-                title: headerTitle,
-                subtitle: headerSubtitle,
-                plan: nil,
-                lastUpdated: latestUpdated,
-                isRefreshing: isRefreshing,
-                titleFontSize: shellDensity.titleFontSize + 2,
-                subtitleFontSize: shellDensity.subtitleFontSize,
-                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
-                onRefresh: refresh,
-                onToggleMiniWindow: onToggleMiniWindow,
-                onShowWorkbench: { environment.showWorkbench() },
-                onShowSettings: { environment.showSettingsWindow() }
-            )
+            PopoverHeaderRefresh(service: environment.costService) { groupRefreshing in
+                HeaderView(
+                    title: headerTitle,
+                    subtitle: headerSubtitle,
+                    plan: nil,
+                    lastUpdated: latestUpdated,
+                    isRefreshing: groupRefreshing || isRefreshing,
+                    titleFontSize: shellDensity.titleFontSize + 2,
+                    subtitleFontSize: shellDensity.subtitleFontSize,
+                    accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
+                    onRefresh: refresh,
+                    onToggleMiniWindow: onToggleMiniWindow,
+                    onShowWorkbench: { environment.showWorkbench() },
+                    onShowSettings: { environment.showSettingsWindow() }
+                )
+            }
             .frame(height: shellDensity.headerHeight, alignment: .center)
             .padding(.bottom, max(4, shellDensity.interSectionSpacing * 0.45))
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(SurfaceCoordinates.space)).maxY } action: {
@@ -115,6 +117,7 @@ struct PopoverRoot: View {
     }
 
     private func refresh() {
+        environment.deviceSync.demandUsage(force: true)
         environment.refreshAll()
         if overviewPage == .machines, isInSyncGroup { environment.deviceSync.perform(.syncNow) }
     }
@@ -3136,5 +3139,17 @@ private extension View {
             }
         )
         .onPreferenceChange(HeightPreferenceKey.self, perform: onChange)
+    }
+}
+
+/// Subscribe only to the group calculation flag, outside the popover root.
+private struct PopoverHeaderRefresh<Content: View>: View {
+    let service: CostUsageService
+    let content: (Bool) -> Content
+    @State private var refreshing = false
+
+    var body: some View {
+        content(refreshing)
+            .onReceive(service.$refreshingGroup.removeDuplicates()) { refreshing = $0 }
     }
 }

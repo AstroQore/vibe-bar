@@ -119,12 +119,14 @@ public enum UsageHistoryIssue: String, Codable, Sendable {
 }
 
 public struct CostHistory: Sendable, Equatable {
+    public let updating: Bool?
     public let issue: UsageHistoryIssue?
     public let tool: ToolType
     public let days: [DailyCostPoint]
     public let updatedAt: Date
 
-    public init(tool: ToolType, days: [DailyCostPoint], updatedAt: Date = Date(), issue: UsageHistoryIssue? = nil) {
+    public init(tool: ToolType, days: [DailyCostPoint], updatedAt: Date = Date(), issue: UsageHistoryIssue? = nil, updating: Bool? = nil) {
+        self.updating = updating
         self.issue = issue
         self.tool = tool
         self.days = days

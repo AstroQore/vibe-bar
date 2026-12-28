@@ -13,6 +13,20 @@ final class WorkbenchWindowController: NSObject {
     static let frameAutosaveName = "VibeBarWorkbenchWindow"
 
     private var window: NSWindow?
+    private var closing = false
+
+    override init() {
+        super.init()
+        for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(applicationVisibilityChanged(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func applicationVisibilityChanged(_ notification: Notification) { updatePresentation() }
+
+    private func updatePresentation() {
+        environment?.workbenchServices.windowPresentationChanged(!closing && isWindowOnScreen && !NSApp.isHidden)
+    }
     private weak var environment: AppEnvironment?
     private let navigation = WorkbenchNavigation()
 
@@ -24,6 +38,7 @@ final class WorkbenchWindowController: NSObject {
 
     func show(environment: AppEnvironment, page: WorkbenchPage? = nil, settingsDestination: SettingsDestination? = nil) {
         self.environment = environment
+        closing = false
         if let settingsDestination {
             navigation.selectSettings(settingsDestination)
         } else if let page {
@@ -42,6 +57,7 @@ final class WorkbenchWindowController: NSObject {
                 window.deminiaturize(nil)
             }
             window.makeKeyAndOrderFront(nil)
+            updatePresentation()
             // Reopening the retained window is a presentation the probe
             // cannot see — no view appears, so its one-shot never re-arms.
             InitialFocusPolicy.clearOnReopen(of: window)
@@ -104,6 +120,7 @@ final class WorkbenchWindowController: NSObject {
         self.window = win
 
         win.makeKeyAndOrderFront(nil)
+        updatePresentation()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -130,7 +147,14 @@ final class WorkbenchWindowController: NSObject {
 }
 
 extension WorkbenchWindowController: NSWindowDelegate {
+    func windowDidChangeOcclusionState(_ notification: Notification) { updatePresentation() }
+    func windowDidMiniaturize(_ notification: Notification) {
+        environment?.workbenchServices.windowPresentationChanged(false)
+    }
+    func windowDidDeminiaturize(_ notification: Notification) { updatePresentation() }
+
     func windowWillClose(_ notification: Notification) {
+        closing = true
         // The window itself stays cached so reopening is instant; only the
         // Dock icon goes away, which is what "the Workbench is closed" means
         // for an agent app.

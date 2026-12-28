@@ -161,7 +161,19 @@ extension UsageProjectionContext {
 
     /// § 6 steps 5–11. Only subjects in scope are read: an excluded one is in
     /// no record of the result, so nothing of it may fail the run.
+    struct DayPass {
+        let consume: ([Event]) throws -> Void
+        let finish: () throws -> Void
+    }
+
     func buildDays(stream: SelectionStream? = nil) throws {
+        let pass = dayPass(arrays: stream == nil)
+        if let stream { try stream.scan(pass.consume) }
+        else { try pass.consume([]) }
+        try pass.finish()
+    }
+
+    func dayPass(arrays: Bool = false) -> DayPass {
         let fullDevices = input.devices.filter { $0.kind == .full && !$0.unavailable && inScope($0.id) }.map(\.id)
             .sorted(by: Self.less)
         // The group or custom scope.
@@ -211,6 +223,10 @@ extension UsageProjectionContext {
             }
             let costBatch: Axis
             let ledgerBatch: Axis
+            // A lone full Mac cannot lose to another owner. Only Grok
+            // winners can shift its account coverage to a different day.
+            if !isGroup, fullDevices.count == 1, writerCopies.isEmpty,
+               !fullCopies.contains(where: { $0.event.tool == .grok }) { return }
             if fullCopies.isEmpty && !isGroup {
                 // Both axes have exactly the same candidates.
                 var best = Axis()
@@ -265,10 +281,10 @@ extension UsageProjectionContext {
                 group[k] = acc
             }
         }
-        if let stream {
-            let allowed = Set(fullDevices)
-            var labels = [String: [Int64: String]]()
-            try stream.scan { events in
+        let allowed = Set(fullDevices)
+        var labels = [String: [Int64: String]]()
+        func consume(_ events: [Event]) throws {
+            if !arrays {
                 try Task.checkCancellation()
                 fullCopies.removeAll(keepingCapacity: true)
                 writerCopies.removeAll(keepingCapacity: true)
@@ -295,8 +311,8 @@ extension UsageProjectionContext {
                     }
                 }
                 reduceBatch()
+                return
             }
-        } else {
             for device in fullDevices {
                 for event in input.full[device]?.events ?? [] where event.via == nil && event.tool.supportsTokenCost {
                     var event = event
@@ -323,155 +339,200 @@ extension UsageProjectionContext {
 
             reduceBatch()
         }
-        let costRows = fullDevices.flatMap { adjustedCostRows($0, losses: cost.losses) }
-        let tokenRows = fullDevices.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
-        for fact in scopeFacts where fact.tool == .grok {
-            let utc = Self.utcLabel(fact.fact.t)
-            let key = utc + "|grok"
-            let id = Self.recordID(nil, .grok, utc)
-            costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
-            ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
-        }
-        let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
-                                     counted: [], covered: costExtra, shifts: costShifts)
-        let ledgerTable = ledgerOnly(nullLedger) {
-            accountTable(observed: costRows, combine: true, ledger: tokenRows,
-                         counted: [], covered: ledgerExtra, shifts: ledgerShifts)
-        }
+        func finish() throws {
+            let costRows = fullDevices.flatMap { adjustedCostRows($0, losses: cost.losses) }
+            let tokenRows = fullDevices.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
+            for (utc, tokens) in legacyUTC {
+                let key = utc + "|grok"
+                let id = Self.recordID(nil, .grok, utc)
+                costExtra[key] = sum(costExtra[key] ?? 0, tokens, id)
+                ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, tokens, id, nullLedger)
+            }
+            for fact in scopeFacts where fact.tool == .grok {
+                let utc = Self.utcLabel(fact.fact.t)
+                let key = utc + "|grok"
+                let id = Self.recordID(nil, .grok, utc)
+                costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
+                ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
+            }
+            let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
+                                         counted: [], covered: costExtra, shifts: costShifts)
+            let ledgerTable = ledgerOnly(nullLedger) {
+                accountTable(observed: costRows, combine: true, ledger: tokenRows,
+                             counted: [], covered: ledgerExtra, shifts: ledgerShifts)
+            }
 
-        for row in costTable {
-            let k = key(row.tool, row.day)
-            group[k, default: .init()].add(\.tokens, row.tokens)
-            group[k]?.add(\.micros, row.micros)
-            for model in row.models { group[k]?.model(model.name, model.tokens, model.micros) }
-            if row.capped { group[k]?.capped = true }
-            group[k]?.sources.insert("full_snapshot")
-            group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
-        }
-        for row in ledgerTable {
-            let k = key(row.tool, row.day)
-            group[k, default: .init()].addLedger(row.tokens)
-            group[k]?.sources.insert("full_snapshot")
-            group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
-        }
-        for fact in scopeFacts {
-            let k = key(fact.tool, fact.day)
-            var acc = group[k] ?? Accumulator()
-            add(fact, to: &acc)
-            group[k] = acc
-        }
+            for row in costTable {
+                let k = key(row.tool, row.day)
+                group[k, default: .init()].add(\.tokens, row.tokens)
+                group[k]?.add(\.micros, row.micros)
+                for model in row.models { group[k]?.model(model.name, model.tokens, model.micros) }
+                if row.capped { group[k]?.capped = true }
+                group[k]?.sources.insert("full_snapshot")
+                group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
+            }
+            for row in ledgerTable {
+                let k = key(row.tool, row.day)
+                group[k, default: .init()].addLedger(row.tokens)
+                group[k]?.sources.insert("full_snapshot")
+                group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
+            }
+            for fact in scopeFacts {
+                let k = key(fact.tool, fact.day)
+                var acc = group[k] ?? Accumulator()
+                add(fact, to: &acc)
+                group[k] = acc
+            }
 
-        var device: [String: [String: Accumulator]] = [:]
-        if isGroup {
-            for id in fullDevices {
-                guard let data = input.full[id] else { continue }
-                let own = Self.best(fullCopies.filter { $0.event.owner == id })
-                let raw = rawRows(id)
-                let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:], subject: id)
-                var accs: [String: Accumulator] = [:]
-                let cursorRows = Dictionary(grouping: table.filter { $0.tool == .cursor }, by: \.day)
-                for day in cursorRows.keys.sorted(by: Self.less) {
-                    let combined = Self.combineCursor(cursorRows[day] ?? [])
-                    let k = key(.cursor, day)
-                    accs[k, default: .init()].add(\.tokens, combined.tokens)
-                    accs[k]?.add(\.micros, combined.micros)
-                    if combined.overflow { accs[k]?.overflow = true }
-                    accs[k]?.sources.insert("full_snapshot")
+            for (k, delta) in legacyTotals {
+                var acc = group.removeValue(forKey: k) ?? Accumulator()
+                acc.add(\.tokens, delta.tokens)
+                acc.addLedger(delta.tokens)
+                acc.add(\.micros, delta.micros)
+                acc.add(\.unpriced, delta.unpriced)
+                acc.overflow = acc.overflow || delta.overflow
+                acc.sources.insert("legacy_hour")
+                acc.handoffs.formUnion(delta.handoffs)
+                group[k] = acc
+            }
+            if let legacyModels {
+                // Include existing models in the merge, so truncation only
+                // compares complete totals for every UTF-8 identity.
+                for k in legacyTotals.keys {
+                    for (_, m) in group[k]?.models ?? [:] {
+                        try legacyModels.add(.init(day: k, model: m.name, tokens: m.tokens, micros: m.micros))
+                    }
+                    group[k]?.models.removeAll()
                 }
-                for row in table where row.tool != .cursor {
-                    let k = key(row.tool, row.day)
-                    accs[k, default: .init()].add(\.tokens, row.tokens)
-                    accs[k]?.add(\.micros, row.micros)
-                    for model in row.models { accs[k]?.model(model.name, model.tokens, model.micros) }
-                    if row.capped { accs[k]?.capped = true }
-                    accs[k]?.sources.insert("full_snapshot")
+                try legacyModels.finish { item in
+                    var acc = group.removeValue(forKey: item.day) ?? Accumulator()
+                    acc.model(item.model, item.tokens, item.micros)
+                    if acc.models.count > 20 {
+                        acc.capped = true
+                        let worst = acc.models.min { a, b in
+                            if a.value.micros != b.value.micros { return a.value.micros < b.value.micros }
+                            if a.value.tokens != b.value.tokens { return a.value.tokens < b.value.tokens }
+                            return b.key.lexicographicallyPrecedes(a.key)
+                        }
+                        if let worst { acc.models[worst.key] = nil }
+                    }
+                    group[item.day] = acc
                 }
-                if data.tokenCoverage {
-                    for row in accountTable(observed: raw, combine: false, ledger: rawTokenRows(id), counted: own,
-                                            covered: [:], subject: id) {
-                        let k = key(row.tool, row.day)
-                        accs[k, default: .init()].addLedger(row.tokens)
+            }
+            var device: [String: [String: Accumulator]] = [:]
+            if isGroup {
+                for id in fullDevices {
+                    guard let data = input.full[id] else { continue }
+                    let own = Self.best(fullCopies.filter { $0.event.owner == id })
+                    let raw = rawRows(id)
+                    let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:], subject: id)
+                    var accs: [String: Accumulator] = [:]
+                    let cursorRows = Dictionary(grouping: table.filter { $0.tool == .cursor }, by: \.day)
+                    for day in cursorRows.keys.sorted(by: Self.less) {
+                        let combined = Self.combineCursor(cursorRows[day] ?? [])
+                        let k = key(.cursor, day)
+                        accs[k, default: .init()].add(\.tokens, combined.tokens)
+                        accs[k]?.add(\.micros, combined.micros)
+                        if combined.overflow { accs[k]?.overflow = true }
                         accs[k]?.sources.insert("full_snapshot")
                     }
-                } else if data.costCoverage {
-                    for row in data.costDays {
-                        accs[key(row.tool, row.day), default: .init()].ledgerNull = true
+                    for row in table where row.tool != .cursor {
+                        let k = key(row.tool, row.day)
+                        accs[k, default: .init()].add(\.tokens, row.tokens)
+                        accs[k]?.add(\.micros, row.micros)
+                        for model in row.models { accs[k]?.model(model.name, model.tokens, model.micros) }
+                        if row.capped { accs[k]?.capped = true }
+                        accs[k]?.sources.insert("full_snapshot")
                     }
+                    if data.tokenCoverage {
+                        for row in accountTable(observed: raw, combine: false, ledger: rawTokenRows(id), counted: own,
+                                                covered: [:], subject: id) {
+                            let k = key(row.tool, row.day)
+                            accs[k, default: .init()].addLedger(row.tokens)
+                            accs[k]?.sources.insert("full_snapshot")
+                        }
+                    } else if data.costCoverage {
+                        for row in data.costDays {
+                            accs[key(row.tool, row.day), default: .init()].ledgerNull = true
+                        }
+                    }
+                    for k in accs.keys {
+                        let parts = k.split(separator: "|").map(String.init)
+                        if let tool = ToolType(rawValue: parts[0]) { accs[k]?.full[id] = fullDigest(id, tool, parts[1]) }
+                    }
+                    if !accs.isEmpty { device[id] = accs }
                 }
-                for k in accs.keys {
+                for id in writers.keys.sorted(by: Self.less) {
+                    guard let plan = writers[id], !plan.held, plan.subject == id else { continue }
+                    var accs: [String: Accumulator] = [:]
+                    for copy in Self.best(writerCopies.filter { $0.subject == id }) {
+                        let k = key(copy.event.tool, copy.day)
+                        var acc = accs[k] ?? Accumulator()
+                        addDevice(copy, to: &acc)
+                        accs[k] = acc
+                    }
+                    if !accs.isEmpty { device[id] = accs }
+                }
+                for id in legacy.keys.sorted(by: Self.less) {
+                    var accs: [String: Accumulator] = [:]
+                    for fact in counted where fact.subject == id {
+                        let k = key(fact.tool, fact.day)
+                        var acc = accs[k] ?? Accumulator()
+                        add(fact, to: &acc)
+                        accs[k] = acc
+                    }
+                    for copy in Self.best(writerCopies.filter { $0.subject == id }) {
+                        let k = key(copy.event.tool, copy.day)
+                        var acc = accs[k] ?? Accumulator()
+                        addDevice(copy, to: &acc)
+                        accs[k] = acc
+                    }
+                    if !accs.isEmpty { device[id] = accs }
+                }
+            }
+
+            // Partial days (§ 8.7, § 9.2), per day: only a tool and day on which
+            // the subject itself has usage — its counted legacy facts and the
+            // writer events counted under it — marks its device record and the
+            // group record. No zero record is written for the rest of the
+            // unknown range, and other devices' records are not marked; the
+            // state record carries the range.
+            for id in legacy.keys.sorted(by: Self.less) where inScope(id) {
+                guard let subject = legacy[id] else { continue }
+                let marks = partialLabels(subject)
+                partialDays[id] = marks.all
+                guard !marks.all.isEmpty else { continue }
+                var used = Set(counted.filter { $0.subject == id }.map { key($0.tool, $0.day) })
+                used.formUnion(writerDays[id] ?? [])
+                used.formUnion(legacyUsed[id] ?? [])
+                for k in used {
+                    guard let day = k.split(separator: "|").last.map(String.init), marks.all.contains(day) else { continue }
+                    if group[k] != nil { group[k]?.partial = true }
+                    if isGroup, device[id]?[k] != nil { device[id]?[k]?.partial = true }
+                }
+            }
+
+            // § 4.5: every record that cannot be published is collected first,
+            // device and group alike, and the least id in UTF-8 order is the one
+            // the run fails with.
+            var records: [(subject: String?, accs: [String: Accumulator])] = [(nil, group)]
+            for id in device.keys { records.append((id, device[id] ?? [:])) }
+            for (subject, accs) in records {
+                for (k, acc) in accs where !Self.publishable(acc) {
                     let parts = k.split(separator: "|").map(String.init)
-                    if let tool = ToolType(rawValue: parts[0]) { accs[k]?.full[id] = fullDigest(id, tool, parts[1]) }
+                    if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(subject, tool, parts[1])) }
                 }
-                if !accs.isEmpty { device[id] = accs }
             }
-            for id in writers.keys.sorted(by: Self.less) {
-                guard let plan = writers[id], !plan.held, plan.subject == id else { continue }
-                var accs: [String: Accumulator] = [:]
-                for copy in Self.best(writerCopies.filter { $0.subject == id }) {
-                    let k = key(copy.event.tool, copy.day)
-                    var acc = accs[k] ?? Accumulator()
-                    addDevice(copy, to: &acc)
-                    accs[k] = acc
-                }
-                if !accs.isEmpty { device[id] = accs }
-            }
-            for id in legacy.keys.sorted(by: Self.less) {
-                var accs: [String: Accumulator] = [:]
-                for fact in counted where fact.subject == id {
-                    let k = key(fact.tool, fact.day)
-                    var acc = accs[k] ?? Accumulator()
-                    add(fact, to: &acc)
-                    accs[k] = acc
-                }
-                for copy in Self.best(writerCopies.filter { $0.subject == id }) {
-                    let k = key(copy.event.tool, copy.day)
-                    var acc = accs[k] ?? Accumulator()
-                    addDevice(copy, to: &acc)
-                    accs[k] = acc
-                }
-                if !accs.isEmpty { device[id] = accs }
-            }
-        }
+            if let first = overflowIDs.min(by: Self.less) { throw UsageProjectionFailure.amountOverflow(first) }
 
-        // Partial days (§ 8.7, § 9.2), per day: only a tool and day on which
-        // the subject itself has usage — its counted legacy facts and the
-        // writer events counted under it — marks its device record and the
-        // group record. No zero record is written for the rest of the
-        // unknown range, and other devices' records are not marked; the
-        // state record carries the range.
-        for id in legacy.keys.sorted(by: Self.less) where inScope(id) {
-            guard let subject = legacy[id] else { continue }
-            let marks = partialLabels(subject)
-            partialDays[id] = marks.all
-            guard !marks.all.isEmpty else { continue }
-            var used = Set(counted.filter { $0.subject == id }.map { key($0.tool, $0.day) })
-            used.formUnion(writerDays[id] ?? [])
-            for k in used {
-                guard let day = k.split(separator: "|").last.map(String.init), marks.all.contains(day) else { continue }
-                if group[k] != nil { group[k]?.partial = true }
-                if isGroup, device[id]?[k] != nil { device[id]?[k]?.partial = true }
+            for k in group.keys.sorted(by: Self.less) {
+                store(subject: nil, key: k, group[k]!)
+            }
+            for id in device.keys.sorted(by: Self.less) {
+                for k in (device[id] ?? [:]).keys.sorted(by: Self.less) { store(subject: id, key: k, device[id]![k]!) }
             }
         }
-
-        // § 4.5: every record that cannot be published is collected first,
-        // device and group alike, and the least id in UTF-8 order is the one
-        // the run fails with.
-        var records: [(subject: String?, accs: [String: Accumulator])] = [(nil, group)]
-        for id in device.keys { records.append((id, device[id] ?? [:])) }
-        for (subject, accs) in records {
-            for (k, acc) in accs where !Self.publishable(acc) {
-                let parts = k.split(separator: "|").map(String.init)
-                if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(subject, tool, parts[1])) }
-            }
-        }
-        if let first = overflowIDs.min(by: Self.less) { throw UsageProjectionFailure.amountOverflow(first) }
-
-        for k in group.keys.sorted(by: Self.less) {
-            store(subject: nil, key: k, group[k]!)
-        }
-        for id in device.keys.sorted(by: Self.less) {
-            for k in (device[id] ?? [:]).keys.sorted(by: Self.less) { store(subject: id, key: k, device[id]![k]!) }
-        }
+        return DayPass(consume: consume, finish: finish)
     }
 
     /// Checked addition into a ledger-only sum feeding record `id`; when that

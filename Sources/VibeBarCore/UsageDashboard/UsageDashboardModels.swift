@@ -268,6 +268,7 @@ public struct UsageTokenSplit: Hashable, Sendable, Codable {
 /// Every number the Usage page draws, computed once per query off the main
 /// thread and handed to the view model as one immutable value.
 public struct UsageDashboardSnapshot: Sendable, Equatable {
+    public var selectionUpdating = false
     public var readIssue: UsageHistoryIssue? = nil
     public var query: UsageDashboardQuery
     public var generatedAt: Date

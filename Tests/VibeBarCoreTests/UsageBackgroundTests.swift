@@ -1,0 +1,606 @@
+import Foundation
+import Synchronization
+import XCTest
+@testable import VibeBarCore
+
+final class UsageBackgroundTests: XCTestCase {
+    struct Sessions: UsageDashboardSessionSource {
+        let now: Date
+        func sessions(activeSince: Date) async -> [SessionSummary] {
+            [SessionSummary(provider: .codex, sessionID: "synthetic", harness: .codex,
+                createdAt: now.addingTimeInterval(-500), lastActiveAt: now.addingTimeInterval(-300),
+                sourcePath: "/synthetic/file.jsonl")]
+        }
+        func totalSessionCount() async -> Int { 1 }
+    }
+
+    func testLocalFailureKeepsSessionsAndRetriesYearCoverage() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("LocalFailure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: Sessions(now: now), structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now))
+        await ledger.failNextRead(dashboard: true)
+        let result = await aggregator.snapshot(query, now: now)
+        XCTAssertNil(result.readIssue)
+        XCTAssertEqual(result.hero.sessions, 1)
+        try await ledger.ingest(UsageLedgerFixtures.batch(path: "/synthetic/file.jsonl",
+            events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: now.addingTimeInterval(-3600),
+                input: 7, output: 0, messageId: "msg", requestId: "req"))]))
+        await ledger.failNextRead(dashboard: false)
+        let missing = await aggregator.yearHeatmap(query, now: now)
+        let recovered = await aggregator.yearHeatmap(query, now: now)
+        XCTAssertNil(missing.coversFrom)
+        XCTAssertNotNil(recovered.coversFrom)
+    }
+
+    func testSharedPassMatchesIndependentScopes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mark = try await SyncStore(directory: root).usageSummaryReadMark()
+        try await Task.detached {
+            let owners = [UPF.macA, UPF.macB, UPF.macC, "fourth"]
+            let scope = Set(owners + [UPF.w1])
+            for count in [1, 2, 4] {
+                var full: [String: UsageSummaryInput.Full] = [:]
+                for owner in owners {
+                    var events: [UsageSummaryInput.Event] = []
+                    for i in 0..<100 {
+                        events.append(UPF.event(owner, id: "id-\(i)", t: UPF.now - Int64(i * 500),
+                            tokens: 1, cost: 2, sourceDay: UPF.day, parser: Int64.random(in: 1...4),
+                            position: Int64(i), tool: i % 5 == 0 ? .grok : .codex))
+                    }
+                    full[owner] = UPF.covered(events: events.shuffled())
+                }
+                let input = UPF.input(devices: owners.map { UPF.full($0) } + [UPF.writer(UPF.w1)],
+                    full: full, writers: [UPF.w1: [UPF.event(UPF.w1, id: "id-1", t: UPF.now, tokens: 7)]])
+                var source = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                    local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+                let scans = Mutex(0)
+                source.stream = SelectionStream { consume in
+                    scans.withLock { $0 += 1 }
+                    try SelectionStream.arrays(input).scan(consume)
+                }
+                let result = try source.projections(group: scope, cards: Set(owners.prefix(count)))
+                XCTAssertEqual(scans.withLock { $0 }, 1)
+                XCTAssertEqual(result.count, count + 1)
+                for (ids, value) in result {
+                    var reference = input
+                    reference.scope = .custom(ids)
+                    let expected = try UsageProjection.run(reference).get()
+                    XCTAssertEqual(value.days, expected.days)
+                    XCTAssertEqual(value.expiredTools, expected.expiredTools)
+                    XCTAssertEqual(value.summaryDigest, expected.summaryDigest)
+                }
+            }
+        }.value
+    }
+}
+
+extension UsageBackgroundTests {
+    func testRevocationBypassesThrottleAndDemandCoalesces() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mark = try await SyncStore(directory: root).usageSummaryReadMark()
+        let subjects: Set<String> = [UPF.w1, UPF.w2]
+        func source(_ tokens: Int64) -> AdoptedUsage.SelectionInput {
+            let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                writers: [UPF.w1: [UPF.event(UPF.w1, id: "change", t: UPF.now, tokens: tokens, cost: 1)]])
+            return .init(input: input, mark: mark,
+                local: .init(usageGeneration: String(tokens), legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        }
+        XCTAssertEqual(UsageRefreshPolicy.rest(after: .seconds(3)), .seconds(57))
+        XCTAssertEqual(UsageRefreshPolicy.rest(after: .seconds(60)), .seconds(600))
+        let worker = UsageSelectionWorker.shared
+        var previous = source(1)
+        _ = try await worker.rows(previous, subjects: subjects)
+        for n in 2...20 {
+            let next = source(Int64(n))
+            XCTAssertTrue(next.canCarry(previous))
+            next.cache.inherit(previous.cache)
+            XCTAssertEqual(next.cache.runs.withLock { $0 }, 0)
+            previous = next
+        }
+        let stale = try await worker.rows(previous, subjects: subjects)
+        XCTAssertTrue(stale.stale)
+        XCTAssertEqual(stale.days.first?.tokens, 1)
+        previous.cache.force()
+        for _ in 0..<10 { _ = try await worker.rows(previous, subjects: subjects) }
+        for _ in 0..<100 where previous.cache.isUpdating(subjects) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(previous.cache.runs.withLock { $0 }, 1)
+        XCTAssertEqual(previous.cache.lookup(subjects)?.days.first?.tokens, 20)
+        var revoked = source(21)
+        revoked.input.closedGrants = ["withdrawn"]
+        XCTAssertFalse(revoked.canCarry(previous))
+        var moved = source(22)
+        moved.input.handoffs = [UPF.handoff(writer: UPF.w1, hour: UPF.now)]
+        XCTAssertFalse(moved.canCarry(previous))
+        var left = source(23)
+        left.input.devices[0].revoked = true
+        XCTAssertFalse(left.canCarry(previous))
+    }
+
+    func testBoundedModelMerge() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let directory = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let merge = LegacyModelMerge(limit: 3, directory: directory)
+        for n in (0..<1000).shuffled() {
+            try merge.add(.init(day: "one", model: "m\(n % 50)", tokens: 1, micros: 2))
+        }
+        XCTAssertTrue(merge.privateUnlinkedRuns)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        var count = 0
+        try merge.finish { row in
+            XCTAssertEqual(row.tokens, 20)
+            XCTAssertEqual(row.micros, 40)
+            count += 1
+        }
+        XCTAssertEqual(count, 50)
+    }
+
+    func testStreamedLegacyMatchesReferenceAndRejectsDamage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        let facts = (0..<1050).map { UPF.fact("key-\($0)", t: UPF.now - Int64($0 * 60), model: "m\($0 % 35)", input: 1) }
+        try db.transaction {
+            for fact in facts.shuffled() {
+                try db.run("INSERT INTO usage_legacy_facts VALUES (?,x'01',?,?,'codex',?,?,?)",
+                    [.text(UPF.macA), .text(UPF.subject), .text(UPF.producer),
+                     .int(fact.t - fact.t % 3600), .text(fact.lid), .bytes(try fact.json.encoded())])
+            }
+        }
+        let connection = try await store.openUsageReadConnection(disabled: { false })
+        let reader = UsageAuthorityFactReader(connection: connection, owners: [UPF.macA])
+        let ids: Set<String> = [UPF.macA, UPF.subject]
+        var input = UPF.input(devices: [UPF.full(UPF.macA)], feeds: [UPF.feed(facts)],
+            subjects: [UPF.revision()], scope: .custom(ids))
+        input.legacyFeeds[0].facts = []
+        let mark = try await store.usageSummaryReadMark()
+        let stream = reader.selectionStream()
+        let worker = UsageSelectionWorker.shared
+        input.full[UPF.macA] = UPF.covered(tokens: 17, micros: 3)
+        for i in 0..<16 {
+            let variant = i % 4
+            let sample = facts.shuffled()
+            var coverage = UPF.coverage(sample)
+            var reference = input
+            if variant == 1 { coverage.factsDigest = "bad" }
+            if variant == 2 { coverage.factCount += 1 }
+            if variant == 3 { coverage = UPF.coverage(Array(sample.dropLast())) }
+            input.legacyFeeds[0].coverage = coverage
+            reference.legacyFeeds = [UPF.feed(sample, coverage: coverage)]
+            let oracle = try UsageProjection.run(reference).get()
+            var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            selection.stream = stream
+            let rows = try await worker.rows(selection, subjects: ids)
+            XCTAssertEqual(rows.days, oracle.days)
+            XCTAssertEqual(rows.expiredTools, oracle.expiredTools)
+            if variant != 0 {
+                XCTAssertEqual(try UsageProjection.prepare(input, reader: reader).legacy[UPF.subject]?.history, "check_failed")
+                XCTAssertEqual(rows.days.first?.tokens, 17)
+                XCTAssertTrue(try UsageProjection.prepare(input, reader: reader).failed.contains(
+                    UsageProjectionContext.key(UPF.macA, UPF.subject)))
+            }
+        }
+    }
+
+    @MainActor
+    func testSnapshotFailureAndPrivacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        var adoption = AdoptedUsage(digest: "stale", days: [], states: [])
+        adoption.selection = .init(input: UPF.input(devices: []), mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        adoption.selection?.reopen = { throw UsageAuthoritySnapshotError.closed }
+        var settings = CostDataSettings.default
+        let service = CostUsageService(homeDirectory: root.path, costDataSettingsProvider: { settings }, initialSnapshots: [:])
+        service.setRemoteSnapshots([:], contribution: adoption.contribution(now: now, calendar: .current), excluding: [])
+        let devices = UsageDeviceSelection.devices([UPF.w1, UPF.w2])
+        let issue = await service.snapshotIssue(tools: [.codex], devices: devices, local: nil)
+        XCTAssertEqual(issue, .unavailable)
+        let dto = MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: false, tools: [], issue: issue)
+        XCTAssertTrue(String(decoding: try JSONEncoder().encode(dto), as: UTF8.self).contains("unavailable"))
+        settings.privacyModeEnabled = true
+        let hidden = await service.deviceScopedSnapshot(for: .codex, devices: devices, localID: nil, now: now)
+        XCTAssertNil(hidden)
+        XCTAssertFalse(service.selectionUpdating(devices, local: nil))
+    }
+}
+
+extension UsageBackgroundTests {
+    @MainActor
+    func testSnapshotRetriesConcurrentAdoption() async throws {
+        let service = CostUsageService(homeDirectory: "/synthetic", initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        func apply(_ tokens: Int64) {
+            let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: tokens, ledgerTokens: tokens)
+            let usage = AdoptedUsage(digest: String(tokens), days: [row], states: [])
+            service.setRemoteSnapshots([:], contribution: usage.contribution(now: now, calendar: .current), excluding: [])
+        }
+        apply(1)
+        let output = await service.mcpSnapshots([.codex], devices: .all, local: nil, now: now) {
+            apply(2)
+            return []
+        }
+        XCTAssertNil(output.issue)
+        XCTAssertEqual(output.tools.count, 1)
+        var changes: Int64 = 2
+        let local = await service.mcpSnapshots([.codex], devices: .local, local: nil, now: now) {
+            changes += 1
+            apply(changes)
+            return []
+        }
+        XCTAssertNil(local.issue)
+    }
+
+    func testHiddenCardRetainsIndependentFrozenRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macA, tool: .codex, day: "2024-01-02",
+                                  tokens: 7, sources: ["full_snapshot"], final: "frozen")
+        var adoption = AdoptedUsage(digest: "old", days: [row], states: [], hidden: [UPF.subject])
+        let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(day: row.day)])
+        let source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.macA]
+        adoption = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA], digest: "old",
+            states: [], days: [row], hidden: [UPF.subject], status: .current, loss: nil, preferences: preferences)
+        XCTAssertEqual(try adoption.rows(.devices([UPF.macA]), local: ""), [row])
+        XCTAssertThrowsError(try adoption.rows(.all, local: ""))
+    }
+
+    func testDashboardObservesBackgroundPublication() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Background")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        try SyncStore.prepareUsageIndex(try await store.db())
+        let ids: Set<String> = [UPF.w1, UPF.w2]
+        let source = AdoptedUsage.SelectionInput(input: UPF.input(devices: []), mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        var adoption = AdoptedUsage(digest: "test", days: [], states: [])
+        adoption.selection = source
+        try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+            devices: ids, adopted: adoption, published: true, authoritative: true))
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now),
+                                        devices: .devices(ids))
+        for tokens: Int64 in [11, 22, 33] {
+            if tokens == 33 {
+                for i in 0..<4 {
+                    try source.cache.publish(.init(subjects: ["other-\(i)"], days: [], expired: [], expiredTools: [:]))
+                }
+                XCTAssertNil(source.cache.lookup(ids))
+            }
+            let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: tokens, ledgerTokens: tokens)
+            try source.cache.publish(.init(subjects: ids, days: [row], expired: [], expiredTools: [:]))
+            let snapshot = await aggregator.snapshot(query, now: now)
+            XCTAssertEqual(snapshot.hero.tokens.total, tokens)
+        }
+    }
+}
+
+extension UsageBackgroundTests {
+    func testIdleHiddenSubjectDoesNotBlockIndependentDevice() throws {
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macB, tool: .codex, day: UPF.day, tokens: 7)
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.macA]
+        let deferred = AdoptedUsage.deferred(digest: "next", days: [row], states: [], hidden: [UPF.subject],
+            loss: nil, preferences: preferences, selection: nil)
+        XCTAssertEqual(try deferred.rows(.devices([UPF.macB]), local: ""), [row])
+        XCTAssertThrowsError(try deferred.rows(.all, local: ""))
+        XCTAssertNil(deferred.contribution(now: Date(), calendar: .current).publishedTotal)
+        let idle = AdoptedUsage.deferred(digest: "idle", days: [row], states: [], hidden: [],
+            loss: nil, preferences: preferences, selection: nil)
+        XCTAssertThrowsError(try idle.rows(.all, local: ""))
+        XCTAssertThrowsError(try idle.rows(.devices([UPF.macA]), local: ""))
+        XCTAssertNil(idle.contribution(now: Date(), calendar: .current).publishedTotal)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testIdleBoundWriterHasNoEarlyHistoryToExclude() throws {
+        let row = UsageSummaryDay(scope: "device", subject: UPF.subject, tool: .codex, day: UPF.day, tokens: 7)
+        let state = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [UPF.w1], requestDetail: "partial")
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.w1]
+        let pending = AdoptedUsage.deferred(digest: "idle", days: [row], states: [state],
+            hidden: [], loss: nil, preferences: preferences, selection: nil)
+        XCTAssertEqual(try pending.rows(.devices([UPF.w1]), local: UPF.macA), [row])
+    }
+
+    func testIdleDashboardShowsPending() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Idle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        try SyncStore.prepareUsageIndex(try await store.db())
+        let pending = AdoptedUsage.deferred(digest: "idle", days: [], states: [],
+            hidden: [], loss: nil, preferences: .default, selection: nil)
+        try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+            devices: [UPF.macB], adopted: pending, published: true, authoritative: true))
+        let now = Date()
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now))
+        let snapshot = await aggregator.snapshot(query, now: now)
+        XCTAssertEqual(snapshot.readIssue, .waitingForRepublication)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testStreamMismatchRestoresTrustedHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        try SyncStore.prepareLegacyTrust(db)
+        let a = UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)
+        let b = UPF.fact("b", t: UPF.at("2026-12-20T04"), input: 70)
+        try db.run("INSERT INTO usage_legacy_trusted_facts VALUES (?,?,0,'codex',?,?)",
+            [.text(UPF.macA), .text(UPF.subject), .int(a.t), .bytes(try a.json.encoded())])
+        try db.run("INSERT INTO usage_legacy_facts VALUES (?,x'01',?,?,'codex',?,?,?)",
+            [.text(UPF.macA), .text(UPF.subject), .text(UPF.producer), .int(b.t), .text(b.lid), .bytes(try b.json.encoded())])
+        let connection = try await store.openUsageReadConnection(disabled: { false })
+        let reader = UsageAuthorityFactReader(connection: connection, owners: [UPF.macA])
+        let old = UsageSummaryInput.TrustedLegacySet(importer: UPF.macA, subject: UPF.subject, head: 9,
+            headHash: String(repeating: "H", count: 43), coverage: UPF.coverage([a]), facts: [a])
+        for bad in [UPF.coverage([b], count: 2), UPF.coverage([b], digest: "bad")] {
+            var input = UPF.input(devices: [UPF.full(UPF.macA)], feeds: [UPF.feed([b], coverage: bad)],
+                trusted: [old], subjects: [UPF.revision()], scope: .custom([UPF.subject]))
+            let expected = try UsageProjection.run(input).get()
+            input.trusted[0].facts = []
+            input.legacyFeeds[0].facts = []
+            let result = try UsageProjection.calculate(input, stream: reader.selectionStream())
+            XCTAssertEqual(result.days, expected.days)
+            XCTAssertEqual(result.days.first?.tokens, 100)
+            XCTAssertEqual(result.states, expected.states)
+            let context = try UsageProjection.prepare(input, reader: reader)
+            XCTAssertEqual(context.legacy[UPF.subject]?.history, "check_failed")
+        }
+    }
+}
+
+extension UsageBackgroundTests {
+    func testCompletedCancelledReadsCanBeReused() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("CancelledCompleted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now))
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = await aggregator.snapshot(query, now: now)
+            _ = await aggregator.yearHeatmap(query, now: now)
+        }.value
+        let counts = await aggregator.cachedReadCounts
+        XCTAssertEqual(counts, [2, 1])
+    }
+
+    func testAuthorityIgnoresForwardingProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mark = try await SyncStore(directory: root).usageSummaryReadMark()
+        var old = AdoptedUsage.SelectionInput(input: UPF.input(devices: []), mark: mark,
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        old.input.reference.states = [.init(subject: UPF.subject, link: "bound", writers: [UPF.w1], requestDetail: "partial", forwardedThrough: 1)]
+        var fresh = old
+        fresh.input.reference.states[0].forwardedThrough = 2
+        XCTAssertTrue(fresh.canCarry(old))
+        fresh.input.reference.states[0].history = "withdrawn"
+        XCTAssertFalse(fresh.canCarry(old))
+    }
+
+    func testPublishedFallbackForUndrainedPeer() {
+        XCTAssertTrue(UsageAuthoritySnapshotError.revokedOwnerNotDrained(owner: UPF.macA, collection: "usage").allowsPublishedFallback)
+        XCTAssertFalse(UsageAuthoritySnapshotError.notMember.allowsPublishedFallback)
+    }
+
+    @MainActor
+    func testHiddenStaleSelectionAndWaitingIndicator() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope: Set<String> = [UPF.macA, UPF.macB]
+        var hidden = AdoptedUsage(digest: "hidden", days: [], states: [], hidden: [UPF.macA])
+        hidden.selection = .init(input: UPF.input(devices: []), mark: try await SyncStore(directory: root).usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: 17)
+        try hidden.selection?.cache.publish(.init(subjects: scope, days: [row], expired: [], expiredTools: [:],
+            refreshAt: .now + .seconds(600), stale: true))
+        hidden.refreshing = true
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        service.setRemoteSnapshots([:], contribution: hidden.contribution(now: now, calendar: .current), excluding: [])
+        let result = try await service.selectedCosts(scope, adoption: hidden, now: now)
+        XCTAssertNil(result)
+        XCTAssertFalse(service.refreshingGroup)
+    }
+
+    func testSlowReadAdvancesThroughNumericGenerations() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("GenerationOverlap")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        let mark = try await store.usageSummaryReadMark()
+        let scope: Set<String> = [UPF.w1, UPF.w2]
+        var prior: AdoptedUsage.SelectionInput?
+        var latest: Int64 = 0
+        for generation in 1...40 {
+            let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                writers: [UPF.w1: [UPF.event(UPF.w1, id: "test", t: UPF.now, tokens: Int64(generation), cost: 1)]])
+            var source = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: String(generation), legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            if let prior {
+                source.cache.inherit(prior.cache)
+                source.cache.force()
+                source.stream = SelectionStream { consume in
+                    Thread.sleep(forTimeInterval: 0.3)
+                    try SelectionStream.arrays(input).scan(consume)
+                }
+            }
+            var adopted = AdoptedUsage(digest: String(generation), days: [], states: [])
+            adopted.selection = source
+            try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+                devices: scope, adopted: adopted, published: true, authoritative: true))
+            let rows = try await UsageSelectionWorker.shared.rows(source, subjects: scope)
+            latest = rows.days.first?.tokens ?? 0
+            prior = source
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        print("Overlap generation 40 displayed", latest)
+        XCTAssertGreaterThan(latest, 1)
+        try await ledger.attachSyncedUsage(nil)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testRetiredFlightCannotPublishEvenIfComputationIgnoresCancellation() async throws {
+        let old = AdoptedUsage.ProjectionCache()
+        let latest = AdoptedUsage.ProjectionCache()
+        let subjects: Set<String> = [UPF.w1, UPF.w2]
+        let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: 10)
+        try old.publish(.init(subjects: subjects, days: [row], expired: [], expiredTools: [:]))
+        let started = expectation(description: "running")
+        let stopped = expectation(description: "cancelled")
+        old.launch(subjects) {
+            started.fulfill()
+            do { try await Task.sleep(for: .seconds(10)) }
+            catch { stopped.fulfill() }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        latest.inherit(old)
+        latest.cancel()
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertThrowsError(try old.publish(.init(subjects: subjects, days: [], expired: [], expiredTools: [:])))
+        XCTAssertEqual(latest.lookup(subjects)?.days, [row])
+        let restored = AdoptedUsage.ProjectionCache()
+        restored.inherit(latest)
+        XCTAssertNil(restored.lookup(subjects))
+    }
+
+    func testDuplicateAndMissingStreamDoNotPoisonCards() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        let fact = UPF.fact("duplicate", t: UPF.now - 3600, input: 42)
+        let mark = try await store.usageSummaryReadMark()
+        for copies in [0, 2] {
+            for index in 0..<copies {
+                try db.run("INSERT INTO usage_legacy_facts VALUES (?,?,?,?,'codex',?,?,?)",
+                    [.text(UPF.macA), .bytes(Data([UInt8(index)])), .text(UPF.subject), .text(UPF.producer),
+                     .int(fact.t - fact.t % 3600), .text(fact.lid), .bytes(try fact.json.encoded())])
+            }
+            let connection = try await store.openUsageReadConnection(disabled: { false })
+            let reader = UsageAuthorityFactReader(connection: connection, owners: [UPF.macA])
+            let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(tokens: 17)],
+                feeds: [UPF.feed([], coverage: UPF.coverage([fact]))], subjects: [UPF.revision()])
+            var source = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            source.stream = reader.selectionStream()
+            let result = try await Task.detached { [source] in
+                try source.projections(group: [UPF.macA, UPF.subject], cards: [UPF.macA])
+            }.value
+            XCTAssertEqual(result.count, 2)
+            for value in result.values { XCTAssertEqual(value.days.map(\.tokens), [17]) }
+            connection.close()
+        }
+    }
+}
+
+extension UsageBackgroundTests {
+    func testManualExpediteIsConsumedByOneAdmittedFlight() async throws {
+        let scope: Set<String> = [UPF.macA, UPF.macB]
+        let old = AdoptedUsage.ProjectionCache()
+        let next = AdoptedUsage.ProjectionCache()
+        let result = AdoptedUsage.ProjectionCache.Rows(subjects: scope, days: [], expired: [], expiredTools: [:],
+                                                       refreshAt: .now + .seconds(60))
+        try old.publish(result)
+        let current = AdoptedUsage.ProjectionCache()
+        current.inherit(old)
+        current.force()
+        let entered = expectation(description: "running")
+        let release = DispatchSemaphore(value: 0)
+        let completed = expectation(description: "forwarded")
+        current.launch(scope) {
+            entered.fulfill()
+            guard release.wait(timeout: .now() + 5) == .success else { return }
+            do { try current.publish(result) } catch { XCTFail("\(error)") }
+            completed.fulfill()
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        next.inherit(current)
+        release.signal()
+        await fulfillment(of: [completed], timeout: 2)
+        let row = try XCTUnwrap(next.lookup(scope))
+        XCTAssertTrue(row.stale)
+        XCTAssertFalse(row.expedited)
+        XCTAssertEqual(row.refreshAt, result.refreshAt)
+    }
+
+    // AppKit is outside the test target. Check the wiring at its actual
+    // lifecycle boundaries, including the retained-window close path.
+    func testWorkbenchVisibilityOnlyChangesDemand() throws {
+        let services = try appSource("Controllers/WorkbenchServices.swift")
+        let body = try XCTUnwrap(services.components(separatedBy: "private func reconcileUsage() {").last?
+            .components(separatedBy: "\n    }").first)
+        XCTAssertFalse(body.contains(".stop()"))
+        XCTAssertFalse(body.contains(".activate()"))
+        XCTAssertTrue(services.contains("usageStatsStorage?.stop()"))
+        let root = try appSource("Views/Workbench/WorkbenchRootView.swift")
+        XCTAssertTrue(root.contains("model.activate()"))
+        XCTAssertTrue(root.contains("model.stop()"))
+    }
+
+    func testPopoverDemandUsesPresentation() throws {
+        let controller = try appSource("StatusItemController.swift")
+        XCTAssertTrue(controller.contains("popoverPresentation.$isShown"))
+        XCTAssertFalse(try appSource("Views/PopoverRoot.swift").contains("deviceSync.showUsage("))
+    }
+
+    func testPopoverRootDoesNotObserveCostService() throws {
+        let root = try appSource("Views/PopoverRoot.swift").components(separatedBy: "var body: some View")[0]
+        XCTAssertFalse(root.contains(": CostUsageService"))
+    }
+
+    func testManualUsageDoesNotSurviveFailedAttempt() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let attempt = try XCTUnwrap(model.components(separatedBy: "let ticket = manualUsage").last?
+            .components(separatedBy: "try await usage.mergeVisibleUsage").first)
+        XCTAssertTrue(attempt.contains("manualUsage = nil"))
+    }
+
+    private func appSource(_ name: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("Sources/VibeBarApp/" + name), encoding: .utf8)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testManualSyncWaitsForBackgroundRefreshBeforeForcing() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let sync = try XCTUnwrap(model.components(separatedBy: "case .syncNow:").last?
+            .components(separatedBy: "manualUsage = UUID()").first)
+        XCTAssertFalse(sync.contains("await refreshTask?.value"))
+        XCTAssertTrue(sync.contains("await completion.first"))
+        XCTAssertTrue(sync.contains("try Task.checkCancellation()"))
+        XCTAssertTrue(model.contains("refreshTask != nil || manualRefreshActive"))
+        let entry = try XCTUnwrap(model.components(separatedBy: "func requestRefresh() {").last?
+            .components(separatedBy: "if refreshTask != nil").first)
+        XCTAssertTrue(entry.contains("!isLeaving"))
+    }
+}

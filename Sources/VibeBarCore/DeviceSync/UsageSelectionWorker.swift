@@ -18,9 +18,24 @@ actor UsageSelectionWorker {
     }
 
     private func withInput<T: Sendable>(_ source: AdoptedUsage.SelectionInput,
+        computing: (@MainActor @Sendable (Bool) -> Void)? = nil,
         _ work: (AdoptedUsage.SelectionInput) throws -> T) async throws -> T {
         await acquire()
         defer { release() }
+        try Task.checkCancellation()
+        await computing?(true)
+        do {
+            let result = try await runInput(source, work)
+            await computing?(false)
+            return result
+        } catch {
+            await computing?(false)
+            throw error
+        }
+    }
+
+    private func runInput<T: Sendable>(_ source: AdoptedUsage.SelectionInput,
+        _ work: (AdoptedUsage.SelectionInput) throws -> T) async throws -> T {
         try Task.checkCancellation()
         guard let reopen = source.reopen else { return try work(source) }
         let snapshot = try await reopen()
@@ -44,17 +59,25 @@ actor UsageSelectionWorker {
 
     nonisolated func rows(_ source: AdoptedUsage.SelectionInput, subjects: Set<String>) async throws -> AdoptedUsage.ProjectionCache.Rows {
         try Task.checkCancellation()
-        if let hit = source.cache.lookup(subjects) { return hit }
+        if let hit = source.cache.lookup(subjects) {
+            if hit.stale && hit.refreshAt <= .now {
+                source.cache.launch(subjects) { [self] in
+                    _ = try? await withInput(source) { try $0.projectedRows(subjects) }
+                }
+            }
+            return hit
+        }
         return try await withInput(source) { try $0.projectedRows(subjects) }
     }
 
     func adopt(_ selection: AdoptedUsage.SelectionInput?, members: Set<String>, digest: String,
                states: [UsageSummaryState], days: [UsageSummaryDay], hidden: Set<String>,
                status: SyncUsageSummary.ReadResult.Status, loss: String?,
-               preferences: DeviceSyncPreferences) async throws -> AdoptedUsage {
+               preferences: DeviceSyncPreferences, computing: (@MainActor @Sendable (Bool) -> Void)? = nil) async throws -> AdoptedUsage {
         let custom = hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty)
         func build(_ loaded: AdoptedUsage.SelectionInput?) throws -> AdoptedUsage {
             var projection: UsageProjectionResult?
+            var results: [Set<String>: UsageProjectionResult] = [:]
             if custom {
                 guard let loaded else {
                     return AdoptedUsage(digest: digest, days: [], states: states, status: .waitingForEvidence, unrecoverableThrough: loss)
@@ -62,17 +85,28 @@ actor UsageSelectionWorker {
                 let aliases = AdoptedUsage.writerAliases(states)
                 let included = Set(members.map { aliases[$0] ?? $0 })
                 let excluded = Set(preferences.excludedCostDevices.map { aliases[$0] ?? $0 })
-                projection = try loaded.project(included.subtracting(excluded))
+                let scope = included.subtracting(excluded)
+                let cards = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 }.filter { !$0.hasPrefix("s-") })
+                results = try loaded.projections(group: scope, cards: cards)
+                projection = results[scope]
+            }
+            if !custom, let loaded, !preferences.excludedLegacyDevices.isEmpty {
+                let aliases = AdoptedUsage.writerAliases(states)
+                let cards = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 }
+                    .filter { !$0.hasPrefix("s-") && !hidden.contains($0) })
+                if let first = cards.first {
+                    results = try loaded.projections(group: [first], cards: cards)
+                }
             }
             var adopted = AdoptedUsage(digest: digest, days: days, states: states, hidden: hidden,
                 custom: projection, status: status, unrecoverableThrough: loss)
             adopted.excludedCostDevices = preferences.excludedCostDevices
-            try adopted.attachSelection(loaded, excludingEarly: preferences.excludedLegacyDevices)
+            try adopted.attachSelection(loaded, excludingEarly: preferences.excludedLegacyDevices, projections: results)
             adopted.selection = selection
             return adopted
         }
         if let selection, custom || !preferences.excludedLegacyDevices.isEmpty {
-            return try await withInput(selection) { try build($0) }
+            return try await withInput(selection, computing: computing) { try build($0) }
         }
         return try build(selection)
     }

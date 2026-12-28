@@ -139,6 +139,42 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let quotaConsentChanged: (Bool) -> Void
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
+    private let costPaused: () -> Bool
+    private let invalidateCost: @MainActor @Sendable () -> Void
+    private var usageConsumers = 0
+    private var oneShotUsage = false
+    private var manualUsage: UUID?
+    private let groupComputing: @MainActor @Sendable (Bool) -> Void
+    private var nextUsageRefresh: Task<Void, Never>?
+
+    private func scheduleUsageRefresh(_ due: ContinuousClock.Instant?) {
+        nextUsageRefresh?.cancel()
+        nextUsageRefresh = nil
+        guard let due, usageConsumers > 0, !costPaused() else { return }
+        nextUsageRefresh = Task { [weak self] in
+            do { try await Task.sleep(until: max(due, .now + .milliseconds(250)), clock: .continuous) }
+            catch { return }
+            guard let self, self.usageConsumers > 0, !self.costPaused() else { return }
+            self.requestRefresh()
+        }
+    }
+
+    func showUsage(_ visible: Bool) {
+        usageConsumers = max(0, usageConsumers + (visible ? 1 : -1))
+        if visible { demandUsage(oneShot: false) }
+        else if usageConsumers == 0 { nextUsageRefresh?.cancel() }
+    }
+
+    func demandUsage(force: Bool = false, oneShot: Bool = true) {
+        guard !costPaused(), let engine else { return }
+        Task { [weak self] in
+            guard await engine.legacyUsageEnabled, let self, !self.costPaused() else { return }
+            guard oneShot || self.usageConsumers > 0 else { return }
+            if oneShot { self.oneShotUsage = true }
+            if force { self.manualUsage = UUID() }
+            self.requestRefresh()
+        }
+    }
     private let forecastActivityChanged: ([ToolType: QuotaActivityContext]) -> Void
     private var lastReportedCost: DeviceSyncCostContribution = .empty
     private var rangeErrors: [DeviceSyncRange: DeviceSyncFailure] = [:]
@@ -174,6 +210,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var transcriptLoop: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var pendingRefresh = false
+    private var manualRefreshActive = false
     private var stopped = false
     private var privacyMode = false
     private var lastPresence: SyncJSON?
@@ -202,6 +239,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          quotaConsentChanged: @escaping (Bool) -> Void = { _ in },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
+         costPaused: @escaping () -> Bool = { false },
+         groupComputing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+         invalidateCost: @escaping @MainActor @Sendable () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
          webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator()) {
@@ -232,6 +272,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.quotaConsentChanged = quotaConsentChanged
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
+        self.costPaused = costPaused
+        self.groupComputing = groupComputing
+        self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
         deriveSurfaces(libraryChanged: true)
     }
@@ -664,6 +707,36 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             try Task.checkCancellation()
             guard await !engine.pollingTerminated, refreshLoop != nil else { return }
             try await engine.pull()
+            // Reserve the next refresh before waiting. A pending tick
+            // must not start another merge between the wait and the pull's
+            // forced projection. Keep the ordinary gate-off path unchanged.
+            let exclusive = await engine.legacyUsageEnabled
+            if exclusive { manualRefreshActive = true }
+            defer {
+                if exclusive {
+                    manualRefreshActive = false
+                    if pendingRefresh {
+                        pendingRefresh = false
+                        if !isLeaving { requestRefresh() }
+                    }
+                }
+            }
+            if exclusive {
+                if let running = refreshTask {
+                    // Cancellation ends the manual wait immediately. The
+                    // existing refresh still owns its own teardown.
+                    let (completion, signal) = AsyncStream<Void>.makeStream()
+                    Task {
+                        await running.value
+                        signal.finish()
+                    }
+                    _ = await completion.first { _ in true }
+                }
+                try Task.checkCancellation()
+                guard refreshLoop != nil, !privacyMode, !stopped, !isLeaving else { return }
+                oneShotUsage = true
+                manualUsage = UUID()
+            }
             try await refresh()
             presentation.lastManualSync = Date()
         case let .officialSignIn(controlPlane):
@@ -1053,8 +1126,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     var canReadSyncedTranscripts: Bool { !privacyMode && !stopped && transcriptLoop != nil }
 
     func requestRefresh() {
-        guard refreshLoop != nil, !privacyMode, !stopped, presentation.operation != .leaving else { return }
-        if refreshTask != nil { pendingRefresh = true; return }
+        guard refreshLoop != nil, !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
+        if refreshTask != nil || manualRefreshActive { pendingRefresh = true; return }
         refreshTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1203,10 +1276,26 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         if let usage {
             try await runRange(.usage) {
-                if presentation.preferences.syncUsage { try await usage.mergeVisibleUsage(preferences: presentation.preferences) }
+                if presentation.preferences.syncUsage {
+                    let ticket = manualUsage
+                    let active = usageConsumers > 0 || oneShotUsage
+                    let force = active && ticket != nil && !costPaused()
+                    // One override per attempt. A new click during the await
+                    // installs a new ticket, even if this merge throws.
+                    manualUsage = nil
+                    oneShotUsage = false
+                    try await usage.mergeVisibleUsage(preferences: presentation.preferences,
+                        demand: active && !costPaused(), force: force, computing: groupComputing,
+                        onInvalidation: { @MainActor [weak self] in
+                            self?.presentation.usage = [:]
+                            self?.lastReportedCost = .empty
+                            self?.invalidateCost()
+                        })
+                }
                 else { await usage.detach() }
                 let totals = try await usage.deviceTotals()
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
+                scheduleUsageRefresh(cost.nextSelectionRefresh)
                 try Task.checkCancellation()
                 if presentation.usage != totals { presentation.usage = totals }
                 if cost != lastReportedCost {

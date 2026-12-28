@@ -11,8 +11,97 @@ struct AdoptedUsage: Equatable, Sendable {
             let days: [UsageSummaryDay]
             let expired: [String]
             let expiredTools: [String: Set<ToolType>]
+            var refreshAt: ContinuousClock.Instant = .now
+            var stale = false
+            var expedited = false
         }
         private let entries = Mutex<[Rows]>([])
+        private let publication = Mutex((revision: UInt64(0), pending: false))
+        var revision: UInt64 { publication.withLock { $0.revision } }
+        func consumePublication() -> Bool {
+            publication.withLock { state in
+                defer { state.pending = false }
+                return state.pending
+            }
+        }
+
+        // One flight per scope spans compatible numeric generations.
+        // The lane owns no snapshot chain. Only its latest destination
+        // may receive the completed result as a newer stale value.
+        private final class Lane: Sendable {
+            struct State {
+                weak var latest: ProjectionCache?
+                var tasks: [Set<String>: Task<Void, Never>] = [:]
+                var retired = false
+            }
+            let state = Mutex(State())
+        }
+        private let laneRef = Mutex(Lane())
+        private var lane: Lane { laneRef.withLock { $0 } }
+
+        func inherit(_ old: ProjectionCache) {
+            guard old !== self else { return }
+            let shared = old.lane
+            shared.state.withLock { state in
+                guard !state.retired else { return }
+                let deadline = old.clock.withLock { $0.nextChange }
+                clock.withLock { $0.nextChange = min($0.nextChange, deadline) }
+                let prior = old.entries.withLock { $0 }
+                entries.withLock { rows in
+                    rows = prior.map { row in
+                        var copy = row
+                        copy.stale = true
+                        return copy
+                    }
+                }
+                laneRef.withLock { $0 = shared }
+                state.latest = self
+            }
+        }
+
+        var retired: Bool { lane.state.withLock { $0.retired } }
+
+        func continues(_ old: ProjectionCache?) -> Bool { lane === old?.lane }
+
+        func force() {
+            entries.withLock { rows in
+                for i in rows.indices where rows[i].stale {
+                    rows[i].refreshAt = .now
+                    rows[i].expedited = true
+                }
+            }
+        }
+        func launch(_ scope: Set<String>, work: @escaping @Sendable () async -> Void) {
+            let shared = lane
+            shared.state.withLock { state in
+                guard !state.retired, state.tasks[scope] == nil,
+                      state.latest == nil || state.latest === self else { return }
+                // Consume only on admission, under the same lock as
+                // inheritance. A force arriving afterwards belongs to
+                // the next calculation.
+                entries.withLock { rows in
+                    if let i = rows.firstIndex(where: { $0.subjects == scope }) {
+                        rows[i].expedited = false
+                    }
+                }
+                state.tasks[scope] = Task.detached(priority: .utility) {
+                    await work()
+                    shared.state.withLock { $0.tasks[scope] = nil }
+                }
+            }
+        }
+
+        func cancel() {
+            let tasks = lane.state.withLock { state in
+                state.retired = true
+                state.latest = nil
+                return Array(state.tasks.values)
+            }
+            for task in tasks { task.cancel() }
+        }
+        func isUpdating(_ scope: Set<String>) -> Bool {
+            entries.withLock { $0.contains { $0.subjects == scope && $0.stale } }
+        }
 
         func lookup(_ subjects: Set<String>) -> Rows? {
             entries.withLock { rows in
@@ -24,11 +113,37 @@ struct AdoptedUsage: Equatable, Sendable {
         }
 
         func publish(_ result: Rows) throws {
-            try entries.withLock { rows in
+            try lane.state.withLock { state in
                 try Task.checkCancellation()
+                guard !state.retired else { throw CancellationError() }
+                if let latest = state.latest, latest !== self {
+                    var forwarded = result
+                    forwarded.stale = true
+                    let deadline = clock.withLock { $0.nextChange }
+                    latest.clock.withLock { $0.nextChange = min($0.nextChange, deadline) }
+                    latest.install(forwarded, replacingStaleOnly: true)
+                } else {
+                    install(result, replacingStaleOnly: false)
+                }
+            }
+        }
+
+        private func install(_ result: Rows, replacingStaleOnly: Bool) {
+            entries.withLock { rows in
+                if replacingStaleOnly && rows.contains(where: { $0.subjects == result.subjects && !$0.stale }) { return }
+                if rows.count >= 4 || rows.contains(where: { $0.subjects == result.subjects }) {
+                    publication.withLock { $0.revision &+= 1; $0.pending = true }
+                }
+                var replacement = result
+                // Completion from an older flight must not consume a
+                // refresh requested for the newer generation.
+                if replacingStaleOnly, rows.contains(where: { $0.subjects == result.subjects && $0.expedited }) {
+                    replacement.refreshAt = .now
+                    replacement.expedited = true
+                }
                 rows.removeAll { $0.subjects == result.subjects }
                 if rows.count >= 4 { rows.removeFirst() }
-                rows.append(result)
+                rows.append(replacement)
             }
         }
         let prefix = Mutex<SelectionPrefix?>(nil)
@@ -78,13 +193,15 @@ struct AdoptedUsage: Equatable, Sendable {
         func projectedRows(_ subjects: Set<String>) throws -> ProjectionCache.Rows {
             try Task.checkCancellation()
             if let prepared, prepared.subjects == subjects { return prepared }
-            if let hit = cache.lookup(subjects) { return hit }
+            if let hit = cache.lookup(subjects), !hit.stale { return hit }
             #if DEBUG
             cache.calculations.withLock { $0 += 1 }
             #endif
+            let start = ContinuousClock.now
             let projection = try project(subjects)
-            let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days,
+            var rows = ProjectionCache.Rows(subjects: subjects, days: projection.days,
                 expired: projection.expiredDays, expiredTools: projection.expiredTools)
+            rows.refreshAt = .now + UsageRefreshPolicy.rest(after: start.duration(to: .now))
             try cache.publish(rows)
             return rows
         }
@@ -103,10 +220,54 @@ struct AdoptedUsage: Equatable, Sendable {
             let reuse = eligible && prior?.subjects == subjects && prior?.pricing == copy.pricing && cut != nil && suffix != nil
             let prefix = reuse ? prior?.days.filter { $0.day < (cut ?? "") } ?? [] : []
             var computed: [UsageSummaryDay] = []
-            let projection = UsageProjection.run(copy, stream: (reuse ? suffix : stream) ?? .arrays(copy),
+            let projection = try UsageProjection.calculate(copy, stream: (reuse ? suffix : stream) ?? .arrays(copy),
                 prefix: prefix, capture: eligible ? { computed = $0 } : nil)
             try Task.checkCancellation()
-            var result = try projection.get()
+            let result = try finish(projection, copy: copy, subjects: subjects)
+            if eligible, let generation = local.usageGeneration {
+                cache.prefix.withLock { $0 = SelectionPrefix(generation: generation, subjects: subjects,
+                    pricing: copy.pricing, days: computed) }
+            }
+            return result
+        }
+
+        func projections(group: Set<String>, cards: Set<String>) throws -> [Set<String>: UsageProjectionResult] {
+            guard !cards.isEmpty else { return [group: try project(group)] }
+            try Task.checkCancellation()
+            guard input.pricing.revision == PricingResolver.activeRevision else { throw UsageProjectionFailure.pricingMismatch }
+            guard Set(input.devices.map(\.id)).count == input.devices.count else { return [group: try project(group)] }
+            guard reopen == nil || stream != nil else { throw UsageAuthoritySnapshotError.changing }
+            #if DEBUG
+            cache.runs.withLock { $0 += 1 }
+            #endif
+            let timestamp = cache.clock.withLock { $0.asOf } ?? input.now
+            let passes = try Set(cards.map { Set([$0]) }).union([group]).map { subjects in
+                var copy = input
+                copy.now = timestamp
+                copy.scope = .custom(subjects)
+                let context = try UsageProjection.prepare(copy, reader: stream?.legacyReader)
+                return (subjects, context, context.dayPass())
+            }
+            try (stream ?? .arrays(input)).scan { events in
+                for (_, _, pass) in passes { try pass.consume(events) }
+            }
+            var results: [Set<String>: UsageProjectionResult] = [:]
+            for (scope, context, pass) in passes {
+                try Task.checkCancellation()
+                try pass.finish()
+                try context.finalise()
+                context.buildStates()
+                var raw = context.summarise()
+                raw.nextPartialChange = context.nextPartialChange
+                results[scope] = try finish(raw, copy: context.input, subjects: scope)
+            }
+            guard input.pricing.revision == PricingResolver.activeRevision else { throw UsageProjectionFailure.pricingMismatch }
+            return results
+        }
+
+        private func finish(_ raw: UsageProjectionResult, copy: UsageSummaryInput,
+                            subjects: Set<String>) throws -> UsageProjectionResult {
+            var result = raw
             // A writer's last hourly contender can age out entirely. The
             // accepted device day proves coverage, but its aggregate cannot
             // be deduplicated against an arbitrary subset of other writers.
@@ -144,14 +305,45 @@ struct AdoptedUsage: Equatable, Sendable {
                 guard (clock.asOf ?? copy.now) < next else { throw UsageAuthoritySnapshotError.changing }
                 clock.nextChange = min(clock.nextChange, next)
             }
-            if eligible, let generation = local.usageGeneration {
-                cache.prefix.withLock { $0 = SelectionPrefix(generation: generation, subjects: subjects,
-                    pricing: copy.pricing, days: computed) }
-            }
             return result
         }
     }
+    static func deferred(digest: String, days: [UsageSummaryDay], states: [UsageSummaryState],
+                         hidden: Set<String>, loss: String?, preferences: DeviceSyncPreferences,
+                         selection: SelectionInput?) -> AdoptedUsage {
+        let aliases = writerAliases(states)
+        // A bound writer has no early Mac baseline. Match attachSelection:
+        // filtering its alias would suppress an independent subject.
+        let writers = Set(selection?.input.devices.filter { $0.kind == .writer }.map(\.id) ?? [])
+        let filtered = Set(preferences.excludedLegacyDevices.compactMap { id -> String? in
+            let normalized = aliases[id] ?? id
+            return normalized.hasPrefix("s-") || writers.contains(id) ? nil : normalized
+        })
+        let independent = days.filter { row in
+            guard let owner = row.subject else { return false }
+            return !filtered.contains(aliases[owner] ?? owner)
+        }
+        var pending = AdoptedUsage(digest: digest, days: independent, states: states, hidden: hidden,
+            status: .waitingForEvidence, unrecoverableThrough: loss)
+        pending.deferredCards = filtered
+        pending.excludedCostDevices = preferences.excludedCostDevices
+        pending.selection = selection
+        pending.refreshing = true
+        return pending
+    }
+
     var selection: SelectionInput?
+    var refreshing = false
+    var deferredCards = Set<String>()
+    var awaitingFirstProjection: Bool { refreshing && refreshAt == nil }
+    var refreshAt: ContinuousClock.Instant?
+    func updating(_ devices: UsageDeviceSelection, local: String) -> Bool {
+        if case .devices(let ids) = devices {
+            let keys = normalized(ids, local: local)
+            if keys.count > 1 { return selection?.cache.isUpdating(keys) == true }
+        }
+        return !devices.usesLocalLedger && refreshing
+    }
     var excludedCostDevices: Set<String> = []
 
     let digest: String
@@ -190,7 +382,7 @@ struct AdoptedUsage: Equatable, Sendable {
         return days.filter { map[$0]?.isDisjoint(with: tools) != true }
     }
 
-    let status: SyncUsageSummary.ReadResult.Status
+    var status: SyncUsageSummary.ReadResult.Status
     var unavailable: Bool {
         status == .recoveryRequired || (status == .waitingForEvidence && group.isEmpty && devices.isEmpty)
     }
@@ -249,14 +441,15 @@ struct AdoptedUsage: Equatable, Sendable {
     }
 
     // Called once on the sync engine, never while rendering a card.
-    mutating func attachSelection(_ input: SelectionInput?, excludingEarly: Set<String>) throws {
+    mutating func attachSelection(_ input: SelectionInput?, excludingEarly: Set<String>,
+                                  projections: [Set<String>: UsageProjectionResult] = [:]) throws {
         selection = input
         for owner in normalized(excludingEarly, local: UsageDeviceSelection.localIdentifier) where !hidden.contains(owner) {
             // Only full Mac cost/token snapshots carry the early bit. A
             // bound writer supplies hourly facts, never early daily rows.
             guard !owner.hasPrefix("s-") else { continue }
             guard let input else { devices[owner] = nil; continue }
-            let projected = try input.project([owner])
+            let projected = try projections[[owner]] ?? input.project([owner])
             // Preserve finalized rows backed by retained non-early input.
             // A custom projection deliberately omits every final day.
             let data = input.input.full[owner]
@@ -287,6 +480,10 @@ struct AdoptedUsage: Equatable, Sendable {
                 throw SyncProtocolError("usage_custom_history_expired")
             }
         }
+        if !selection.usesLocalLedger, awaitingFirstProjection,
+           selection == .all || unavailable {
+            throw SyncProtocolError("usage_waiting_for_republication")
+        }
         if unavailable && !selection.usesLocalLedger {
             throw SyncProtocolError("usage_summary_unavailable")
         }
@@ -312,6 +509,7 @@ struct AdoptedUsage: Equatable, Sendable {
                 return result.days
             }
             guard let id = selected.first else { return [] }
+            if deferredCards.contains(id) { throw SyncProtocolError("usage_waiting_for_republication") }
             try requireAvailable(expiredByDevice[id] ?? [], expiredCardTools[id] ?? [:])
             return devices[id] ?? []
         }
@@ -357,7 +555,7 @@ struct AdoptedUsage: Equatable, Sendable {
         }
         let blocked = Set(expiredTools.values.flatMap { $0 })
         let availableGroup = group.filter { !blocked.contains($0.tool) }
-        let available = !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
+        let available = !awaitingFirstProjection && !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
         var complete: [String: [UsageSummaryDay]] = [:]
         var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
         if !unavailable {
@@ -371,7 +569,7 @@ struct AdoptedUsage: Equatable, Sendable {
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
             publishedTotal: available ? snapshots(availableGroup) : nil,
             publishedTokenDays: available ? tokens.filter { !blocked.contains($0.key) } : nil)
-        if unrecoverableThrough != nil && !unavailable && hidden.isEmpty {
+        if unrecoverableThrough != nil && !awaitingFirstProjection && !unavailable && hidden.isEmpty {
             contribution.recentGroup = snapshots(availableGroup)
             contribution.recentLedger = tokens.filter { !blocked.contains($0.key) }
         }
@@ -399,7 +597,9 @@ private extension SyncStore {
 
 extension DeviceSyncEngine {
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
-                          reusing previous: AdoptedUsage? = nil) async throws -> AdoptedUsage? {
+                          reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false,
+                          computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+                          invalidate: @Sendable () async throws -> Void = {}) async throws -> AdoptedUsage? {
         guard legacyUsageEnabled, let workspace = context?.workspace else { return nil }
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
         guard read?.accepted?.manifest.digest == cached?.manifest.digest || read == nil else {
@@ -432,31 +632,95 @@ extension DeviceSyncEngine {
                 hidden.insert(state.subject)
             }
         }
-        let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
-            now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
-            previous: previous?.selection, sameManifest: previous?.digest == accepted.manifest.digest)
+        let selection: AdoptedUsage.SelectionInput?
+        do {
+            let prior = previous.flatMap { old in
+                old.hidden == hidden && old.unrecoverableThrough == loss && old.selection?.cache.retired == false
+                    ? old.selection : nil
+            }
+            selection = try await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
+                now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
+                previous: prior, sameManifest: previous?.digest == accepted.manifest.digest)
+        } catch {
+            try Task.checkCancellation()
+            // The published group needs no projection descriptor. A peer
+            // may have advanced its head before the local index catches up.
+            if preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
+               (error as? UsageAuthoritySnapshotError)?.allowsPublishedFallback != false,
+               legacyUsageEnabled, context?.workspace == workspace,
+               let current = context, current.configuration.phase == .member,
+               let pin = current.pin, !pin.forked, pin.latest?.devices[current.device]?.active == true,
+               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+               try await store.closedUsageGrants(workspace: workspace) == closed {
+                return AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
+                    hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
+            }
+            if previous != nil { try await invalidate() }
+            throw error
+        }
         try Task.checkCancellation()
         let status = read?.status ?? .updating
-        if let previous, let selection, previous.selection?.cache === selection.cache,
-           previous.hidden == hidden, previous.status == status,
+        if let previous, !previous.refreshing, let selection, previous.selection?.cache === selection.cache,
+           previous.hidden == hidden, !previous.unavailable,
            previous.excludedCostDevices == preferences.excludedCostDevices {
             guard legacyUsageEnabled, context?.workspace == workspace,
                   try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
                   try await store.closedUsageGrants(workspace: workspace) == closed else {
                 throw UsageAuthoritySnapshotError.changing
             }
-            return previous
+            if force { selection.cache.force() }
+            var reused = previous
+            reused.status = status
+            return reused
         }
+        let custom = !preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty
+        let compatible = previous.flatMap { old in
+            old.selection.map { prior in
+                hidden.isEmpty && old.hidden.isEmpty && !old.unavailable && !old.awaitingFirstProjection && UsageRefreshPolicy.sameAuthority(old.states, states) &&
+                old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices &&
+                selection?.canCarry(prior) == true
+            }
+        } ?? false
+        if let previous, !previous.unavailable, !compatible,
+           hidden != previous.hidden || !UsageRefreshPolicy.sameAuthority(previous.states, states) || previous.unrecoverableThrough != loss ||
+           previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
+            previous.selection?.cache.cancel()
+            try await invalidate()
+        }
+        if compatible, let previous, let source = selection, let old = previous.selection {
+            if source.cache !== old.cache { source.cache.inherit(old.cache) }
+            if custom && !force && (!previous.refreshing || !demand || (previous.refreshAt ?? .now) > .now) {
+                guard legacyUsageEnabled, context?.workspace == workspace,
+                      try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+                      try await store.closedUsageGrants(workspace: workspace) == closed else {
+                    try await invalidate()
+                    throw UsageAuthoritySnapshotError.changing
+                }
+                var waiting = previous
+                waiting.selection = source
+                waiting.status = status
+                waiting.refreshing = true
+                return waiting
+            }
+        } else if custom && !demand && !force {
+            return AdoptedUsage.deferred(digest: accepted.manifest.digest, days: days, states: states,
+                hidden: hidden, loss: loss, preferences: preferences, selection: selection)
+        }
+        let start = ContinuousClock.now
         let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
         let digest = accepted.manifest.digest
-        let adopted = try await UsageSelectionWorker.shared.adopt(selection, members: members, digest: digest,
-            states: states, days: days, hidden: hidden, status: status, loss: loss, preferences: preferences)
+        var adopted = try await UsageSelectionWorker.shared.adopt(selection, members: members, digest: digest,
+            states: states, days: days, hidden: hidden, status: status, loss: loss, preferences: preferences, computing: computing)
         try Task.checkCancellation()
         guard legacyUsageEnabled, context?.workspace == workspace,
               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
               try await store.closedUsageGrants(workspace: workspace) == closed else {
             throw UsageAuthoritySnapshotError.changing
         }
+        // The Workbench may have signalled the old cache before
+        // numeric adoption inherited its rows.
+        if force { adopted.selection?.cache.force() }
+        if custom { adopted.refreshAt = .now + UsageRefreshPolicy.rest(after: start.duration(to: .now)) }
         return adopted
     }
 
@@ -522,5 +786,14 @@ enum UsageAccountingDay {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = reader.timeZone
         return calendar
+    }
+}
+
+extension UsageAuthoritySnapshotError {
+    var allowsPublishedFallback: Bool {
+        switch self {
+        case .notMember: false
+        default: true
+        }
     }
 }

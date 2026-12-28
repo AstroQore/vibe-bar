@@ -73,7 +73,7 @@ extension UsageProjectionContext {
     /// § 6 step 4: one class per fact, in priority order; only `counted`
     /// facts contribute. A subject outside a custom selection is still
     /// reported, but its overflows are not noted: no record holds it.
-    func classifyLegacy() {
+    func classifyLegacy(_ reader: UsageAuthorityFactReader?) throws {
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id], subject.sharing, let zone = subject.zone,
                   !subject.facts.isEmpty || trustedCoverage(subject) != nil else { continue }
@@ -82,7 +82,7 @@ extension UsageProjectionContext {
             let bound = subject.via.flatMap { vias[$0]?.bound }
             let noted = overflowIDs
             defer { if !inScope(id) { overflowIDs = noted } }
-            for fact in subject.facts.sorted(by: { Self.less($0.lid, $1.lid) }) {
+            func consume(_ fact: Fact) throws {
                 let day = label(fact.t, zone: zone)
                 let record = Self.recordID(id, UsageProjection.legacyTool(fact.tool) ?? .codex, day)
                 let tokens: Int64
@@ -100,6 +100,7 @@ extension UsageProjectionContext {
                     difference.contextSize.facts += 1
                     difference.contextSize.tokens = sum(difference.contextSize.tokens, tokens, record)
                 } else if fact.t > now {
+                    nextPartialChange = min(nextPartialChange, fact.t)
                     difference.notDue.facts += 1
                     difference.notDue.tokens = sum(difference.notDue.tokens, tokens, record)
                 } else if let tool = UsageProjection.legacyTool(fact.tool) {
@@ -110,10 +111,41 @@ extension UsageProjectionContext {
                         tool: fact.tool, model: fact.m, input: fact.input, output: fact.output,
                         cacheRead: fact.cacheRead, cacheWrite: fact.cacheWrite, reasoning: fact.reasoning,
                         toolTokens: fact.toolTokens, total: fact.total, tier: fact.tier)
-                    counted.append(CountedFact(subject: id, fact: fact, tool: tool, tokens: tokens, micros: micros,
-                                               day: day))
+                    if reader == nil {
+                        counted.append(CountedFact(subject: id, fact: fact, tool: tool, tokens: tokens, micros: micros,
+                                                   day: day))
+                    } else if inScope(id) {
+                        let key = tool.rawValue + "|" + day
+                        var acc = legacyTotals.removeValue(forKey: key) ?? Accumulator()
+                        acc.add(\.tokens, tokens)
+                        acc.add(\.micros, micros ?? 0)
+                        if micros == nil { acc.add(\.unpriced, tokens) }
+                        if let via = subject.via { acc.handoffs.formUnion(vias[via]?.applied ?? []) }
+                        legacyTotals[key] = acc
+                        legacyUsed[id, default: []].insert(key)
+                        if let name = fact.m {
+                            if legacyModels == nil { legacyModels = LegacyModelMerge() }
+                            try legacyModels?.add(.init(day: key, model: name, tokens: tokens, micros: micros ?? 0))
+                        }
+                        if tool == .grok {
+                            let utc = Self.utcLabel(fact.t)
+                            legacyUTC[utc] = sum(legacyUTC[utc] ?? 0, tokens, Self.recordID(nil, tool, utc))
+                        }
+                    }
                     contributing.insert(id)
                 }
+            }
+            if let reader, let importer = subject.importer {
+                let key = Self.key(importer, id)
+                if let set = trusted[key], inScope(id) {
+                    let current = verified.contains(key)
+                    do { try reader.streamLegacy(set, current: current, visit: consume) }
+                    catch let failure as SyncProtocolError where current && failure.code == "usage_legacy_digest" {
+                        throw UsageProjection.RejectedFeed(importer: importer, subject: id)
+                    }
+                }
+            } else {
+                for fact in subject.facts.sorted(by: { Self.less($0.lid, $1.lid) }) { try consume(fact) }
             }
             report[id] = difference
         }
