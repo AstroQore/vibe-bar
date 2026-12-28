@@ -121,6 +121,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let usage: DeviceSyncUsageService?
     let usageSummary: UsageSummaryService?
     private var summaryUpdates: Task<Void, Never>?
+    private var lastSummaryRevision: UInt64 = 0
     private let quota: DeviceSyncQuotaService?
     let sessions: DeviceSyncSessionService?
     let transcripts: DeviceSyncTranscriptService?
@@ -291,10 +292,15 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func applySummary(_ value: SharedUsageState, refreshIfNeeded: Bool) {
-        guard !privacyMode, !costPaused(), !isLeaving, !stopped else {
+        guard value.revision >= lastSummaryRevision else { return }
+        lastSummaryRevision = value.revision
+        guard !privacyMode, !costPaused(), !stopped else {
             if presentation.sharedUsage != .unavailable { presentation.sharedUsage = .unavailable }
             return
         }
+        // Leaving is provisional. Keep the last visible state until
+        // teardown succeeds and reject late snapshots from either source.
+        guard !isLeaving, presentation.operation != .leaving else { return }
         let prior = presentation.sharedUsage
         guard prior != value else { return }
         presentation.sharedUsage = value
@@ -446,6 +452,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             defer {
                 presentation.operation = nil
                 operationTask = nil
+                if case .leave = action, usageSummary != nil, presentation.isMember { requestRefresh() }
             }
             do { try await run(action, engine: engine) }
             catch is CancellationError {}

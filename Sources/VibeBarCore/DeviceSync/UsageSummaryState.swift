@@ -27,6 +27,7 @@ public struct SharedUsageState: Sendable, Equatable {
         public let writer: String
         public let from: Int64
     }
+    public internal(set) var revision: UInt64 = 0
     public let available: Bool
     public internal(set) var localDevice: String?
     public internal(set) var enabled = false
@@ -96,12 +97,18 @@ extension DeviceSyncEngine {
         try await ensureCurrentCollections()
     }
 
-    func restoreSummary(_ availability: UsageSummaryAvailability) async throws -> Bool {
+    func restoreSummary(_ availability: UsageSummaryAvailability, localOnly: Bool = false) async throws -> Bool {
         guard availability.available else { return false }
         let (workspace, owner) = try summaryIdentity()
         if legacyUsageEnabled { return true }
         guard try await store.metadata("usage_enabled/\(workspace)/\(owner)") == .bool(true) else { return false }
-        try await setSummaryEnabled(true, availability: availability)
+        if localOnly {
+            guard context?.workspace == workspace, context?.device == owner else { throw UsageAuthoritySnapshotError.changing }
+            usageAvailability = availability
+            usageSummaryScope = (workspace, owner)
+        } else {
+            try await setSummaryEnabled(true, availability: availability)
+        }
         return true
     }
 

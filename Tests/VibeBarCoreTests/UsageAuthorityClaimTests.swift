@@ -2662,3 +2662,48 @@ extension UsageAuthorityClaimTests {
         XCTAssertNil(attached)
     }
 }
+
+extension UsageAuthorityClaimTests {
+    func testSharedUsageOfflineWithdrawal() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let engine = nodes[1]
+        let (subject, producer) = try await createSharedSubject(engine)
+        try await engine.pull()
+        let before = try await engine.legacyForwardingControls(now: now)
+        let workspace = try XCTUnwrap(before.subjects[subject]?.legacyWorkspace.flatMap(UUID.init))
+        let service = try await service(engine)
+        await transport.failNextFeed()
+        _ = await service.setSharing(workspace: workspace, producer: producer, name: "Linux", timeZone: "UTC", enabled: false)
+        let (groupID, local) = try await engine.summaryIdentity()
+        let pending = try await engine.store.localUsageGrantIntents(workspace: groupID, device: local)
+        XCTAssertEqual(pending.first?["subject"]?.text, subject)
+        await engine.stop()
+        _ = try await engine.restoreFromDisk()
+        try await engine.debugEnableLegacyUsage()
+        let restored = try await engine.legacyForwardingControls(now: now)
+        XCTAssertFalse(restored.subjects[subject]?.sharing ?? true)
+        await service.suspend()
+    }
+
+    func testSharedUsageMarkerChangesPublicationInputs() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let host = nodes[0]
+        let key = try await claim(host)
+        let (_, producer) = try await createSharedSubject(host)
+        let (writer, _, marker) = try await enrollDecisionWriter(host: host, producer: producer)
+        try await host.pull()
+        let service = try await service(host)
+        let original = try await service.inputs(key, now)
+        try await writer.sendHeartbeat(marker.setting("app_version", .string("1")))
+        try await host.pull()
+        let heartbeat = try await service.inputs(key, now)
+        XCTAssertEqual(original, heartbeat)
+        try await writer.sendHeartbeat(marker.setting("replaces", nil))
+        try await host.pull()
+        let changed = try await service.inputs(key, now)
+        XCTAssertNotEqual(heartbeat, changed)
+    }
+}

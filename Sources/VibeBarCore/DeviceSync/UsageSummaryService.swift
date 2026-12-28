@@ -25,11 +25,12 @@ public actor UsageSummaryService {
     private var subscribers: [UUID: AsyncStream<SharedUsageState>.Continuation] = [:]
     public private(set) var state: SharedUsageState
 
-    private struct Input: Equatable {
+    struct Input: Equatable {
         let key: UsageProjectorRunKey
         let heads: [String: Data]
         let controls: [String: Data]
         let roster: Data?
+        let devices: [String: UsageAuthorityLocalEvidence.Device]
         let day: Int64
         let pricing: UsageSummaryInput.Pricing
     }
@@ -63,8 +64,11 @@ public actor UsageSummaryService {
 
     private func remove(_ id: UUID) { subscribers[id] = nil }
 
-    private func emit(_ value: SharedUsageState) {
+    private func emit(_ proposed: SharedUsageState) {
+        var value = proposed
+        value.revision = state.revision
         guard value != state else { return }
+        value.revision &+= 1
         state = value
         for subscriber in subscribers.values { subscriber.yield(value) }
     }
@@ -91,8 +95,53 @@ public actor UsageSummaryService {
     public func confirm(_ id: UUID) async -> Outcome { await submit(.confirm(id)) }
     public func setSharing(workspace: UUID, producer: UUID, name: String, timeZone: String,
                            enabled: Bool) async -> Outcome {
-        await submit(.sharing(workspace, producer, name, timeZone, enabled))
+        if !enabled { return await withdraw(workspace: workspace, producer: producer) }
+        return await submit(.sharing(workspace, producer, name, timeZone, enabled))
     }
+    // Withdrawal is independent of publication, storage backoff and relay
+    // health. Preparation reads local evidence and commit latches consent
+    // before its first attempt to catch up with the relay.
+    private func withdraw(workspace: UUID, producer: UUID) async -> Outcome {
+        guard availability.available, !disabling, !explicitlyOff else { return .failed("usage_disabled") }
+        let generation = serial
+        let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
+                                                  producer: producer.uuidString.lowercased())
+        let timestamp = Int64(now().timeIntervalSince1970)
+        do {
+            guard try await engine.restoreSummary(availability, localOnly: true),
+                  generation == serial else { return .failed("usage_disabled") }
+            let plan: UsageDecisionPlan
+            do { plan = try await engine.prepareUsageDecision(.withdraw(subject: subject), now: timestamp) }
+            catch let error as SyncProtocolError where error.code == "usage_decision_withdrawal" {
+                let decision = try await engine.summaryDecisions(timestamp)
+                if decision.resolved.subjects.selected[subject]?.sharing != true { return .completed }
+                throw error
+            }
+            guard generation == serial else { return .failed("cancelled") }
+            do { _ = try await engine.commitUsageDecision(plan) }
+            catch {
+                guard generation == serial else { return .failed("cancelled") }
+                let (group, device) = try await engine.summaryIdentity()
+                let intents = try await engine.store.localUsageGrantIntents(workspace: group, device: device)
+                guard intents.contains(where: { $0["subject"]?.text == subject }) else { throw error }
+                if !paused {
+                    _ = try? await inspect(timestamp)
+                    schedule(after: 30)
+                }
+                return .catchingUp
+            }
+            guard generation == serial else { return .failed("cancelled") }
+            if !paused {
+                _ = try await inspect(timestamp)
+                schedule(after: 1)
+            }
+            return .completed
+        } catch {
+            guard generation == serial, !paused else { return .failed("usage_paused") }
+            return fail(error)
+        }
+    }
+
     public func answer(_ question: SharedUsageState.Question, sameMachine: Bool) async -> Outcome {
         await submit(.answer(question, sameMachine))
     }
@@ -377,10 +426,12 @@ public actor UsageSummaryService {
         return .confirmLoss(proposal.id, through: proposal.through)
     }
 
-    private func inputs(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Input {
-        let mark = try await engine.store.usageSummaryReadMark()
+    func inputs(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Input {
+        let mark = try await engine.store.usageSummaryReadMark(includeDevice: true)
+        guard let roster = await engine.context?.pin?.latest else { throw UsageAuthoritySnapshotError.notMember }
+        let evidence = try await engine.store.usageAuthorityLocalEvidence(roster: roster, mark: mark)
         return try .init(key: key, heads: mark.visibleUsage, controls: mark.visibleSummary, roster: mark.roster,
-                         day: (timestamp - 36000) / 86400, pricing: UsageAuthorityPricing.current())
+                         devices: evidence.devices, day: (timestamp - 36000) / 86400, pricing: UsageAuthorityPricing.current())
     }
 
     private func publish(_ key: UsageProjectorRunKey, at timestamp: Int64, force: Bool, retry: Bool) async throws -> Outcome {
@@ -414,7 +465,7 @@ public actor UsageSummaryService {
             var peerControls = fingerprint.controls
             peerControls[key.device] = after.controls[key.device]
             if fingerprint.key == after.key && fingerprint.heads == after.heads && fingerprint.pricing == after.pricing &&
-                peerControls == after.controls && fingerprint.roster == after.roster {
+                peerControls == after.controls && fingerprint.roster == after.roster && fingerprint.devices == after.devices {
                 last = after
             } else { last = nil; schedule(after: next.timeIntervalSince(now())) }
             return .completed
