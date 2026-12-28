@@ -85,6 +85,37 @@ struct LegacyUsageForwarding: Sendable {
             let writer = try await engine.legacyForwardingWriter(now: now)
             guard intent["binding"] == writer.binding.wire else { return }
             try await engine.exclusive { try await engine.catchUp() }
+            if await !engine.usageAvailability.available {
+                // A rollback build cannot republish even previously visible facts.
+                // Close staging with tombstones, then force a fresh backfill.
+                if !writer.complete {
+                    let ids = writer.receipts.keys.filter {
+                        DeviceSyncEngine.legacyUsageSubject($0) == subject && writer.receipts[$0]?.digest.isEmpty == false
+                    }.sorted()
+                    var head = writer.head ?? 0
+                    var batch: [SyncMutation] = []
+                    var bytes = 0
+                    for id in ids {
+                        let change = SyncMutation(identifier: id, payload: nil)
+                        let size = try Self.size(change)
+                        if bytes + size > repair.batchBudget && !batch.isEmpty {
+                            try await engine.submitLegacyUsage(batch, boundTo: writer.binding, expectedHead: head, complete: false)
+                            head += 1
+                            batch.removeAll()
+                            bytes = 0
+                        }
+                        batch.append(change)
+                        bytes += size
+                    }
+                    try await engine.submitLegacyUsage(batch, boundTo: writer.binding, expectedHead: head, complete: true)
+                }
+                if let state = try await engine.store.metadata(Self.stateKey) {
+                    let progress = (state["progress"] ?? .object([:])).setting(SyncJSONKey(subject), nil)
+                    try await engine.store.setMetadata(Self.stateKey, state.setting("progress", progress))
+                }
+                try await engine.store.clearLegacyUsageJournal()
+                return
+            }
             let controls = try await engine.legacyForwardingControls(now: now)
             let grant = controls.grants[subject]?.generation
             if controls.subjects[subject]?.sharing != true || controls.paused.contains(subject) {

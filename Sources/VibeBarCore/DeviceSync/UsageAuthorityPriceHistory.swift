@@ -134,12 +134,12 @@ struct UsageAuthorityPriceComparison: Sendable {
     }
 
     static func report(snapshot: UsageAuthoritySnapshot, predecessor: SyncUsageSummary.PublishedResult,
-                       proposed: UsageSummaryInput.Pricing, table: PricingDataSet, history: URL) async throws
+                       proposed: UsageSummaryInput.Pricing, table: PricingDataSet, history: URL, partial: Bool = false) async throws
         -> UsageAuthorityPriceDifference {
         let incomplete = snapshot.mark.usage.contains { owner, verified in
             !snapshot.controls.omittable.contains(owner) && snapshot.mark.visibleUsage[owner] != verified
         }
-        try syncRequire(!incomplete, "usage_price_report_incomplete")
+        try syncRequire(!incomplete || partial, "usage_price_report_incomplete")
         var input = try await snapshot.streamingInput()
         let previous = try predecessor.days.map { try SyncUsageSummary.day($0) }
         let predecessorStates = try predecessor.states.map { try SyncUsageSummary.state($0) }
@@ -152,7 +152,7 @@ struct UsageAuthorityPriceComparison: Sendable {
             days.filter { $0.scope == "group" && !frozen.contains($0.day) && $0.final == nil &&
                 !UsageProjection.isFinal($0.day, retention: retention) }
         }
-        let oldTable = try UsageAuthorityPriceHistory.table(for: predecessor.manifest, at: history)
+        let oldTable = partial ? nil : try UsageAuthorityPriceHistory.table(for: predecessor.manifest, at: history)
         let a = openGroup(previous)
         input.pricing = proposed
         let oldIdentity = UsageSummaryInput.Pricing(revision: predecessor.manifest.pricingRevision,
@@ -163,13 +163,13 @@ struct UsageAuthorityPriceComparison: Sendable {
         let b = results.count > 1 ? openGroup(results[1].days) : []
         let reproduced = results.count > 1 && snapshot.inputs == predecessor.manifest.inputs &&
             predecessorStates == results[1].states
-        return try compare(previous: a, baseline: oldTable == nil ? nil : b, proposed: c, reproduced: reproduced)
+        return try compare(previous: a, baseline: oldTable == nil ? nil : b, proposed: c, reproduced: reproduced, incompleteInput: partial)
     }
 
     static func compare(previous a: [UsageSummaryDay], baseline: [UsageSummaryDay]?, proposed c: [UsageSummaryDay],
-                        reproduced: Bool) throws -> UsageAuthorityPriceDifference {
+                        reproduced: Bool, incompleteInput: Bool = false) throws -> UsageAuthorityPriceDifference {
         let b = baseline ?? []
-        let partial = [a, b, c].contains { $0.contains(where: \.partial) }
+        let partial = incompleteInput || [a, b, c].contains { $0.contains(where: \.partial) }
         func daily(_ days: [UsageSummaryDay]) throws -> [String: Int64] {
             try Dictionary(grouping: days, by: \.day).mapValues { try total($0.map(\.micros)) }.filter { $0.value != 0 }
         }

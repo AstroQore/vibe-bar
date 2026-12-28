@@ -271,7 +271,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func demandUsage(force: Bool = false, oneShot: Bool = true) {
         guard !costPaused(), let engine else { return }
         Task { [weak self] in
-            guard await engine.legacyUsageEnabled, let self, !self.costPaused() else { return }
+            guard await engine.readsSharedUsage, let self, !self.costPaused() else { return }
             guard oneShot || self.usageConsumers > 0 else { return }
             if oneShot { self.oneShotUsage = true }
             if force { self.manualUsage = UUID() }
@@ -877,7 +877,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             // Reserve the next refresh before waiting. A pending tick
             // must not start another merge between the wait and the pull's
             // forced projection. Keep the ordinary gate-off path unchanged.
-            let exclusive = await engine.legacyUsageEnabled
+            let exclusive = await engine.readsSharedUsage
             if exclusive { manualRefreshActive = true }
             defer {
                 if exclusive {
@@ -1470,7 +1470,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                             self?.invalidateCost()
                         })
                 }
-                else { await usage.detach() }
+                else { await usage.detach(usageSyncOff: !costPaused()) }
                 let totals = try await usage.deviceTotals()
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
                 scheduleUsageRefresh(cost.nextSelectionRefresh)

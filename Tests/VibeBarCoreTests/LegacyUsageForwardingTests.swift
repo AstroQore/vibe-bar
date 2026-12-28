@@ -504,6 +504,141 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertEqual(due.facts.count, 3)
     }
 
+    func testRetireDuringAdoptionRecovery() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        let workspace = try await f.engine.member().workspace
+        try await f.engine.store.setMetadata("usage_summary_adopted", .string(workspace))
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        try await f.publisher.publish()
+        try await f.engine.submit(collection: "usage", changes: [])
+        let blocked = try await f.engine.hasBlockingLegacyUsageJournal()
+        XCTAssertFalse(blocked)
+    }
+
+    func testRestoreKeepsAvailableLegacyEnvelope() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.engine.setSummaryEnabled(true, availability: .testing)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let queued = try await f.engine.store.pending("usage")
+        let body = try XCTUnwrap(queued.first?.body)
+        await f.engine.stop()
+        let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
+            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1,
+            transport: { try await f.transport.send($0) })
+        _ = try await engine.restoreFromDisk()
+        let restored = try await engine.restoreSummary(.testing)
+        XCTAssertTrue(restored)
+        try await engine.flush("usage")
+        let sent = await f.transport.usageBodies
+        XCTAssertTrue(sent.filter { $0 == body }.count >= 2)
+        await engine.stop()
+    }
+
+    func testFlushSettlesLateRetiredHead() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let queued = try await f.engine.store.pending("usage")
+        let old = try XCTUnwrap(queued.first)
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        try await f.publisher.publish()
+        let current = try await f.engine.member()
+        let native = try await f.engine.makeCommit("usage", work: DeviceSyncEngine.plaintext([], reset: false, complete: true))
+        try await f.engine.store.save(native)
+        _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: old.body)
+        try await f.engine.flush("usage")
+        let pending = try await f.engine.store.pending("usage")
+        XCTAssertTrue(pending.isEmpty)
+        try await f.publisher.publish()
+        try await f.engine.submit(collection: "usage", changes: [])
+    }
+
+    func testUnavailableReleaseDrainsAndResumes() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.engine.setSummaryEnabled(true, availability: .testing)
+        let initial = try await f.engine.store.writerHeads()
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        await f.engine.stop()
+        let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
+            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1)
+        _ = try await engine.restoreFromDisk()
+        try await engine.pull()
+        let rolled = try await engine.store.writerHeads()
+        XCTAssertEqual(rolled["usage"], initial["usage"])
+        XCTAssertEqual(rolled[SyncCollection.usageSummary], initial[SyncCollection.usageSummary])
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+        try await publisher.publish()
+        try await engine.submit(collection: "usage", changes: [])
+        let outcome = await engine.withdrawHistory(workspace: remoteWorkspace, producer: producer,
+                                                    now: Int64(now.timeIntervalSince1970))
+        XCTAssertEqual(outcome, .completed)
+        let restored = try await engine.restoreSummary(.testing)
+        XCTAssertTrue(restored)
+        let controls = try await engine.legacyForwardingControls(now: Int64(now.timeIntervalSince1970))
+        XCTAssertFalse(controls.subjects.values.contains { $0.sharing })
+        let withdrawal = try XCTUnwrap(controls.grants.values.first?.verifiedWithdrawals.first)
+        await publisher.configureSummaryLedger(f.remote)
+        try await publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer, name: "Linux",
+            timeZone: "UTC", enabled: true, restoring: withdrawal)
+        try await publisher.publish()
+        let resumed = try await engine.usagePublicationState()
+        XCTAssertTrue(resumed.receipts.keys.contains { $0.hasPrefix("v1/") })
+        await engine.stop()
+    }
+
+    func testUnrelatedConflictStillStopsWriterAfterRetirement() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        try await f.publisher.publish()
+        let current = try await f.engine.member()
+        let other = try await f.engine.makeCommit("usage",
+            work: DeviceSyncEngine.plaintext([], reset: false, complete: false))
+        _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: other.body)
+        do {
+            try await f.engine.submit(collection: "usage", changes: [])
+            XCTFail("An unrelated signed head must still stop writing")
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "identity_in_use") }
+        let stopped = try await f.engine.store.metadata("identity_in_use")
+        XCTAssertEqual(stopped, .bool(true))
+    }
+
+    func testLateRetiredEnvelopeDoesNotStopWriter() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let pending = try await f.engine.store.pending("usage")
+        let old = try XCTUnwrap(pending.first)
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        try await f.publisher.publish()
+        await f.engine.stop()
+        _ = try await f.engine.restoreFromDisk()
+        let current = try await f.engine.member()
+        _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: old.body)
+        do { try await f.engine.submit(collection: "usage", changes: []) }
+        catch let error as SyncProtocolError where error.code == "usage_writer_changed" {}
+        try await f.publisher.publish()
+        try await f.engine.submit(collection: "usage", changes: [])
+        let stopped = try await f.engine.store.metadata("identity_in_use")
+        XCTAssertNil(stopped)
+    }
+
     func testDisabledLegacyJournalReleasesNativeWriter() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1, count: 8)
@@ -553,7 +688,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         await engine.stop()
     }
 
-    func testColdPublisherCannotCompleteInterruptedLegacyHead() async throws {
+    func testColdUnavailablePublisherRepairsInterruptedLegacyHead() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1, count: 8)
         try await enable(f, partBudget: 900, batchBudget: 2300)
@@ -572,9 +707,9 @@ final class LegacyUsageForwardingTests: XCTestCase {
         await f.local.debugSetSyncPricingInProgress(false)
         try await publisher.publish()
         let writer = try await engine.usagePublicationState()
-        XCTAssertFalse(writer.complete)
+        XCTAssertTrue(writer.complete)
         let journal = try await store.legacyUsageJournal()
-        XCTAssertNotNil(journal)
+        XCTAssertNil(journal)
         await engine.stop()
     }
 

@@ -206,6 +206,14 @@ public actor SyncUsagePublisher {
     }
 
     public func publish(excludedDirectories: [String] = [], localCost: DeviceSyncLocalCost? = nil) async throws {
+        do { try await publishPass(excludedDirectories: excludedDirectories, localCost: localCost) }
+        catch let error as SyncProtocolError where error.code == "usage_writer_changed" {
+            lastInput = nil
+            try await publishPass(excludedDirectories: excludedDirectories, localCost: localCost)
+        }
+    }
+
+    private func publishPass(excludedDirectories: [String], localCost: DeviceSyncLocalCost?) async throws {
         guard !running, !DemoMode.isEnabled else { return }
         running = true
         disabled = false
