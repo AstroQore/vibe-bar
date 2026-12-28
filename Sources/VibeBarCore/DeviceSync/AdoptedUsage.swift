@@ -694,10 +694,20 @@ extension DeviceSyncEngine {
                try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
                try await store.closedUsageGrants(workspace: workspace) == closed {
                 guard let roster = pin.latest else { throw UsageAuthoritySnapshotError.changing }
-                let proof = try await store.withUsageEvidence { locked in
+                let proof = try await store.withUsageEvidence { locked -> AdoptedUsage.ReadAuthority? in
                     let mark = try locked.usageSummaryReadMark(includeDevice: true)
+                    let currentGrants = try locked.closedUsageGrants(workspace: workspace)
+                    guard let scan = read?.authorization, scan.matches(mark, grants: currentGrants),
+                          closed == currentGrants,
+                          try locked.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest
+                    else { return nil }
                     let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
-                    return AdoptedUsage.ReadAuthority(mark: mark, devices: evidence.devices, closed: closed)
+                    return AdoptedUsage.ReadAuthority(mark: scan.mark, devices: evidence.devices, closed: scan.closed)
+                }
+                if proof == nil && states.contains(where: { $0.subject.hasPrefix("s-") }) {
+                    priorView?.selection?.cache.cancel()
+                    try await invalidate()
+                    throw UsageAuthoritySnapshotError.changing
                 }
                 var fallback = AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
                     hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
