@@ -103,7 +103,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package var usagePublicationSuspended: Bool {
         !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || rosterForked || sleeping
     }
-    package var usageAvailability = UsageSummaryAvailability.production
+    package var usageAvailability: UsageSummaryAvailability
     package var usageSummaryScope: (workspace: String, owner: String)?
     // Read authority never grants the ability to sign, replay or forward.
     package var usageFollower: (workspace: String, device: String, publisher: String)?
@@ -183,11 +183,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// polls without reacting to either. `disabled` turns every entry point
     /// into a no-op, for a host showing sample data.
     public init(store: SyncStore, vault: SyncIdentityStore, allowLoopback: Bool = false, attempts: Int = 4,
+                usageAvailability: UsageSummaryAvailability = .production,
                 transport: SyncRelayClient.Transport? = nil, timing: SyncPollTiming = .live(),
                 systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)? = nil,
                 disabled: @escaping @Sendable () -> Bool = { false },
                 privacyPaused: @escaping @Sendable () -> Bool = { false },
                 quotaPublicationPolicy: @escaping @Sendable () -> SyncQuotaPublicationPolicy = { .init() }) {
+        self.usageAvailability = usageAvailability
         self.disabled = disabled
         self.privacyPaused = privacyPaused
         self.quotaPublicationPolicy = quotaPublicationPolicy
@@ -384,6 +386,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             retry.reject(until: timing.now() + .seconds(until - timing.wallSeconds()))
         }
         let loaded = Context(configuration: config, identity: identity, pin: pin, relay: relay(config.origin), floors: floors)
+        // start() drains the outbox before the Mac service's first refresh.
+        if usageAvailability.available, config.phase == .member,
+           try await store.metadata("usage_local_off") != .bool(true),
+           try await store.metadata("usage_enabled/\(loaded.workspace)/\(loaded.device)") == .bool(true) {
+            usageSummaryScope = (loaded.workspace, loaded.device)
+        }
         context = loaded
         return try await pruneInvitations(loaded)
     }
@@ -1504,6 +1512,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package func summaryExplicitlyDisabled() async throws -> Bool {
         guard let current = context else { return false }
         if !usageAvailability.available { return true }
+        if try await store.metadata("usage_local_off") == .bool(true) { return true }
         return try await store.metadata("usage_enabled/\(current.workspace)/\(current.device)") == .bool(false)
     }
 

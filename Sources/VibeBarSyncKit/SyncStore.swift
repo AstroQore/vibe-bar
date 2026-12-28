@@ -301,6 +301,17 @@ public actor SyncStore {
 
     /// The old account is unreachable from this store after a single
     /// transaction, even if the vault is locked or the process exits.
+    package func saveSummaryChoice(workspace: String, device: String, enabled: Bool) throws {
+        let db = try db()
+        try db.transaction {
+            let configuration = try Self.metadata(db, "configuration")
+            try syncRequire(configuration?["workspace"] == .string(workspace) &&
+                            configuration?["device"] == .string(device), "usage_scope_changed")
+            try Self.setMetadata(db, "usage_local_off", enabled ? nil : .bool(true))
+            try Self.setMetadata(db, "usage_enabled/\(workspace)/\(device)", .bool(enabled))
+        }
+    }
+
     package func leaveWorkspace() throws {
         closeUsageReadConnections()
         let db = try db()
@@ -308,6 +319,12 @@ public actor SyncStore {
             var retired = try Self.retiredAccounts(db)
             if let value = try Self.metadata(db, "configuration")?["account"], let account = try? value.uuid() {
                 retired.insert(account)
+            }
+            var optedOut = try Self.metadata(db, "usage_local_off") == .bool(true)
+            if let config = try Self.metadata(db, "configuration"),
+               let workspace = config["workspace"]?.text, let device = config["device"]?.text,
+               try Self.metadata(db, "usage_enabled/\(workspace)/\(device)") == .bool(false) {
+                optedOut = true
             }
             try db.exec("""
                 DELETE FROM metadata;
@@ -331,6 +348,7 @@ public actor SyncStore {
                 DELETE FROM quota_receipt_gaps;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
+            if optedOut { try Self.setMetadata(db, "usage_local_off", .bool(true)) }
             try Self.setRetiredAccounts(retired, in: db)
         }
     }

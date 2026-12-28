@@ -530,13 +530,20 @@ final class LegacyUsageForwardingTests: XCTestCase {
         await f.engine.stop()
         let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
             vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1,
-            transport: { try await f.transport.send($0) })
-        _ = try await engine.restoreFromDisk()
+            usageAvailability: .testing, transport: { try await f.transport.send($0) })
+        _ = try await engine.start(automaticPull: false)
+        let earlyPublisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+        try await earlyPublisher.publish()
         let restored = try await engine.restoreSummary(.testing)
         XCTAssertTrue(restored)
         try await engine.flush("usage")
         let sent = await f.transport.usageBodies
         XCTAssertTrue(sent.filter { $0 == body }.count >= 2)
+        await earlyPublisher.configureSummaryLedger(f.remote)
+        try await earlyPublisher.publish()
+        try await engine.pull()
+        let visible = try await engine.visibleRecords(owner: f.owner, collection: "usage")
+        XCTAssertEqual(visible.compactMap(UsageSummaryInput.coverage).first?.factCount, 8)
         await engine.stop()
     }
 

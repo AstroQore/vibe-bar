@@ -1380,7 +1380,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         return scope.adopted?.updating(devices, local: scope.localDevice) == true
     }
 
-    func readsAdoptedUsage(_ devices: UsageDeviceSelection) -> Bool {
+    package func readsAdoptedUsage(_ devices: UsageDeviceSelection) -> Bool {
         syncAttachment?.adopted != nil && !devices.usesLocalLedger
     }
 

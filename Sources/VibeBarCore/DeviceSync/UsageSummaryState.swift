@@ -2,6 +2,11 @@ import Foundation
 
 /// All amounts use signed micro-USD. Day strings are published civil labels.
 public struct SharedUsageState: Sendable, Equatable {
+    public enum Basis: String, Sendable { case local, shared }
+    public enum FallbackReason: String, Sendable { case newerUsage, missingEvidence, recoveryRequired }
+    public internal(set) var basis: Basis = .local
+    public internal(set) var asOf: Date?
+    public internal(set) var fallbackReason: FallbackReason?
     public enum Preference: Sendable, Equatable { case automatic, on, off }
     public enum History: Sendable, Equatable { case importing, missing, unverified }
     public internal(set) var preference: Preference = .automatic
@@ -119,7 +124,7 @@ extension DeviceSyncEngine {
                   let owner = scope?.owner ?? identity?.1 ?? config?["device"]?.text else {
                 throw SyncProtocolError("usage_disable_identity_missing")
             }
-            try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", .bool(false))
+            try await store.saveSummaryChoice(workspace: workspace, device: owner, enabled: false)
             return
         }
         let (workspace, owner) = try summaryIdentity()
@@ -130,7 +135,7 @@ extension DeviceSyncEngine {
             // Settle an interrupted envelope while its no-replay fence still applies.
             try await exclusive { try await flush("usage") }
         }
-        try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", .bool(true))
+        try await store.saveSummaryChoice(workspace: workspace, device: owner, enabled: true)
         guard context?.workspace == workspace, context?.device == owner else { throw UsageAuthoritySnapshotError.changing }
         usageSummaryScope = (workspace, owner)
         usageAuthorityReadsPaused = false
@@ -152,7 +157,8 @@ extension DeviceSyncEngine {
     func discoverSummary(_ availability: UsageSummaryAvailability, syncUsage: Bool) async throws -> SharedUsageState {
         guard availability.available else { return .unavailable }
         let (workspace, device) = try summaryIdentity()
-        let saved = try await store.metadata("usage_enabled/\(workspace)/\(device)")
+        let off = try await store.metadata("usage_local_off") == .bool(true)
+        let saved = off ? .bool(false) : try await store.metadata("usage_enabled/\(workspace)/\(device)")
         var value = SharedUsageState(available: true)
         value.localDevice = device
         value.preference = saved == .bool(true) || legacyUsageEnabled ? .on : saved == nil ? .automatic : .off
@@ -190,7 +196,8 @@ extension DeviceSyncEngine {
     func restoreSummary(_ availability: UsageSummaryAvailability, localOnly: Bool = false) async throws -> Bool {
         guard availability.available else { return false }
         let (workspace, owner) = try summaryIdentity()
-        if legacyUsageEnabled { return true }
+        if try await store.metadata("usage_local_off") == .bool(true) { return false }
+        if legacyUsageEnabled && !usageAuthorityReadsPaused { return true }
         guard try await store.metadata("usage_enabled/\(workspace)/\(owner)") == .bool(true) else { return false }
         if localOnly {
             guard context?.workspace == workspace, context?.device == owner else { throw UsageAuthoritySnapshotError.changing }

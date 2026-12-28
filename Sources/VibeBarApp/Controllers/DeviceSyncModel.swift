@@ -328,7 +328,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let prior = presentation.sharedUsage
         guard prior != value else { return }
         presentation.sharedUsage = value
-        if refreshIfNeeded && (prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
+        if refreshIfNeeded && (prior.basis != value.basis || prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
             prior.machines != value.machines || prior.publisher != value.publisher) {
             requestRefresh()
         }

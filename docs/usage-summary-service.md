@@ -28,10 +28,21 @@ Only `busy` means the service did not accept the command. Wait for the
 current operation to finish before offering another attempt. For
 `catchingUp`, observe updates instead of submitting the command again.
 
+## Trial and rollback
+
+Once **any Mac** has tried shared totals, every rollback build must contain
+**#630**. Earlier builds cannot safely retire in-flight history batches.
+Pass the same availability to the engine and service before engine startup.
+Outbox settlement precedes the first host refresh.
+
 ## Local choice and automatic reading
 
 `preference` is one of `automatic`, `on` and `off`. The existing
 membership-specific `usage_enabled` metadata keeps true and false intact.
+A separate `usage_local_off` bit survives leave and rejoin. Leaving migrates
+a legacy false bit before clearing membership state. Explicit enable clears
+the local veto and applies only to the current membership. A failed disable
+write still stops this session and reports failure. Retry before restarting.
 A missing key means automatic. An old installation that erased its key
 on disable left no evidence distinguishing that choice from first use.
 Reading the choice does not write a migration record.
@@ -79,6 +90,34 @@ Conflicting restart roots and missing proof with neither a restart nor
 a takeover plan offer `useLocal`. Invoke `disable()` to recover local
 statistics. Preserve evidence for a later sync or a peer with a verified
 copy. The command cannot repair a contradictory signed history.
+
+## Which figures are in use
+
+Read `basis` (shared or local), `asOf` and `fallbackReason` together.
+Local means the ordinary synchronized-device calculation, including the
+existing filters. The local date is the evaluation time, not a peer
+watermark. `generatedAt` remains the accepted manifest time. `following`
+describes the automatic relationship even while using local numbers.
+
+Compare this Mac’s acknowledged usage head and hash with its manifest
+input. A changed ledger revision or a deferred hour also counts until
+published. An idle manifest has no expiry. The existing publication
+cooldown caps at 600 seconds. Allow one full coalescing window and one
+retry window (1,200 seconds total). Continuous lag starts at the first
+observation and further writes do not restart it. Mark lagging readers
+as catching up immediately. Explicit opt-in keeps the shared view.
+
+Automatic readers fall back on `newerUsage` after that grace period.
+`missingEvidence` and `recoveryRequired` bypass the grace period. Require
+60 seconds of observed catch-up (one regular host refresh interval)
+before switching back. A fresh gap resets that stability interval.
+Heartbeat presence cannot prove that the other Mac still runs a publisher.
+No existing wire field advertises that preference or build policy.
+
+MCP cost and usage aggregate tools report `basis` while the service is
+available. Request lists report `detail` because they read individual
+requests. During a switch, reject mixed-source results and retry the
+query after the host has applied the new view.
 
 ## Invariants
 

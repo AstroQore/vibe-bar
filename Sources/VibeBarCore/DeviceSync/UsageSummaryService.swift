@@ -19,6 +19,7 @@ public actor UsageSummaryService {
     private var paused = false
     private var disabling = false
     private var explicitlyOff = false
+    private var followPolicy = UsageFollowPolicy()
     private var next = Date.distantPast
     private var failures = 0
     private var failedPublication: Attempt?
@@ -185,6 +186,7 @@ public actor UsageSummaryService {
         guard availability.available else { return .failed("usage_unavailable") }
         guard !disabling else { return .busy }
         explicitlyOff = true
+        followPolicy = .init()
         disabling = true
         defer { disabling = false }
         serial &+= 1
@@ -211,6 +213,8 @@ public actor UsageSummaryService {
         var off = SharedUsageState(available: true)
         off.preference = .off
         if let discovered = try? await engine.discoverSummary(availability, syncUsage: false) { off = discovered }
+        off.preference = .off
+        off.enabled = false
         emit(off)
         do { try await ledger.retireSummary() }
         catch { failure = failure ?? error }
@@ -248,7 +252,9 @@ public actor UsageSummaryService {
             await engine.pauseSummaryAccess()
             let discovered = try? await engine.discoverSummary(availability, syncUsage: false)
             guard generation == serial, paused else { return }
-            emit(discovered ?? .init(available: availability.available))
+            var value = discovered ?? .init(available: availability.available)
+            if explicitlyOff { value.preference = .off }
+            emit(value)
         } else {
             emit(.init(available: availability.available))
         }
@@ -340,11 +346,13 @@ public actor UsageSummaryService {
             let active = eligible ? try await engine.restoreSummary(availability) : false
             if !active {
                 if case .retry = request { try await engine.pull() }
-                let membership = try await engine.discoverSummary(availability, syncUsage: eligible)
+                var membership = try await engine.discoverSummary(availability, syncUsage: eligible)
+                if explicitlyOff { membership.preference = .off }
                 try Task.checkCancellation()
                 if membership.following {
                     _ = try await inspect(Int64(now().timeIntervalSince1970), following: true)
                 } else {
+                    followPolicy = .init()
                     if state.enabled { try await ledger.retireSummary() }
                     emit(membership)
                 }
@@ -353,7 +361,7 @@ public actor UsageSummaryService {
         default: break
         }
         if case .enable = request {
-            if !(await engine.legacyUsageEnabled) { try await engine.setSummaryEnabled(true, availability: availability) }
+            if await engine.usagePublicationSuspended { try await engine.setSummaryEnabled(true, availability: availability) }
         } else if !(try await engine.restoreSummary(availability)) {
             return .failed("usage_disabled")
         }
@@ -685,11 +693,26 @@ public actor UsageSummaryService {
         return .failed("storage_pressure")
     }
 
+    func basisForRead(_ read: SyncUsageSummary.ReadResult?, following: Bool) async throws -> UsageFollowPolicy.Decision {
+        let (workspace, device) = try await engine.summaryIdentity()
+        let writer = try await engine.store.head(.init(workspace: workspace, collection: "usage", owner: device), phase: .writer)
+        let included = read?.accepted?.manifest.inputs.first { $0.owner == device }
+        let unpublished = await publisher.hasUnpublishedUsage()
+        let behind = unpublished || writer.map { head in
+            guard let included else { return true }
+            return head.number > included.number || (head.number == included.number && head.checkpoint.hash != included.hash)
+        } == true
+        try Task.checkCancellation()
+        return followPolicy.evaluate(device: device, following: following, now: now(), behind: behind,
+                                     status: read?.status, accepted: read?.accepted != nil)
+    }
+
     private func inspect(_ timestamp: Int64, following: Bool = false) async throws -> SyncUsageSummary.ReadResult {
         guard let read = try await SyncViewer(engine: engine).usageSummary() else { throw UsageAuthoritySnapshotError.closed }
         let snapshot = await engine.snapshot
         let (_, local) = try await engine.summaryIdentity()
-        let owner = read.authority?.publisher ?? read.accepted?.owner
+        let peer = await engine.usageFollower?.publisher
+        let owner = read.authority?.publisher ?? read.accepted?.owner ?? peer
         let detail = snapshot.details.first { $0.id == owner }
         var value = SharedUsageState(available: true)
         value.preference = following ? .automatic : .on
@@ -700,7 +723,11 @@ public actor UsageSummaryService {
         value.publisherName = detail?.name
         value.isPublisher = owner == local
         value.generatedAt = read.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) }
-        value.badge = read.status == .current ? .current : .catchingUp
+        let decision = try await basisForRead(read, following: following)
+        value.basis = decision.basis
+        value.fallbackReason = decision.reason
+        value.asOf = decision.basis == .shared ? value.generatedAt : now()
+        value.badge = read.status == .current && !decision.behind && decision.reason == nil ? .current : .catchingUp
         if owner != local, let owner {
             value.applyPresence(snapshot.devices[owner] ?? detail?.state ?? .unknown)
         }
@@ -732,12 +759,16 @@ public actor UsageSummaryService {
         case .stopped: value.notice = .init(problem: .removed, action: following ? .enable : .takeOver)
         default: break
         }
-        if let owner, value.notice == nil {
+        if let owner, value.notice == nil, decision.reason == nil {
             let decision = try await engine.summaryDecisions(timestamp)
             value.questions = Self.questions(decision)
             if !value.questions.isEmpty {
                 value.notice = .init(problem: .decision, action: owner == local ? .answer : .waitForOwner(owner))
             }
+        }
+        if following && decision.reason != nil {
+            value.notice = nil
+            value.badge = .catchingUp
         }
         if value.notice != nil { value.badge = .attention }
         try Task.checkCancellation()

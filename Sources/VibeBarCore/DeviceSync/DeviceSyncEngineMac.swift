@@ -2,11 +2,12 @@ import Foundation
 
 extension DeviceSyncEngine {
     public init(homeDirectory: String = RealHomeDirectory.path,
+                usageAvailability: UsageSummaryAvailability = .production,
                 allowsQuotaAmounts: @escaping @Sendable () -> Bool = { true },
                 privacyPaused: @escaping @Sendable () -> Bool = { false }) {
         let settingsURL = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent("settings.json")
-        self.init(store: SyncStore(homeDirectory: homeDirectory), vault: SyncIdentityStore(), attempts: 5,
+        self.init(store: SyncStore(homeDirectory: homeDirectory), vault: SyncIdentityStore(), attempts: 5, usageAvailability: usageAvailability,
                   systemEvents: { SyncSystemEvent.live() }, disabled: { DemoMode.isEnabled },
                   privacyPaused: privacyPaused, quotaPublicationPolicy: {
                       let saved = DeviceSyncPreferences.publicationPolicy(from: settingsURL)
@@ -32,7 +33,7 @@ extension DeviceSyncEngine {
               let latest = current.pin?.latest,
               latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
         let devices = latest.devices.mapValues(\.kind)
-        if readsSharedUsage || prepareAuthority {
+        if legacyUsageEnabled || prepareAuthority {
             let usageHeads = try await store.visibleHeads(collection: "usage")
             let summaryHeads = try await store.visibleHeads(collection: SyncCollection.usageSummary)
             func readable(_ entry: SyncRoster.Device, collection: String, heads: [String: Data]) throws -> Bool {
@@ -49,7 +50,7 @@ extension DeviceSyncEngine {
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty || prepareAuthority else { return (nil, false) }
         var bounds: UsageAuthorityBounds?
-        if readsSharedUsage {
+        if legacyUsageEnabled || (readsSharedUsage && prepareAuthority) {
             let accepted = try await store.acceptedUsageSummary(workspace: current.workspace)
             let recovery = try await store.usageAdoptionRecoveryRequired(workspace: current.workspace, result: accepted)
             if accepted != nil || recovery {

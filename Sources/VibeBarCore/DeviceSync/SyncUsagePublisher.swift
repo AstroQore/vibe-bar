@@ -205,6 +205,11 @@ public actor SyncUsagePublisher {
         deferredHour = nil
     }
 
+    func hasUnpublishedUsage() async -> Bool {
+        let revision = await ledger.localContentRevision()
+        return revision != (lastInput?.revision ?? 0) || deferredHour != nil
+    }
+
     public func publish(excludedDirectories: [String] = [], localCost: DeviceSyncLocalCost? = nil) async throws {
         do { try await publishPass(excludedDirectories: excludedDirectories, localCost: localCost) }
         catch let error as SyncProtocolError where error.code == "usage_writer_changed" {

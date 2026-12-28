@@ -42,10 +42,11 @@ final class AppEnvironment: ObservableObject {
         let quotaAmountsAllowed = Mutex(preferences.includeQuotaAmounts)
         let privacyPaused = Mutex(settingsStore.settings.costData.privacyModeEnabled ||
                                   settingsStore.costPrivacyRecovery != .inactive)
-        let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
+        let availability = UsageSummaryAvailability.production
+        let engine = DeviceSyncEngine(usageAvailability: availability, allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
                                       privacyPaused: { privacyPaused.withLock { $0 } })
         let usage = usageLedger.map {
-            DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true,
+            DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true, availability: availability,
                 syncUsage: { [weak settingsStore] in settingsStore?.settings.deviceSync.syncUsage == true })
         }
         let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
