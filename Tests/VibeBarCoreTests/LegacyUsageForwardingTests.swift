@@ -504,6 +504,55 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertEqual(due.facts.count, 3)
     }
 
+    func testDisabledLegacyJournalReleasesNativeWriter() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        await f.local.debugSetSyncPricingInProgress(false)
+        try await f.publisher.publish()
+        let blocked = try await f.engine.hasBlockingLegacyUsageJournal()
+        XCTAssertFalse(blocked)
+        let writer = try await f.engine.usagePublicationState()
+        XCTAssertTrue(writer.complete)
+    }
+
+    func testDisabledLegacyOutboxDoesNotReplay() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let pending = try await f.engine.store.pending("usage")
+        XCTAssertEqual(pending.count, 1)
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        _ = try await f.engine.usagePublicationState()
+        let after = try await f.engine.store.pending("usage")
+        XCTAssertTrue(after.isEmpty)
+    }
+
+    func testDisabledLegacyOutboxSurvivesRestartWithoutSending() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        let initial = try await f.engine.store.writerHeads()["usage"]
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        await f.engine.stop()
+        let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
+            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1)
+        _ = try await engine.restoreFromDisk()
+        try await engine.pull()
+        _ = try await engine.usagePublicationState()
+        let final = try await engine.store.writerHeads()["usage"]
+        let queued = try await engine.store.pending("usage")
+        XCTAssertEqual(final, initial)
+        XCTAssertTrue(queued.isEmpty)
+        await engine.stop()
+    }
+
     func testColdPublisherCannotCompleteInterruptedLegacyHead() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1, count: 8)

@@ -90,6 +90,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     var settlingQuotaWithdrawal = false
     var checkedLegacyQuota = false
     private let privacyPaused: @Sendable () -> Bool
+    @TaskLocal package static var restoringLegacyHead = false
+    @TaskLocal package static var usageWithdrawalNetwork = false
     @TaskLocal private static var quotaWithdrawalNetwork = false
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
@@ -220,7 +222,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     package func relay(_ origin: SyncRelayOrigin) -> SyncRelayClient {
         .init(origin: origin, attempts: attempts, transport: transport, mayTransport: { [privacyPaused] in
-            !privacyPaused() || Self.quotaWithdrawalNetwork
+            !privacyPaused() || Self.quotaWithdrawalNetwork || Self.usageWithdrawalNetwork
         })
     }
 
@@ -536,6 +538,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 try await timing.sleep(max(delay, minimum))
                 delay = min(delay * 2, .seconds(60))
             }
+        }
+    }
+
+    package func closePausedUsageWithdrawal() async {
+        guard privacyPaused() else { return }
+        try? await exclusive(reportFailures: false) {
+            if privacyPaused() && usageAuthorityReadsPaused { await closeQuotaWithdrawalSession() }
         }
     }
 
@@ -1321,7 +1330,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 (requiresCheckpoint ? changes.count == 2 && validCheckpoint : changes.count == 1), "usage_claim_changed")
         case .legacyConsent: break
         case let .decision(payload, _):
-            try syncRequire(legacyUsageEnabled &&
+            try syncRequire((legacyUsageEnabled || withdrawing) &&
                 changes.count == 1 && changes.first?["payload"] == payload &&
                 changes.first?["deleted"] == .bool(false), "usage_decision_scope")
             if let handoff = UsageSummaryInput.handoff(payload, owner: current.device) {
@@ -1482,9 +1491,39 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try SyncStore.Pending(collection: collection, body: bytes, plaintext: localWork.encoded())
     }
 
+    package func summaryExplicitlyDisabled() async throws -> Bool {
+        guard let current = context else { return false }
+        return try await store.metadata("usage_enabled/\(current.workspace)/\(current.device)") == .bool(false)
+    }
+
+    // A lost receipt can mean Relay already has the exact head. Drain first;
+    // only retire unsent bytes when the verified chain ends at their parent.
+    private func settleDisabledLegacy(_ pending: SyncStore.Pending) async throws {
+        let body = try SyncJSON.parse(pending.body)
+        let head = try SyncHead(body["head"]!)
+        let current = try await member()
+        try syncRequire(head.scope.workspace == current.workspace && head.scope.owner == current.device, "legacy_scope")
+        try await catchUp()
+        let mark = try await store.usageSummaryReadMark()
+        let verified = try mark.usage[current.device].map { try SyncHead(SyncJSON.parse($0)) }
+        if verified?.checkpoint == head.checkpoint {
+            let records = try body["records"]!.items!.map(SyncRecord.init)
+            try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
+        } else {
+            guard (verified?.number ?? 0) == head.number - 1,
+                  (verified.map { SyncJSON.string($0.checkpoint.hash) } ?? .null) == head.wire["previous"],
+                  mark.usageStates[current.device] != "conflict" else { throw SyncProtocolError("legacy_outcome_pending") }
+            try await store.discardRefused(pending)
+        }
+    }
+
     package func flush(_ collection: String? = nil) async throws {
-        try await settleQuotaWithdrawal()
+        if !Self.usageWithdrawalNetwork { try await settleQuotaWithdrawal() }
         for pending in try await store.pending(collection) {
+            if Self.isLegacyUsagePublication(pending), try await summaryExplicitlyDisabled() {
+                try await settleDisabledLegacy(pending)
+                continue
+            }
             if pending.collection == SyncCollection.usageSummary {
                 do { try await settleUsageAuthorityEnvelope(pending) }
                 catch {
@@ -1535,17 +1574,30 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
         if outcome == .waitingEvidence { throw SyncProtocolError("usage_authority_outcome_pending") }
         if !allowReplay, try await store.discardUnattemptedRetiredPublication(pending, scope: head.scope) { return }
-        guard allowReplay, legacyUsageEnabled, !usageAuthorityReadsPaused else {
-            throw SyncProtocolError("usage_authority_outcome_pending")
-        }
         let work = try SyncJSON.parse(pending.plaintext)
         let operation = work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) ?? .claim
+        let withdrawal = operation == .withdrawal
+        if Self.usageWithdrawalNetwork && !withdrawal && allowReplay {
+            // Only a drained, intact parent permits retiring unrelated work.
+            // Never replay a claim or a batch to free the consent stream.
+            guard device?.active == true, current.pin?.forked == false, !rosterForked, !stoppedWriting,
+                  (verified?.number ?? 0) == head.number - 1,
+                  (verified.map { SyncJSON.string($0.checkpoint.hash) } ?? .null) == head.wire["previous"] else {
+                throw SyncProtocolError("usage_authority_outcome_pending")
+            }
+            if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
+            try await store.discardRefused(pending, reason: .displaced(head))
+            return
+        }
+        guard allowReplay, withdrawal || (legacyUsageEnabled && !usageAuthorityReadsPaused && !Self.usageWithdrawalNetwork) else {
+            throw SyncProtocolError("usage_authority_outcome_pending")
+        }
         let link = try SyncStore.PublicationEnvelope(work, scope: head.scope)
         if work["retry_invalidated"] == .bool(true) || work["claim_retry_invalidated"] == .bool(true) {
             if let link { try await store.invalidateUsagePublicationRetry(pending, link: link) }
             throw SyncStore.UsageSettlementError.retryInvalidated
         }
-        guard legacyUsageEnabled,
+        guard withdrawal || legacyUsageEnabled,
               !stoppedWriting, !rosterForked, current.pin?.forked == false,
               (verified?.number ?? 0) == head.number - 1,
               ((verified?.checkpoint.hash).map(SyncJSON.string) ?? .null) == head.wire["previous"] else {
@@ -1610,7 +1662,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     package func send(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws {
         let policy = quotaPublicationPolicy()
-        try await settleQuotaWithdrawal()
+        if !Self.usageWithdrawalNetwork { try await settleQuotaWithdrawal() }
         if initial.collection == SyncQuotaPublication.collection,
            try await store.pending(initial.collection).first?.body != initial.body {
             throw SyncProtocolError("quota_consent_changed")
@@ -1621,7 +1673,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     @TaskLocal package static var beforeQuotaTransport: (@Sendable () async -> Void)?
 
     private func checkQuotaSendPolicy(_ checked: SyncQuotaPublicationPolicy, hasAmounts: Bool) throws {
-        guard !privacyPaused() || Self.quotaWithdrawalNetwork else { throw CancellationError() }
+        guard !privacyPaused() || Self.quotaWithdrawalNetwork || Self.usageWithdrawalNetwork else { throw CancellationError() }
         let current = quotaPublicationPolicy()
         if !settlingQuotaWithdrawal && (checked != current || hasAmounts && !current.includesAmounts) {
             throw SyncProtocolError("quota_consent_changed")
@@ -1652,10 +1704,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 // cannot hide an earlier request whose result is still unknown.
                 let envelope = pending
                 let policy = priorPolicy
-                let managedUsage = (summary || Self.isLegacyUsagePublication(pending)) && usageAvailability.available
+                let legacy = Self.isLegacyUsagePublication(pending)
+                let withdrawal = summary && Self.isUsageWithdrawal(pending)
+                if Self.usageWithdrawalNetwork && !withdrawal { throw SyncProtocolError("usage_withdrawal_only") }
+                let managedUsage = (summary && !withdrawal || legacy && !Self.restoringLegacyHead) && usageAvailability.available
                 let receipt = try await current.relay.commits(current.workspace, token: current.identity.token,
                     bytes: envelope.body, retry: !summary && !quota, beforeTransport: { [self] in
                         try Task.checkCancellation()
+                        if legacy && !Self.restoringLegacyHead, try await summaryExplicitlyDisabled() {
+                            throw SyncProtocolError("legacy_retired")
+                        }
                         if managedUsage && usagePublicationSuspended { throw CancellationError() }
                         try checkQuotaSendPolicy(policy, hasAmounts: hasAmounts)
                         if unattempted, let work {
@@ -1759,6 +1817,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     protected.rawValue == kind
                 }
         } == true
+    }
+
+    private static func isUsageWithdrawal(_ pending: SyncStore.Pending) -> Bool {
+        guard let work = try? SyncJSON.parse(pending.plaintext),
+              work["operation_kind"] == .string(SyncStore.UsageOperationKind.withdrawal.rawValue),
+              let changes = work["changes"]?.items, changes.count == 1,
+              let payload = changes.first?["payload"] else { return false }
+        return payload["kind"] == .string("usage_summary_consent") && payload["action"] == .string("withdraw")
     }
 
     private static func isLegacyUsagePublication(_ pending: SyncStore.Pending) -> Bool {
