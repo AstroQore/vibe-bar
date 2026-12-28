@@ -253,8 +253,8 @@ public actor DeviceSyncUsageService {
         return cachedForecastActivity
     }
 
-    public func detach() async {
-        await summary?.suspend()
+    public func detach(usageSyncOff: Bool = false) async {
+        await summary?.suspend(usageSyncOff: usageSyncOff)
         await publisher.pause()
         if summary == nil {
             _ = try? await ledger.attachSyncedUsage(nil)

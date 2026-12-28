@@ -1368,7 +1368,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                             self?.invalidateCost()
                         })
                 }
-                else { await usage.detach() }
+                else { await usage.detach(usageSyncOff: !costPaused()) }
                 let totals = try await usage.deviceTotals()
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
                 scheduleUsageRefresh(cost.nextSelectionRefresh)
@@ -1384,7 +1384,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     forecastActivityChanged(activity)
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
-                if !costPaused() { await usageSummary?.signal() }
+                if presentation.preferences.syncUsage && !costPaused() { await usageSummary?.signal() }
             }
             if forced && rangeErrors[.usage] != nil { await usageSummary?.reportRefreshFailure() }
         }

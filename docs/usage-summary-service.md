@@ -50,6 +50,7 @@ Reading the choice does not write a migration record.
   The last value includes unknown coverage and failed verification.
   `incomplete` remains available as the union.
 * Question `kind` distinguishes `waiting`, `conflict` and `confirmAgain`.
+  Use `canAnswerSame` and `canAnswerDifferent` to present only legal choices.
   Conflicting decision tips are resolved using the corresponding
   `keepIfSame` or `keepIfDifferent` digest. Reconfirmation attests the
   existing binding. A negative answer cannot revoke a pinned binding.

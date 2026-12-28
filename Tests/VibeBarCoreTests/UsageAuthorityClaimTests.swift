@@ -1395,6 +1395,11 @@ extension UsageAuthorityClaimTests {
         XCTAssertFalse(view.subjects[subject]?.sharing ?? true)
         let local = try await importer.usageDecisions(now: now)
         XCTAssertEqual(local.subjects.grants[subject]?.status, .waiting)
+        let workspace = try XCTUnwrap(view.subjects[subject]?.legacyWorkspace.flatMap(UUID.init))
+        try await expectProtocolError("usage_sharing_paused") {
+            try await importer.shareLegacyHistory(workspace: workspace, producer: producer, name: "Linux",
+                timeZone: "UTC", enabled: true, now: self.now)
+        }
         let via = producer.uuidString.lowercased()
         let writer = try await importer.legacyForwardingWriter(now: now)
         let recordID = "v1cov/\(subject)"
@@ -1502,9 +1507,16 @@ extension UsageAuthorityClaimTests {
         let conflictQuestion = try XCTUnwrap(questions.first { $0.writer == writer })
         XCTAssertEqual(conflictQuestion.kind, .conflict)
         XCTAssertEqual(conflictQuestion.keepIfSame, bindDigest)
+        XCTAssertTrue(conflictQuestion.canAnswerSame)
+        XCTAssertTrue(conflictQuestion.canAnswerDifferent)
         let resolve = try await nodes[1].prepareUsageDecision(.resolve(subject: subject, keep: bindDigest), now: now)
         XCTAssertEqual(resolve.payload["hour"], bind.payload["hour"])
-        _ = try await nodes[1].commitUsageDecision(resolve)
+        let service = try await service(nodes[1])
+        let answer = await service.answer(conflictQuestion, sameMachine: true)
+        XCTAssertEqual(answer, .completed)
+        let remaining = await service.state.questions
+        XCTAssertTrue(remaining.isEmpty)
+        await service.suspend()
         try await expectProtocolError("usage_decision_changed") { _ = try await nodes[1].commitUsageDecision(resolve) }
         let resolved = try await nodes[1].usageDecisions(now: now)
         XCTAssertFalse(resolved.vias[via]?.conflict ?? true)
@@ -2104,8 +2116,14 @@ extension UsageAuthorityClaimTests {
         }
         let pendingQuestions = try await UsageSummaryService.questions(host.summaryDecisions(now))
         XCTAssertEqual(pendingQuestions.first?.kind, .confirmAgain)
-        let confirmation = try await host.prepareUsageDecision(.reconfirm(subject: subject), now: now)
-        _ = try await host.commitUsageDecision(confirmation)
+        XCTAssertEqual(pendingQuestions.first?.canAnswerSame, true)
+        XCTAssertEqual(pendingQuestions.first?.canAnswerDifferent, false)
+        let service = try await service(host)
+        let answer = await service.answer(try XCTUnwrap(pendingQuestions.first), sameMachine: true)
+        XCTAssertEqual(answer, .completed)
+        let remaining = await service.state.questions
+        XCTAssertTrue(remaining.isEmpty)
+        await service.suspend()
         let restored = try await host.usageDecisions(now: now)
         XCTAssertEqual(restored.vias[via]?.bound, evidence.hour)
         XCTAssertEqual(restored.writers[writer]?.link, "bound")
@@ -2469,6 +2487,17 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(off.preference, .off)
         XCTAssertFalse(off.enabled)
         XCTAssertEqual(off.publisher, leader.publisher)
+        let accepted = try await SyncViewer(engine: nodes[1]).usageSummary()
+        XCTAssertNotNil(accepted?.accepted)
+        await b.suspend(usageSyncOff: true)
+        let muted = await b.state
+        XCTAssertFalse(muted.following)
+        XCTAssertEqual(muted.publisher, leader.publisher)
+        let mutedRead = await nodes[1].readsSharedUsage
+        XCTAssertFalse(mutedRead)
+        _ = await b.refreshMembership()
+        let resumed = await b.state
+        XCTAssertTrue(resumed.following)
         let signed = try await nodes[1].store.writerHeads()
         XCTAssertNil(signed[SyncCollection.usageSummary])
         let canPublish = await nodes[1].legacyUsageEnabled
@@ -2498,6 +2527,10 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(result, .busy)
         await work.value
         var value = SharedUsageState(available: true)
+        value.applyPresence(.asleep)
+        XCTAssertEqual(value.badge, .asleep)
+        value.applyPresence(.stale)
+        XCTAssertEqual(value.badge, .offline)
         for (history, expected) in [("importing", SharedUsageState.History.importing), ("gap", .missing), ("unknown", .unverified)] {
             var row = UsageSummaryState(subject: UPF.subject, requestDetail: "none")
             row.history = history

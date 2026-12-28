@@ -209,7 +209,7 @@ public actor UsageSummaryService {
         return .completed
     }
 
-    public func suspend() async {
+    public func suspend(usageSyncOff: Bool = false) async {
         paused = true
         serial &+= 1
         timer?.cancel()
@@ -222,7 +222,15 @@ public actor UsageSummaryService {
         if failedPublication != nil { failures = 0 }
         failedPublication = nil
         completed = nil
-        emit(.init(available: availability.available))
+        if usageSyncOff {
+            let generation = serial
+            await engine.pauseSummaryAccess()
+            let discovered = try? await engine.discoverSummary(availability, syncUsage: false)
+            guard generation == serial, paused else { return }
+            emit(discovered ?? .init(available: availability.available))
+        } else {
+            emit(.init(available: availability.available))
+        }
     }
 
     /// The host signals this after a pulled or locally published head.
@@ -290,17 +298,19 @@ public actor UsageSummaryService {
         return .failed(code)
     }
 
-    // Automatic readers never enter the claim, forwarding or publication pump.
+    #if DEBUG
     func refreshMembership() async -> Outcome {
         guard availability.available, !disabling else { return .busy }
         paused = false
         return await submit(.automatic)
     }
+    #endif
 
     private func perform(_ request: Request) async throws -> Outcome {
         try Task.checkCancellation()
         let allowed = await syncUsage()
         if case .automatic = request {
+            if !allowed { await engine.pauseSummaryAccess() }
             let optedIn = allowed && !explicitlyOff
             let active = optedIn ? try await engine.restoreSummary(availability) : false
             if !active {
@@ -431,9 +441,11 @@ public actor UsageSummaryService {
                 else { return .failed("usage_decision_changed") }
                 return .completed
             }
+            guard same ? question.canAnswerSame : question.canAnswerDifferent else {
+                return .failed(question.kind == .confirmAgain ? "usage_decision_reconfirm_required" : "usage_decision_resolution")
+            }
             let operation: UsageDecisionOperation
             if question.kind == .confirmAgain {
-                guard same else { return .failed("usage_decision_reconfirm_required") }
                 operation = .reconfirm(subject: question.subject)
             } else if question.kind == .conflict, question.keepIfSame != nil || question.keepIfDifferent != nil {
                 guard let keep = same ? question.keepIfSame : question.keepIfDifferent else {
@@ -657,12 +669,7 @@ public actor UsageSummaryService {
         value.generatedAt = read.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) }
         value.badge = read.status == .current ? .current : .catchingUp
         if owner != local, let owner {
-            switch snapshot.devices[owner] ?? detail?.state ?? .unknown {
-            case .asleep: value.badge = .asleep
-            case .stale, .relayUnreachable: value.badge = .offline
-            case .revoked, .rejected: value.notice = .init(problem: .removed, action: .takeOver)
-            default: break
-            }
+            value.applyPresence(snapshot.devices[owner] ?? detail?.state ?? .unknown)
         }
         var machines: [String: SharedUsageState.Machine] = [:]
         if let remote {
@@ -721,6 +728,14 @@ extension UsageSummaryService {
                 let tips = evidence.tips.sorted().compactMap { valid[$0] }
                 question.keepIfSame = tips.first { $0.writer == writer.id && $0.binding == "bind" }?.digest
                 question.keepIfDifferent = tips.first { $0.writer == writer.id && $0.binding == "reject" }?.digest
+                question.canAnswerSame = question.keepIfSame != nil
+                question.canAnswerDifferent = question.keepIfDifferent != nil
+            } else if kind == .confirmAgain {
+                question.canAnswerDifferent = false
+                question.canAnswerSame = evidence?.awaitingEvidence == true &&
+                    evidence?.contractWriter == writer.id
+            } else if kind == .conflict, evidence?.contractWriter != nil {
+                question.canAnswerSame = false
             }
             return question
         }

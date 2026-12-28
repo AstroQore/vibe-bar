@@ -35,6 +35,8 @@ public struct SharedUsageState: Sendable, Equatable {
         public internal(set) var kind: Kind = .waiting
         public internal(set) var keepIfSame: String?
         public internal(set) var keepIfDifferent: String?
+        public internal(set) var canAnswerSame = true
+        public internal(set) var canAnswerDifferent = true
     }
     public internal(set) var revision: UInt64 = 0
     public let available: Bool
@@ -50,6 +52,15 @@ public struct SharedUsageState: Sendable, Equatable {
     public internal(set) var questions: [Question] = []
     public internal(set) var incomplete: Set<String> = []
     public internal(set) var nextRetry: Date?
+    mutating func applyPresence(_ presence: SyncDeviceState) {
+        switch presence {
+        case .asleep: badge = .asleep
+        case .stale, .relayUnreachable: badge = .offline
+        case .revoked, .rejected: notice = .init(problem: .removed, action: .takeOver)
+        default: break
+        }
+    }
+
     mutating func recordHistory(_ state: UsageSummaryState) {
         let status: History
         if state.history == "importing" { status = .importing }
@@ -121,6 +132,14 @@ extension DeviceSyncEngine {
         usageSummaryScope = (workspace, owner)
         usageAuthorityReadsPaused = false
         try await ensureCurrentCollections()
+    }
+
+    func pauseSummaryAccess() async {
+        usageFollower = nil
+        usageSummaryScope = nil
+        usageClaimRetry = nil
+        publicationPrice = nil
+        await store.closeUsageReadConnections()
     }
 
     func discoverSummary(_ availability: UsageSummaryAvailability, syncUsage: Bool) async throws -> SharedUsageState {
