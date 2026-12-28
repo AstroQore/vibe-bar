@@ -19,6 +19,11 @@ public enum UsageProjection {
     /// subject revisions and handoffs before the calculator applies time
     /// bounds, pricing, aggregation and freezing.
     public static func run(_ input: UsageSummaryInput) -> Result<UsageProjectionResult, UsageProjectionFailure> {
+        run(input, stream: nil)
+    }
+
+    static func run(_ input: UsageSummaryInput, stream: SelectionStream?, prefix: [UsageSummaryDay] = [],
+                    capture: (([UsageSummaryDay]) -> Void)? = nil) -> Result<UsageProjectionResult, UsageProjectionFailure> {
         var seen: Set<String> = []
         var duplicates: [String] = []
         for device in input.devices where !seen.insert(device.id).inserted { duplicates.append(device.id) }
@@ -36,12 +41,14 @@ public enum UsageProjection {
         afterLegacyPricingForTesting?()
         #endif
         do {
-            try context.buildDays()
+            try context.buildDays(stream: stream)
             // The last priced amount is behind us: a table that moved since
             // the entry check would have mixed two price tables (§ 6 step 8).
             guard input.pricing.revision == PricingResolver.activeRevision else {
                 return .failure(.pricingMismatch)
             }
+            for day in prefix { context.computed[day.id] = day }
+            capture?(Array(context.computed.values))
             try context.finalise()
         } catch let failure as UsageProjectionFailure {
             return .failure(failure)
@@ -49,7 +56,9 @@ public enum UsageProjection {
             return .failure(.amountOverflow("unknown"))
         }
         context.buildStates()
-        return .success(context.summarise())
+        var result = context.summarise()
+        result.nextPartialChange = context.nextPartialChange
+        return .success(result)
     }
 }
 
@@ -62,6 +71,7 @@ final class UsageProjectionContext {
 
     let input: Input
     let now: Int64
+    var nextPartialChange: Int64 = .max
     let devices: [String: Input.Device]
     let isGroup: Bool
     var diagnostics: [String] = []
