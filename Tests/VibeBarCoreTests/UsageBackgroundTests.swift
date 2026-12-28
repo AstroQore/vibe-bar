@@ -592,6 +592,14 @@ extension UsageBackgroundTests {
         XCTAssertTrue(model.contains("let exclusive = await engine.readsSharedUsage"))
     }
 
+    func testOverlayLeaveDiscardsPendingPair() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let leave = try XCTUnwrap(model.components(separatedBy: "case .leave:").last?
+            .components(separatedBy: "usageChanged()").first)
+        XCTAssertTrue(leave.contains("pendingUsageTotals = nil"))
+        XCTAssertTrue(leave.contains("requestedSummary = .unavailable"))
+    }
+
     func testManualUsageDoesNotSurviveFailedAttempt() throws {
         let model = try appSource("Controllers/DeviceSyncModel.swift")
         let attempt = try XCTUnwrap(model.components(separatedBy: "let ticket = manualUsage").last?

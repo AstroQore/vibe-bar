@@ -705,6 +705,13 @@ extension DeviceSyncEngine {
                     return AdoptedUsage.ReadAuthority(mark: scan.mark, devices: evidence.devices, closed: scan.closed)
                 }
                 if proof == nil && states.contains(where: { $0.subject.hasPrefix("s-") }) {
+                    // An unstable scan cannot mint a new proof. Reuse the
+                    // existing one only after checking its live authority.
+                    if let priorView, priorView.digest == accepted.manifest.digest,
+                       DeviceSyncUsageService.canKeepAfterRace(priorView),
+                       (try? await stillAuthorizes(priorView, preferences: preferences)) == true {
+                        return priorView
+                    }
                     priorView?.selection?.cache.cancel()
                     try await invalidate()
                     throw UsageAuthoritySnapshotError.changing

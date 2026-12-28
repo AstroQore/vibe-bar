@@ -115,6 +115,12 @@ public actor DeviceSyncUsageService {
         let permitted = await engine.readsSharedUsage
         let following = await engine.usageFollower != nil
         let read = permitted ? try await viewer.usageSummary() : nil
+        if permitted, read == nil || (read?.status == .updating && read?.authorization == nil),
+           let active = await ledger.publishedUsageScope()?.adopted, Self.canKeepAfterRace(active),
+           (try? await engine.stillAuthorizes(active, preferences: preferences)) == true {
+            try Task.checkCancellation()
+            return false
+        }
         var enabled = permitted
         var fallback: SharedUsageState.FallbackReason?
         var localProjection = false
