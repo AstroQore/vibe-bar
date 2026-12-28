@@ -210,6 +210,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var transcriptLoop: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var pendingRefresh = false
+    private var manualRefreshActive = false
     private var stopped = false
     private var privacyMode = false
     private var lastPresence: SyncJSON?
@@ -706,7 +707,24 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             try Task.checkCancellation()
             guard await !engine.pollingTerminated, refreshLoop != nil else { return }
             try await engine.pull()
-            if await engine.legacyUsageEnabled {
+            // Reserve the next refresh before waiting. A pending tick
+            // must not start another merge between the wait and the pull's
+            // forced projection. Keep the ordinary gate-off path unchanged.
+            let exclusive = await engine.legacyUsageEnabled
+            if exclusive { manualRefreshActive = true }
+            defer {
+                if exclusive {
+                    manualRefreshActive = false
+                    if pendingRefresh {
+                        pendingRefresh = false
+                        requestRefresh()
+                    }
+                }
+            }
+            if exclusive {
+                await refreshTask?.value
+                try Task.checkCancellation()
+                guard refreshLoop != nil, !privacyMode, !stopped else { return }
                 oneShotUsage = true
                 manualUsage = UUID()
             }
@@ -1100,7 +1118,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func requestRefresh() {
         guard refreshLoop != nil, !privacyMode, !stopped, presentation.operation != .leaving else { return }
-        if refreshTask != nil { pendingRefresh = true; return }
+        if refreshTask != nil || manualRefreshActive { pendingRefresh = true; return }
         refreshTask = Task { [weak self] in
             guard let self else { return }
             do {

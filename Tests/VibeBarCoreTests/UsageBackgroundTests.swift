@@ -589,3 +589,13 @@ extension UsageBackgroundTests {
         return try String(contentsOf: root.appendingPathComponent("Sources/VibeBarApp/" + name), encoding: .utf8)
     }
 }
+
+extension UsageBackgroundTests {
+    func testManualSyncWaitsForBackgroundRefreshBeforeForcing() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let sync = try XCTUnwrap(model.components(separatedBy: "case .syncNow:").last?
+            .components(separatedBy: "manualUsage = UUID()").first)
+        XCTAssertTrue(sync.contains("await refreshTask?.value"))
+        XCTAssertTrue(model.contains("refreshTask != nil || manualRefreshActive"))
+    }
+}
