@@ -67,6 +67,16 @@ final class SharedUsageEndToEndTests: XCTestCase {
         }
     }
 
+    private var relay: LocalDeviceSyncRelay?
+    private var retries: [String] = []
+
+    private func relayAnswers() async -> Bool {
+        guard let port = relay?.port, let url = URL(string: "http://127.0.0.1:\(port)/health") else { return true }
+        let response = try? await URLSession(configuration: .ephemeral)
+            .data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)).1
+        return (response as? HTTPURLResponse)?.statusCode == 200
+    }
+
     private func wait(_ what: String, _ macs: [Mac], timeout: TimeInterval = 120, file: StaticString = #filePath, line: UInt = #line,
                       until done: () -> Bool) async throws {
         let end = Date().addingTimeInterval(timeout)
@@ -76,7 +86,21 @@ final class SharedUsageEndToEndTests: XCTestCase {
                 XCTFail("\(what)\n" + states.joined(separator: "\n"), file: file, line: line)
                 throw SyncProtocolError("test_timeout")
             }
-            for mac in macs { await mac.sync(file: file, line: line) }
+            for mac in macs {
+                await mac.sync(file: file, line: line)
+                // The service waits minutes after a failed publication. The
+                // row offers a retry; take it, as a person would.
+                guard mac.surface?.notice?.action == .run(.retry) else { continue }
+                retries.append("\(what): \(mac.name) \(String(describing: mac.model.presentation.sharedUsage.notice?.problem))")
+                if !(await relayAnswers()) {
+                    // The test Relay can stop answering. The app has to live
+                    // through that too.
+                    retries.append("\(what): the Relay did not answer and was restarted")
+                    relay?.kill()
+                    try relay?.start()
+                }
+                await press(.retry, on: mac)
+            }
         }
         print("E2E \(what): " + macs.map { mac in
             let shown = mac.headline.map { String(format: "$%.4f", $0) } ?? "unreadable"
@@ -101,7 +125,11 @@ final class SharedUsageEndToEndTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let relay = try LocalDeviceSyncRelay(root: root)
         try relay.start()
-        defer { relay.kill() }
+        self.relay = relay
+        defer {
+            relay.kill()
+            print("E2E retries: \(retries)")
+        }
         defer { PricingResolver.forgetCachedStateForTests() }
 
         // Three Macs in one group, each with its own cost.

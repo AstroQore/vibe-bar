@@ -250,6 +250,33 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertNotEqual(same.title, Unified.Price.title)
     }
 
+    func testARetryStaysUntilItIsMoot() {
+        func moot(_ operation: SharedUsageOperation, _ reason: SharedUsageRefusal = .busy, in state: SharedUsageState,
+                  hasUsage: Bool = true) -> Bool {
+            SharedUsageActivity.Failure(operation, reason).isMoot(in: state, hasUsage: hasUsage)
+        }
+        var later = state(.catchingUp)
+        later.generatedAt = now
+        XCTAssertFalse(moot(.takeOver, in: later), "a newer total is not the answer to it")
+        XCTAssertTrue(moot(.takeOver, in: state(here: true)))
+        XCTAssertTrue(moot(.takeOver, in: state(enabled: false)))
+        XCTAssertFalse(moot(.enable, in: state(enabled: false)))
+        XCTAssertTrue(moot(.enable, in: later))
+        XCTAssertFalse(moot(.disable, in: later))
+        XCTAssertFalse(moot(.retry, in: state(.failed, .init(problem: .failure("x"), action: .retry))))
+        XCTAssertTrue(moot(.retry, in: later))
+        let target = machine(importer: "local", .localOnly), on = machine(importer: "local", .sharing)
+        XCTAssertFalse(moot(.share(target), in: state(machines: [target])))
+        XCTAssertTrue(moot(.share(target), in: state(machines: [on])))
+        XCTAssertFalse(moot(.stopSharing(on), in: state(machines: [on])))
+        XCTAssertTrue(moot(.stopSharing(on), in: state(machines: [target])))
+        let question = SharedUsageState.Question(subject: "s", writer: "w", from: 0)
+        XCTAssertFalse(moot(.answer(question, sameMachine: true), in: state(here: true, questions: [question])))
+        XCTAssertTrue(moot(.answer(question, sameMachine: true), in: later))
+        XCTAssertFalse(moot(.enable, .needsUsage, in: later, hasUsage: false))
+        XCTAssertTrue(moot(.enable, .needsUsage, in: state(enabled: false)))
+    }
+
     func testStepsNeverLoseAClick() {
         let mine = state(here: true), theirs = state()
         func step(_ result: SharedUsageResult, _ operation: SharedUsageOperation, _ state: SharedUsageState) -> SharedUsageStep {

@@ -178,6 +178,21 @@ public struct SharedUsageActivity: Sendable, Equatable {
             }
         }
 
+        /// Whether what was asked for came about anyway, or no longer
+        /// applies. Any other news leaves the retry where it is.
+        public func isMoot(in state: SharedUsageState, hasUsage: Bool) -> Bool {
+            if reason == .needsUsage { return hasUsage }
+            return switch operation {
+            case .enable: state.enabled
+            case .disable: !state.enabled
+            case .takeOver, .recount, .confirm: state.isPublisher || !state.enabled
+            case .retry: state.notice == nil
+            case let .share(machine): state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
+            case let .stopSharing(machine): !state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
+            case let .answer(question, _): !state.questions.contains(question)
+            }
+        }
+
         /// Finishing the withdrawal is what lets a paused share start again.
         public var stopsSharing: Bool { reason == .paused }
         public var canRetry: Bool { reason != .needsUsage && !stopsSharing }
@@ -455,6 +470,14 @@ extension SharedUsageState.Machine {
                                                   producer: machine.producerID.uuidString.lowercased()),
                   workspace: machine.workspaceID, producer: machine.producerID, name: machine.alias,
                   importer: nil, sharing: .localOnly)
+    }
+}
+
+public extension SyncProtocolError {
+    /// A reader's answer that the group's figures cannot be shown for a range.
+    var isUnreadableUsageHistory: Bool {
+        ["usage_waiting_for_republication", "usage_custom_history_expired",
+         "usage_history_unrecoverable", "usage_summary_unavailable"].contains(code)
     }
 }
 

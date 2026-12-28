@@ -80,10 +80,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if items.count != attentionCount { attentionCount = items.count }
         if let publisher = sharedSurface?.publisher { lastSharedPublisher = publisher }
         let shared = SharedUsageSurface(presentation, names: names, lastPublisher: lastSharedPublisher)
-        if shared != sharedSurface {
-            sharedSurface = shared
-            // A new state outdates what failed before it.
-            if sharedActivity.running == nil, sharedActivity.failed != nil { setSharedActivity(.init()) }
+        if shared != sharedSurface { sharedSurface = shared }
+        if let failed = sharedActivity.failed,
+           failed.isMoot(in: presentation.sharedUsage, hasUsage: presentation.preferences.syncUsage) {
+            setSharedActivity(.init())
         }
         // Pausing, leaving or stopping hides the surface, and the service
         // has dropped its question by then.
@@ -1483,9 +1483,16 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     usageChanged()
                 }
                 if presentation.preferences.syncQuota && presentation.preferences.syncUsage {
-                    let activity = try await usage.quotaForecastActivity()
-                    try Task.checkCancellation()
-                    forecastActivityChanged(activity)
+                    do {
+                        let activity = try await usage.quotaForecastActivity()
+                        try Task.checkCancellation()
+                        forecastActivityChanged(activity)
+                    } catch let error as SyncProtocolError where error.isUnreadableUsageHistory {
+                        // The group's totals wait for a new publication, or
+                        // part of their history is gone. That is no failure
+                        // to sync, and stopping here would keep this Mac's
+                        // own part, the publication among it, from going out.
+                    }
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
                 if presentation.preferences.syncUsage && !costPaused() { await usageSummary?.signal() }
