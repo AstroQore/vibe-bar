@@ -761,6 +761,10 @@ A phone joins with `SyncJoinRole.viewer`: the roster records a `source`
 entry with `SyncJoinRole.viewerGrants`, so the roster wire and Relay are
 unchanged. After a change to the kit, also build it for iOS:
 `xcodebuild -scheme VibeBarSyncKit -destination 'generic/platform=iOS' build`.
+**Shared usage trial rollback.** Once any Mac has tried shared totals,
+every rollback build must include #630. Preserve retirement and withdrawal
+handling even when the feature is unavailable.
+
 `SyncStore` writes under `VibeBarLocalStore` in `sync/sync.sqlite3`.
 Stage feed pages and advance their opaque cursor in one transaction.
 Advance visible records only after a drained page verifies the head and

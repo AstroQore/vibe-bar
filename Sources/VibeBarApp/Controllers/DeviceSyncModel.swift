@@ -241,6 +241,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let localCost: () -> DeviceSyncLocalCost?
     private let selectedProbes: () -> Set<String>
     private let privacyPauseChanged: (Bool) -> Void
+    private let usageConsentChanged: (Bool) -> Void
     private let quotaConsentChanged: (Bool) -> Void
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
@@ -365,6 +366,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
          privacyPauseChanged: @escaping (Bool) -> Void = { _ in },
+         usageConsentChanged: @escaping (Bool) -> Void = { _ in },
          quotaConsentChanged: @escaping (Bool) -> Void = { _ in },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
@@ -400,6 +402,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.localCost = localCost
         self.selectedProbes = selectedProbes
         self.privacyPauseChanged = privacyPauseChanged
+        self.usageConsentChanged = usageConsentChanged
         self.quotaConsentChanged = quotaConsentChanged
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
@@ -432,7 +435,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let prior = presentation.sharedUsage
         guard prior != value else { return }
         presentation.sharedUsage = value
-        if refreshIfNeeded && (prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
+        if refreshIfNeeded && (prior.basis != value.basis || prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
             prior.machines != value.machines || prior.publisher != value.publisher) {
             requestRefresh()
         }
@@ -509,6 +512,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let previousPreferences = presentation.preferences
             let costScopeChanged = preferences.excludedCostDevices != presentation.preferences.excludedCostDevices
                 || preferences.excludedLegacyDevices != presentation.preferences.excludedLegacyDevices
+            usageConsentChanged(preferences.syncUsage)
             quotaConsentChanged(preferences.includeQuotaAmounts)
             presentation.preferences = preferences
             if previousPreferences.quotaAmountsConsent != preferences.quotaAmountsConsent {

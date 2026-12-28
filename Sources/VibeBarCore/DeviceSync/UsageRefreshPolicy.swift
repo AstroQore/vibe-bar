@@ -16,8 +16,9 @@ enum UsageRefreshPolicy {
 
     // 1 part work to 19 parts rest, capped so long legacy scans do
     // not suppress an active page indefinitely.
+    static let maximumRest = Duration.seconds(600)
     static func rest(after elapsed: Duration) -> Duration {
-        min(.seconds(600), max(.seconds(1), elapsed * 19))
+        min(maximumRest, max(.seconds(1), elapsed * 19))
     }
 }
 
@@ -44,5 +45,54 @@ extension AdoptedUsage.SelectionInput {
             && input.devices.map(\.revoked) == old.input.devices.map(\.revoked)
             && input.devices.map(\.marker) == old.input.devices.map(\.marker)
             && input.devices.map(\.timeZone) == old.input.devices.map(\.timeZone)
+    }
+}
+
+
+/// Track an uncovered input, never the age of an idle manifest.
+struct UsageFollowPolicy {
+    struct Decision {
+        let basis: SharedUsageState.Basis
+        let reason: SharedUsageState.FallbackReason?
+        let behind: Bool
+    }
+
+    // Two maximum rest windows allow one coalesced publication and one retry.
+    static let grace = 2 * (UsageRefreshPolicy.maximumRest / .seconds(1))
+    static let stable: TimeInterval = 60
+    private var member: String?
+    private var firstBehind: Date?
+    private var firstCovered: Date?
+    private var fallback: SharedUsageState.FallbackReason?
+
+    mutating func evaluate(device: String, following: Bool, now: Date, behind: Bool,
+                           status: SyncUsageSummary.ReadResult.Status?, accepted: Bool) -> Decision {
+        if member != device || !following {
+            self = Self()
+            member = device
+        }
+        guard following else {
+            let shared = accepted || status == .recoveryRequired
+            return .init(basis: shared ? .shared : .local, reason: nil, behind: behind)
+        }
+        if !accepted || status == .waitingForEvidence || status == .recoveryRequired ||
+            status == .authorityConflict || status == .unsupportedVersion || status == .stopped {
+            fallback = status == .recoveryRequired ? .recoveryRequired : .missingEvidence
+            firstCovered = nil
+        } else if behind {
+            firstCovered = nil
+            firstBehind = min(firstBehind ?? now, now)
+            if let firstBehind, now.timeIntervalSince(firstBehind) >= Self.grace { fallback = .newerUsage }
+        } else {
+            firstBehind = nil
+            if fallback != nil {
+                firstCovered = min(firstCovered ?? now, now)
+                if let firstCovered, now.timeIntervalSince(firstCovered) >= Self.stable {
+                    fallback = nil
+                    self.firstCovered = nil
+                }
+            }
+        }
+        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: behind)
     }
 }

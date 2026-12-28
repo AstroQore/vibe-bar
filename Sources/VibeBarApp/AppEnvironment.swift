@@ -40,13 +40,17 @@ final class AppEnvironment: ObservableObject {
                 previewSessions: DeviceSyncDemo.sessionPreview,
                 sharedActivity: DeviceSyncDemo.sharedActivity)
         }
+        let usageAllowed = Mutex(preferences.syncUsage)
         let quotaAmountsAllowed = Mutex(preferences.includeQuotaAmounts)
         let privacyPaused = Mutex(settingsStore.settings.costData.privacyModeEnabled ||
                                   settingsStore.costPrivacyRecovery != .inactive)
-        let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
+        let availability = UsageSummaryAvailability.production
+        let engine = DeviceSyncEngine(usageAvailability: availability,
+                                      usageSyncAllowed: { usageAllowed.withLock { $0 } },
+                                      allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
                                       privacyPaused: { privacyPaused.withLock { $0 } })
         let usage = usageLedger.map {
-            DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true,
+            DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true, availability: availability,
                 syncUsage: { [weak settingsStore] in settingsStore?.settings.deviceSync.syncUsage == true })
         }
         let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
@@ -82,6 +86,7 @@ final class AppEnvironment: ObservableObject {
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             privacyPauseChanged: { paused in privacyPaused.withLock { $0 = paused } },
+            usageConsentChanged: { allowed in usageAllowed.withLock { $0 = allowed } },
             quotaConsentChanged: { allowed in quotaAmountsAllowed.withLock { $0 = allowed } },
             writePreferences: { [weak self] preferences in
                 guard let store = self?.settingsStore else { return }
