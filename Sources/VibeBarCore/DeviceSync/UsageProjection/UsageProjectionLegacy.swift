@@ -74,6 +74,7 @@ extension UsageProjectionContext {
     /// facts contribute. A subject outside a custom selection is still
     /// reported, but its overflows are not noted: no record holds it.
     func classifyLegacy(_ reader: UsageAuthorityFactReader?) throws {
+        var frozen: [String: Bool] = [:]
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id], subject.sharing, let zone = subject.zone,
                   !subject.facts.isEmpty || trustedCoverage(subject) != nil else { continue }
@@ -122,9 +123,13 @@ extension UsageProjectionContext {
                         if micros == nil { acc.add(\.unpriced, tokens) }
                         if let via = subject.via { acc.handoffs.formUnion(vias[via]?.applied ?? []) }
                         if isGroup {
-                            acc.legacy[id, default: [:]][fact.lid] = fact.hash
+                            // Only final days consume per-ID fingerprints in finalise().
+                            // Verify every ID in the stream, releasing open-day IDs immediately.
+                            let retain = frozen[day] ?? UsageProjection.isFinal(day, retention: UsageProjection.retention(now))
+                            frozen[day] = retain
+                            if retain { acc.legacy[id, default: [:]][fact.lid] = fact.hash }
                             add(.init(subject: id, fact: fact, tool: tool, tokens: tokens, micros: micros, day: day),
-                                to: &legacyDevices[id, default: [:]][key, default: .init()])
+                                to: &legacyDevices[id, default: [:]][key, default: .init()], retainID: retain)
                         }
                         legacyTotals[key] = acc
                         legacyUsed[id, default: []].insert(key)

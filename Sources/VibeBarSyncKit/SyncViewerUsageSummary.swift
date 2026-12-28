@@ -72,7 +72,7 @@ extension SyncViewer {
     /// unified statistics. Reading neither registers collections nor sends
     /// anything to the Relay.
     public func usageSummary() async throws -> SyncUsageSummary.ReadResult? {
-        guard await engine.legacyUsageEnabled else { return nil }
+        guard await engine.readsSharedUsage else { return nil }
         return try await readUsageSummary(afterScan: {})
     }
 

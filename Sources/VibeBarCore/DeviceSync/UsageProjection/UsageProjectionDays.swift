@@ -212,6 +212,7 @@ extension UsageProjectionContext {
             // Reduce per-device winners before recycling the event buffers.
             if isGroup && !arrays {
                 for (id, copies) in Dictionary(grouping: writerCopies, by: \.subject) {
+                    guard legacy[id] != nil || (writers[id]?.subject == id && writers[id]?.held == false) else { continue }
                     for copy in Self.best(copies) {
                         addDevice(copy, to: &deviceDays[id, default: [:]][key(copy.event.tool, copy.day), default: .init()])
                     }
@@ -587,14 +588,14 @@ extension UsageProjectionContext {
             && (acc.ledgerNull || (0...limit).contains(acc.ledger)) && acc.unpriced >= 0 && acc.unpriced <= acc.tokens
     }
 
-    func add(_ fact: CountedFact, to acc: inout Accumulator) {
+    func add(_ fact: CountedFact, to acc: inout Accumulator, retainID: Bool = true) {
         acc.add(\.tokens, fact.tokens)
         acc.addLedger(fact.tokens)
         acc.add(\.micros, fact.micros ?? 0)
         if fact.micros == nil { acc.add(\.unpriced, fact.tokens) }
         if let model = fact.fact.m { acc.model(model, fact.tokens, fact.micros ?? 0) }
         acc.sources.insert("legacy_hour")
-        acc.legacy[fact.subject, default: [:]][fact.fact.lid] = fact.fact.hash
+        if retainID { acc.legacy[fact.subject, default: [:]][fact.fact.lid] = fact.fact.hash }
         if let via = legacy[fact.subject]?.via { acc.handoffs.formUnion(vias[via]?.applied ?? []) }
     }
 

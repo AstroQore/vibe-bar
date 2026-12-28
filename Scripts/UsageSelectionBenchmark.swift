@@ -56,7 +56,7 @@ import Foundation
                 try await seed(store)
                 return
             }
-            if scenario == "legacy" {
+            if (scenario == "legacy" || scenario == "publishLegacy") {
                 var coverage = UPF.coverage([], count: Int64(count),
                     digest: try String(contentsOf: root.appendingPathComponent("digest"), encoding: .utf8))
                 coverage.firstT = start
@@ -96,10 +96,10 @@ import Foundation
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: String(iteration), legacyGeneration: nil, retentionStart: nil, devices: [:]))
             if scenario != "array" { try await load(store, selection: &selection) }
-            if scenario == "publish" || scenario == "takeover" {
+            if (scenario == "publish" || scenario == "publishLegacy") || scenario == "takeover" {
                 let stream = selection.stream!
                 let results: [UsageProjectionResult]
-                if scenario == "publish" {
+                if (scenario == "publish" || scenario == "publishLegacy") {
                     results = [try UsageProjection.calculate(selection.input, stream: stream)]
                 } else {
                     let table = PricingResolver.active
@@ -119,7 +119,7 @@ import Foundation
                 let elapsed = begin.duration(to: .now)
                 precondition(results.allSatisfy { !$0.days.isEmpty })
                 print("\(scenario) days=\(days) time=\(elapsed) delta_bytes=\(peak() - baseline) rows=\(results.map { $0.days.count })")
-                if scenario == "publish" {
+                if (scenario == "publish" || scenario == "publishLegacy") {
                     let result = results[0]
                     let key = UsageProjectorRunKey(workspace: UPF.workspace, device: UPF.macA, claimDigest: UPF.claimA)
                     let manifest: SyncJSON = .object(["schema": .int(1), "id": .string("manifest"),
@@ -137,12 +137,15 @@ import Foundation
                     try await store.setMetadata("configuration", .object(["workspace": .string(key.workspace), "device": .string(key.device)]))
                     try await store.installUsagePublicationPlan(plan, fingerprints: .init(targetManifestDigest: plan.manifestDigest,
                         fingerprints: result.fingerprints, scopeSnapshots: result.scopeSnapshots))
+                    if scenario == "publishLegacy" {
+                        precondition(result.fingerprints.values.contains { !$0.legacy.isEmpty })
+                    }
                     print("publish-through-journal time=\(begin.duration(to: .now)) delta_bytes=\(peak() - baseline)")
                 }
                 return
             }
             var subjects = Set(owners)
-            if scenario == "legacy" { subjects.insert(UPF.subject) }
+            if (scenario == "legacy" || scenario == "publishLegacy") { subjects.insert(UPF.subject) }
             let results = try selection.projections(group: subjects, cards: scenario == "early" ? [UPF.macA] : [])
             let result = results[subjects]!
             if scenario == "early" {
@@ -162,7 +165,7 @@ import Foundation
             print(scenario, days, iteration, elapsed, "delta", peak() - baseline, "tokens", total, "rows", result.days.count)
             let retained = Set(result.days.map(\.day)).count
             precondition(retained + result.expiredDays.count == days)
-            precondition(total == Int64(retained * (scenario == "legacy" ? 2000 : 1000) + iteration))
+            precondition(total == Int64(retained * ((scenario == "legacy" || scenario == "publishLegacy") ? 2000 : 1000) + iteration))
             await store.closeUsageReadConnections()
         }
         if hour { print("HOUR", scenario, days, "runs", runs, "cpu", cpu) }
@@ -199,7 +202,7 @@ extension SelectionBenchmark {
                         1,0,0,0,0,1,0,date(t,'unixepoch'),1 FROM data
                     """, [.int(Int64(count)), .int(start), .text(owner), .int(writer ? 1 : 0)])
             }
-            if scenario == "legacy" {
+            if (scenario == "legacy" || scenario == "publishLegacy") {
                 var fields = Data()
                 for i in 0..<count {
                     let t = start + Int64(i / 1000 * 86400 + i % 1000 * 60)
@@ -231,7 +234,7 @@ extension SelectionBenchmark {
             }
             selection.input.full[owner] = data
         }
-        if scenario == "legacy" {
+        if (scenario == "legacy" || scenario == "publishLegacy") {
             selection.input = try await reader.materialize(selection.input, heads: [], streaming: true)
             precondition(selection.input.legacyFeeds.first?.facts.isEmpty == true)
         }

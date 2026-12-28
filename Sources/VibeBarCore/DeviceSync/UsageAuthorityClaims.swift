@@ -16,6 +16,7 @@ struct UsageAuthorityClaimPlan: Sendable {
         let previous: UsageSummaryInput.Pricing
         let proposed: UsageSummaryInput.Pricing
         let difference: UsageAuthorityPriceDifference?
+        var waitingOwner: String?
     }
 
     let key: UsageProjectorRunKey
@@ -87,7 +88,7 @@ extension DeviceSyncEngine {
     /// Preparation is an local preview, and pins evidence without
     /// adopting a new result. A preview alone never creates a claim.
     func prepareUsageClaim(
-        now: Int64, pricing: UsageSummaryInput.Pricing? = nil,
+        now: Int64, pricing: UsageSummaryInput.Pricing? = nil, allowPartialPrice: Bool = false,
         priceDifference: (UsageAuthoritySnapshot, SyncUsageSummary.PublishedResult) async throws -> UsageAuthorityPriceDifference? = { _, _ in nil }
     ) async throws
         -> UsageAuthorityClaimDecision {
@@ -108,10 +109,11 @@ extension DeviceSyncEngine {
                 let history = VibeBarLocalStore.usageAuthorityPriceHistory(
                     in: database.deletingLastPathComponent().deletingLastPathComponent())
                 let result = try await planUsageClaim(current: current, snapshot: snapshot, now: now, pricing: pricing,
-                                                      priceGeneration: livePrice?.generation, priceDifference: { snapshot, predecessor in
+                                                      priceGeneration: livePrice?.generation, allowPartial: allowPartialPrice && livePrice != nil,
+                                                      priceDifference: { snapshot, predecessor, partial in
                     if let livePrice {
                         return try await UsageAuthorityPriceComparison.report(snapshot: snapshot, predecessor: predecessor,
-                            proposed: livePrice.pricing, table: livePrice.table, history: history)
+                            proposed: livePrice.pricing, table: livePrice.table, history: history, partial: partial)
                     }
                     return try await priceDifference(snapshot, predecessor)
                 })
@@ -128,8 +130,8 @@ extension DeviceSyncEngine {
     }
 
     private func planUsageClaim(current: Context, snapshot: UsageAuthoritySnapshot, now: Int64,
-                                pricing: UsageSummaryInput.Pricing, priceGeneration: UInt64?,
-                                priceDifference: (UsageAuthoritySnapshot, SyncUsageSummary.PublishedResult) async throws
+                                pricing: UsageSummaryInput.Pricing, priceGeneration: UInt64?, allowPartial: Bool,
+                                priceDifference: (UsageAuthoritySnapshot, SyncUsageSummary.PublishedResult, Bool) async throws
                                     -> UsageAuthorityPriceDifference?) async throws -> UsageAuthorityClaimDecision {
         if let owner = try Self.unreadyUsageSummaryOwner(in: snapshot.roster, mark: snapshot.mark) {
             return .waitingForSummary(owner: owner)
@@ -232,10 +234,13 @@ extension DeviceSyncEngine {
         var priceChange: UsageAuthorityClaimPlan.PriceChange?
         if let predecessor, let manifest,
            manifest.pricingRevision != pricing.revision || manifest.pricingDigest != pricing.digest {
-            if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
-            let difference = try await priceDifference(snapshot, predecessor)
+            let missing = unreadyPriceOwner()?.id
+            if let missing, !allowPartial || snapshot.mark.usageStates.values.contains("conflict") {
+                return .waitingForPriceInput(owner: missing)
+            }
+            let difference = try await priceDifference(snapshot, predecessor, missing != nil)
             priceChange = .init(previous: .init(revision: manifest.pricingRevision, digest: manifest.pricingDigest),
-                                proposed: pricing, difference: difference)
+                                proposed: pricing, difference: difference, waitingOwner: missing)
         }
         let plan = UsageAuthorityClaimPlan(
             key: .init(workspace: current.workspace, device: current.device, claimDigest: claim.digest),

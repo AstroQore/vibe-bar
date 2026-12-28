@@ -600,7 +600,7 @@ extension DeviceSyncEngine {
                           reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false,
                           computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
                           invalidate: @Sendable () async throws -> Void = {}) async throws -> AdoptedUsage? {
-        guard legacyUsageEnabled, let workspace = context?.workspace else { return nil }
+        guard readsSharedUsage, let workspace = context?.workspace else { return nil }
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
         guard read?.accepted?.manifest.digest == cached?.manifest.digest || read == nil else {
             throw UsageAuthoritySnapshotError.changing
@@ -647,7 +647,7 @@ extension DeviceSyncEngine {
             // may have advanced its head before the local index catches up.
             if preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
                (error as? UsageAuthoritySnapshotError)?.allowsPublishedFallback != false,
-               legacyUsageEnabled, context?.workspace == workspace,
+               readsSharedUsage, context?.workspace == workspace,
                let current = context, current.configuration.phase == .member,
                let pin = current.pin, !pin.forked, pin.latest?.devices[current.device]?.active == true,
                try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
@@ -663,7 +663,7 @@ extension DeviceSyncEngine {
         if let previous, !previous.refreshing, let selection, previous.selection?.cache === selection.cache,
            previous.hidden == hidden, !previous.unavailable,
            previous.excludedCostDevices == preferences.excludedCostDevices {
-            guard legacyUsageEnabled, context?.workspace == workspace,
+            guard readsSharedUsage, context?.workspace == workspace,
                   try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
                   try await store.closedUsageGrants(workspace: workspace) == closed else {
                 throw UsageAuthoritySnapshotError.changing
@@ -690,7 +690,7 @@ extension DeviceSyncEngine {
         if compatible, let previous, let source = selection, let old = previous.selection {
             if source.cache !== old.cache { source.cache.inherit(old.cache) }
             if custom && !force && (!previous.refreshing || !demand || (previous.refreshAt ?? .now) > .now) {
-                guard legacyUsageEnabled, context?.workspace == workspace,
+                guard readsSharedUsage, context?.workspace == workspace,
                       try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
                       try await store.closedUsageGrants(workspace: workspace) == closed else {
                     try await invalidate()
@@ -712,7 +712,7 @@ extension DeviceSyncEngine {
         var adopted = try await UsageSelectionWorker.shared.adopt(selection, members: members, digest: digest,
             states: states, days: days, hidden: hidden, status: status, loss: loss, preferences: preferences, computing: computing)
         try Task.checkCancellation()
-        guard legacyUsageEnabled, context?.workspace == workspace,
+        guard readsSharedUsage, context?.workspace == workspace,
               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
               try await store.closedUsageGrants(workspace: workspace) == closed else {
             throw UsageAuthoritySnapshotError.changing
@@ -727,7 +727,7 @@ extension DeviceSyncEngine {
     private func selectionInput(excludingEarly: Set<String>, now: Date,
                                 manifest: String, acceptedDays: [UsageSummaryDay], closed: Set<String>,
                                 previous: AdoptedUsage.SelectionInput?, sameManifest: Bool) async throws -> AdoptedUsage.SelectionInput {
-        guard legacyUsageEnabled else { throw UsageAuthoritySnapshotError.notMember }
+        guard readsSharedUsage else { throw UsageAuthoritySnapshotError.notMember }
         let timestamp = Int64(now.timeIntervalSince1970)
         if sameManifest, let previous, previous.excludingEarly == excludingEarly,
            previous.input.closedGrants == closed, previous.input.pricing.revision == PricingResolver.activeRevision,

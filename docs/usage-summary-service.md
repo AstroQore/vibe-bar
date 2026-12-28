@@ -13,7 +13,7 @@ No getter scans the store or opens a connection.
 
 | Command | Meaning |
 | --- | --- |
-| `enable()` | Opt in on this full Mac. Follow an existing authority, or prepare an initial claim after draining evidence. |
+| `enable()` | Requires usage sync. Opt in on this full Mac. Follow an existing authority, or prepare an initial claim after draining evidence. |
 | `disable()` | Cancel local work and detach the adopted view. Keep the group claim, history and other readers intact. |
 | `takeOver()` | Explicitly request the next term. |
 | `recount()` | Explicit calculation or recovery using current evidence. |
@@ -24,11 +24,54 @@ No getter scans the store or opens a connection.
 | `answer(_:sameMachine:)` | Pass the question from the state unchanged. Only the current projector can answer. |
 
 All result-bearing commands are asynchronous and return `SharedUsageResult`.
+Only `busy` means the service did not accept the command. Wait for the
+current operation to finish before offering another attempt. For
+`catchingUp`, observe updates instead of submitting the command again.
+
+## Local choice and automatic reading
+
+`preference` is one of `automatic`, `on` and `off`. The existing
+membership-specific `usage_enabled` metadata keeps true and false intact.
+A missing key means automatic. An old installation that erased its key
+on disable left no evidence distinguishing that choice from first use.
+Reading the choice does not write a migration record.
+
+* `enabled` describes the effective shared view. `following` identifies
+  an automatic reader. It requires usage sync and a current active peer
+  authority. It cannot register the collection, sign a claim, publish
+  totals or forward Linux history. Explicitly enable before taking over.
+* `publisher` and `publisherName` identify the group authority even
+  when this Mac has opted out. Use the identifier if no name is known.
+  Removal ends automatic reading and returns to local calculation.
+  Route the automatic reader’s `enable` notice action to explicit opt-in.
+  A Mac that explicitly opted out gets no prompt on removal. Only an opted-in
+  member gets a takeover action. Retry on a follower pulls fresh evidence
+  and repeats the read without changing consent. Manual refresh and MCP
+  demand use read permission independently of write permission.
+* Badge `asleep` reflects the existing sleeping device state. `offline`
+  reflects stale or unreachable peers. A sleeping marker can outlast
+  the freshness window, so avoid implying a specific elapsed time.
+* `history[subject]` distinguishes `importing`, `missing` and `unverified`.
+  The last value includes unknown coverage and failed verification.
+  `incomplete` remains available as the union.
+* Question `kind` distinguishes `waiting`, `conflict` and `confirmAgain`.
+  Use `canAnswerSame` and `canAnswerDifferent` to present only legal choices.
+  Conflicting decision tips are resolved using the corresponding
+  `keepIfSame` or `keepIfDifferent` digest. Reconfirmation attests the
+  existing binding. A negative answer cannot revoke a pinned binding.
+  Offer confirmation or defer it. Reopening a paused grant requires a
+  verified withdrawal. Otherwise surface `usage_sharing_paused`.
+
 Currency is signed micro-USD. Dates named `from` in a price report and
 `through` in recovery are calendar labels. The question's `from` is a
 Unix second. The manifest's `generatedAt` is a Unix second converted to
 a Foundation Date on the presentation. Keep stale totals visible with
 their original generation date. Missing price attribution is unknown.
+For an explicit takeover with incomplete usage, `waitingForPriceInput`
+identifies the first missing device. Show the available totals with
+`Price.partial` and a nil price effect. The user may wait or confirm the
+preview. A conflicting input or a missing required checkpoint still
+blocks takeover. An input change invalidates the pending approval.
 A price approval may return a second, separate loss confirmation.
 Do not reuse a confirmation after its evidence has changed.
 
@@ -42,7 +85,7 @@ copy. The command cannot repair a contradictory signed history.
 * A routine price update on the same term uses the current resolved price
   table. Existing final records go through the original freeze rules.
   On takeover compare the open-day results and any known price-only
-  effect. Equal totals and a proven zero effect require no prompt.
+  effect. A nonzero effect on any day requires confirmation even when totals agree.
   If the previous table is unavailable, differing totals require a
   result-only prompt. The claim still checks its input mark, local
   evidence and price generation before signing.
@@ -52,7 +95,15 @@ copy. The command cannot repair a contradictory signed history.
   only. A losing proposal cannot replace the selected importer.
 * The scheduler coalesces signals, spaces updates by the existing
   19-times-duration rest rule and resumes refused storage work with a
-  30, 60, 120, 240, 480 second budget. Manual retry is separate.
+  30, 60, 120, 240, 480 second budget. New evidence can reopen an
+  exhausted budget after cooldown. Manual retry is separate.
+* An unavailable release preserves the local preference, closes interrupted
+  staging with deletions only and keeps consent withdrawal available.
+  The sync store retains retired head hashes with record identifiers and
+  a repair descriptor until the writer advances. If a matching retired
+  envelope arrives late, the verified feed restores its records. Other
+  signed conflicts still stop the writer. Suspension gives network
+  withdrawal 250 ms to finish before leaving it to the serialized tail.
 * The scope is local to the workspace and device. A pending signed
   envelope must settle against the verified head. Cancellation cannot
   undo bytes already accepted by the relay. Do not delete the journal

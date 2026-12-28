@@ -1432,6 +1432,7 @@ public actor SyncStore {
         case quotaStorage
         case storage(SyncHead)
         case displaced(SyncHead)
+        case retiredLegacy(SyncHead)
     }
 
     package func discardRefused(_ pending: Pending, reason: PendingRefusal = .definite) throws {
@@ -1440,6 +1441,8 @@ public actor SyncStore {
             guard try Self.contains(db, pending: pending) else { return }
             switch reason {
             case .definite: break
+            case let .retiredLegacy(head):
+                try rememberRetiredLegacy(pending, head: head, in: db)
             case .quotaStorage:
                 let change = try SyncJSON.parse(pending.plaintext)["changes"]?.items?.first
                 if let payload = change?["payload"], change?["deleted"] != .bool(true) {
@@ -1459,6 +1462,57 @@ public actor SyncStore {
             }
             try Self.clear(db, pending: pending)
         }
+    }
+
+    // Keep only the signed checkpoint, record names and the repair descriptor.
+    // A later verified feed supplies the bytes, never the retired outbox.
+    private func rememberRetiredLegacy(_ pending: Pending, head: SyncHead, in db: SyncDatabase) throws {
+        let work = try SyncJSON.parse(pending.plaintext)
+        let records = try SyncJSON.parse(pending.body)["records"]?.items ?? []
+        let changes = work["changes"]?.items ?? []
+        try syncRequire(records.count == changes.count, "legacy_scope")
+        var ids: [SyncJSONKey: SyncJSON] = [:]
+        for (record, change) in zip(records, changes) {
+            guard let key = record["key"]?.text, let id = change["id"]?.text,
+                  DeviceSyncEngine.legacyUsageSubject(id) != nil else { throw SyncProtocolError("legacy_scope") }
+            ids[SyncJSONKey(key)] = .string(id)
+        }
+        var entry = SyncJSON.object(["ids": .object(ids)])
+        if try hasLegacyUsageJournal(),
+           let raw = try db.all("SELECT body FROM usage_legacy_journal_plan WHERE id=1").first?.first?.bytes {
+            let repair = try SyncJSON.parse(raw).setting("chunks", .array([]))
+                .setting("restoring_visible", .bool(true)).setting("paused_locally", nil).setting("parked", nil)
+            entry = entry.setting("repair", repair)
+        }
+        let prior = try Self.metadata(db, "usage_retired_heads") ?? .object([:])
+        try Self.setMetadata(db, "usage_retired_heads", prior.setting(SyncJSONKey(head.checkpoint.hash), entry))
+    }
+
+    func retiredLegacy(_ head: SyncHead) throws -> Bool {
+        try metadata("usage_retired_heads")?[head.checkpoint.hash] != nil
+    }
+
+    func adoptRetiredLegacy(_ head: SyncHead, displacing pending: Pending, at now: Int64) throws {
+        let db = try db()
+        guard let entry = try metadata("usage_retired_heads")?[head.checkpoint.hash],
+              try self.head(head.scope, phase: .staged)?.checkpoint == head.checkpoint,
+              let ids = entry["ids"]?.dictionary, try Self.contains(db, pending: pending)
+        else { throw SyncProtocolError("legacy_outcome_pending") }
+        var records: [SyncRecord] = []
+        var changes: [SyncMutation] = []
+        try db.rows("SELECT body,payload FROM records WHERE phase=? AND collection=? AND owner=? AND head=?",
+                    [.int(Phase.staged.rawValue)] + Self.scope(head.scope) + [.int(head.number)]) { row in
+            let record = try SyncRecord(SyncJSON.parse(row[0].bytes!))
+            guard let id = ids[SyncJSONKey(SyncCrypto.b64(record.key))]?.text else { throw SyncProtocolError("legacy_scope") }
+            let payload = try row[1].bytes.map(SyncJSON.parse)
+            try syncRequire(record.deleted ? payload == nil : payload?["id"] == .string(id), "legacy_scope")
+            records.append(record)
+            changes.append(.init(identifier: id, payload: payload))
+        }
+        try syncRequire(records.count == ids.count, "legacy_scope")
+        let work = DeviceSyncEngine.plaintext(changes, reset: false, complete: head.complete)
+        let replacement = try Pending(collection: pending.collection, body: pending.body, plaintext: work.encoded())
+        try acknowledge(replacement, head: head, records: records, at: now, repair: entry["repair"])
     }
 
     func invalidateUsagePublicationRetry(_ pending: Pending, link: PublicationEnvelope) throws {
@@ -1547,7 +1601,7 @@ public actor SyncStore {
         SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
     ])
 
-    package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
+    package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0, repair: SyncJSON? = nil) throws {
         let db = try db()
         try db.transaction {
             if pending.collection == SyncCollection.usageSummary {
@@ -1594,6 +1648,12 @@ public actor SyncStore {
                 }
             }
             if pending.collection == "usage" {
+                if try Self.metadata(db, "usage_retired_heads") != nil {
+                    if !head.complete, let repair {
+                        try db.run("INSERT OR REPLACE INTO usage_legacy_journal_plan VALUES (1,?)", [.bytes(repair.encoded())])
+                    }
+                    try Self.setMetadata(db, "usage_retired_heads", nil)
+                }
                 if head.base == head.number {
                     try db.run("DELETE FROM usage_published")
                     try db.run("DELETE FROM usage_published_projects")
