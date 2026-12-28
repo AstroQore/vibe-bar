@@ -84,11 +84,16 @@ struct UsageAuthorityPriceComparison: Sendable {
     let firstDay: String?
     let lastDay: String?
     let missingOldTable: Bool
+    var partial = false
+    var dailyAmountsChanged = false
+    var dailyPriceImpact = false
 
     // A verified counterfactual isolates repricing from new facts. If
     // the old table is unavailable, disclose only the observed delta.
     var requiresTakeoverConfirmation: Bool {
-        previousMicros != proposedMicros && priceEffect != 0
+        if partial || dailyPriceImpact { return true }
+        if let priceEffect { return priceEffect != 0 }
+        return dailyAmountsChanged || previousMicros != proposedMicros
     }
 
     private static func total(_ values: [Int64]) throws -> Int64 {
@@ -99,6 +104,35 @@ struct UsageAuthorityPriceComparison: Sendable {
         }
     }
 
+    // Keep each price table scoped to its own accumulator, with one
+    // ordered SQLite event scan across both counterfactuals.
+    static func projections(_ input: UsageSummaryInput, stream: SelectionStream, table: PricingDataSet,
+                            previous: (UsageSummaryInput.Pricing, PricingDataSet)?) throws -> [UsageProjectionResult] {
+        let prices = [(input.pricing, table)] + (previous.map { [$0] } ?? [])
+        let passes = try prices.map { identity, table in
+            try PricingResolver.$authorityProjectionTable.withValue(table) {
+                var priced = input
+                priced.pricing = identity
+                guard identity.revision == PricingResolver.activeRevision else { throw UsageProjectionFailure.pricingMismatch }
+                let context = try UsageProjection.prepare(priced, reader: stream.legacyReader)
+                return (table, context, context.dayPass())
+            }
+        }
+        try stream.scan { events in
+            for (table, _, pass) in passes {
+                try PricingResolver.$authorityProjectionTable.withValue(table) { try pass.consume(events) }
+            }
+        }
+        return try passes.map { table, context, pass in
+            try PricingResolver.$authorityProjectionTable.withValue(table) {
+                try pass.finish()
+                try context.finalise()
+                context.buildStates()
+                return context.summarise()
+            }
+        }
+    }
+
     static func report(snapshot: UsageAuthoritySnapshot, predecessor: SyncUsageSummary.PublishedResult,
                        proposed: UsageSummaryInput.Pricing, table: PricingDataSet, history: URL) async throws
         -> UsageAuthorityPriceDifference {
@@ -106,7 +140,7 @@ struct UsageAuthorityPriceComparison: Sendable {
             !snapshot.controls.omittable.contains(owner) && snapshot.mark.visibleUsage[owner] != verified
         }
         try syncRequire(!incomplete, "usage_price_report_incomplete")
-        var input = try await snapshot.materialize()
+        var input = try await snapshot.streamingInput()
         let previous = try predecessor.days.map { try SyncUsageSummary.day($0) }
         let predecessorStates = try predecessor.states.map { try SyncUsageSummary.state($0) }
         input.reference = .init(days: previous, states: predecessorStates,
@@ -118,20 +152,30 @@ struct UsageAuthorityPriceComparison: Sendable {
             days.filter { $0.scope == "group" && !frozen.contains($0.day) && $0.final == nil &&
                 !UsageProjection.isFinal($0.day, retention: retention) }
         }
-        func project(_ pricing: UsageSummaryInput.Pricing, _ table: PricingDataSet) throws
-            -> (days: [UsageSummaryDay], states: [UsageSummaryState]) {
-            var pricedInput = input
-            pricedInput.pricing = pricing
-            let result = try PricingResolver.$authorityProjectionTable.withValue(table) {
-                try UsageProjection.run(pricedInput).get()
-            }
-            return (openGroup(result.days), result.states)
-        }
-
         let oldTable = try UsageAuthorityPriceHistory.table(for: predecessor.manifest, at: history)
         let a = openGroup(previous)
-        let c = try project(proposed, table).days
-        try syncRequire(!a.contains(where: \.partial) && !c.contains(where: \.partial), "usage_price_report_incomplete")
+        input.pricing = proposed
+        let oldIdentity = UsageSummaryInput.Pricing(revision: predecessor.manifest.pricingRevision,
+                                                    digest: predecessor.manifest.pricingDigest)
+        let results = try projections(input, stream: snapshot.facts.selectionStream(), table: table,
+                                      previous: oldTable.map { (oldIdentity, $0) })
+        let c = openGroup(results[0].days)
+        let b = results.count > 1 ? openGroup(results[1].days) : []
+        let reproduced = results.count > 1 && snapshot.inputs == predecessor.manifest.inputs &&
+            predecessorStates == results[1].states
+        return try compare(previous: a, baseline: oldTable == nil ? nil : b, proposed: c, reproduced: reproduced)
+    }
+
+    static func compare(previous a: [UsageSummaryDay], baseline: [UsageSummaryDay]?, proposed c: [UsageSummaryDay],
+                        reproduced: Bool) throws -> UsageAuthorityPriceDifference {
+        let b = baseline ?? []
+        let partial = [a, b, c].contains { $0.contains(where: \.partial) }
+        func daily(_ days: [UsageSummaryDay]) throws -> [String: Int64] {
+            try Dictionary(grouping: days, by: \.day).mapValues { try total($0.map(\.micros)) }.filter { $0.value != 0 }
+        }
+        let proposedDaily = try daily(c)
+        let changed = try proposedDaily != daily(a)
+        let priceImpact = try baseline != nil && !partial && proposedDaily != daily(b)
         let oldAmount = try total(a.map(\.micros))
         let newAmount = try total(c.map(\.micros))
         let labels = (a + c).map(\.day).sorted()
@@ -140,12 +184,7 @@ struct UsageAuthorityPriceComparison: Sendable {
         var remainder = newAmount - oldAmount
         var writerRepricing: Int64 = 0
         var legacyRepricing: Int64 = 0
-        if let oldTable {
-            let oldIdentity = UsageSummaryInput.Pricing(revision: predecessor.manifest.pricingRevision,
-                                                        digest: predecessor.manifest.pricingDigest)
-            let baseline = try project(oldIdentity, oldTable)
-            let b = baseline.days
-            try syncRequire(!b.contains(where: \.partial), "usage_price_report_incomplete")
+        if baseline != nil && !partial {
             let repriced = try total(b.map(\.micros))
             effect = newAmount - repriced
             remainder = repriced - oldAmount
@@ -154,7 +193,7 @@ struct UsageAuthorityPriceComparison: Sendable {
             // that there is no fact or attribution remainder. A single
             // priced source then identifies the full repricing class.
             let sources = Set((b + c).flatMap(\.sources)).subtracting(["full_snapshot"])
-            if snapshot.inputs == predecessor.manifest.inputs && a == b && predecessorStates == baseline.states && sources.count <= 1 {
+            if reproduced && a == b && sources.count <= 1 {
                 if sources == ["writer_hour"] { writerRepricing = newAmount - repriced }
                 if sources == ["legacy_hour"] { legacyRepricing = newAmount - repriced }
                 if !sources.isEmpty || newAmount == repriced { attribution = .complete }
@@ -163,7 +202,8 @@ struct UsageAuthorityPriceComparison: Sendable {
         let comparison = try UsageAuthorityPriceComparison(attribution: attribution, previousMicros: oldAmount,
             proposedMicros: newAmount, priceEffect: effect, unattributedMicros: remainder,
             unpricedTokenChange: total(c.map(\.unpricedTokens)) - total(a.map(\.unpricedTokens)),
-            firstDay: labels.first, lastDay: labels.last, missingOldTable: oldTable == nil)
+            firstDay: labels.first, lastDay: labels.last, missingOldTable: baseline == nil,
+            partial: partial, dailyAmountsChanged: changed, dailyPriceImpact: priceImpact)
         return .init(fullSnapshots: 0, writerRepricing: writerRepricing, legacyRepricing: legacyRepricing, newOrCorrectedFacts: 0,
                      deduplicationAndAttribution: 0, comparison: comparison)
     }

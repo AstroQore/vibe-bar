@@ -96,6 +96,51 @@ import Foundation
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: String(iteration), legacyGeneration: nil, retentionStart: nil, devices: [:]))
             if scenario != "array" { try await load(store, selection: &selection) }
+            if scenario == "publish" || scenario == "takeover" {
+                let stream = selection.stream!
+                let results: [UsageProjectionResult]
+                if scenario == "publish" {
+                    results = [try UsageProjection.calculate(selection.input, stream: stream)]
+                } else {
+                    let table = PricingResolver.active
+                    let alternate = PricingDataSet(schemaVersion: table.schemaVersion, updatedAt: table.updatedAt,
+                        calculationVersion: table.calculationVersion + 1, providers: table.providers)
+                    let identity = try UsageAuthorityPricing.identity(revision: PricingResolver.revision(of: alternate),
+                                                                       rows: alternate.effectiveModelPrices)
+                    results = try UsageAuthorityPriceComparison.projections(selection.input, stream: stream,
+                                                                            table: table, previous: (identity, alternate))
+                }
+                if scenario == "takeover" {
+                    let current = results[0].days.filter { $0.scope == "group" && $0.final == nil }
+                    let previous = results[1].days.filter { $0.scope == "group" && $0.final == nil }
+                    _ = try UsageAuthorityPriceComparison.compare(previous: previous, baseline: previous,
+                                                                  proposed: current, reproduced: true)
+                }
+                let elapsed = begin.duration(to: .now)
+                precondition(results.allSatisfy { !$0.days.isEmpty })
+                print("\(scenario) days=\(days) time=\(elapsed) delta_bytes=\(peak() - baseline) rows=\(results.map { $0.days.count })")
+                if scenario == "publish" {
+                    let result = results[0]
+                    let key = UsageProjectorRunKey(workspace: UPF.workspace, device: UPF.macA, claimDigest: UPF.claimA)
+                    let manifest: SyncJSON = .object(["schema": .int(1), "id": .string("manifest"),
+                        "kind": .string("usage_summary_manifest"), "authority_claim": .string(key.claimDigest),
+                        "projection_version": .int(1), "pricing_revision": .string("fixture"), "pricing_digest": .string(UPF.claimB),
+                        "inputs": .array([]), "unrecoverable_through": .null, "generated_at": .int(UPF.now),
+                        "day_count": .int(Int64(result.days.count)), "state_count": .int(Int64(result.states.count)),
+                        "summary_digest": .string(result.summaryDigest)])
+                    let evidence = UsagePublicationEvidence(createdAt: UPF.now, snapshotNow: UPF.now, inputBases: [:],
+                        requiredFloorDigest: UPF.claimB, referenceManifestDigest: nil, configurationDigest: UPF.claimB,
+                        consentGenerations: [:], handoffDigest: UPF.claimB, pricingGeneration: 1, priceConfirmationReference: UPF.claimA)
+                    let plan = try UsagePublicationPlan(key: .init(run: key), evidence: evidence, manifest: manifest,
+                        days: result.days.map(\.payload), states: result.states.map(\.payload),
+                        mirror: .init(verifiedHead: 0, verifiedHash: nil, records: []))
+                    try await store.setMetadata("configuration", .object(["workspace": .string(key.workspace), "device": .string(key.device)]))
+                    try await store.installUsagePublicationPlan(plan, fingerprints: .init(targetManifestDigest: plan.manifestDigest,
+                        fingerprints: result.fingerprints, scopeSnapshots: result.scopeSnapshots))
+                    print("publish-through-journal time=\(begin.duration(to: .now)) delta_bytes=\(peak() - baseline)")
+                }
+                return
+            }
             var subjects = Set(owners)
             if scenario == "legacy" { subjects.insert(UPF.subject) }
             let results = try selection.projections(group: subjects, cards: scenario == "early" ? [UPF.macA] : [])

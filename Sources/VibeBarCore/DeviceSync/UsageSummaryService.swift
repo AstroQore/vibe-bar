@@ -7,6 +7,7 @@ public actor UsageSummaryService {
     private let engine: DeviceSyncEngine
     private let publisher: SyncUsagePublisher
     private let ledger: UsageEventLedger
+    private let syncUsage: @MainActor @Sendable () -> Bool
     private let availability: UsageSummaryAvailability
     private let now: @Sendable () -> Date
     private let remoteURL: URL
@@ -20,6 +21,16 @@ public actor UsageSummaryService {
     private var explicitlyOff = false
     private var next = Date.distantPast
     private var failures = 0
+    private var failedPublication: Attempt?
+
+    private struct Attempt: Equatable {
+        let input: Input
+        let mark: SyncStore.UsageSummaryReadMark
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.input == rhs.input && lhs.mark.matchesUsageControls(rhs.mark)
+        }
+    }
     private var last: Input?
     private var preview: Preview?
     private var completed: UUID?
@@ -44,7 +55,9 @@ public actor UsageSummaryService {
     }
 
     init(engine: DeviceSyncEngine, publisher: SyncUsagePublisher, ledger: UsageEventLedger,
-         home: String, availability: UsageSummaryAvailability, clock: @escaping @Sendable () -> Date) {
+         home: String, availability: UsageSummaryAvailability,
+         syncUsage: @escaping @MainActor @Sendable () -> Bool = { true }, clock: @escaping @Sendable () -> Date) {
+        self.syncUsage = syncUsage
         self.engine = engine
         self.publisher = publisher
         self.ledger = ledger
@@ -66,6 +79,18 @@ public actor UsageSummaryService {
     private func remove(_ id: UUID) { subscribers[id] = nil }
 
     #if DEBUG
+    private var waitingForEvidenceForTest = false
+    private(set) var waitingAttempts = 0
+
+    func simulateEvidenceWait() async throws {
+        waitingForEvidenceForTest = true
+        defer { waitingForEvidenceForTest = false }
+        next = .distantPast
+        _ = try await perform(.automatic)
+        timer?.cancel()
+        timer = nil
+    }
+
     func simulateDelayedRead() async {
         let stale = state
         let pass = Task { () -> Outcome in
@@ -111,16 +136,13 @@ public actor UsageSummaryService {
     public func setSharing(workspace: UUID, producer: UUID, name: String, timeZone: String,
                            enabled: Bool) async -> Outcome {
         if !enabled {
-            guard availability.available, !disabling, !explicitlyOff else { return .failed("usage_disabled") }
             // Reserve before suspending. Drain the cancelled publication,
             // then serialize withdrawals without dropping a second subject.
-            let generation = serial
             let id = UUID()
             let previous = withdrawalTail?.task ?? job
             job?.cancel()
             let task = Task { [self] () -> Outcome in
                 _ = await previous?.value
-                guard !Task.isCancelled, serial == generation else { return .failed("cancelled") }
                 preview = nil
                 return await withdraw(workspace: workspace, producer: producer)
             }
@@ -131,48 +153,19 @@ public actor UsageSummaryService {
         }
         return await submit(.sharing(workspace, producer, name, timeZone, enabled))
     }
+
     // Withdrawal is independent of publication, storage backoff and relay
     // health. Preparation reads local evidence and commit latches consent
     // before its first attempt to catch up with the relay.
     private func withdraw(workspace: UUID, producer: UUID) async -> Outcome {
-        guard availability.available, !disabling, !explicitlyOff else { return .failed("usage_disabled") }
         let generation = serial
-        let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
-                                                  producer: producer.uuidString.lowercased())
         let timestamp = Int64(now().timeIntervalSince1970)
-        do {
-            guard try await engine.restoreSummary(availability, localOnly: true),
-                  generation == serial else { return .failed("usage_disabled") }
-            let plan: UsageDecisionPlan
-            do { plan = try await engine.prepareUsageDecision(.withdraw(subject: subject), now: timestamp) }
-            catch let error as SyncProtocolError where error.code == "usage_decision_withdrawal" {
-                let decision = try await engine.summaryDecisions(timestamp)
-                if decision.resolved.subjects.selected[subject]?.sharing != true { return .completed }
-                throw error
-            }
-            guard generation == serial else { return .failed("cancelled") }
-            do { _ = try await engine.commitUsageDecision(plan) }
-            catch {
-                guard generation == serial else { return .failed("cancelled") }
-                let (group, device) = try await engine.summaryIdentity()
-                let intents = try await engine.store.localUsageGrantIntents(workspace: group, device: device)
-                guard intents.contains(where: { $0["subject"]?.text == subject }) else { throw error }
-                if !paused {
-                    _ = try? await inspect(timestamp)
-                    schedule(after: 30)
-                }
-                return .catchingUp
-            }
-            guard generation == serial else { return .failed("cancelled") }
-            if !paused {
-                _ = try await inspect(timestamp)
-                schedule(after: 1)
-            }
-            return .completed
-        } catch {
-            guard generation == serial, !paused else { return .failed("usage_paused") }
-            return fail(error)
+        let outcome = await engine.withdrawHistory(workspace: workspace, producer: producer, now: timestamp)
+        if generation == serial, !paused, !explicitlyOff, await engine.legacyUsageEnabled {
+            _ = try? await inspect(timestamp)
+            schedule(after: outcome == .completed ? 1 : 30)
         }
+        return outcome
     }
 
     public func answer(_ question: SharedUsageState.Question, sameMachine: Bool) async -> Outcome {
@@ -188,7 +181,6 @@ public actor UsageSummaryService {
         serial &+= 1
         let running = job
         let withdrawing = withdrawalTail?.task
-        withdrawing?.cancel()
         running?.cancel()
         timer?.cancel()
         timer = nil
@@ -196,6 +188,7 @@ public actor UsageSummaryService {
         preview = nil
         last = nil
         failures = 0
+        failedPublication = nil
         next = .distantPast
         var failure: Error?
         do { try await engine.setSummaryEnabled(false, availability: availability) }
@@ -219,11 +212,12 @@ public actor UsageSummaryService {
         timer?.cancel()
         timer = nil
         job?.cancel()
-        withdrawalTail?.task.cancel()
         _ = await job?.value
         _ = await withdrawalTail?.task.value
         preview = nil
         last = nil
+        if failedPublication != nil { failures = 0 }
+        failedPublication = nil
         completed = nil
         emit(.init(available: availability.available))
     }
@@ -253,6 +247,7 @@ public actor UsageSummaryService {
 
     private func submit(_ request: Request) async -> Outcome {
         guard availability.available else { return .failed("usage_unavailable") }
+        if case .enable = request, !(await syncUsage()) { return .failed("usage_sync_disabled") }
         guard !disabling else { return .catchingUp }
         if case .enable = request { explicitlyOff = false; paused = false }
         guard !paused else { return .failed("usage_paused") }
@@ -314,11 +309,20 @@ public actor UsageSummaryService {
         let date = now()
         let timestamp = Int64(date.timeIntervalSince1970)
         if case .automatic = request, failures > 0 {
-            if failures > 5 { return .catchingUp }
             if next > date {
                 schedule(after: next.timeIntervalSince(date))
                 return .catchingUp
             }
+            // Respect the cooldown even on a busy feed. Exhaustion applies
+            // only to the last attempted evidence, never to a later head.
+            if let failedPublication {
+                let key = failedPublication.input.key
+                if try await attempt(key, timestamp) != failedPublication {
+                    failures = 0
+                    self.failedPublication = nil
+                }
+            }
+            if failures > 5 { return .catchingUp }
         }
         if remote == nil, FileManager.default.fileExists(atPath: remoteURL.path) {
             let opened = try RemoteUsageLedger(url: remoteURL, readOnly: true)
@@ -328,6 +332,10 @@ public actor UsageSummaryService {
         if case .confirm(let id) = request {
             if completed == id { return .completed }
             guard var proposal = preview, proposal.id == id else { return .failed("usage_preview_expired") }
+            if Self.previewExpired(created: proposal.plan.createdAt, now: timestamp) {
+                preview = nil
+                return try await perform(.takeOver)
+            }
             if proposal.plan.requiresPriceConfirmation && !proposal.priceApproved {
                 proposal.priceApproved = true
                 if proposal.recovery {
@@ -352,6 +360,7 @@ public actor UsageSummaryService {
         } else { preview = nil; try await engine.pull() }
         if case .retry = request {
             failures = 0
+            failedPublication = nil
             next = .distantPast
             try await publisher.resumeSummaryForwarding()
         }
@@ -409,6 +418,7 @@ public actor UsageSummaryService {
         }
         if let authority = read.authority, !explicit, authority.publisher != local {
             failures = 0
+            failedPublication = nil
             next = .distantPast
             last = nil
             return .completed
@@ -457,7 +467,8 @@ public actor UsageSummaryService {
             value.notice = .init(problem: .price, action: .reviewPrice)
             emit(value)
             return .confirmPrice(proposal.id, .init(from: report.firstDay, previousMicros: report.previousMicros,
-                proposedMicros: report.proposedMicros, priceEffect: report.priceEffect, otherEffect: report.unattributedMicros))
+                proposedMicros: report.proposedMicros, priceEffect: report.priceEffect, otherEffect: report.unattributedMicros,
+                partial: report.partial, dailyAmountsChanged: report.dailyAmountsChanged))
         }
         value.notice = .init(problem: .loss, action: .reviewLoss)
         emit(value)
@@ -465,15 +476,21 @@ public actor UsageSummaryService {
     }
 
     func inputs(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Input {
+        try await attempt(key, timestamp).input
+    }
+
+    private func attempt(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Attempt {
         let mark = try await engine.store.usageSummaryReadMark(includeDevice: true)
         guard let roster = await engine.context?.pin?.latest else { throw UsageAuthoritySnapshotError.notMember }
         let evidence = try await engine.store.usageAuthorityLocalEvidence(roster: roster, mark: mark)
-        return try .init(key: key, heads: mark.visibleUsage, controls: mark.visibleSummary, roster: mark.roster,
+        let input = try Input(key: key, heads: mark.visibleUsage, controls: mark.visibleSummary, roster: mark.roster,
                          devices: evidence.devices, day: (timestamp - 36000) / 86400, pricing: UsageAuthorityPricing.current())
+        return Attempt(input: input, mark: mark)
     }
 
     private func publish(_ key: UsageProjectorRunKey, at timestamp: Int64, force: Bool, retry: Bool) async throws -> Outcome {
-        let fingerprint = try await inputs(key, timestamp)
+        let attempted = try await attempt(key, timestamp)
+        let fingerprint = attempted.input
         if !force, fingerprint == last { return .completed }
         if !force, next > now() { schedule(after: next.timeIntervalSince(now())); return .catchingUp }
         let stop = try await engine.store.usagePublicationStorageStop(for: .init(run: key))
@@ -482,15 +499,32 @@ public actor UsageSummaryService {
         try Task.checkCancellation()
         let action: UsagePublicationAction
         do {
+            #if DEBUG
+            if waitingForEvidenceForTest {
+                waitingAttempts += 1
+                action = .waitForEvidence
+            } else {
+                action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
+            }
+            #else
             action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
-        } catch SyncRelayError.storagePressure { return storagePressure() }
+            #endif
+        } catch SyncRelayError.storagePressure { return storagePressure(elapsed: start.duration(to: .now)) }
+        catch {
+            if !Task.isCancelled {
+                failedPublication = attempted
+                delayPublication(start.duration(to: .now))
+            }
+            throw error
+        }
         try Task.checkCancellation()
         switch action {
-        case .waitForStorageResume, .retireRetainingStorageStop: return storagePressure()
+        case .waitForStorageResume, .retireRetainingStorageStop: return storagePressure(elapsed: start.duration(to: .now))
         case .reclaimAdopted:
             let duration = UsageRefreshPolicy.rest(after: start.duration(to: .now))
             next = now().addingTimeInterval(duration / .seconds(1))
             failures = 0
+            failedPublication = nil
             timer?.cancel()
             timer = nil
             let read = try await inspect(timestamp)
@@ -508,13 +542,41 @@ public actor UsageSummaryService {
             } else { last = nil; schedule(after: next.timeIntervalSince(now())) }
             return .completed
         case .recover, .inconsistentPending: return recovery(.missingEvidence)
-        case .retire, .retireAndSettle, .suspend, .holdPending, .settlePassively:
+        case .retire, .retireAndSettle, .suspend:
             last = nil
+            next = now().addingTimeInterval(UsageRefreshPolicy.rest(after: start.duration(to: .now)) / .seconds(1))
             return .catchingUp
         default:
-            schedule(after: 15)
+            failedPublication = attempted
+            delayPublication(start.duration(to: .now))
             return .catchingUp
         }
+    }
+
+    static func previewExpired(created: Int64, now: Int64) -> Bool {
+        now < created || now - created > 3600
+    }
+
+    static func retryDelay(attempt: Int, elapsed: Duration) -> TimeInterval? {
+        guard let delay = storageDelay(attempt: attempt) else { return nil }
+        return max(delay, UsageRefreshPolicy.rest(after: elapsed) / .seconds(1))
+    }
+
+    private func delayPublication(_ elapsed: Duration) {
+        failures += 1
+        timer?.cancel()
+        timer = nil
+        var value = state
+        value.nextRetry = nil
+        if let delay = Self.retryDelay(attempt: failures, elapsed: elapsed) {
+            next = now().addingTimeInterval(delay)
+            value.nextRetry = next
+            schedule(after: delay)
+        } else {
+            value.badge = .attention
+            value.notice = .init(problem: .failure("usage_retry_exhausted"), action: .retry)
+        }
+        emit(value)
     }
 
     static func storageDelay(attempt: Int) -> TimeInterval? {
@@ -522,18 +584,12 @@ public actor UsageSummaryService {
         return TimeInterval(30 << (attempt - 1))
     }
 
-    private func storagePressure() -> Outcome {
-        failures += 1
+    private func storagePressure(elapsed: Duration = .zero) -> Outcome {
+        failedPublication = nil
+        delayPublication(elapsed)
         var value = state
         value.badge = .attention
         value.notice = .init(problem: .storage, action: .retry)
-        timer?.cancel()
-        timer = nil
-        if let delay = Self.storageDelay(attempt: failures) {
-            next = now().addingTimeInterval(delay)
-            value.nextRetry = next
-            schedule(after: delay)
-        } else { value.nextRetry = nil }
         emit(value)
         return .failed("storage_pressure")
     }

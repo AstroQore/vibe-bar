@@ -69,10 +69,20 @@ extension DeviceSyncEngine {
                                         prepareAuthority: true)
         let price = try UsageAuthorityPricing.snapshot()
         let snapshot = try await usageAuthoritySnapshot(now: now, pricing: price.pricing)
-        var input: UsageSummaryInput
-        do { input = try await snapshot.materialize() }
-        catch { await snapshot.close(); throw error }
-        await snapshot.close()
+        do {
+            let result = try await project(snapshot, key: key, now: now, mirror: mirror, price: price)
+            await snapshot.close()
+            return result
+        } catch {
+            await snapshot.close()
+            throw error
+        }
+    }
+
+    private func project(_ snapshot: UsageAuthoritySnapshot, key: UsageProjectorRunKey, now: Int64,
+                         mirror: UsagePublicationOwnerMirror,
+                         price: (pricing: UsageSummaryInput.Pricing, generation: UInt64, table: PricingDataSet)) async throws -> String? {
+        var input = try await snapshot.streamingInput()
         guard let claim = snapshot.controls.authority.current, claim.digest == key.claimDigest,
               claim.publisher == key.device else { throw SyncProtocolError("usage_publication_changed") }
         let previous = snapshot.lastAccepted
@@ -102,7 +112,7 @@ extension DeviceSyncEngine {
         input.term = .init(startedAt: claim.createdAt, inheritanceVerified: source != nil || claim.reason == "initial")
         try Task.checkCancellation()
         let output = try PricingResolver.$authorityProjectionTable.withValue(price.table) {
-            try UsageProjection.run(input).get()
+            try UsageProjection.calculate(input, stream: snapshot.facts.selectionStream())
         }
         try Task.checkCancellation()
         if source?.manifest.pricingDigest != price.pricing.digest {
@@ -115,7 +125,9 @@ extension DeviceSyncEngine {
                                                pricing: price.pricing, generation: price.generation)
         try syncRequire(legacyUsageEnabled && context?.workspace == key.workspace && context?.device == key.device,
                         "usage_publication_changed")
-        guard try await store.usageSummaryReadMark(includeDevice: true) == snapshot.mark,
+        let mark = try await store.usageSummaryReadMark(includeDevice: true)
+        guard mark.matchesUsageControls(snapshot.mark), let roster = context?.pin?.latest,
+              try await store.usageAuthorityLocalEvidence(roster: roster, mark: mark) == snapshot.localEvidence,
               try UsageAuthorityPricing.snapshot().generation == price.generation else {
             throw SyncProtocolError("usage_publication_changed")
         }

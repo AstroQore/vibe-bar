@@ -464,6 +464,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── subscription_history.json.before-derivation (one pre-upgrade recovery copy)
 ├── subscription_history.readings.sqlite3 (per-reading reset journal)
 ├── usage_events.sqlite3        (local usage ledger)
+├── usage_authority_prices.json (last five resolved price tables for takeover comparisons, plus one optional .bad copy)
 ├── sync/                       (opt-in device sync state)
 ├── mini_window_geometry.json
 ├── api_credit_history.json   (recent API grant balance observations)

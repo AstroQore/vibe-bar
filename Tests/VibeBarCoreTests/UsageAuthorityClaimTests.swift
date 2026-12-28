@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import XCTest
 @testable import VibeBarCore
 
@@ -6,14 +7,14 @@ final class UsageAuthorityClaimTests: XCTestCase {
     private let price = UsageSummaryInput.Pricing(revision: "test-a", digest: String(repeating: "A", count: 43))
     private let now: Int64 = 1_798_000_000
 
-    private func group(_ count: Int = 2, secondTransport: SyncRelayClient.Transport? = nil, attempts: Int = 1, enabled: Bool = true) async throws -> (LocalDeviceSyncRelay, [DeviceSyncEngine]) {
+    private func group(_ count: Int = 2, secondTransport: SyncRelayClient.Transport? = nil, attempts: Int = 1, enabled: Bool = true, privacy: @escaping @Sendable () -> Bool = { false }) async throws -> (LocalDeviceSyncRelay, [DeviceSyncEngine]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let relay = try LocalDeviceSyncRelay(root: root)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         try relay.start()
         let engines = (0..<count).map { index in
             DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("mac-\(index)").path),
-                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: attempts, transport: index == 1 ? secondTransport : nil)
+                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: attempts, transport: index == 1 ? secondTransport : nil, privacyPaused: privacy)
         }
         let first = engines[0]
         let draft = try await first.prepareBootstrap()
@@ -1937,7 +1938,7 @@ extension UsageAuthorityClaimTests {
         XCTAssertTrue(settled.isEmpty)
     }
 
-    func testWithdrawalRetryWaitsForGateAfterRestart() async throws {
+    func testWithdrawalRetrySurvivesDisabledGateAfterRestart() async throws {
         let transport = ClaimReviewTransport()
         let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
         defer { relay.kill() }
@@ -1953,9 +1954,10 @@ extension UsageAuthorityClaimTests {
         _ = try await importer.restoreFromDisk()
         try await importer.pull()
         let gated = try await importer.store.pending(SyncCollection.usageSummary)
-        XCTAssertEqual(gated.first?.plaintext, original.first?.plaintext)
-        try await importer.debugEnableLegacyUsage()
-        try await importer.resumeUsageWithdrawals(now: now)
+        XCTAssertTrue(gated.isEmpty)
+        let enabled = await importer.legacyUsageEnabled
+        XCTAssertFalse(enabled)
+        try await importer.drainUsageWithdrawals()
         let settled = try await importer.store.pending(SyncCollection.usageSummary)
         XCTAssertTrue(settled.isEmpty)
     }
@@ -2528,6 +2530,39 @@ extension UsageAuthorityClaimTests {
 }
 
 extension UsageAuthorityClaimTests {
+    func testDisabledWithdrawal() async throws {
+        let privacy = Mutex(false)
+        let (relay, nodes) = try await group(1, privacy: { privacy.withLock { $0 } })
+        defer { relay.kill() }
+        let engine = nodes[0]
+        let (subject, producer) = try await createSharedSubject(engine)
+        let before = try await engine.legacyForwardingControls(now: now)
+        let workspace = try XCTUnwrap(before.subjects[subject]?.legacyWorkspace.flatMap(UUID.init))
+        let service = try await service(engine)
+        _ = await service.disable()
+        // A signed, untransported claim cannot be replayed under privacy
+        // and must not occupy the consent stream indefinitely.
+        let pending = try await fixtureInitialEnvelope(engine)
+        try await engine.store.save(pending)
+        privacy.withLock { $0 = true }
+        await engine.stop()
+        let result = await service.setSharing(workspace: workspace, producer: producer, name: "Linux", timeZone: "UTC", enabled: false)
+        XCTAssertEqual(result, .completed)
+        let active = await engine.legacyUsageEnabled
+        XCTAssertFalse(active)
+    }
+
+    func testGroupStreamKeepsEveryBatch() throws {
+        let rows = (0..<1200).map { i in
+            UPF.event(UPF.w1, id: "id-\(i)", t: UPF.now - 3600, tokens: 1, cost: 1, position: Int64(i))
+        }
+        let input = UPF.input(devices: [UPF.writer(UPF.w1)], writers: [UPF.w1: rows])
+        let expected = try UsageProjection.run(input).get()
+        let actual = try UsageProjection.run(input, stream: .arrays(input)).get()
+        XCTAssertTrue(actual.days == expected.days)
+        XCTAssertTrue(actual.fingerprints == expected.fingerprints)
+    }
+
     func testSharedUsagePricePolicy() {
         func needs(_ new: Int64, _ effect: Int64?) -> Bool {
             UsageAuthorityPriceComparison(attribution: effect == nil ? .resultOnly : .priceOnly,
@@ -2535,11 +2570,77 @@ extension UsageAuthorityClaimTests {
                 unpricedTokenChange: 0, firstDay: nil, lastDay: nil, missingOldTable: effect == nil)
                 .requiresTakeoverConfirmation
         }
+        XCTAssertTrue(needs(100, 20))
         XCTAssertFalse(needs(100, nil))
         XCTAssertFalse(needs(120, 0))
         XCTAssertTrue(needs(120, 20))
         XCTAssertTrue(needs(80, -20))
         XCTAssertTrue(needs(80, nil))
+    }
+
+    func testDisabledUsageSyncRejectsOptIn() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("DisabledUsageSync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try XCTUnwrap(DeviceSyncUsageService(ledger: ledger, engine: nodes[0],
+            homeDirectory: root.path, availability: .testing, syncUsage: { false }).summary)
+        let result = await service.enable()
+        XCTAssertEqual(result, .failed("usage_sync_disabled"))
+        let active = await nodes[0].legacyUsageEnabled
+        XCTAssertFalse(active)
+    }
+
+    func testSummaryRetryAndPreviewLimits() {
+        XCTAssertNil(UsageSummaryService.retryDelay(attempt: 6, elapsed: .seconds(10)))
+        XCTAssertGreaterThanOrEqual(UsageSummaryService.retryDelay(attempt: 1, elapsed: .seconds(10)) ?? 0, 190)
+        XCTAssertTrue(UsageSummaryService.previewExpired(created: 100, now: 3701))
+        XCTAssertFalse(UsageSummaryService.previewExpired(created: 100, now: 3700))
+    }
+
+    func testPartialAndOffsettingPriceConfirmation() {
+        for partial in [true, false] {
+            let report = UsageAuthorityPriceComparison(attribution: partial ? .resultOnly : .priceOnly,
+                previousMicros: 100, proposedMicros: 100, priceEffect: partial ? nil : 0, unattributedMicros: 0,
+                unpricedTokenChange: 0, firstDay: nil, lastDay: nil, missingOldTable: false,
+                partial: partial, dailyAmountsChanged: !partial, dailyPriceImpact: !partial)
+            XCTAssertTrue(report.requiresTakeoverConfirmation)
+        }
+    }
+
+    func testOrdinaryDetachFailureRetainsAttachment() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Detach")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = DeviceSyncUsageService(ledger: ledger, engine: nodes[0], homeDirectory: root.path)
+        try await ledger.attachSyncedUsage(.init(url: root.appendingPathComponent("peer.sqlite3"),
+            localDevice: UPF.macA, devices: [UPF.macB], adopted: .init(digest: "prior", days: [], states: []), published: true))
+        await ledger.failNextSummaryDetach()
+        await host.detach()
+        let scope = await ledger.publishedUsageScope()
+        XCTAssertNotNil(scope)
+    }
+
+    func testDailyPriceEffectIsSeparateFromObservedAmount() throws {
+        func days(_ first: Int64, partial: Bool = false) -> [UsageSummaryDay] {
+            [.init(scope: "group", subject: nil, tool: .codex, day: "2026-01-01", micros: first, partial: partial),
+             .init(scope: "group", subject: nil, tool: .codex, day: "2026-01-02", micros: 100 - first)]
+        }
+        let previous = days(30)
+        let changed = try UsageAuthorityPriceComparison.compare(previous: previous, baseline: previous,
+                                                                proposed: days(50), reproduced: true)
+        let report = try XCTUnwrap(changed.comparison)
+        XCTAssertTrue(report.requiresTakeoverConfirmation)
+        XCTAssertTrue(report.dailyAmountsChanged)
+        XCTAssertEqual(report.priceEffect, 0)
+        let incomplete = try UsageAuthorityPriceComparison.compare(previous: previous, baseline: days(40, partial: true),
+                                                                   proposed: previous, reproduced: false)
+        let fallback = try XCTUnwrap(incomplete.comparison)
+        XCTAssertTrue(fallback.requiresTakeoverConfirmation)
+        XCTAssertTrue(fallback.partial)
+        XCTAssertNil(fallback.priceEffect)
+        XCTAssertFalse(fallback.dailyAmountsChanged)
     }
 
     func testSharedUsageStorageBudget() {
@@ -2684,11 +2785,43 @@ extension UsageAuthorityClaimTests {
         let (groupID, local) = try await engine.summaryIdentity()
         let pending = try await engine.store.localUsageGrantIntents(workspace: groupID, device: local)
         XCTAssertEqual(pending.first?["subject"]?.text, subject)
+        _ = await service.disable()
         await engine.stop()
         _ = try await engine.restoreFromDisk()
+        try await engine.drainUsageWithdrawals()
+        try await nodes[0].pull()
+        let peer = try await nodes[0].legacyForwardingControls(now: now)
+        XCTAssertFalse(peer.subjects[subject]?.sharing ?? true)
+        let remaining = try await engine.store.localUsageGrantIntents(workspace: groupID, device: local)
+        XCTAssertTrue(remaining.isEmpty)
         try await engine.debugEnableLegacyUsage()
         let restored = try await engine.legacyForwardingControls(now: now)
         XCTAssertFalse(restored.subjects[subject]?.sharing ?? true)
+        await service.suspend()
+    }
+
+    func testSharedUsageExhaustedWaitResumesForNewEvidenceOnly() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let host = nodes[0]
+        _ = try await claim(host)
+        let (_, producer) = try await createSharedSubject(host)
+        let (writer, _, marker) = try await enrollDecisionWriter(host: host, producer: producer)
+        try await host.pull()
+        let service = try await service(host)
+        for _ in 0..<9 { try await service.simulateEvidenceWait() }
+        let exhausted = await service.waitingAttempts
+        XCTAssertEqual(exhausted, 6)
+        try await writer.sendHeartbeat(marker.setting("app_version", .string("1")))
+        try await host.pull()
+        try await service.simulateEvidenceWait()
+        let heartbeat = await service.waitingAttempts
+        XCTAssertEqual(heartbeat, exhausted)
+        try await writer.sendHeartbeat(marker.setting("replaces", nil))
+        try await host.pull()
+        try await service.simulateEvidenceWait()
+        let resumed = await service.waitingAttempts
+        XCTAssertEqual(resumed, exhausted + 1)
         await service.suspend()
     }
 

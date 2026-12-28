@@ -202,7 +202,32 @@ extension UsageProjectionContext {
         var ledgerShifts: [String: [String: Int64]] = [:]
         var fullCopies: [Copy] = [], writerCopies: [Copy] = []
         var writerDays: [String: Set<String>] = [:]
+        // Eligibility is the only difference between the two elections.
+        let sharedEligibility = !arrays && isGroup && costKeys == tokenKeys
+        var deviceDays = legacyDevices
+        legacyDevices.removeAll()
+        var deviceShifts: [String: [String: Int64]] = [:]
         func reduceBatch() {
+            // Each batch contains every competitor for each native ID.
+            // Reduce per-device winners before recycling the event buffers.
+            if isGroup && !arrays {
+                for (id, copies) in Dictionary(grouping: writerCopies, by: \.subject) {
+                    for copy in Self.best(copies) {
+                        addDevice(copy, to: &deviceDays[id, default: [:]][key(copy.event.tool, copy.day), default: .init()])
+                    }
+                }
+                if fullCopies.contains(where: { $0.event.tool == .grok }) {
+                    for (id, copies) in Dictionary(grouping: fullCopies, by: \.subject) {
+                        for copy in Self.best(copies) where copy.event.tool == .grok {
+                            let utc = Self.utcLabel(copy.event.t)
+                            guard utc != copy.day else { continue }
+                            let k = "\(id)|\(copy.day)|grok"
+                            deviceShifts[k, default: [:]][utc] = sum(deviceShifts[k]?[utc] ?? 0, copy.tokens,
+                                                                      Self.recordID(id, .grok, utc))
+                        }
+                    }
+                }
+            }
             if !legacy.isEmpty {
                 for copy in writerCopies where !copy.failed {
                     writerDays[copy.subject, default: []].insert(key(copy.event.tool, copy.day))
@@ -240,7 +265,7 @@ extension UsageProjectionContext {
             } else {
                 let copies = fullCopies + writerCopies
                 costBatch = axis(copies, ledger: false)
-                ledgerBatch = axis(copies, ledger: true)
+                ledgerBatch = sharedEligibility ? costBatch : axis(copies, ledger: true)
                 mergeLosses(costBatch, into: &cost)
                 mergeLosses(ledgerBatch, into: &ledger)
                 for copy in fullCopies where copy.event.tool == .grok && Self.utcLabel(copy.event.t) != copy.day {
@@ -311,6 +336,8 @@ extension UsageProjectionContext {
                     }
                 }
                 reduceBatch()
+                fullCopies.removeAll(keepingCapacity: true)
+                writerCopies.removeAll(keepingCapacity: true)
                 return
             }
             for device in fullDevices {
@@ -393,6 +420,7 @@ extension UsageProjectionContext {
                 acc.overflow = acc.overflow || delta.overflow
                 acc.sources.insert("legacy_hour")
                 acc.handoffs.formUnion(delta.handoffs)
+                acc.legacy = delta.legacy
                 group[k] = acc
             }
             if let legacyModels {
@@ -419,14 +447,14 @@ extension UsageProjectionContext {
                     group[item.day] = acc
                 }
             }
-            var device: [String: [String: Accumulator]] = [:]
+            var device = deviceDays
             if isGroup {
                 for id in fullDevices {
                     guard let data = input.full[id] else { continue }
                     let own = Self.best(fullCopies.filter { $0.event.owner == id })
                     let raw = rawRows(id)
-                    let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:], subject: id)
-                    var accs: [String: Accumulator] = [:]
+                    let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:], subject: id, shifts: deviceShifts)
+                    var accs = device.removeValue(forKey: id) ?? [:]
                     let cursorRows = Dictionary(grouping: table.filter { $0.tool == .cursor }, by: \.day)
                     for day in cursorRows.keys.sorted(by: Self.less) {
                         let combined = Self.combineCursor(cursorRows[day] ?? [])
@@ -446,7 +474,7 @@ extension UsageProjectionContext {
                     }
                     if data.tokenCoverage {
                         for row in accountTable(observed: raw, combine: false, ledger: rawTokenRows(id), counted: own,
-                                                covered: [:], subject: id) {
+                                                covered: [:], subject: id, shifts: deviceShifts) {
                             let k = key(row.tool, row.day)
                             accs[k, default: .init()].addLedger(row.tokens)
                             accs[k]?.sources.insert("full_snapshot")
@@ -464,7 +492,7 @@ extension UsageProjectionContext {
                 }
                 for id in writers.keys.sorted(by: Self.less) {
                     guard let plan = writers[id], !plan.held, plan.subject == id else { continue }
-                    var accs: [String: Accumulator] = [:]
+                    var accs = device.removeValue(forKey: id) ?? [:]
                     for copy in Self.best(writerCopies.filter { $0.subject == id }) {
                         let k = key(copy.event.tool, copy.day)
                         var acc = accs[k] ?? Accumulator()
@@ -474,7 +502,7 @@ extension UsageProjectionContext {
                     if !accs.isEmpty { device[id] = accs }
                 }
                 for id in legacy.keys.sorted(by: Self.less) {
-                    var accs: [String: Accumulator] = [:]
+                    var accs = device.removeValue(forKey: id) ?? [:]
                     for fact in counted where fact.subject == id {
                         let k = key(fact.tool, fact.day)
                         var acc = accs[k] ?? Accumulator()
@@ -559,7 +587,7 @@ extension UsageProjectionContext {
             && (acc.ledgerNull || (0...limit).contains(acc.ledger)) && acc.unpriced >= 0 && acc.unpriced <= acc.tokens
     }
 
-    private func add(_ fact: CountedFact, to acc: inout Accumulator) {
+    func add(_ fact: CountedFact, to acc: inout Accumulator) {
         acc.add(\.tokens, fact.tokens)
         acc.addLedger(fact.tokens)
         acc.add(\.micros, fact.micros ?? 0)

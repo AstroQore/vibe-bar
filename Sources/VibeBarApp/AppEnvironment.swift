@@ -45,7 +45,10 @@ final class AppEnvironment: ObservableObject {
                                   settingsStore.costPrivacyRecovery != .inactive)
         let engine = DeviceSyncEngine(allowsQuotaAmounts: { quotaAmountsAllowed.withLock { $0 } },
                                       privacyPaused: { privacyPaused.withLock { $0 } })
-        let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true) }
+        let usage = usageLedger.map {
+            DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true,
+                syncUsage: { [weak settingsStore] in settingsStore?.settings.deviceSync.syncUsage == true })
+        }
         let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
             ensureCollections: { _ in try await engine.ensureCurrentCollections() })
         return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),

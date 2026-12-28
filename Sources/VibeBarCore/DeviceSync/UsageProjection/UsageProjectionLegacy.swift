@@ -121,6 +121,11 @@ extension UsageProjectionContext {
                         acc.add(\.micros, micros ?? 0)
                         if micros == nil { acc.add(\.unpriced, tokens) }
                         if let via = subject.via { acc.handoffs.formUnion(vias[via]?.applied ?? []) }
+                        if isGroup {
+                            acc.legacy[id, default: [:]][fact.lid] = fact.hash
+                            add(.init(subject: id, fact: fact, tool: tool, tokens: tokens, micros: micros, day: day),
+                                to: &legacyDevices[id, default: [:]][key, default: .init()])
+                        }
                         legacyTotals[key] = acc
                         legacyUsed[id, default: []].insert(key)
                         if let name = fact.m {

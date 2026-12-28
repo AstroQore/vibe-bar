@@ -165,6 +165,7 @@ final class UsageProjectionContext {
         var day: String
     }
     var counted: [CountedFact] = []
+    var legacyDevices: [String: [String: Accumulator]] = [:]
     var legacyTotals: [String: Accumulator] = [:]
     var legacyUsed: [String: Set<String>] = [:]
     var legacyUTC: [String: Int64] = [:]

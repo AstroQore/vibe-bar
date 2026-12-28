@@ -115,8 +115,18 @@ struct UsageDecisionPlan: Sendable {
 
 extension DeviceSyncEngine {
     private func usageDecisionMember(writing: Bool, allowPaused: Bool = false) async throws -> Context {
-        let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && (allowPaused || !usageAuthorityReadsPaused), "usage_decision_disabled")
+        let current: Context
+        if allowPaused && !writing {
+            // A relay-imposed wait must not prevent recording local consent.
+            guard let restored = try await restore(), restored.configuration.phase == .member,
+                  restored.pin?.latest?.devices[restored.device]?.active == true else {
+                throw SyncProtocolError("not_configured")
+            }
+            current = restored
+        } else {
+            current = try await member(writing: writing)
+        }
+        try syncRequire(allowPaused || (legacyUsageEnabled && !usageAuthorityReadsPaused), "usage_decision_disabled")
         try syncRequire(current.pin?.latest?.devices[current.device]?.kind == .full, "usage_decision_requires_full")
         return current
     }
@@ -136,12 +146,53 @@ extension DeviceSyncEngine {
         }
     }
 
+    func withdrawHistory(workspace: UUID, producer: UUID, now: Int64) async -> SharedUsageResult {
+        let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
+                                                  producer: producer.uuidString.lowercased())
+        let outcome: SharedUsageResult = await Self.$usageWithdrawalNetwork.withValue(true) {
+            do {
+                let plan = try await prepareUsageDecision(.withdraw(subject: subject), now: now)
+                _ = try await commitUsageDecision(plan)
+                return .completed
+            } catch {
+                if let current = context,
+                   let intents = try? await store.localUsageGrantIntents(workspace: current.workspace, device: current.device),
+                   intents.contains(where: { $0["subject"]?.text == subject }) { return .catchingUp }
+                if (error as? SyncProtocolError)?.code == "usage_decision_withdrawal",
+                   let current = context,
+                   let state = try? await usageDecisionState(current, now: now, allowMissingAccepted: true),
+                   state.resolved.subjects.selected[subject]?.sharing != true { return .completed }
+                return .failed((error as? SyncProtocolError)?.code ?? "usage_sync_failed")
+            }
+        }
+        await closePausedUsageWithdrawal()
+        return outcome
+    }
+
+    package func drainUsageWithdrawals() async throws {
+        do { try await drainRecordedWithdrawals() }
+        catch {
+            await closePausedUsageWithdrawal()
+            throw error
+        }
+        await closePausedUsageWithdrawal()
+    }
+
+    private func drainRecordedWithdrawals() async throws {
+        guard await hasStoredState(), let configuration = try await store.metadata("configuration"),
+              let workspace = configuration["workspace"]?.text, let device = configuration["device"]?.text,
+              try await !store.localUsageGrantIntents(workspace: workspace, device: device).isEmpty else { return }
+        try await Self.$usageWithdrawalNetwork.withValue(true) {
+            try await resumeUsageWithdrawals(now: timing.wallSeconds())
+        }
+    }
+
     func resumeUsageWithdrawals(now: Int64) async throws {
         let current = try await exclusive(reportFailures: false) {
-            _ = try await usageDecisionMember(writing: true)
+            _ = try await usageDecisionMember(writing: true, allowPaused: true)
             try await catchUp()
             try await flush(SyncCollection.usageSummary)
-            return try await usageDecisionMember(writing: true)
+            return try await usageDecisionMember(writing: true, allowPaused: true)
         }
         let intents = try await store.localUsageGrantIntents(workspace: current.workspace, device: current.device)
         for intent in intents {
@@ -159,7 +210,6 @@ extension DeviceSyncEngine {
     @discardableResult
     func commitUsageDecision(_ plan: UsageDecisionPlan, beforeSigning: () async throws -> Void = {}) async throws -> String {
         if case .withdraw = plan.operation {
-            try syncRequire(legacyUsageEnabled, "usage_decision_disabled")
             guard let workspace = plan.confirmation["workspace"]?.text, let device = plan.confirmation["operator"]?.text else {
                 throw SyncProtocolError("usage_decision_changed")
             }
@@ -167,10 +217,10 @@ extension DeviceSyncEngine {
                                                        operation: plan.operationID)
         }
         return try await exclusive(reportFailures: false) {
-            _ = try await usageDecisionMember(writing: true)
+            _ = try await usageDecisionMember(writing: true, allowPaused: plan.operation.isWithdrawal)
             try await catchUp()
             try await flush(SyncCollection.usageSummary)
-            let current = try await usageDecisionMember(writing: true)
+            let current = try await usageDecisionMember(writing: true, allowPaused: plan.operation.isWithdrawal)
             let state = try await usageDecisionState(current, now: plan.now, allowMissingAccepted: plan.operation.isWithdrawal)
             let fresh: UsageDecisionPlan
             do { fresh = try Self.usageDecisionPlan(plan.operation, current: current, state: state, now: plan.now, operationID: plan.operationID) }
@@ -199,7 +249,7 @@ extension DeviceSyncEngine {
                 return try sign()
             })
             try await beforeSigning()
-            _ = try await usageDecisionMember(writing: true)
+            _ = try await usageDecisionMember(writing: true, allowPaused: plan.operation.isWithdrawal)
             let pending = try await makeCommit(SyncCollection.usageSummary,
                 work: Self.plaintext([mutation], reset: false, complete: true).setting("operation_id", .string(plan.operationID)),
                 authorizeUsageAuthority: authorization)

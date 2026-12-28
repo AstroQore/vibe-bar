@@ -23,8 +23,8 @@ import Foundation
 /// Driven by the single usage publisher. The engine's writer head is the
 /// acknowledgement boundary, and the v1 ledger is only read on this Mac.
 struct LegacyUsageForwarding: Sendable {
-    let ledger: RemoteUsageLedger
-    let reader: Reader
+    let ledger: RemoteUsageLedger?
+    let reader: Reader?
     let engine: DeviceSyncEngine
     let partBudget: Int
     let batchBudget: Int
@@ -71,7 +71,34 @@ struct LegacyUsageForwarding: Sendable {
     static let disableWarningFallback = "Turning off usage sync clears this Mac’s published usage, including forwarded Linux history. Shared statistics will show that history as unknown."
     static let clearedHistoryReason = "coverage_missing"
 
+    // Recovery has no ledger or reader: it can only restore previously
+    // visible rows or tombstone a withdrawn grant, never start an import.
+    static func retire(engine: DeviceSyncEngine, now: Int64) async throws {
+        guard try await engine.summaryExplicitlyDisabled(),
+              let intent = try await engine.store.legacyUsageJournal(),
+              intent["parked"] != .bool(true),
+              let subject = intent["coverage"]?["subject"]?.text,
+              let via = intent["via"]?.text else { return }
+        let repair = Self(ledger: nil, reader: nil, engine: engine,
+                          partBudget: SyncUsagePublisher.partBudget, batchBudget: SyncUsagePublisher.batchBudget)
+        try await DeviceSyncEngine.$restoringLegacyHead.withValue(true) {
+            let writer = try await engine.legacyForwardingWriter(now: now)
+            guard intent["binding"] == writer.binding.wire else { return }
+            try await engine.exclusive { try await engine.catchUp() }
+            let controls = try await engine.legacyForwardingControls(now: now)
+            let grant = controls.grants[subject]?.generation
+            if controls.subjects[subject]?.sharing != true || controls.paused.contains(subject) {
+                try await repair.withdraw(via: via, subject: subject, epoch: grant ?? subject, writer: writer, now: now)
+            } else {
+                let progress = (intent["progress"] ?? .object([:])).setting("share_epoch", grant.map(SyncJSON.string))
+                try await repair.parkAtVisibleCoverage(intent.setting("progress", progress), writer: writer, now: now)
+                try await engine.store.clearLegacyUsageJournal()
+            }
+        }
+    }
+
     func run(now: Int64) async throws {
+        guard let reader else { throw SyncProtocolError("legacy_forwarding_disabled") }
         if try await engine.store.hasLegacyUsageJournal() {
             try await engine.exclusive { try await engine.catchUp() }
         }
@@ -433,7 +460,7 @@ struct LegacyUsageForwarding: Sendable {
         if let source = intent["source"]?.items, source.count >= 3,
            let workspace = source[0].text.flatMap(UUID.init), let producer = source[1].text.flatMap(UUID.init),
            let revision = source[2].number {
-            if let (_, identity) = try? await reader.open(), intent["progress"]?["ledger_file"] == .string(identity),
+            if let reader, let ledger, let (_, identity) = try? await reader.open(), intent["progress"]?["ledger_file"] == .string(identity),
                let writerLedger = try? RemoteUsageLedger(url: ledger.location) {
                 try await writerLedger.confirmForwardingSnapshot(workspace: workspace, producer: producer, revision: revision,
                     hours: source.count > 3 ? source[3].items?.compactMap(\.number) : nil)

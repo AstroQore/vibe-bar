@@ -176,6 +176,16 @@ extension UsageBackgroundTests {
             if variant == 3 { coverage = UPF.coverage(Array(sample.dropLast())) }
             input.legacyFeeds[0].coverage = coverage
             reference.legacyFeeds = [UPF.feed(sample, coverage: coverage)]
+            var published = input
+            published.scope = .group
+            var expected = reference
+            expected.scope = .group
+            let group = try UsageProjection.calculate(published, stream: stream)
+            let oracleGroup = try UsageProjection.run(expected).get()
+            XCTAssertEqual(group.days, oracleGroup.days)
+            XCTAssertEqual(group.states, oracleGroup.states)
+            for state in group.states { XCTAssertNoThrow(try SyncUsageSummary.state(state.payload)) }
+            XCTAssertTrue(group.fingerprints == oracleGroup.fingerprints)
             let oracle = try UsageProjection.run(reference).get()
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))

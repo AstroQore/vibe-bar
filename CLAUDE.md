@@ -34,7 +34,9 @@ default to.
   Optional install location: `/Applications/Vibe Bar.app`.
 - **License.** AGPL-3.0-only; the sync kernel `Sources/VibeBarSyncKit/` is
   Apache-2.0 (its own `LICENSE`). Bundle ID `com.astroqore.VibeBar`.
-- **Persistence.** Real user home: `~/.vibebar/`. Keychain holds Claude
+- **Persistence.** Real user home: `~/.vibebar/`. The optional
+  `usage_authority_prices.json` holds up to five resolved price tables for
+  takeover comparisons and may have one `.bad` diagnostic copy. Keychain holds Claude
   session cookies and the resolved Claude organization ID.
 - **Toolchain.** macOS 26 (Tahoe) or newer, Xcode 26 / Swift 6.2.
 
