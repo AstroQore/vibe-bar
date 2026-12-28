@@ -191,7 +191,20 @@ public actor DeviceSyncUsageService {
             changed = indexed
         } catch {
             try Task.checkCancellation()
-            guard localProjection, !(error is CancellationError), await engine.readsSharedUsage else { throw error }
+            guard !(error is CancellationError) else { throw error }
+            if !localProjection {
+                // Indexing itself can fail before the reader gets a chance
+                // to invalidate a local view on the way back to shared.
+                if let previous, previous.localProjection,
+                   (try? await engine.stillAuthorizes(previous, preferences: preferences)) != true {
+                    previous.selection?.cache.cancel()
+                    if try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) {
+                        await onInvalidation()
+                    }
+                }
+                throw error
+            }
+            guard await engine.readsSharedUsage else { throw error }
             if let failure = error as? UsageAuthoritySnapshotError {
                 switch failure {
                 case .changing, .indexBehind:

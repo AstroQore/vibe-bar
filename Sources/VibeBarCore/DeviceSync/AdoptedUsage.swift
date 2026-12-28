@@ -721,7 +721,12 @@ extension DeviceSyncEngine {
                 fallback.publishedAuthority = proof
                 return fallback
             }
-            if previous != nil { try await invalidate() }
+            // Numeric reuse is mode-specific. Authorization invalidation
+            // must reach the attached view even across a mode change.
+            if let priorView {
+                priorView.selection?.cache.cancel()
+                try await invalidate()
+            }
             throw error
         }
         try Task.checkCancellation()
@@ -739,13 +744,18 @@ extension DeviceSyncEngine {
             reused.status = status
             return reused
         }
-        if localProjection, let priorView, let old = priorView.selection,
-           priorView.hidden != hidden || priorView.excludedCostDevices != preferences.excludedCostDevices ||
-            selection?.sameAuthority(as: old) != true || old.excludingEarly != preferences.excludedLegacyDevices {
-            // Do not display the last authorized result during a potentially
-            // long replay after withdrawal, handoff or a selection change.
-            old.cache.cancel()
-            try await invalidate()
+        if localProjection, let priorView {
+            let valid: Bool
+            if let old = priorView.selection {
+                valid = priorView.hidden == hidden && priorView.excludedCostDevices == preferences.excludedCostDevices &&
+                    selection?.sameAuthority(as: old) == true && old.excludingEarly == preferences.excludedLegacyDevices
+            } else {
+                valid = (try? await stillAuthorizes(priorView, preferences: preferences)) == true
+            }
+            if !valid {
+                priorView.selection?.cache.cancel()
+                try await invalidate()
+            }
         }
         if localProjection {
             guard let selection else { throw UsageAuthoritySnapshotError.changing }
@@ -764,7 +774,7 @@ extension DeviceSyncEngine {
                 selection?.canCarry(prior) == true
             }
         } ?? false
-        if !localProjection, let previous, !previous.unavailable, !compatible,
+        if !localProjection, let previous = priorView, !previous.unavailable, !compatible,
            hidden != previous.hidden || !UsageRefreshPolicy.sameAuthority(previous.states, states) || previous.unrecoverableThrough != loss ||
            previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
             previous.selection?.cache.cancel()
