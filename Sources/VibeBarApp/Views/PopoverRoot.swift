@@ -1537,9 +1537,7 @@ private struct OverviewCostSummaryCard: View {
                 Spacer()
                 if !thisMacOnly, environment.deviceSync.offersSharedUsage {
                     SharedUsageTimestamp(model: environment.deviceSync, fallback: costService.lastRefreshedAt,
-                                         fontSize: max(9, density.subtitleFontSize - 1)) {
-                        environment.showSettings(.page(.remote))
-                    }
+                                         fontSize: max(9, density.subtitleFontSize - 1), openSettings: openSharedRow)
                 } else if let lastRefreshed = costService.lastRefreshedAt {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastRefreshed, now: Date()))
                         .font(.system(size: max(9, density.subtitleFontSize - 1)))
@@ -1631,8 +1629,13 @@ private struct OverviewCostSummaryCard: View {
         }
     }
 
+    private func openSharedRow() {
+        environment.deviceSync.showsSharedRow = true
+        environment.showSettings(.page(.remote))
+    }
+
     private var sharedSettingsButton: some View {
-        Button(L10n.Common.openSettings) { environment.showSettings(.page(.remote)) }
+        Button(L10n.Common.openSettings, action: openSharedRow)
             .controlSize(.small)
     }
 
@@ -1661,7 +1664,7 @@ private struct OverviewCostSummaryCard: View {
             OverviewDeviceBreakdownView(breakdown: breakdown, scope: Binding(
                 get: { deviceScope },
                 set: { deviceScopeRaw = $0.rawValue }
-            ), notes: environment.deviceSync.sharedSurface?.overviewNotes ?? [L10n.Popover.Overview.Devices.note])
+            ), shared: environment.deviceSync.sharedSurface, openShared: openSharedRow)
         }
     }
 

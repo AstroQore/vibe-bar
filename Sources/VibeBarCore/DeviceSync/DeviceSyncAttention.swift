@@ -30,7 +30,7 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
         case itemError(DeviceSyncLibraryError)
         case rangeError(DeviceSyncFailure)
         /// The reporting device says it took over from the machine then.
-        case sameMachine(from: Int64)
+        case sameMachine(SharedUsageState.Question)
     }
 
     public let id: String

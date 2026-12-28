@@ -13,6 +13,7 @@ enum SharedUsageDemo {
     enum Look: String {
         case off, preparing, current, here, away, removed, lost, conflict, storage, update, failed, question, elsewhere
         case busy, price, loss, incomplete, unreadable, lostPeriods
+        case following, optedOut, asleep, left, noUsage, refused, waiting, samePrice, partialPrice, importing, reconfirm
     }
 
     static let look: Look? = {
@@ -31,9 +32,10 @@ enum SharedUsageDemo {
             .demo(id: gpu, name: "gpu-box", sharing: .localOnly),
         ]
         func remote(_ badge: SharedUsageState.Badge, at date: Date?, notice: SharedUsageState.Notice? = nil,
-                    incomplete: Set<String> = []) -> SharedUsageState {
+                    history: [String: SharedUsageState.History] = [:], following: Bool = false,
+                    waitingFor: String? = nil) -> SharedUsageState {
             .demo(publisher: id(3), name: "Office Mac mini", local: id(1), generatedAt: date, badge: badge,
-                  notice: notice, machines: machines, incomplete: incomplete)
+                  notice: notice, machines: machines, history: history, following: following, waitingFor: waitingFor)
         }
         func here(_ badge: SharedUsageState.Badge, at date: Date?, notice: SharedUsageState.Notice? = nil,
                   questions: [SharedUsageState.Question] = []) -> SharedUsageState {
@@ -41,9 +43,20 @@ enum SharedUsageDemo {
                   notice: notice, machines: machines, questions: questions)
         }
         return switch look {
-        case .off: .demo(enabled: false, local: id(1))
+        case .off, .noUsage: .demo(enabled: false, local: id(1))
+        case .optedOut: .demo(enabled: false, publisher: id(3), name: "Office Mac mini", local: id(1))
+        case .left: .demo(enabled: false, local: id(1), badge: .attention, notice: .demo(.removed, .enable))
+        case .following: remote(.current, at: recent, following: true)
+        case .asleep: remote(.asleep, at: old)
+        case .waiting: remote(.catchingUp, at: recent, waitingFor: id(2))
+        case .partialPrice: remote(.attention, at: recent, notice: .demo(.price, .reviewPrice), waitingFor: id(2))
+        case .samePrice: remote(.attention, at: recent, notice: .demo(.price, .reviewPrice))
+        case .importing: remote(.current, at: recent, history: [build: .importing])
+        case .reconfirm:
+            here(.attention, at: recent, notice: .demo(.decision, .answer), questions: [
+                .demo(subject: build, writer: id(4), from: Int64(Date().timeIntervalSince1970) - 8 * 86_400, kind: .confirmAgain)])
         case .preparing: here(.catchingUp, at: nil)
-        case .current, .busy, .lostPeriods: remote(.current, at: recent)
+        case .current, .busy, .refused, .lostPeriods: remote(.current, at: recent)
         case .here: here(.current, at: Date())
         case .away: remote(.offline, at: old)
         case .removed: remote(.attention, at: old, notice: .demo(.removed, .takeOver))
@@ -58,7 +71,7 @@ enum SharedUsageDemo {
         case .elsewhere: remote(.attention, at: recent, notice: .demo(.decision, .waitForOwner(id(3))))
         case .price: remote(.attention, at: recent, notice: .demo(.price, .reviewPrice))
         case .loss: remote(.attention, at: nil, notice: .demo(.loss, .reviewLoss))
-        case .incomplete: remote(.current, at: recent, incomplete: [build])
+        case .incomplete: remote(.current, at: recent, history: [build: .missing])
         }
     }
 
@@ -67,6 +80,11 @@ enum SharedUsageDemo {
         case .busy: .init(running: .takeOver)
         case .price: .init(prompt: .price(UUID(), .demo(previous: 1_284_200_000, proposed: 1_301_750_000,
                                                        effect: 12_100_000, other: 5_450_000)))
+        case .refused: .init(failed: .init(.takeOver, .busy))
+        case .samePrice: .init(prompt: .price(UUID(), .demo(previous: 1_284_200_000, proposed: 1_284_200_000,
+                                                           effect: 12_100_000, other: -12_100_000, daily: true)))
+        case .partialPrice: .init(prompt: .price(UUID(), .demo(previous: 1_284_200_000, proposed: 1_301_750_000,
+                                                              effect: nil, other: 17_550_000, partial: true)))
         case .loss: .init(prompt: .loss(UUID(), through: "2025-11-25"))
         default: .init()
         }
@@ -92,7 +110,7 @@ enum SharedUsageDemo {
             try? await Task.sleep(for: .milliseconds(600))
             save("settings", 640, environment, directory) { DeviceSyncScopesCard(density: density, model: model) }
             let input = model.sharedSurface.flatMap { surface in
-                surface.isOn ? SharedMachinesInput(machines: surface.machines, activity: model.sharedActivity) { _ in } : nil
+                surface.isOn ? SharedMachinesInput(surface: surface, machines: surface.machines, activity: model.sharedActivity) { _ in } : nil
             }
             save("linux", 640, environment, directory) {
                 if let input {
@@ -104,19 +122,18 @@ enum SharedUsageDemo {
             save("overview", 457, environment, directory) { DemoCostCard(density: wide) }
             if let breakdown = OverviewDeviceBreakdown(model.costOverview(tools: []), devices: model.devices) {
                 save("devices", 428, environment, directory) {
-                    OverviewDeviceBreakdownView(breakdown: breakdown, scope: .constant(.allDevices),
-                        notes: model.sharedSurface?.overviewNotes ?? [L10n.Popover.Overview.Devices.note])
+                    OverviewDeviceBreakdownView(breakdown: breakdown, scope: .constant(.allDevices), shared: model.sharedSurface)
                 }
             }
             if let prompt = model.sharedActivity.prompt {
                 save("sheet", 488, environment, directory) {
-                    SharedUsagePromptSheet(prompt: prompt, isRunning: false, confirm: {}, cancel: {})
+                    SharedUsagePromptSheet(prompt: prompt, waitingFor: model.sharedSurface?.waitingFor, isRunning: false, confirm: {}, cancel: {})
                 }
             }
             if look == .current {
                 save("consent", 488, environment, directory) { SharedMachineConsentSheet(name: "build-01") {} }
             }
-            if look == .question {
+            if look == .question || look == .reconfirm {
                 save("pending", 608, environment, directory) { DeviceSyncAttentionSheet(model: model, open: { _ in }, choose: { _, _ in }) }
             }
             exit(0)

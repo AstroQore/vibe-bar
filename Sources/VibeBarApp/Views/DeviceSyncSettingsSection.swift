@@ -37,6 +37,8 @@ struct DeviceSyncSettingsSection: View {
                         proxy.scrollTo(anchor, anchor: .top)
                     }
                 }
+                .onAppear { if model.showsSharedRow { revealShared(proxy) } }
+                .onChange(of: model.showsSharedRow) { _, shows in if shows { revealShared(proxy) } }
                 .sheet(isPresented: $model.showsAttention) {
                     DeviceSyncAttentionSheet(
                         model: model,
@@ -81,6 +83,11 @@ struct DeviceSyncSettingsSection: View {
             try? await Task.sleep(for: .milliseconds(300))
             withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(anchor, anchor: .center) }
         }
+    }
+
+    private func revealShared(_ proxy: ScrollViewProxy) {
+        model.showsSharedRow = false
+        reveal("scopes", proxy: proxy)
     }
 
     private func choose(_ row: DeviceSyncAttentionRow, _ choice: DeviceSyncAttentionRow.Choice) {
@@ -150,7 +157,7 @@ struct DeviceSyncSettingsSection: View {
     /// feature's own switches in place.
     private var sharedMachines: SharedMachinesInput? {
         guard let surface = model.sharedSurface, surface.isOn else { return nil }
-        return SharedMachinesInput(machines: surface.machines, activity: model.sharedActivity) { [model] in model.runShared($0) }
+        return SharedMachinesInput(surface: surface, activity: model.sharedActivity) { [model] in model.runShared($0) }
     }
 
     // MARK: - Hosted relay account

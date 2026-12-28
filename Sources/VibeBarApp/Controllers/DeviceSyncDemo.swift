@@ -79,6 +79,7 @@ enum DeviceSyncDemo {
         }
         #if DEBUG
         if let shared = SharedUsageDemo.state { state.sharedUsage = shared }
+        if SharedUsageDemo.look == .noUsage { state.preferences.syncUsage = false }
         #endif
         return state
     }

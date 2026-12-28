@@ -39,6 +39,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// The one request about them in flight, its question or its failure.
     @Published private(set) var sharedActivity = SharedUsageActivity()
     private var sharedTask: Task<Void, Never>?
+    /// Who counted last, for the notice that they left the group.
+    private var lastSharedPublisher: String?
+    /// Settings › Device Sync shows the shared totals' row when it opens.
+    @Published var showsSharedRow = false
     /// Skills by name, with their sync state and what can be done.
     @Published private(set) var skillEntries: [String: DeviceSyncLibraryEntry] = [:]
     @Published private(set) var instructionsEntry: DeviceSyncLibraryEntry?
@@ -74,7 +78,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let groups = DeviceSyncAttentionGroup.groups(items, names: names)
         if groups != attentionGroups { attentionGroups = groups }
         if items.count != attentionCount { attentionCount = items.count }
-        let shared = SharedUsageSurface(presentation, names: names)
+        if let publisher = sharedSurface?.publisher { lastSharedPublisher = publisher }
+        let shared = SharedUsageSurface(presentation, names: names, lastPublisher: lastSharedPublisher)
         if shared != sharedSurface {
             sharedSurface = shared
             // A new state outdates what failed before it.
@@ -144,16 +149,21 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if next != sharedActivity { sharedActivity = next }
     }
 
-    /// Runs one request at a time. Turning the totals off never waits for
-    /// another request; the service cancels what it was doing.
+    /// Runs one request at a time. Turning the totals off and withdrawing a
+    /// machine's history never wait for another request; the service cancels
+    /// what it was doing.
     func runShared(_ operation: SharedUsageOperation) {
-        guard let usageSummary, sharedSurface != nil else { return }
-        guard operation == .disable ? sharedActivity.running != .disable : sharedActivity.running == nil else { return }
+        guard let usageSummary, sharedSurface != nil, sharedActivity.running != operation else { return }
+        switch operation {
+        case .disable, .stopSharing: break
+        default: guard sharedActivity.running == nil else { return }
+        }
         sharedTask?.cancel()
         let prompt: SharedUsagePrompt? = if case .confirm = operation { sharedActivity.prompt } else { nil }
         setSharedActivity(.init(running: operation, prompt: prompt))
         sharedTask = Task { [weak self] in
-            let end = await Self.settle(operation, with: usageSummary)
+            // An "on" that has not left yet must not follow an "off".
+            guard !Task.isCancelled, let result = await self?.send(operation, to: usageSummary) else { return }
             // The state the request left behind arrives before the busy mark
             // goes, so a switch never flips back in between.
             let state = await usageSummary.state
@@ -161,47 +171,39 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             applySummary(state, refreshIfNeeded: true)
             guard !Task.isCancelled else { return }
             sharedTask = nil
-            switch end {
-            case .finished, .wait: setSharedActivity(.init())
+            switch SharedUsageStep(result, for: operation, state: state) {
+            case .finished: setSharedActivity(.init())
             case let .ask(prompt): setSharedActivity(.init(prompt: prompt))
-            // A question that ran out is asked again from the start.
-            case .failed: if case .confirm = operation { setSharedActivity(.init(failed: .takeOver)) }
-                else { setSharedActivity(.init(failed: operation)) }
+            case let .refused(reason):
+                // A question that ran out is asked again from the start.
+                let again: SharedUsageOperation = if case .confirm = operation { .takeOver } else { operation }
+                setSharedActivity(.init(failed: .init(again, reason)))
             }
         }
     }
 
-    /// The service runs one request at a time and answers "catching up" for
-    /// one that came in between, so a click waits its turn instead of
-    /// getting lost.
-    private static func settle(_ operation: SharedUsageOperation, with service: UsageSummaryService) async -> SharedUsageStep {
-        let before = await service.state
-        for delay in [1, 2, 4, 8, 15, 0] {
-            // Turning the totals off cancels this; an "on" that has not left
-            // yet must not follow it.
-            guard !Task.isCancelled else { return .finished }
-            let result = await send(operation, to: service)
-            guard !Task.isCancelled else { return .finished }
-            let step = SharedUsageStep(result, for: operation, before: before, state: await service.state)
-            guard step == .wait else { return step }
-            guard delay > 0 else { break }
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return .finished }
-        }
-        return SharedUsageStep(givingUpOn: operation, state: await service.state)
-    }
-
-    private static func send(_ operation: SharedUsageOperation, to service: UsageSummaryService) async -> SharedUsageResult {
+    private func send(_ operation: SharedUsageOperation, to service: UsageSummaryService) async -> SharedUsageResult {
+        // A Mac that only follows may read. Taking part is this person's
+        // choice, and these requests are it.
         switch operation {
-        case .enable: await service.enable()
-        case .disable: await service.disable()
-        case .takeOver: await service.takeOver()
-        case .recount: await service.recount()
-        case .retry: await service.retry()
-        case let .confirm(id): await service.confirm(id)
-        case let .share(machine, enabled):
-            await service.setSharing(workspace: machine.workspace, producer: machine.producer, name: machine.name,
-                                     timeZone: TimeZone.current.identifier, enabled: enabled)
-        case let .answer(question, same): await service.answer(question, sameMachine: same)
+        case .takeOver, .recount, .share:
+            guard await service.state.preference != .on else { break }
+            let joined = await service.enable()
+            guard joined == .completed || joined == .catchingUp, !Task.isCancelled else { return joined }
+        default: break
+        }
+        switch operation {
+        case .enable: return await service.enable()
+        case .disable: return await service.disable()
+        case .takeOver: return await service.takeOver()
+        case .recount: return await service.recount()
+        case .retry: return await service.retry()
+        case let .confirm(id): return await service.confirm(id)
+        case let .share(machine):
+            return await service.setSharing(workspace: machine.workspace, producer: machine.producer, name: machine.name,
+                                            timeZone: TimeZone.current.identifier, enabled: true)
+        case let .stopSharing(machine): return await stopSharing(workspace: machine.workspace, producer: machine.producer)
+        case let .answer(question, same): return await service.answer(question, sameMachine: same)
         }
     }
 

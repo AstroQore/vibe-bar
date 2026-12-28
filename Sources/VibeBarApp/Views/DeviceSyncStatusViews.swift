@@ -265,7 +265,8 @@ struct DeviceSyncAmountsConsentSheet: View {
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(notes, id: \.self) { note in
+                if let shared { SharedUsageSource(surface: shared, open: openShared) }
+            ForEach(shared?.overviewNotes ?? [L10n.Popover.Overview.Devices.note], id: \.self) { note in
                     Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -542,7 +543,8 @@ struct DeviceSyncActivityLine: View {
 struct OverviewDeviceBreakdownView: View {
     let breakdown: OverviewDeviceBreakdown
     @Binding var scope: OverviewDeviceScope
-    var notes = [L10n.Popover.Overview.Devices.note]
+    var shared: SharedUsageSurface?
+    var openShared: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

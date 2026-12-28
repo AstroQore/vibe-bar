@@ -56,12 +56,12 @@ struct SharedUsageRow: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(activity.running == .disable)
+                    .disabled(activity.running == .disable || !surface.hasUsage)
                     .accessibilityLabel(L10n.Settings.DeviceSync.Unified.title)
                     .accessibilityValue(surface.chip.label)
             }
-            if surface.isOn { counter } else if notice == nil { hint(L10n.Settings.DeviceSync.Unified.pick) }
-            if let device = surface.answerOn { hint(L10n.Settings.DeviceSync.Unified.elsewhere(device: device)) }
+            if surface.isOn { counter }
+            ForEach(surface.hints, id: \.self) { hint($0) }
             if let notice { noticeView(notice) }
         }
         .padding(.vertical, 7)
@@ -73,7 +73,7 @@ struct SharedUsageRow: View {
         }
         .sheet(isPresented: Binding(get: { canPresent && activity.prompt != nil }, set: { if !$0 { cancelPrompt() } })) {
             if let prompt = activity.prompt {
-                SharedUsagePromptSheet(prompt: prompt, isRunning: activity.running != nil,
+                SharedUsagePromptSheet(prompt: prompt, waitingFor: surface.waitingFor, isRunning: activity.running != nil,
                                        confirm: { run(.confirm(prompt.id)) }, cancel: cancelPrompt)
                     .vibeBarNoInitialFocus()
                     .vibeBarSystemControlFocus()
@@ -113,23 +113,25 @@ struct SharedUsageRow: View {
 
     /// A request that failed here comes first: its retry is what was asked.
     private var notice: SharedUsageSurface.Notice? {
-        if let failed = activity.failed, failed.machineID == nil, failed.question == nil {
-            return .init(retrying: failed)
+        if let failed = activity.failed, failed.operation.machineID == nil, failed.operation.question == nil {
+            return .init(failed)
         }
         return surface.notice
     }
 
     private func noticeView(_ notice: SharedUsageSurface.Notice) -> some View {
         DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: notice.text) {
-            Button(notice.buttonTitle) {
-                switch notice.action {
-                case let .run(operation): run(operation)
-                case .review: review()
-                case .checkForUpdates: environment.updateController.checkForUpdates()
+            if notice.hasButton {
+                Button(notice.buttonTitle) {
+                    switch notice.action {
+                    case let .run(operation): run(operation)
+                    case .review: review()
+                    case .checkForUpdates: environment.updateController.checkForUpdates()
+                    }
                 }
+                .controlSize(.small)
+                .disabled(activity.running != nil)
             }
-            .controlSize(.small)
-            .disabled(activity.running != nil)
         }
     }
 }
@@ -137,6 +139,7 @@ struct SharedUsageRow: View {
 /// Asks before the group's figures change or a part of them is given up.
 struct SharedUsagePromptSheet: View {
     let prompt: SharedUsagePrompt
+    var waitingFor: String?
     let isRunning: Bool
     let confirm: () -> Void
     let cancel: () -> Void
@@ -147,7 +150,7 @@ struct SharedUsagePromptSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(prompt.title)
                 .font(.headline)
-            ForEach(Array(prompt.lines.enumerated()), id: \.offset) { index, line in
+            ForEach(Array(prompt.lines(waitingFor: waitingFor).enumerated()), id: \.offset) { index, line in
                 Text(line)
                     .font(index == 0 || isLoss ? .callout : .caption)
                     .foregroundStyle(index == 0 || isLoss ? Color.primary : Color.secondary)
@@ -186,7 +189,8 @@ struct SharedUsagePromptSheet: View {
 // MARK: - Linux history
 
 struct SharedMachinesInput {
-    let machines: [SharedUsageSurface.Machine]
+    let surface: SharedUsageSurface
+    var machines: [SharedUsageSurface.Machine] = []
     let activity: SharedUsageActivity
     let run: (SharedUsageOperation) -> Void
 }
@@ -208,16 +212,20 @@ struct SharedMachinesSection: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(input.machines) { row($0) }
-            if let failed = input.activity.failed, failed.machineID != nil {
-                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange,
-                                 title: L10n.Settings.DeviceSync.Error.unexpected) {
-                    Button(L10n.Common.retryNow) { input.run(failed) }
-                        .controlSize(.small)
+            if let failed = input.activity.failed, let machine = input.machines.first(where: { $0.id == failed.operation.machineID }) {
+                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: failed.text) {
+                    if failed.stopsSharing {
+                        Button(L10n.Settings.DeviceSync.Unified.Share.Stop.confirm) { stopping = machine }
+                            .controlSize(.small)
+                    } else if failed.canRetry {
+                        Button(L10n.Common.retryNow) { input.run(failed.operation) }
+                            .controlSize(.small)
+                    }
                 }
             }
         }
         .sheet(item: $sharing) { machine in
-            SharedMachineConsentSheet(name: machine.name) { input.run(.share(machine.source, true)) }
+            SharedMachineConsentSheet(name: machine.name) { input.run(.share(machine.source)) }
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
@@ -227,7 +235,7 @@ struct SharedMachinesSection: View {
             titleVisibility: .visible, presenting: stopping
         ) { machine in
             Button(L10n.Settings.DeviceSync.Unified.Share.Stop.confirm, role: .destructive) {
-                input.run(.share(machine.source, false))
+                input.run(.stopSharing(machine.source))
             }
             Button(L10n.Common.cancel, role: .cancel) {}
         } message: { _ in
@@ -236,7 +244,11 @@ struct SharedMachinesSection: View {
     }
 
     private func row(_ machine: SharedUsageSurface.Machine) -> some View {
-        let running: Bool? = if case let .share(target, on)? = input.activity.running, target.id == machine.id { on } else { nil }
+        let running: Bool? = switch input.activity.running {
+        case let .share(target)? where target.id == machine.id: true
+        case let .stopSharing(target)? where target.id == machine.id: false
+        default: nil
+        }
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(machine.name)
@@ -247,8 +259,8 @@ struct SharedMachinesSection: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                if machine.isIncomplete {
-                    Text(L10n.Popover.Overview.Devices.incomplete(device: machine.name))
+                if let gap = machine.gap {
+                    Text(gap)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -269,7 +281,7 @@ struct SharedMachinesSection: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(!machine.canChange || input.activity.running != nil)
+            .disabled(!machine.canChange || (machine.isShared ? running != nil : input.activity.running != nil))
             .accessibilityLabel(L10n.Settings.DeviceSync.Unified.Share.title(device: machine.name))
         }
     }
@@ -306,6 +318,34 @@ struct SharedMachineConsentSheet: View {
 }
 
 // MARK: - Overview
+
+/// Whose count the figures are, over the device list's note. Opens the row in
+/// Settings that says more and turns it off.
+struct SharedUsageSource: View {
+    let surface: SharedUsageSurface
+    let open: () -> Void
+
+    var body: some View {
+        if surface.showsGroupTotals {
+            Button(action: open) {
+                HStack(spacing: 4) {
+                    PageClock(interval: 30) { now in
+                        Text(surface.countedBy(now: now) ?? "")
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.vibeBar)
+            .help(L10n.Settings.DeviceSync.Summary.openHelp)
+            .accessibilityHint(L10n.Settings.DeviceSync.Summary.openHelp)
+        }
+    }
+}
 
 /// When the totals on show were made. The only part of the cost card that
 /// observes device sync, so its updates redraw this line and nothing else.

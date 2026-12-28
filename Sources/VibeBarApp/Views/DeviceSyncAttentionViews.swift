@@ -61,10 +61,9 @@ struct DeviceSyncAttentionSheet: View {
             if let failure = model.libraryFailure {
                 DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: failure.message)
             }
-            if let failed = model.sharedActivity.failed, failed.question != nil {
-                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange,
-                                 title: L10n.Settings.DeviceSync.Error.unexpected) {
-                    Button(L10n.Common.retryNow) { model.runShared(failed) }
+            if let failed = model.sharedActivity.failed, failed.operation.question != nil {
+                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: failed.text) {
+                    Button(L10n.Common.retryNow) { model.runShared(failed.operation) }
                         .controlSize(.small)
                 }
             }

@@ -90,15 +90,17 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         case .updateAvailable: return L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
         case let .itemError(error): return error.message
         case let .rangeError(failure): return failure.backgroundMessage
-        case let .sameMachine(from):
-            return L10n.Settings.DeviceSync.Unified.Link.question(writer: list, machine: title,
-                when: AppLocale.string(Date(timeIntervalSince1970: TimeInterval(from)), dateStyle: .medium, timeStyle: .short))
+        case let .sameMachine(question):
+            let text = L10n.Settings.DeviceSync.Unified.Link.question(writer: list, machine: title,
+                when: AppLocale.string(Date(timeIntervalSince1970: TimeInterval(question.from)), dateStyle: .medium, timeStyle: .short))
+            // Two paragraphs, not one sentence made of two.
+            return question.kind == .confirmAgain ? L10n.Settings.DeviceSync.Unified.Link.reconfirm + "\n" + text : text
         }
     }
 
     public func isAnswered(by operation: SharedUsageOperation?) -> Bool {
         guard let question = operation?.question else { return false }
-        return item.actions.contains(.answerSharedUsage(question, sameMachine: true))
+        return item.problem == .sameMachine(question)
     }
 
     public var values: [String] {

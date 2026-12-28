@@ -42,7 +42,7 @@ struct RemoteSettingsSection: View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             statusSection
             provisioningSection
-            if let shared, !shared.machines.isEmpty {
+            if let shared = sharedMachines {
                 SharedMachinesSection(density: density, input: shared, details: machineDetails)
             } else if service.isConfigured || !service.machines.isEmpty {
                 aggregationSection
@@ -54,6 +54,14 @@ struct RemoteSettingsSection: View {
         // Only here, and only as an offer: a join is never completed behind
         // the user's back.
         .onAppear { restorePendingEnrollment() }
+    }
+
+    /// With this Mac's own machines, which a Mac that only follows is not
+    /// told about. `nil` while there is none.
+    private var sharedMachines: SharedMachinesInput? {
+        guard var shared else { return nil }
+        shared.machines = shared.surface.machines(adding: service.machines)
+        return shared.machines.isEmpty ? nil : shared
     }
 
     /// Platform and probe version by the shared totals' machine.
