@@ -12,6 +12,11 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     var recentLedger: [ToolType: [Date: Int64]]?
     var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
+    package var appliedAsOf: Date?
+    package var appliedFallback: SharedUsageState.FallbackReason?
+    package var appliedBasis: SharedUsageState.Basis {
+        adopted?.localProjection == false ? .shared : .local
+    }
     package var nextSelectionRefresh: ContinuousClock.Instant? {
         guard let adopted, adopted.refreshing else { return nil }
         return adopted.refreshAt ?? .now
@@ -52,6 +57,8 @@ public actor DeviceSyncUsageService {
     private var forecastActivityKey: (revision: UInt64, day: Date)?
     private var cachedForecastActivity: [ToolType: QuotaActivityContext] = [:]
     private var lastCostKey: CostKey?
+    private var appliedAsOf: Date?
+    private var appliedFallback: SharedUsageState.FallbackReason?
     private var cachedCost: DeviceSyncCostContribution = .empty
 
     private struct CostKey: Equatable {
@@ -109,8 +116,14 @@ public actor DeviceSyncUsageService {
         let following = await engine.usageFollower != nil
         let read = permitted ? try await viewer.usageSummary() : nil
         var enabled = permitted
+        var fallback: SharedUsageState.FallbackReason?
+        var localProjection = false
         if permitted, following, let summary {
-            enabled = try await summary.basisForRead(read, following: true).basis == .shared
+            let decision = try await summary.basisForRead(read, following: true)
+            enabled = decision.basis == .shared
+            fallback = decision.reason
+            localProjection = decision.reason == .newerUsage &&
+                read?.subjects?.selected.values.contains { $0.sharing && $0.legacyProducer != nil } == true
         }
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
@@ -144,15 +157,15 @@ public actor DeviceSyncUsageService {
             local = ids
         }
         try Task.checkCancellation()
-        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled)
+        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled || localProjection)
         var configured = attachment
         configured?.useLegacyTotals = !requiresCostAuthority
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
         let beforeAdoption = configured
-        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
-                reusing: previous, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
+        if enabled || localProjection, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
+                reusing: previous, localProjection: localProjection, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
                     var pending = beforeAdoption
                     pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
                     pending?.published = true
@@ -169,9 +182,17 @@ public actor DeviceSyncUsageService {
         try Task.checkCancellation()
         if permitted, !(await engine.readsSharedUsage) { return false }
         guard try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch) else { return false }
-        if enabled, !(await engine.readsSharedUsage) {
+        if permitted, !(await engine.readsSharedUsage) {
             try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             return false
+        }
+        if summary != nil {
+            let timestamp = configured?.adopted?.localProjection == false
+                ? read?.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) }
+                : (fallback != nil ? await summary?.localAsOf : nil)
+            if timestamp != appliedAsOf || fallback != appliedFallback { lastCostKey = nil }
+            appliedAsOf = timestamp
+            appliedFallback = fallback
         }
         lastLocalRevision = attachment == nil ? nil : revision
         published = configured?.published == true
@@ -231,12 +252,16 @@ public actor DeviceSyncUsageService {
         let scope = await ledger.publishedUsageScope()
         if let adopted = scope?.adopted {
             cachedCost = adopted.contribution(now: now, calendar: calendar)
+            cachedCost.appliedAsOf = appliedAsOf
+            cachedCost.appliedFallback = appliedFallback
             lastCostKey = key
             return cachedCost
         }
         if requiresCostAuthority, scope?.authoritative != true { return .empty }
         cachedCost = try await engine.indexedCostContribution(now: now, calendar: calendar,
             scope: scope, excludingMirrorsOf: probeIDs)
+        cachedCost.appliedAsOf = appliedAsOf
+        cachedCost.appliedFallback = appliedFallback
         lastCostKey = key
         return cachedCost
     }
@@ -274,6 +299,8 @@ public actor DeviceSyncUsageService {
         forecastActivityKey = nil
         cachedForecastActivity = [:]
         lastCostKey = nil
+        appliedAsOf = nil
+        appliedFallback = nil
         cachedCost = .empty
     }
 }

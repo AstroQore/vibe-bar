@@ -620,3 +620,62 @@ extension UsageBackgroundTests {
         XCTAssertTrue(entry.contains("!isLeaving"))
     }
 }
+
+extension UsageBackgroundTests {
+    func testOverlayFullProjectionAgreement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let mark = try await store.usageSummaryReadMark()
+        let start = UPF.at("2026-12-19T23:00:00Z")
+        var seed: UInt64 = 631
+        func next(_ n: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int((seed >> 32) % UInt64(n))
+        }
+        var count = 0, rows = 0, different = 0
+        let begin = ContinuousClock.now
+        for trial in 0..<100 {
+            var writers: [String: [UsageSummaryInput.Event]] = [:]
+            for owner in [UPF.w1, UPF.w2] {
+                var events: [UsageSummaryInput.Event] = []
+                for i in 0..<80 where next(5) != 0 {
+                    let t = start + Int64(next(200_000))
+                    events.append(UPF.event(owner, id: "request-\(i)", t: t, tokens: Int64(1 + next(100)),
+                        cost: Int64(next(50)), parser: Int64(next(4)), position: Int64(i), model: "m\(next(3))"))
+                }
+                writers[owner] = trial.isMultiple(of: 2) ? events : Array(events.reversed())
+                count += events.count
+            }
+            let facts = (0..<20).map { UPF.fact("legacy-\($0)", t: start + Int64($0 * 60), input: 10) }
+            let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1), UPF.writer(UPF.w2, zone: "Asia/Shanghai")],
+                full: [UPF.macA: UPF.covered()], writers: writers, feeds: [UPF.feed(facts)], subjects: [UPF.revision()])
+            let reference = try UsageProjection.run(input).get()
+            var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            selection.stream = .arrays(input)
+            let local = try await UsageSelectionWorker.shared.localGroup(selection)
+            XCTAssertTrue(local.days.contains { $0.subject == UPF.subject && $0.tokens > 0 })
+            rows += local.days.count
+            if local.days != reference.days || local.states != reference.states { different += 1 }
+            XCTAssertEqual(local.summaryDigest, reference.summaryDigest)
+        }
+        print("FOLLOW_CHECK trials=100 events=\(count) rows=\(rows) mismatches=\(different) duration=\(begin.duration(to: .now))")
+        XCTAssertEqual(different, 0)
+    }
+
+    func testOverlaySleepAndIndependentOwners() {
+        var policy = UsageFollowPolicy()
+        func sample(_ seconds: Int?, _ lag: [String: Int64]) -> SharedUsageState.Basis {
+            policy.evaluate(device: "here", following: true, now: seconds.map { .seconds($0) },
+                            lag: lag, status: .current, accepted: true).basis
+        }
+        XCTAssertEqual(sample(1, ["a": 1]), .shared)
+        XCTAssertEqual(sample(nil, ["a": 1]), .shared)
+        XCTAssertEqual(sample(2, ["a": 1]), .shared)
+        XCTAssertEqual(sample(600, ["a": 1, "b": 2]), .shared)
+        XCTAssertEqual(sample(1201, ["a": 1, "b": 3]), .local)
+        XCTAssertEqual(sample(1202, ["a": 2, "b": 4]), .local)
+        XCTAssertEqual(sample(1262, ["a": 3, "b": 5]), .shared)
+    }
+}

@@ -20,6 +20,7 @@ public actor UsageSummaryService {
     private var disabling = false
     private var explicitlyOff = false
     private var followPolicy = UsageFollowPolicy()
+    private var localWatermark: (heads: [String: Data], revision: UInt64, at: Date)?
     private var next = Date.distantPast
     private var failures = 0
     private var failedPublication: Attempt?
@@ -693,17 +694,36 @@ public actor UsageSummaryService {
         return .failed("storage_pressure")
     }
 
+    var localAsOf: Date? { localWatermark?.at }
+
     func basisForRead(_ read: SyncUsageSummary.ReadResult?, following: Bool) async throws -> UsageFollowPolicy.Decision {
         let (workspace, device) = try await engine.summaryIdentity()
         let writer = try await engine.store.head(.init(workspace: workspace, collection: "usage", owner: device), phase: .writer)
-        let included = read?.accepted?.manifest.inputs.first { $0.owner == device }
-        let unpublished = await publisher.hasUnpublishedUsage()
-        let behind = unpublished || writer.map { head in
-            guard let included else { return true }
-            return head.number > included.number || (head.number == included.number && head.checkpoint.hash != included.hash)
-        } == true
+        let inputs = read?.accepted?.manifest.inputs ?? []
+        let mark = try await engine.store.usageSummaryReadMark()
+        let active = await engine.context?.pin?.latest?.devices
+        var lag: [String: Int64] = [:]
+        func compare(_ owner: String, _ head: SyncHead) {
+            let included = inputs.first { $0.owner == owner }
+            if head.number > (included?.number ?? 0) ||
+                (head.number == included?.number && head.checkpoint.hash != included?.hash) {
+                lag[owner] = included?.number ?? 0
+            }
+        }
+        for (owner, bytes) in mark.visibleUsage where active?[owner]?.active == true {
+            compare(owner, try SyncHead(SyncJSON.parse(bytes)))
+        }
+        if let writer { compare(device, writer) }
+        if await publisher.hasUnpublishedUsage() {
+            lag[device] = inputs.first { $0.owner == device }?.number ?? 0
+        }
+        let clock = await engine.usageObservationTime
+        let revision = await ledger.localContentRevision()
         try Task.checkCancellation()
-        return followPolicy.evaluate(device: device, following: following, now: now(), behind: behind,
+        if localWatermark?.heads != mark.visibleUsage || localWatermark?.revision != revision {
+            localWatermark = (mark.visibleUsage, revision, now())
+        }
+        return followPolicy.evaluate(device: device, following: following, now: clock, lag: lag,
                                      status: read?.status, accepted: read?.accepted != nil)
     }
 
@@ -726,7 +746,7 @@ public actor UsageSummaryService {
         let decision = try await basisForRead(read, following: following)
         value.basis = decision.basis
         value.fallbackReason = decision.reason
-        value.asOf = decision.basis == .shared ? value.generatedAt : now()
+        value.asOf = decision.basis == .shared ? value.generatedAt : localWatermark?.at
         value.badge = read.status == .current && !decision.behind && decision.reason == nil ? .current : .catchingUp
         if owner != local, let owner {
             value.applyPresence(snapshot.devices[owner] ?? detail?.state ?? .unknown)
@@ -768,7 +788,7 @@ public actor UsageSummaryService {
         }
         if following && decision.reason != nil {
             value.notice = nil
-            value.badge = .catchingUp
+            if value.badge != .offline && value.badge != .asleep { value.badge = .catchingUp }
         }
         if value.notice != nil { value.badge = .attention }
         try Task.checkCancellation()

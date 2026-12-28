@@ -332,6 +332,7 @@ struct AdoptedUsage: Equatable, Sendable {
         return pending
     }
 
+    var localProjection = false
     var selection: SelectionInput?
     var refreshing = false
     var deferredCards = Set<String>()
@@ -597,10 +598,11 @@ private extension SyncStore {
 
 extension DeviceSyncEngine {
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
-                          reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false,
+                          reusing priorView: AdoptedUsage? = nil, localProjection: Bool = false, demand: Bool = true, force: Bool = false,
                           computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
                           invalidate: @Sendable () async throws -> Void = {}) async throws -> AdoptedUsage? {
         guard readsSharedUsage, let workspace = context?.workspace else { return nil }
+        let previous = priorView?.localProjection == localProjection ? priorView : nil
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
         guard read?.accepted?.manifest.digest == cached?.manifest.digest || read == nil else {
             throw UsageAuthoritySnapshotError.changing
@@ -615,9 +617,9 @@ extension DeviceSyncEngine {
         if read?.status == .recoveryRequired {
             return AdoptedUsage(digest: accepted.manifest.digest, days: [], states: [], status: .recoveryRequired, unrecoverableThrough: loss)
         }
-        let states = try accepted.states.map(SyncUsageSummary.state)
+        var states = try accepted.states.map(SyncUsageSummary.state)
         let closed = try await store.closedUsageGrants(workspace: workspace)
-        let days = try accepted.days.map(SyncUsageSummary.day)
+        var days = try accepted.days.map(SyncUsageSummary.day)
         var hidden = Set<String>()
         for state in states where state.subject.hasPrefix("s-") {
             let grant = read?.subjects?.grants[state.subject]
@@ -643,6 +645,7 @@ extension DeviceSyncEngine {
                 previous: prior, sameManifest: previous?.digest == accepted.manifest.digest)
         } catch {
             try Task.checkCancellation()
+            if localProjection { throw error }
             // The published group needs no projection descriptor. A peer
             // may have advanced its head before the local index catches up.
             if preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
@@ -673,6 +676,15 @@ extension DeviceSyncEngine {
             reused.status = status
             return reused
         }
+        if localProjection {
+            guard let selection else { throw UsageAuthoritySnapshotError.changing }
+            let result = try await UsageSelectionWorker.shared.localGroup(selection)
+            days = result.days
+            states = result.states
+            // finalise() handles withdrawn subjects and their frozen days.
+            // Never carry the old published rows into the locally elected set.
+            hidden = hidden.intersection(Set(days.compactMap { $0.subject }))
+        }
         let custom = !preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty
         let compatible = previous.flatMap { old in
             old.selection.map { prior in
@@ -687,7 +699,7 @@ extension DeviceSyncEngine {
             previous.selection?.cache.cancel()
             try await invalidate()
         }
-        if compatible, let previous, let source = selection, let old = previous.selection {
+        if !localProjection, compatible, let previous, let source = selection, let old = previous.selection {
             if source.cache !== old.cache { source.cache.inherit(old.cache) }
             if custom && !force && (!previous.refreshing || !demand || (previous.refreshAt ?? .now) > .now) {
                 guard readsSharedUsage, context?.workspace == workspace,
@@ -702,7 +714,7 @@ extension DeviceSyncEngine {
                 waiting.refreshing = true
                 return waiting
             }
-        } else if custom && !demand && !force {
+        } else if !localProjection && custom && !demand && !force {
             return AdoptedUsage.deferred(digest: accepted.manifest.digest, days: days, states: states,
                 hidden: hidden, loss: loss, preferences: preferences, selection: selection)
         }
@@ -716,6 +728,13 @@ extension DeviceSyncEngine {
               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
               try await store.closedUsageGrants(workspace: workspace) == closed else {
             throw UsageAuthoritySnapshotError.changing
+        }
+        if localProjection {
+            guard let selection, let roster = context?.pin?.latest,
+                  try await store.selectionUnchanged(selection, roster: roster) else {
+                throw UsageAuthoritySnapshotError.changing
+            }
+            adopted.localProjection = true
         }
         // The Workbench may have signalled the old cache before
         // numeric adoption inherited its rows.

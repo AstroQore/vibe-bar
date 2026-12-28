@@ -23,6 +23,15 @@ final class MCPToolCallTests: XCTestCase {
         return try MCPTestSupport.structured(response)
     }
 
+    func testFollowSwitchRetryAndIndependentDetails() async throws {
+        source.switching = true
+        source.basis = "shared"
+        let reply = try MCPTestSupport.decode(await server.handle(line: MCPTestSupport.call(id: 1, tool: "usage.summary")))
+        XCTAssertTrue(MCPTestSupport.errorText(reply)?.contains("retry") == true)
+        let requests = try await call("usage.requests")
+        XCTAssertEqual(requests["basis"]?.stringValue, "detail")
+    }
+
     func testTrialBasisOnUsageAndCost() async throws {
         for basis in ["shared", "local"] {
             source.basis = basis

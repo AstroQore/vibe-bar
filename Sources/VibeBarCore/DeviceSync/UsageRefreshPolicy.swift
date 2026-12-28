@@ -57,15 +57,20 @@ struct UsageFollowPolicy {
         let behind: Bool
     }
 
-    // Two maximum rest windows allow one coalesced publication and one retry.
-    static let grace = 2 * (UsageRefreshPolicy.maximumRest / .seconds(1))
-    static let stable: TimeInterval = 60
+    static let grace = UsageRefreshPolicy.maximumRest * 2
+    static let stable = Duration.seconds(60)
+    private struct Gap {
+        let covered: Int64
+        let since: Duration
+    }
     private var member: String?
-    private var firstBehind: Date?
-    private var firstCovered: Date?
+    private var gaps: [String: Gap] = [:]
+    private var firstCovered: Duration?
     private var fallback: SharedUsageState.FallbackReason?
 
-    mutating func evaluate(device: String, following: Bool, now: Date, behind: Bool,
+    // Each outstanding input has its own progress clock. A busy but healthy
+    // owner cannot hide an unrelated stalled one.
+    mutating func evaluate(device: String, following: Bool, now: Duration?, lag: [String: Int64],
                            status: SyncUsageSummary.ReadResult.Status?, accepted: Bool) -> Decision {
         if member != device || !following {
             self = Self()
@@ -73,26 +78,39 @@ struct UsageFollowPolicy {
         }
         guard following else {
             let shared = accepted || status == .recoveryRequired
-            return .init(basis: shared ? .shared : .local, reason: nil, behind: behind)
+            return .init(basis: shared ? .shared : .local, reason: nil, behind: !lag.isEmpty)
         }
         if !accepted || status == .waitingForEvidence || status == .recoveryRequired ||
             status == .authorityConflict || status == .unsupportedVersion || status == .stopped {
             fallback = status == .recoveryRequired ? .recoveryRequired : .missingEvidence
             firstCovered = nil
-        } else if behind {
-            firstCovered = nil
-            firstBehind = min(firstBehind ?? now, now)
-            if let firstBehind, now.timeIntervalSince(firstBehind) >= Self.grace { fallback = .newerUsage }
-        } else {
-            firstBehind = nil
-            if fallback != nil {
-                firstCovered = min(firstCovered ?? now, now)
-                if let firstCovered, now.timeIntervalSince(firstCovered) >= Self.stable {
+            gaps.removeAll()
+        } else if let now {
+            let old = gaps
+            gaps = [:]
+            for (owner, covered) in lag {
+                if let gap = old[owner], covered <= gap.covered, now >= gap.since {
+                    gaps[owner] = gap
+                } else {
+                    gaps[owner] = Gap(covered: covered, since: now)
+                }
+            }
+            if gaps.values.contains(where: { now - $0.since >= Self.grace }) {
+                fallback = .newerUsage
+                firstCovered = nil
+            } else if fallback != nil {
+                // A new gap during the stability window cancels recovery.
+                // Progress on every previously stalled input also qualifies.
+                if !lag.isEmpty && old.isEmpty { firstCovered = nil }
+                if lag.isEmpty || (!old.isEmpty && old.allSatisfy({ gaps[$0.key]?.since != $0.value.since })) {
+                    firstCovered = min(firstCovered ?? now, now)
+                }
+                if let firstCovered, now - firstCovered >= Self.stable {
                     fallback = nil
                     self.firstCovered = nil
                 }
             }
         }
-        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: behind)
+        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: !lag.isEmpty)
     }
 }
