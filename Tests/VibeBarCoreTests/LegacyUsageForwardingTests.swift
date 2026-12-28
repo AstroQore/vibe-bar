@@ -1291,6 +1291,26 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertTrue(parts.isEmpty)
     }
 
+    func testTrialReopenedLedgerStartsUnacknowledged() async throws {
+        let f = try await fixture()
+        let url = URL(fileURLWithPath: f.home).appendingPathComponent("restart.sqlite3")
+        do {
+            let original = try UsageEventLedger(url: url)
+            try await original.ingest(UsageLedgerFixtures.batch(events: [
+                UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: now.addingTimeInterval(-3600)))
+            ]))
+        }
+        let reopened = try UsageEventLedger(url: url)
+        let publisher = SyncUsagePublisher(ledger: reopened, engine: f.engine, homeDirectory: f.home, clock: { [now] in now })
+        let revision = await reopened.localContentRevision()
+        XCTAssertEqual(revision, 0)
+        let pending = await publisher.hasUnpublishedUsage()
+        XCTAssertTrue(pending)
+        try await publisher.publish()
+        let sent = await publisher.hasUnpublishedUsage()
+        XCTAssertFalse(sent)
+    }
+
     func testTrialClearingUsageInvalidatesAcknowledgement() async throws {
         let f = try await fixture()
         try await f.local.ingest(UsageLedgerFixtures.batch(events: [

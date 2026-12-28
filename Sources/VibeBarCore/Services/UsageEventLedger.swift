@@ -1179,6 +1179,17 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     func localContentRevision() -> UInt64 { contentRevisionValue }
 
+    func hasStoredPublicationInput() throws -> Bool {
+        // A cold, empty ledger has no local facts missing from a peer.
+        let statement = try prepare("""
+            SELECT EXISTS(SELECT 1 FROM main.usage_events)
+                OR EXISTS(SELECT 1 FROM main.usage_daily_rollups)
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return true }
+        return sqlite3_column_int(statement, 0) != 0
+    }
+
     /// Install connection-local triggers only while device sync uses this
     /// ledger. They see the same committed changes and rollbacks as the
     /// source rows, including replacements, metadata enrichment and deletes.

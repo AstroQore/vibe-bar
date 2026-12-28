@@ -69,9 +69,9 @@ public actor SyncUsagePublisher {
     func simulateNativePublication(_ value: Bool) { running = value }
     #endif
     // Scan-cache invalidation does not revoke an acknowledged ledger revision.
-    // Zero is the process-local ledger baseline. A deferred hour has no
-    // acknowledged revision until its remaining records have been sent.
-    private var acknowledgedRevision: UInt64? = 0
+    // Reopening a populated ledger also starts at revision zero. Only
+    // a completed publication can establish an acknowledgement.
+    private var acknowledgedRevision: UInt64?
     private var lastInput: Input?
     private var retryAt: Int64 = 0
     private var maintenanceAt: Int64 = 0
@@ -212,7 +212,9 @@ public actor SyncUsagePublisher {
 
     func hasUnpublishedUsage() async -> Bool {
         let revision = await ledger.localContentRevision()
-        return revision != acknowledgedRevision
+        if let acknowledgedRevision { return revision != acknowledgedRevision }
+        if revision != 0 || deferredHour != nil { return true }
+        return (try? await ledger.hasStoredPublicationInput()) ?? true
     }
 
     public func publish(excludedDirectories: [String] = [], localCost: DeviceSyncLocalCost? = nil) async throws {

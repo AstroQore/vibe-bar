@@ -105,7 +105,8 @@ describes the automatic relationship even while using local numbers.
 
 Compare this Mac’s acknowledged usage head and hash with its manifest
 input. A changed ledger revision or a deferred hour also counts until
-published. An idle manifest has no expiry. The existing publication
+published. After restart, a nonempty ledger needs a successful publication
+before its process-local revision can be trusted. An idle manifest has no expiry. The existing publication
 cooldown caps at 600 seconds. Allow one full coalescing window and one
 retry window (1,200 seconds total). Continuous lag starts at the first
 observation and further writes do not restart it. Mark lagging readers
