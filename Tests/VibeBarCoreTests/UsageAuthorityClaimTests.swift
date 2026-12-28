@@ -2552,6 +2552,29 @@ extension UsageAuthorityClaimTests {
         await leader.suspend()
     }
 
+    func testTrialColdStartRespectsUsageSyncSwitch() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let writer = nodes[1]
+        try await writer.setSummaryEnabled(true, availability: .testing)
+        let preview = try await plan(writer)
+        await transport.dropNextCommit()
+        do { _ = try await writer.commitUsageClaim(preview, currentPricing: { [price] in price }) }
+        catch is CancellationError {}
+        let before = try await writer.store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(before.count, 1)
+        await writer.stop()
+        let cold = await DeviceSyncEngine(store: writer.store, vault: writer.vault, allowLoopback: true, attempts: 1,
+                                    usageAvailability: .testing, usageSyncAllowed: { false })
+        _ = try await cold.start(automaticPull: false)
+        let enabled = await cold.legacyUsageEnabled
+        XCTAssertFalse(enabled)
+        let after = try await cold.store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(after.first?.body, before.first?.body)
+        await cold.stop()
+    }
+
     func testTrialOptOutSurvivesLeaving() async throws {
         let (relay, nodes) = try await group(2, enabled: false)
         defer { relay.kill() }

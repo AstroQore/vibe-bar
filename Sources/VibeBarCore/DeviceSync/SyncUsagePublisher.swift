@@ -200,6 +200,7 @@ public actor SyncUsagePublisher {
         running = true
         defer { running = false }
         try await engine.clearPublishedCollection("usage")
+        acknowledgedRevision = nil
         try await engine.store.clearLegacyUsageJournal()
         try await ledger.stopTrackingSyncHours()
         disabled = true

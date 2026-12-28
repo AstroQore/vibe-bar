@@ -127,6 +127,7 @@ extension DeviceSyncEngine {
             try await store.saveSummaryChoice(workspace: workspace, device: owner, enabled: false)
             return
         }
+        guard usageSyncAllowed() else { throw SyncProtocolError("usage_sync_disabled") }
         let (workspace, owner) = try summaryIdentity()
         // The caller supplies the running build's policy. A cold engine
         // has not yet installed it. Explicit opt-out still fences replay.
@@ -185,7 +186,7 @@ extension DeviceSyncEngine {
         value.publisher = owner
         value.isPublisher = device == owner
         value.publisherName = snapshot.details.first { $0.id == owner }?.name
-        if syncUsage && value.preference == .automatic && owner != device {
+        if syncUsage && usageSyncAllowed() && value.preference == .automatic && owner != device {
             usageFollower = (workspace, device, owner)
             value.following = true
             value.enabled = true
@@ -194,7 +195,7 @@ extension DeviceSyncEngine {
     }
 
     func restoreSummary(_ availability: UsageSummaryAvailability, localOnly: Bool = false) async throws -> Bool {
-        guard availability.available else { return false }
+        guard availability.available, usageSyncAllowed() else { return false }
         let (workspace, owner) = try summaryIdentity()
         if try await store.metadata("usage_local_off") == .bool(true) { return false }
         if legacyUsageEnabled && !usageAuthorityReadsPaused { return true }

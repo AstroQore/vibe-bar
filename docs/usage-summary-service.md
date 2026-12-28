@@ -33,7 +33,11 @@ current operation to finish before offering another attempt. For
 Once **any Mac** has tried shared totals, every rollback build must contain
 **#630**. Earlier builds cannot safely retire in-flight history batches.
 Pass the same availability to the engine and service before engine startup.
-Outbox settlement precedes the first host refresh.
+Outbox settlement precedes the first host refresh. Supply the live usage-sync
+preference to the engine at construction. It gates restore and replay
+independently of the saved summary choice. Consent withdrawal remains
+available. Pausing preserves the last acknowledged ledger revision,
+while clearing the usage collection invalidates it.
 
 ## Local choice and automatic reading
 

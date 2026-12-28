@@ -1291,6 +1291,23 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertTrue(parts.isEmpty)
     }
 
+    func testTrialClearingUsageInvalidatesAcknowledgement() async throws {
+        let f = try await fixture()
+        try await f.local.ingest(UsageLedgerFixtures.batch(events: [
+            UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: now.addingTimeInterval(-3600)))
+        ]))
+        await f.local.debugSetSyncPricingInProgress(false)
+        try await f.publisher.publish()
+        let sent = await f.publisher.hasUnpublishedUsage()
+        XCTAssertFalse(sent)
+        try await f.publisher.disable()
+        let cleared = await f.publisher.hasUnpublishedUsage()
+        XCTAssertTrue(cleared)
+        try await f.publisher.publish()
+        let resumed = await f.publisher.hasUnpublishedUsage()
+        XCTAssertFalse(resumed)
+    }
+
     func testDisabledSharingPublishesNothingAndResetStartsNewCoverage() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1)
