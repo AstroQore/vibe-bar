@@ -1384,7 +1384,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     forecastActivityChanged(activity)
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
-                if presentation.preferences.syncUsage && !costPaused() { await usageSummary?.signal() }
+                if !costPaused() { await usageSummary?.signal() }
             }
             if forced && rangeErrors[.usage] != nil { await usageSummary?.reportRefreshFailure() }
         }

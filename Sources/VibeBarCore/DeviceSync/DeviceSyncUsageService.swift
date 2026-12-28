@@ -105,7 +105,7 @@ public actor DeviceSyncUsageService {
         defer { merging = false }
         let epoch = summary == nil ? nil : await ledger.summaryEpoch
         let state = await engine.snapshot
-        let enabled = await engine.legacyUsageEnabled
+        let enabled = await engine.readsSharedUsage
         let read = enabled ? try await viewer.usageSummary() : nil
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
@@ -161,9 +161,9 @@ public actor DeviceSyncUsageService {
         }
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
-        if enabled, !(await engine.legacyUsageEnabled) { return false }
+        if enabled, !(await engine.readsSharedUsage) { return false }
         guard try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch) else { return false }
-        if enabled, !(await engine.legacyUsageEnabled) {
+        if enabled, !(await engine.readsSharedUsage) {
             try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             return false
         }

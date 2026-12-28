@@ -174,7 +174,7 @@ public actor UsageSummaryService {
 
     public func disable() async -> Outcome {
         guard availability.available else { return .failed("usage_unavailable") }
-        guard !disabling else { return .catchingUp }
+        guard !disabling else { return .busy }
         explicitlyOff = true
         disabling = true
         defer { disabling = false }
@@ -199,7 +199,10 @@ public actor UsageSummaryService {
         remote = nil
         // A failed detach must not resurrect the presentation. Retire
         // all earlier merge tickets, including in the failure case.
-        emit(.init(available: true))
+        var off = SharedUsageState(available: true)
+        off.preference = .off
+        if let discovered = try? await engine.discoverSummary(availability, syncUsage: false) { off = discovered }
+        emit(off)
         do { try await ledger.retireSummary() }
         catch { failure = failure ?? error }
         if let failure { return fail(failure) }
@@ -225,7 +228,7 @@ public actor UsageSummaryService {
     /// The host signals this after a pulled or locally published head.
     /// Repeated signals share the current run and a single trailing timer.
     public func signal() {
-        guard availability.available, !disabling, !explicitlyOff else { return }
+        guard availability.available, !disabling else { return }
         paused = false
         if job != nil || withdrawalTail != nil { schedule(after: 1); return }
         Task { _ = await submit(.automatic) }
@@ -248,10 +251,10 @@ public actor UsageSummaryService {
     private func submit(_ request: Request) async -> Outcome {
         guard availability.available else { return .failed("usage_unavailable") }
         if case .enable = request, !(await syncUsage()) { return .failed("usage_sync_disabled") }
-        guard !disabling else { return .catchingUp }
+        guard !disabling else { return .busy }
+        guard job == nil, withdrawalTail == nil else { return .busy }
         if case .enable = request { explicitlyOff = false; paused = false }
         guard !paused else { return .failed("usage_paused") }
-        guard job == nil, withdrawalTail == nil else { return .catchingUp }
         let generation = serial
         let task = Task(priority: .utility) { [self] in
             do { return try await perform(request) }
@@ -287,8 +290,32 @@ public actor UsageSummaryService {
         return .failed(code)
     }
 
+    // Automatic readers never enter the claim, forwarding or publication pump.
+    func refreshMembership() async -> Outcome {
+        guard availability.available, !disabling else { return .busy }
+        paused = false
+        return await submit(.automatic)
+    }
+
     private func perform(_ request: Request) async throws -> Outcome {
         try Task.checkCancellation()
+        let allowed = await syncUsage()
+        if case .automatic = request {
+            let optedIn = allowed && !explicitlyOff
+            let active = optedIn ? try await engine.restoreSummary(availability) : false
+            if !active {
+                let membership = try await engine.discoverSummary(availability, syncUsage: allowed && !explicitlyOff)
+                try Task.checkCancellation()
+                if membership.following {
+                    _ = try await inspect(Int64(now().timeIntervalSince1970), following: true)
+                } else {
+                    if state.enabled { try await ledger.retireSummary() }
+                    emit(membership)
+                }
+                return .completed
+            }
+        }
+        guard allowed else { return .failed("usage_sync_disabled") }
         if case .enable = request {
             if !(await engine.legacyUsageEnabled) { try await engine.setSummaryEnabled(true, availability: availability) }
         } else if !(try await engine.restoreSummary(availability)) {
@@ -297,6 +324,8 @@ public actor UsageSummaryService {
         try Task.checkCancellation()
         let (workspace, local) = try await engine.summaryIdentity()
         var current = state
+        current.preference = .on
+        current.following = false
         current.enabled = true
         current.localDevice = local
         emit(current)
@@ -373,7 +402,11 @@ public actor UsageSummaryService {
             let subject = UsageSummaryInput.subjectID(workspace: server.uuidString.lowercased(), producer: producer.uuidString.lowercased())
             let selected = read.subjects?.selected[subject]
             if enabled, let selected, selected.importer != local { return .failed("usage_other_importer") }
-            if selected?.sharing == enabled || (selected == nil && !enabled) { return .completed }
+            let paused = read.subjects?.paused.contains(subject) == true
+            if paused && enabled && read.subjects?.grants[subject]?.verifiedWithdrawals.isEmpty != false {
+                return .failed("usage_sharing_paused")
+            }
+            if !paused && selected?.sharing == enabled { return .completed }
             if enabled {
                 guard let remote, try await remote.machineSummaries(workspaceID: server, now: date)
                     .contains(where: { $0.producerID == producer }) else { return .failed("usage_machine_missing") }
@@ -383,6 +416,8 @@ public actor UsageSummaryService {
                 timeZone: zone, enabled: enabled, now: timestamp, restoring: withdrawal)
             let refreshed = try await inspect(timestamp)
             guard !enabled || refreshed.subjects?.selected[subject]?.importer == local else { return .failed("usage_other_importer") }
+            guard refreshed.subjects?.paused.contains(subject) != true,
+                  refreshed.subjects?.selected[subject]?.sharing == enabled else { return .failed("usage_sharing_paused") }
             schedule(after: 1)
             return .completed
         }
@@ -396,9 +431,20 @@ public actor UsageSummaryService {
                 else { return .failed("usage_decision_changed") }
                 return .completed
             }
-            let decision = try await engine.prepareUsageDecision(same
-                ? .bind(subject: question.subject, writer: question.writer)
-                : .reject(subject: question.subject, writer: question.writer), now: timestamp)
+            let operation: UsageDecisionOperation
+            if question.kind == .confirmAgain {
+                guard same else { return .failed("usage_decision_reconfirm_required") }
+                operation = .reconfirm(subject: question.subject)
+            } else if question.kind == .conflict, question.keepIfSame != nil || question.keepIfDifferent != nil {
+                guard let keep = same ? question.keepIfSame : question.keepIfDifferent else {
+                    return .failed("usage_decision_resolution")
+                }
+                operation = .resolve(subject: question.subject, keep: keep)
+            } else {
+                operation = same ? .bind(subject: question.subject, writer: question.writer)
+                    : .reject(subject: question.subject, writer: question.writer)
+            }
+            let decision = try await engine.prepareUsageDecision(operation, now: timestamp)
             _ = try await engine.commitUsageDecision(decision)
             _ = try await inspect(timestamp)
             schedule(after: 1)
@@ -594,13 +640,15 @@ public actor UsageSummaryService {
         return .failed("storage_pressure")
     }
 
-    private func inspect(_ timestamp: Int64) async throws -> SyncUsageSummary.ReadResult {
+    private func inspect(_ timestamp: Int64, following: Bool = false) async throws -> SyncUsageSummary.ReadResult {
         guard let read = try await SyncViewer(engine: engine).usageSummary() else { throw UsageAuthoritySnapshotError.closed }
         let snapshot = await engine.snapshot
         let (_, local) = try await engine.summaryIdentity()
         let owner = read.authority?.publisher ?? read.accepted?.owner
         let detail = snapshot.details.first { $0.id == owner }
         var value = SharedUsageState(available: true)
+        value.preference = following ? .automatic : .on
+        value.following = following
         value.enabled = true
         value.localDevice = local
         value.publisher = owner
@@ -610,7 +658,8 @@ public actor UsageSummaryService {
         value.badge = read.status == .current ? .current : .catchingUp
         if owner != local, let owner {
             switch snapshot.devices[owner] ?? detail?.state ?? .unknown {
-            case .asleep, .stale, .relayUnreachable: value.badge = .offline
+            case .asleep: value.badge = .asleep
+            case .stale, .relayUnreachable: value.badge = .offline
             case .revoked, .rejected: value.notice = .init(problem: .removed, action: .takeOver)
             default: break
             }
@@ -634,10 +683,7 @@ public actor UsageSummaryService {
         }
         value.machines = machines.values.sorted { $0.id < $1.id }
         if let accepted = read.accepted {
-            for state in try accepted.states.map(SyncUsageSummary.state)
-            where state.earlierMissing || state.partialFrom != nil || !state.gaps.isEmpty || state.history == "check_failed" {
-                value.incomplete.insert(state.subject)
-            }
+            for record in try accepted.states.map(SyncUsageSummary.state) { value.recordHistory(record) }
         }
         switch read.status {
         case .authorityConflict: value.notice = .init(problem: .conflict, action: .useLocal)
@@ -648,13 +694,7 @@ public actor UsageSummaryService {
         }
         if let owner, value.notice == nil {
             let decision = try await engine.summaryDecisions(timestamp)
-            for writer in decision.resolved.writers.values.sorted(by: { $0.id < $1.id })
-            where writer.held && writer.link == "waiting" {
-                guard let via = writer.via,
-                      let subject = decision.resolved.subjects.selected.values.first(where: { $0.legacyProducer == via && $0.sharing }),
-                      let from = decision.input.devices.first(where: { $0.id == writer.id })?.marker?.hour else { continue }
-                value.questions.append(.init(subject: subject.subject, writer: writer.id, from: from))
-            }
+            value.questions = Self.questions(decision)
             if !value.questions.isEmpty {
                 value.notice = .init(problem: .decision, action: owner == local ? .answer : .waitForOwner(owner))
             }
@@ -663,5 +703,26 @@ public actor UsageSummaryService {
         try Task.checkCancellation()
         emit(value)
         return read
+    }
+}
+
+extension UsageSummaryService {
+    static func questions(_ decision: UsageDecisionState) -> [SharedUsageState.Question] {
+        let valid = SyncUsageSummary.validHandoffs(decision.input)
+        return decision.resolved.writers.values.sorted { $0.id < $1.id }.compactMap { writer in
+            guard let kind = SharedUsageState.Question.Kind(rawValue: writer.link), let via = writer.via,
+                  let subject = decision.resolved.subjects.selected.values.first(where: { $0.legacyProducer == via && $0.sharing })
+            else { return nil }
+            let evidence = decision.resolved.vias[via]
+            let marker = decision.input.devices.first(where: { $0.id == writer.id })?.marker
+            guard let from = evidence?.evidence?.hour ?? marker?.hour ?? writer.heldFrom ?? evidence?.conflictFrom else { return nil }
+            var question = SharedUsageState.Question(subject: subject.subject, writer: writer.id, from: from, kind: kind)
+            if kind == .conflict, let evidence, evidence.conflict {
+                let tips = evidence.tips.sorted().compactMap { valid[$0] }
+                question.keepIfSame = tips.first { $0.writer == writer.id && $0.binding == "bind" }?.digest
+                question.keepIfDifferent = tips.first { $0.writer == writer.id && $0.binding == "reject" }?.digest
+            }
+            return question
+        }
     }
 }

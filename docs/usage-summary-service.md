@@ -13,7 +13,7 @@ No getter scans the store or opens a connection.
 
 | Command | Meaning |
 | --- | --- |
-| `enable()` | Opt in on this full Mac. Follow an existing authority, or prepare an initial claim after draining evidence. |
+| `enable()` | Requires usage sync. Opt in on this full Mac. Follow an existing authority, or prepare an initial claim after draining evidence. |
 | `disable()` | Cancel local work and detach the adopted view. Keep the group claim, history and other readers intact. |
 | `takeOver()` | Explicitly request the next term. |
 | `recount()` | Explicit calculation or recovery using current evidence. |
@@ -24,6 +24,38 @@ No getter scans the store or opens a connection.
 | `answer(_:sameMachine:)` | Pass the question from the state unchanged. Only the current projector can answer. |
 
 All result-bearing commands are asynchronous and return `SharedUsageResult`.
+Only `busy` means the service did not accept the command. Wait for the
+current operation to finish before offering another attempt. For
+`catchingUp`, observe updates instead of submitting the command again.
+
+## Local choice and automatic reading
+
+`preference` is one of `automatic`, `on` and `off`. The existing
+membership-specific `usage_enabled` metadata keeps true and false intact.
+A missing key means automatic. An old installation that erased its key
+on disable left no evidence distinguishing that choice from first use.
+Reading the choice does not write a migration record.
+
+* `enabled` describes the effective shared view. `following` identifies
+  an automatic reader. It requires usage sync and a current active peer
+  authority. It cannot register the collection, sign a claim, publish
+  totals or forward Linux history. Explicitly enable before taking over.
+* `publisher` and `publisherName` identify the group authority even
+  when this Mac has opted out. Use the identifier if no name is known.
+  Removal ends automatic reading and returns to local calculation.
+* Badge `asleep` reflects the existing sleeping device state. `offline`
+  reflects stale or unreachable peers. A sleeping marker can outlast
+  the freshness window, so avoid implying a specific elapsed time.
+* `history[subject]` distinguishes `importing`, `missing` and `unverified`.
+  The last value includes unknown coverage and failed verification.
+  `incomplete` remains available as the union.
+* Question `kind` distinguishes `waiting`, `conflict` and `confirmAgain`.
+  Conflicting decision tips are resolved using the corresponding
+  `keepIfSame` or `keepIfDifferent` digest. Reconfirmation attests the
+  existing binding. A negative answer cannot revoke a pinned binding.
+  Offer confirmation or defer it. Reopening a paused grant requires a
+  verified withdrawal. Otherwise surface `usage_sharing_paused`.
+
 Currency is signed micro-USD. Dates named `from` in a price report and
 `through` in recovery are calendar labels. The question's `from` is a
 Unix second. The manifest's `generatedAt` is a Unix second converted to
@@ -42,7 +74,7 @@ copy. The command cannot repair a contradictory signed history.
 * A routine price update on the same term uses the current resolved price
   table. Existing final records go through the original freeze rules.
   On takeover compare the open-day results and any known price-only
-  effect. Equal totals and a proven zero effect require no prompt.
+  effect. A nonzero effect on any day requires confirmation even when totals agree.
   If the previous table is unavailable, differing totals require a
   result-only prompt. The claim still checks its input mark, local
   evidence and price generation before signing.

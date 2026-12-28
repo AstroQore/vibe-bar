@@ -2,7 +2,12 @@ import Foundation
 
 /// All amounts use signed micro-USD. Day strings are published civil labels.
 public struct SharedUsageState: Sendable, Equatable {
-    public enum Badge: Sendable, Equatable { case current, catchingUp, offline, attention, failed }
+    public enum Preference: Sendable, Equatable { case automatic, on, off }
+    public enum History: Sendable, Equatable { case importing, missing, unverified }
+    public internal(set) var preference: Preference = .automatic
+    public internal(set) var following = false
+    public internal(set) var history: [String: History] = [:]
+    public enum Badge: Sendable, Equatable { case current, catchingUp, asleep, offline, attention, failed }
     public enum Action: Sendable, Equatable {
         case retry, takeOver, reviewPrice, reviewLoss, answer, updateApp, useLocal, waitForOwner(String)
     }
@@ -25,7 +30,11 @@ public struct SharedUsageState: Sendable, Equatable {
     public struct Question: Sendable, Equatable {
         public let subject: String
         public let writer: String
+        public enum Kind: String, Sendable { case waiting, conflict, confirmAgain = "confirm_again" }
         public let from: Int64
+        public internal(set) var kind: Kind = .waiting
+        public internal(set) var keepIfSame: String?
+        public internal(set) var keepIfDifferent: String?
     }
     public internal(set) var revision: UInt64 = 0
     public let available: Bool
@@ -41,6 +50,15 @@ public struct SharedUsageState: Sendable, Equatable {
     public internal(set) var questions: [Question] = []
     public internal(set) var incomplete: Set<String> = []
     public internal(set) var nextRetry: Date?
+    mutating func recordHistory(_ state: UsageSummaryState) {
+        let status: History
+        if state.history == "importing" { status = .importing }
+        else if state.earlierMissing || state.history == "gap" || !state.gaps.isEmpty { status = .missing }
+        else if state.partialFrom != nil || state.history == "check_failed" || state.history == "unknown" { status = .unverified }
+        else { return }
+        incomplete.insert(state.subject)
+        history[state.subject] = status
+    }
     public static let unavailable = Self(available: false)
 }
 
@@ -54,6 +72,7 @@ public enum SharedUsageResult: Equatable, Sendable {
         public internal(set) var partial = false
         public internal(set) var dailyAmountsChanged = false
     }
+    case busy
     case completed
     case confirmPrice(UUID, Price)
     case confirmLoss(UUID, through: String?)
@@ -73,6 +92,7 @@ extension DeviceSyncEngine {
 
     func setSummaryEnabled(_ enabled: Bool, availability: UsageSummaryAvailability) async throws {
         guard availability.available else { throw SyncProtocolError("usage_unavailable") }
+        usageFollower = nil
         if !enabled {
             let scope = usageSummaryScope
             let identity = try? summaryIdentity()
@@ -103,6 +123,42 @@ extension DeviceSyncEngine {
         try await ensureCurrentCollections()
     }
 
+    func discoverSummary(_ availability: UsageSummaryAvailability, syncUsage: Bool) async throws -> SharedUsageState {
+        guard availability.available else { return .unavailable }
+        let (workspace, device) = try summaryIdentity()
+        let saved = try await store.metadata("usage_enabled/\(workspace)/\(device)")
+        var value = SharedUsageState(available: true)
+        value.localDevice = device
+        value.preference = saved == .bool(true) || legacyUsageEnabled ? .on : saved == nil ? .automatic : .off
+        guard let pin = context?.pin, let roster = pin.latest,
+              roster.devices[device]?.reads(SyncCollection.usageSummary) == true else {
+            usageFollower = nil
+            return value
+        }
+        let mark = try await store.usageSummaryReadMark()
+        let previous = try await store.acceptedUsageSummary(workspace: workspace)
+        let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: previous)
+        try Task.checkCancellation()
+        guard context?.pin?.latest?.hash == roster.hash, context?.device == device,
+              try await store.usageSummaryReadMark() == mark else { throw UsageAuthoritySnapshotError.changing }
+        usageFollower = nil
+        guard let owner = controls?.authority.current?.publisher else { return value }
+        guard roster.devices[owner]?.active == true else {
+            value.notice = .init(problem: .removed, action: .takeOver)
+            value.badge = .attention
+            return value
+        }
+        value.publisher = owner
+        value.isPublisher = device == owner
+        value.publisherName = snapshot.details.first { $0.id == owner }?.name
+        if syncUsage && value.preference == .automatic && owner != device {
+            usageFollower = (workspace, device, owner)
+            value.following = true
+            value.enabled = true
+        }
+        return value
+    }
+
     func restoreSummary(_ availability: UsageSummaryAvailability, localOnly: Bool = false) async throws -> Bool {
         guard availability.available else { return false }
         let (workspace, owner) = try summaryIdentity()
@@ -119,7 +175,7 @@ extension DeviceSyncEngine {
     }
 
     func summaryDecisions(_ now: Int64) async throws -> UsageDecisionState {
-        guard legacyUsageEnabled, let current = context else { throw UsageAuthoritySnapshotError.notMember }
+        guard readsSharedUsage, let current = context else { throw UsageAuthoritySnapshotError.notMember }
         return try await usageDecisionState(current, now: now, allowMissingAccepted: true)
     }
 }

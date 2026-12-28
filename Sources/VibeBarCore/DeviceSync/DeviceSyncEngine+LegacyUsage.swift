@@ -190,9 +190,13 @@ extension DeviceSyncEngine {
         _ = try await legacyForwardingMember()
         try await pull()
         let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(), producer: producer.uuidString.lowercased())
-        let selected = try await legacyForwardingControls(now: now).subjects[subject]
+        let controls = try await legacyForwardingControls(now: now)
+        let selected = controls.subjects[subject]
+        if enabled && controls.paused.contains(subject) && withdrawal == nil {
+            throw SyncProtocolError("usage_sharing_paused")
+        }
         if enabled, let selected, selected.importer != context?.device { throw SyncProtocolError("usage_other_importer") }
-        if selected?.sharing == enabled || (selected == nil && !enabled) { return }
+        if !controls.paused.contains(subject) && selected?.sharing == enabled || (selected == nil && !enabled) { return }
         let operation: UsageDecisionOperation
         if let selected {
             if enabled {

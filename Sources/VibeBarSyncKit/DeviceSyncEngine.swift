@@ -105,6 +105,15 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
     package var usageAvailability = UsageSummaryAvailability.production
     package var usageSummaryScope: (workspace: String, owner: String)?
+    // Read authority never grants the ability to sign, replay or forward.
+    package var usageFollower: (workspace: String, device: String, publisher: String)?
+    package var readsSharedUsage: Bool {
+        if legacyUsageEnabled { return true }
+        guard let usageFollower, let context, !usageAuthorityReadsPaused else { return false }
+        return context.workspace == usageFollower.workspace && context.device == usageFollower.device &&
+            context.pin?.latest?.devices[usageFollower.publisher]?.active == true &&
+            context.pin?.latest?.devices[context.device]?.active == true
+    }
     package var legacyUsageEnabled: Bool {
         guard usageAvailability.available, let scope = usageSummaryScope, let context else { return false }
         return scope.workspace == context.workspace && scope.owner == context.device
@@ -558,6 +567,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     public func stop() async {
         usageAuthorityReadsPaused = true
+        usageFollower = nil
         usageSummaryScope = nil
         usageClaimRetry = nil
         sleepHeartbeat?.cancel()

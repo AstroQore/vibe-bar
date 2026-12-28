@@ -1498,6 +1498,10 @@ extension UsageAuthorityClaimTests {
         let via = producer.uuidString.lowercased()
         let conflict = try await nodes[1].usageDecisions(now: now)
         XCTAssertTrue(conflict.vias[via]?.conflict == true)
+        let questions = try await UsageSummaryService.questions(nodes[1].summaryDecisions(now))
+        let conflictQuestion = try XCTUnwrap(questions.first { $0.writer == writer })
+        XCTAssertEqual(conflictQuestion.kind, .conflict)
+        XCTAssertEqual(conflictQuestion.keepIfSame, bindDigest)
         let resolve = try await nodes[1].prepareUsageDecision(.resolve(subject: subject, keep: bindDigest), now: now)
         XCTAssertEqual(resolve.payload["hour"], bind.payload["hour"])
         _ = try await nodes[1].commitUsageDecision(resolve)
@@ -2098,6 +2102,8 @@ extension UsageAuthorityClaimTests {
         try await expectProtocolError("usage_decision_reconfirm_required") {
             _ = try await host.prepareUsageDecision(.bind(subject: subject, writer: writer), now: self.now)
         }
+        let pendingQuestions = try await UsageSummaryService.questions(host.summaryDecisions(now))
+        XCTAssertEqual(pendingQuestions.first?.kind, .confirmAgain)
         let confirmation = try await host.prepareUsageDecision(.reconfirm(subject: subject), now: now)
         _ = try await host.commitUsageDecision(confirmation)
         let restored = try await host.usageDecisions(now: now)
@@ -2438,6 +2444,66 @@ extension UsageAuthorityClaimTests {
         let enabled = DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path,
             availability: .testing, clock: { instant })
         return try XCTUnwrap(enabled.summary)
+    }
+
+    func testSharedUsageAutomaticFollower() async throws {
+        let (relay, nodes) = try await group(3, enabled: false)
+        defer { relay.kill() }
+        let a = try await service(nodes[0]), b = try await service(nodes[1]), c = try await service(nodes[2])
+        _ = await b.refreshMembership()
+        let initial = await b.state
+        XCTAssertFalse(initial.enabled)
+        XCTAssertNil(initial.publisher)
+        _ = await c.disable()
+        let first = await a.enable()
+        XCTAssertEqual(first, .completed)
+        for node in nodes.dropFirst() { try await node.pull() }
+        _ = await b.refreshMembership()
+        _ = await c.refreshMembership()
+        let leader = await a.state, follower = await b.state, off = await c.state
+        XCTAssertEqual(leader.preference, .on)
+        XCTAssertEqual(follower.preference, .automatic)
+        XCTAssertTrue(follower.following)
+        XCTAssertTrue(follower.enabled)
+        XCTAssertEqual(follower.generatedAt, leader.generatedAt)
+        XCTAssertEqual(off.preference, .off)
+        XCTAssertFalse(off.enabled)
+        XCTAssertEqual(off.publisher, leader.publisher)
+        let signed = try await nodes[1].store.writerHeads()
+        XCTAssertNil(signed[SyncCollection.usageSummary])
+        let canPublish = await nodes[1].legacyUsageEnabled
+        XCTAssertFalse(canPublish)
+        let id = try await owner(nodes[0])
+        try await nodes[2].revoke(device: id)
+        try await nodes[1].pull()
+        _ = await b.refreshMembership()
+        let stopped = await b.state
+        XCTAssertFalse(stopped.following)
+        XCTAssertFalse(stopped.enabled)
+        XCTAssertNil(stopped.publisher)
+        let final = try await nodes[1].store.writerHeads()
+        XCTAssertNil(final[SyncCollection.usageSummary])
+        await a.suspend()
+        await b.suspend()
+        await c.suspend()
+    }
+
+    func testSharedUsageBusyAndHistory() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let host = try await service(nodes[0])
+        let work = Task { await host.simulateDelayedRead() }
+        try await Task.sleep(for: .milliseconds(50))
+        let result = await host.enable()
+        XCTAssertEqual(result, .busy)
+        await work.value
+        var value = SharedUsageState(available: true)
+        for (history, expected) in [("importing", SharedUsageState.History.importing), ("gap", .missing), ("unknown", .unverified)] {
+            var row = UsageSummaryState(subject: UPF.subject, requestDetail: "none")
+            row.history = history
+            value.recordHistory(row)
+            XCTAssertEqual(value.history[UPF.subject], expected)
+        }
     }
 
     func testSharedUsageServiceLifecycle() async throws {
