@@ -352,13 +352,17 @@ final class MCPController: ObservableObject, MCPDataSource {
 
     // MARK: - MCPDataSource: cost
 
+    func labelsUsageDetails() async -> Bool {
+        environment?.deviceSync.usageSummary != nil && environment?.costService.isCostCollectionPaused == false
+    }
+
     func usageBasis(_ selection: UsageDeviceSelection) async throws -> String? {
         guard let environment, environment.deviceSync.usageSummary != nil,
               !environment.costService.isCostCollectionPaused else { return nil }
         if selection.usesLocalLedger { return "local" }
-        let adopted = await environment.usageLedger?.readsAdoptedUsage(selection) == true
+        let ledgerBasis = await environment.usageLedger?.appliedUsageBasis() ?? .local
         let basis = environment.deviceSync.presentation.sharedUsage.basis
-        guard adopted == environment.costService.usesUnifiedSelection, adopted == (basis == .shared) else {
+        guard ledgerBasis == environment.costService.appliedUsageBasis, ledgerBasis == basis else {
             throw UsageAuthoritySnapshotError.changing
         }
         return basis.rawValue

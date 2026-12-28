@@ -592,6 +592,14 @@ extension UsageBackgroundTests {
         XCTAssertTrue(model.contains("let exclusive = await engine.readsSharedUsage"))
     }
 
+    func testOverlayLeaveDiscardsPendingPair() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let leave = try XCTUnwrap(model.components(separatedBy: "case .leave:").last?
+            .components(separatedBy: "usageChanged()").first)
+        XCTAssertTrue(leave.contains("pendingUsageTotals = nil"))
+        XCTAssertTrue(leave.contains("requestedSummary = .unavailable"))
+    }
+
     func testManualUsageDoesNotSurviveFailedAttempt() throws {
         let model = try appSource("Controllers/DeviceSyncModel.swift")
         let attempt = try XCTUnwrap(model.components(separatedBy: "let ticket = manualUsage").last?
@@ -618,5 +626,166 @@ extension UsageBackgroundTests {
         let entry = try XCTUnwrap(model.components(separatedBy: "func requestRefresh() {").last?
             .components(separatedBy: "if refreshTask != nil").first)
         XCTAssertTrue(entry.contains("!isLeaving"))
+    }
+}
+
+extension UsageBackgroundTests {
+    func testOverlayClampingLosesCorrectionsWithoutDuplicates() throws {
+        func total(_ tokens: Int64) throws -> Int64 {
+            let input = UPF.input(devices: [UPF.full(UPF.macA)],
+                full: [UPF.macA: UPF.covered(tokens: tokens, micros: tokens)])
+            let result = try UsageProjection.run(input).get()
+            return try XCTUnwrap(result.days.first { $0.subject == nil }).micros
+        }
+        let before = try total(100)
+        let corrected = try total(70)
+        XCTAssertEqual(before + max(0, corrected - before) - corrected, 30)
+    }
+
+    func testOverlayFullProjectionAgreement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let mark = try await store.usageSummaryReadMark()
+        let start = UPF.at("2026-12-19T23:00:00Z")
+        var seed: UInt64 = 631
+        func next(_ n: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int((seed >> 32) % UInt64(n))
+        }
+        var count = 0, rows = 0, different = 0
+        let begin = ContinuousClock.now
+        for trial in 0..<100 {
+            var writers: [String: [UsageSummaryInput.Event]] = [:]
+            for owner in [UPF.w1, UPF.w2] {
+                var events: [UsageSummaryInput.Event] = []
+                for i in 0..<80 where next(5) != 0 {
+                    let t = start + Int64(next(200_000))
+                    events.append(UPF.event(owner, id: "request-\(i)", t: t, tokens: Int64(1 + next(100)),
+                        cost: Int64(next(50)), parser: Int64(next(4)), position: Int64(i), model: "m\(next(3))"))
+                }
+                writers[owner] = trial.isMultiple(of: 2) ? events : Array(events.reversed())
+                count += events.count
+            }
+            let facts = (0..<20).map { UPF.fact("legacy-\($0)", t: start + Int64($0 * 60), input: 10) }
+            let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1), UPF.writer(UPF.w2, zone: "Asia/Shanghai")],
+                full: [UPF.macA: UPF.covered()], writers: writers, feeds: [UPF.feed(facts)], subjects: [UPF.revision()])
+            let reference = try UsageProjection.run(input).get()
+            var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            selection.stream = .arrays(input)
+            let local = try await UsageSelectionWorker.shared.localGroup(selection)
+            XCTAssertTrue(local.days.contains { $0.subject == UPF.subject && $0.tokens > 0 })
+            rows += local.days.count
+            if local.days != reference.days || local.states != reference.states { different += 1 }
+            XCTAssertEqual(local.summaryDigest, reference.summaryDigest)
+        }
+        print("FOLLOW_CHECK trials=100 events=\(count) rows=\(rows) mismatches=\(different) duration=\(begin.duration(to: .now))")
+        XCTAssertEqual(different, 0)
+    }
+
+    func testOverlayGroupKeepsFrozenDayWhileSubsetExpires() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let day = "2024-01-01"
+        let card = UsageSummaryDay(scope: "device", subject: UPF.w1, tool: .codex, day: day,
+                                   micros: 10, tokens: 12, sources: ["writer_hour"], final: "frozen")
+        var total = card
+        total.scope = "group"
+        total.subject = nil
+        let input = UPF.input(devices: [UPF.writer(UPF.w1)], reference: .init(days: [card, total]))
+        var source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        source.stream = .arrays(input)
+        let group = try await UsageSelectionWorker.shared.localGroup(source)
+        XCTAssertEqual(group.days.first { $0.subject == nil }, total)
+        let subset = try await UsageSelectionWorker.shared.rows(source, subjects: [UPF.w1])
+        XCTAssertTrue(subset.expired.contains(day))
+    }
+
+    func testOverlayAuthorityDoesNotSurviveControlChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let first = try await store.usageSummaryReadMark()
+        XCTAssertTrue(first.matchesUsageAuthority(first))
+        try await store.db().run("INSERT INTO streams (collection,owner,state) VALUES (?,?,?)",
+            [.text(SyncCollection.usageSummary), .text(UPF.macA), .text("conflict")])
+        let changed = try await store.usageSummaryReadMark()
+        XCTAssertFalse(first.matchesUsageAuthority(changed))
+        let scan = SyncUsageSummary.ReadResult.Authorization(mark: first, closed: [])
+        XCTAssertFalse(scan.matches(changed, grants: []))
+        XCTAssertFalse(scan.matches(first, grants: ["withdrawn"]))
+        let proof = AdoptedUsage.ReadAuthority(mark: first, devices: [:], closed: [])
+        XCTAssertEqual(proof, .init(mark: first, devices: [:], closed: []))
+        XCTAssertNotEqual(proof, .init(mark: first, devices: [:], closed: ["withdrawn"]))
+        XCTAssertNotEqual(proof, .init(mark: changed, devices: [:], closed: []))
+    }
+
+    func testOverlayInvalidationCannotBecomeAppliedSharedTotals() {
+        let waiting = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+        let verified = AdoptedUsage(digest: "verified", days: [], states: [])
+        XCTAssertFalse(DeviceSyncUsageService.canKeepAfterRace(waiting))
+        XCTAssertFalse(DeviceSyncUsageService.canKeepAfterRace(nil))
+        XCTAssertTrue(DeviceSyncUsageService.canKeepAfterRace(verified))
+    }
+
+    func testOverlayLocalVisibilityIsNotAuthorization() {
+        var replay = AdoptedUsage(digest: "verified", days: [], states: [])
+        replay.localProjection = true
+        replay.sourceHidden = [UPF.subject]
+        XCTAssertTrue(replay.hidden.isEmpty)
+        XCTAssertEqual(replay.authorizationHidden, [UPF.subject])
+        XCTAssertNotEqual(replay.authorizationHidden, [UPF.subject2])
+    }
+
+    func testOverlayAppliedBasisWaitsForCost() throws {
+        var shared = SharedUsageState(available: true)
+        shared.basis = .shared
+        shared.asOf = Date(timeIntervalSince1970: 42)
+        var local = SharedUsageState(available: true)
+        local.fallbackReason = .newerUsage
+        let pending = local.retainingAppliedView(shared)
+        XCTAssertEqual(pending.basis, .shared)
+        XCTAssertEqual(pending.asOf, shared.asOf)
+        var cost = DeviceSyncCostContribution.empty
+        cost.appliedFallback = .newerUsage
+        let committed = pending.applying(cost)
+        XCTAssertEqual(committed.basis, .local)
+        XCTAssertEqual(committed.fallbackReason, .newerUsage)
+    }
+
+    func testOverlayAlternatingProgress() {
+        var policy = UsageFollowPolicy()
+        func sample(_ t: Int, _ a: Int64, _ b: Int64) -> SharedUsageState.Basis {
+            policy.evaluate(device: "reader", following: true, now: .seconds(t),
+                            lag: ["a": a, "b": b], status: .current, accepted: true).basis
+        }
+        XCTAssertEqual(sample(0, 1, 1), .shared)
+        XCTAssertEqual(sample(1200, 1, 1), .local)
+        XCTAssertEqual(sample(1201, 2, 1), .local)
+        XCTAssertEqual(sample(1202, 2, 2), .local)
+        XCTAssertEqual(sample(1261, 3, 2), .local)
+        XCTAssertEqual(sample(1262, 3, 3), .shared)
+    }
+
+    func testOverlaySleepAndIndependentOwners() {
+        var policy = UsageFollowPolicy()
+        func sample(_ seconds: Int?, _ lag: [String: Int64]) -> SharedUsageState.Basis {
+            policy.evaluate(device: "here", following: true, now: seconds.map { .seconds($0) },
+                            lag: lag, status: .current, accepted: true).basis
+        }
+        XCTAssertEqual(sample(1, ["a": 1]), .shared)
+        XCTAssertEqual(sample(nil, ["a": 1]), .shared)
+        XCTAssertEqual(sample(2, ["a": 1]), .shared)
+        XCTAssertEqual(sample(600, ["a": 1, "b": 2]), .shared)
+        XCTAssertEqual(sample(1201, ["a": 1, "b": 3]), .local)
+        XCTAssertEqual(sample(1202, ["a": 2, "b": 4]), .local)
+        XCTAssertEqual(sample(1262, ["a": 3, "b": 5]), .shared)
+        XCTAssertEqual(sample(2462, ["a": 3]), .local)
+        XCTAssertEqual(sample(2463, ["a": 4]), .local)
+        XCTAssertEqual(sample(2523, ["a": 4, "c": 0]), .local)
+        XCTAssertEqual(sample(2584, ["a": 4, "c": 0]), .local)
     }
 }

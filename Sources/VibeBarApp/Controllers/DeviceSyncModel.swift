@@ -121,6 +121,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let usage: DeviceSyncUsageService?
     let usageSummary: UsageSummaryService?
     private var summaryUpdates: Task<Void, Never>?
+    private var requestedSummary = SharedUsageState.unavailable
+    private var pendingUsageTotals: [String: DeviceUsageTotals]?
     private var lastSummaryRevision: UInt64 = 0
     private let quota: DeviceSyncQuotaService?
     let sessions: DeviceSyncSessionService?
@@ -328,13 +330,27 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         // Leaving is provisional. Keep the last visible state until
         // teardown succeeds and reject late snapshots from either source.
         guard !isLeaving, presentation.operation != .leaving else { return }
-        let prior = presentation.sharedUsage
-        guard prior != value else { return }
-        presentation.sharedUsage = value
+        let prior = requestedSummary
+        requestedSummary = value
+        // The service describes the next read. Keep the visible label
+        // attached to the numbers until cost aggregation commits them.
+        let visible = value.retainingAppliedView(presentation.sharedUsage)
+        if presentation.sharedUsage != visible { presentation.sharedUsage = visible }
         if refreshIfNeeded && (prior.basis != value.basis || prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
             prior.machines != value.machines || prior.publisher != value.publisher) {
             requestRefresh()
         }
+    }
+
+    func didApplyUsageCost(_ contribution: DeviceSyncCostContribution) {
+        guard usageSummary != nil, presentation.isMember, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
+        var updated = presentation
+        updated.sharedUsage = updated.sharedUsage.applying(contribution)
+        if contribution == lastReportedCost, let pendingUsageTotals {
+            updated.usage = pendingUsageTotals
+            self.pendingUsageTotals = nil
+        }
+        if updated != presentation { presentation = updated }
     }
 
     /// The name in System Settings. Not `Host.current()`, which may wait on
@@ -635,6 +651,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func pause() async {
         presentation.sharedUsage = .unavailable
+        pendingUsageTotals = nil
+        requestedSummary = .unavailable
         await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
@@ -755,6 +773,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             presentation = next
             forecastActivityChanged([:])
             presentation.keyRemovalDeferred = outcome == .keyRemovalDeferred
+            pendingUsageTotals = nil
+            requestedSummary = .unavailable
             lastReportedCost = .empty
             rangeErrors = [:]
             usageChanged()
@@ -1279,6 +1299,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func costContribution(excludingMirrorsOf probes: Set<String>) async throws -> DeviceSyncCostContribution {
         guard !privacyMode, !stopped, presentation.preferences.syncUsage, let usage else { return .empty }
+        // Apply the exact cost snapshot paired with the pending device rows.
+        if pendingUsageTotals != nil, probes == selectedProbes() { return lastReportedCost }
         return try await usage.costContribution(excludingMirrorsOf: probes)
     }
 
@@ -1368,6 +1390,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                         demand: active && !costPaused(), force: force, computing: groupComputing,
                         onInvalidation: { @MainActor [weak self] in
                             self?.presentation.usage = [:]
+                            self?.pendingUsageTotals = nil
                             self?.lastReportedCost = .empty
                             self?.invalidateCost()
                         })
@@ -1377,8 +1400,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
                 scheduleUsageRefresh(cost.nextSelectionRefresh)
                 try Task.checkCancellation()
-                if presentation.usage != totals { presentation.usage = totals }
-                if cost != lastReportedCost {
+                if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
+                    pendingUsageTotals = totals
+                } else if presentation.usage != totals { presentation.usage = totals }
+                if cost != lastReportedCost || pendingUsageTotals != nil {
                     lastReportedCost = cost
                     usageChanged()
                 }

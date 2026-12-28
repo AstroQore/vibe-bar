@@ -1391,6 +1391,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         return scope.adopted?.updating(devices, local: scope.localDevice) == true
     }
 
+    package func appliedUsageBasis() -> SharedUsageState.Basis {
+        syncAttachment?.adopted?.localProjection == false ? .shared : .local
+    }
+
     package func readsAdoptedUsage(_ devices: UsageDeviceSelection) -> Bool {
         syncAttachment?.adopted != nil && !devices.usesLocalLedger
     }

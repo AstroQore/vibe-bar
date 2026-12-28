@@ -936,6 +936,9 @@ public final class CostUsageService: ObservableObject {
     package func setGroupComputing(_ active: Bool) {
         refreshingGroup = active && !isCostCollectionPaused
     }
+    package var appliedUsageBasis: SharedUsageState.Basis {
+        adoptedUsage?.localProjection == false ? .shared : .local
+    }
     package var usesUnifiedSelection: Bool { adoptedUsage != nil && !isCostCollectionPaused }
     package func selectionUpdating(_ devices: UsageDeviceSelection, local: String?) -> Bool {
         adoptedUsage?.updating(devices, local: local ?? "") == true && !isCostCollectionPaused
