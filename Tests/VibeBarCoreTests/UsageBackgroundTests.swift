@@ -595,7 +595,9 @@ extension UsageBackgroundTests {
         let model = try appSource("Controllers/DeviceSyncModel.swift")
         let sync = try XCTUnwrap(model.components(separatedBy: "case .syncNow:").last?
             .components(separatedBy: "manualUsage = UUID()").first)
-        XCTAssertTrue(sync.contains("await refreshTask?.value"))
+        XCTAssertFalse(sync.contains("await refreshTask?.value"))
+        XCTAssertTrue(sync.contains("await completion.first"))
+        XCTAssertTrue(sync.contains("try Task.checkCancellation()"))
         XCTAssertTrue(model.contains("refreshTask != nil || manualRefreshActive"))
     }
 }

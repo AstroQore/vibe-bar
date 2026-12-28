@@ -717,14 +717,23 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     manualRefreshActive = false
                     if pendingRefresh {
                         pendingRefresh = false
-                        requestRefresh()
+                        if !isLeaving { requestRefresh() }
                     }
                 }
             }
             if exclusive {
-                await refreshTask?.value
+                if let running = refreshTask {
+                    // Cancellation ends the manual wait immediately. The
+                    // existing refresh still owns its own teardown.
+                    let (completion, signal) = AsyncStream<Void>.makeStream()
+                    Task {
+                        await running.value
+                        signal.finish()
+                    }
+                    _ = await completion.first { _ in true }
+                }
                 try Task.checkCancellation()
-                guard refreshLoop != nil, !privacyMode, !stopped else { return }
+                guard refreshLoop != nil, !privacyMode, !stopped, !isLeaving else { return }
                 oneShotUsage = true
                 manualUsage = UUID()
             }
