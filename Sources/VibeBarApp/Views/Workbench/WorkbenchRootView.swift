@@ -223,7 +223,9 @@ struct WorkbenchRootView: View {
 
     private func refreshCurrentPage() {
         switch page {
-        case .usageStats: workbench.usageStats.refresh()
+        case .usageStats:
+            environment.deviceSync.demandUsage(force: true)
+            workbench.usageStats.refresh()
         case .sessionManager: workbench.sessions.refreshIndex()
         case .resets: environment.refreshAll()
         case .skillsManager: workbench.skills.refresh()

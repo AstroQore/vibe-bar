@@ -937,6 +937,7 @@ public final class CostUsageService: ObservableObject {
                               resolveDevices: () async -> [String]?) async -> MCPCostSnapshotsDTO {
         for _ in 0..<3 {
             let generation = adoptionGeneration
+            let dependsOnAdoption = !devices.usesLocalLedger && !mockProvider()
             let revision = adoptedUsage?.selection?.cache.revision
             let deviceIDs = await resolveDevices()
             let updating = selectionUpdating(devices, local: local)
@@ -950,7 +951,7 @@ public final class CostUsageService: ObservableObject {
                 }
             }
             if isCostCollectionPaused || Task.isCancelled { break }
-            guard generation == adoptionGeneration, revision == adoptedUsage?.selection?.cache.revision else { continue }
+            if dependsOnAdoption && (generation != adoptionGeneration || revision != adoptedUsage?.selection?.cache.revision) { continue }
             return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: false,
                 tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),
                 devices: deviceIDs, issue: issue, updating: updating ? true : nil)

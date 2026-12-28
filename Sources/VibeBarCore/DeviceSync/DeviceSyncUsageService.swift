@@ -167,7 +167,7 @@ public actor DeviceSyncUsageService {
         var next: [String: DeviceUsageTotals] = [:]
         let adopted = await ledger.publishedUsageScope()?.adopted
         if adopted?.unavailable == true { return [:] }
-        let waiting = adopted?.waitingForRepublication ?? []
+        let waiting = (adopted?.waitingForRepublication ?? []).union(adopted?.deferredCards ?? [])
         for device in await engine.devices() where !waiting.contains(device.id) {
             try Task.checkCancellation()
             let selection: UsageDeviceSelection = device.isLocal && !published && adopted == nil ? .local : .devices([device.id])

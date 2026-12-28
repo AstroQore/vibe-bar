@@ -430,6 +430,10 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             payloads: [try XCTUnwrap(SyncCostAuthority.coverage.payload), costDay],
             pin: pin, identity: peer, publishingOwner: reader)
         try await apply(incoming, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        do {
+            let during = try await engine.readAdoptedUsage(verified, now: now, preferences: .default, reusing: current)
+            XCTAssertEqual(during?.group, current?.group)
+        } catch { XCTFail("Published totals lost during index catch-up: \(error)") }
         _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now, prepareAuthority: true)
         let old = try XCTUnwrap(current)
         let selection = UsageDeviceSelection.devices([owner, reader])

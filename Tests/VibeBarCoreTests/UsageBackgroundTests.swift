@@ -220,6 +220,13 @@ extension UsageBackgroundTests {
         }
         XCTAssertNil(output.issue)
         XCTAssertEqual(output.tools.count, 1)
+        var changes: Int64 = 2
+        let local = await service.mcpSnapshots([.codex], devices: .local, local: nil, now: now) {
+            changes += 1
+            apply(changes)
+            return []
+        }
+        XCTAssertNil(local.issue)
     }
 
     func testHiddenCardRetainsIndependentFrozenRows() async throws {
@@ -256,11 +263,35 @@ extension UsageBackgroundTests {
         let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
         let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now),
                                         devices: .devices(ids))
-        for tokens: Int64 in [11, 22] {
+        for tokens: Int64 in [11, 22, 33] {
+            if tokens == 33 {
+                for i in 0..<4 {
+                    try source.cache.publish(.init(subjects: ["other-\(i)"], days: [], expired: [], expiredTools: [:]))
+                }
+                XCTAssertNil(source.cache.lookup(ids))
+            }
             let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: tokens, ledgerTokens: tokens)
             try source.cache.publish(.init(subjects: ids, days: [row], expired: [], expiredTools: [:]))
             let snapshot = await aggregator.snapshot(query, now: now)
             XCTAssertEqual(snapshot.hero.tokens.total, tokens)
         }
+    }
+}
+
+extension UsageBackgroundTests {
+    func testIdleHiddenSubjectDoesNotBlockIndependentDevice() throws {
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macB, tool: .codex, day: UPF.day, tokens: 7)
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.macA]
+        let deferred = AdoptedUsage.deferred(digest: "next", days: [row], states: [], hidden: [UPF.subject],
+            loss: nil, preferences: preferences, selection: nil)
+        XCTAssertEqual(try deferred.rows(.devices([UPF.macB]), local: ""), [row])
+        XCTAssertThrowsError(try deferred.rows(.all, local: ""))
+        XCTAssertNil(deferred.contribution(now: Date(), calendar: .current).publishedTotal)
+        let idle = AdoptedUsage.deferred(digest: "idle", days: [row], states: [], hidden: [],
+            loss: nil, preferences: preferences, selection: nil)
+        XCTAssertThrowsError(try idle.rows(.all, local: ""))
+        XCTAssertThrowsError(try idle.rows(.devices([UPF.macA]), local: ""))
+        XCTAssertNil(idle.contribution(now: Date(), calendar: .current).publishedTotal)
     }
 }

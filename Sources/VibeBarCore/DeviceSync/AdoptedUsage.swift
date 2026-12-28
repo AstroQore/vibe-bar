@@ -74,7 +74,7 @@ struct AdoptedUsage: Equatable, Sendable {
         func publish(_ result: Rows) throws {
             try entries.withLock { rows in
                 try Task.checkCancellation()
-                if rows.contains(where: { $0.subjects == result.subjects }) {
+                if rows.count >= 4 || rows.contains(where: { $0.subjects == result.subjects }) {
                     publication.withLock { $0.revision &+= 1; $0.pending = true }
                 }
                 rows.removeAll { $0.subjects == result.subjects }
@@ -244,8 +244,28 @@ struct AdoptedUsage: Equatable, Sendable {
             return result
         }
     }
+    static func deferred(digest: String, days: [UsageSummaryDay], states: [UsageSummaryState],
+                         hidden: Set<String>, loss: String?, preferences: DeviceSyncPreferences,
+                         selection: SelectionInput?) -> AdoptedUsage {
+        let aliases = writerAliases(states)
+        let filtered = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 })
+        let independent = days.filter { row in
+            guard let owner = row.subject else { return false }
+            return !filtered.contains(aliases[owner] ?? owner)
+        }
+        var pending = AdoptedUsage(digest: digest, days: independent, states: states, hidden: hidden,
+            status: .waitingForEvidence, unrecoverableThrough: loss)
+        pending.deferredCards = filtered
+        pending.excludedCostDevices = preferences.excludedCostDevices
+        pending.selection = selection
+        pending.refreshing = true
+        return pending
+    }
+
     var selection: SelectionInput?
     var refreshing = false
+    var deferredCards = Set<String>()
+    var awaitingFirstProjection: Bool { refreshing && refreshAt == nil }
     var refreshAt: ContinuousClock.Instant?
     func updating(_ devices: UsageDeviceSelection, local: String) -> Bool {
         if case .devices(let ids) = devices {
@@ -400,6 +420,9 @@ struct AdoptedUsage: Equatable, Sendable {
         switch selection {
         case .all:
             guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
+            if awaitingFirstProjection {
+                throw SyncProtocolError("usage_summary_unavailable")
+            }
             try requireAvailable(expired, expiredTools)
             return group
         case .local: return []
@@ -415,6 +438,7 @@ struct AdoptedUsage: Equatable, Sendable {
                 return result.days
             }
             guard let id = selected.first else { return [] }
+            if deferredCards.contains(id) { throw SyncProtocolError("usage_summary_unavailable") }
             try requireAvailable(expiredByDevice[id] ?? [], expiredCardTools[id] ?? [:])
             return devices[id] ?? []
         }
@@ -460,7 +484,7 @@ struct AdoptedUsage: Equatable, Sendable {
         }
         let blocked = Set(expiredTools.values.flatMap { $0 })
         let availableGroup = group.filter { !blocked.contains($0.tool) }
-        let available = !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
+        let available = !awaitingFirstProjection && !unavailable && unrecoverableThrough == nil && (expired.isEmpty || !availableGroup.isEmpty)
         var complete: [String: [UsageSummaryDay]] = [:]
         var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
         if !unavailable {
@@ -474,7 +498,7 @@ struct AdoptedUsage: Equatable, Sendable {
         var contribution = DeviceSyncCostContribution(snapshots: complete.mapValues(snapshots), replacements: replacements,
             publishedTotal: available ? snapshots(availableGroup) : nil,
             publishedTokenDays: available ? tokens.filter { !blocked.contains($0.key) } : nil)
-        if unrecoverableThrough != nil && !unavailable && hidden.isEmpty {
+        if unrecoverableThrough != nil && !awaitingFirstProjection && !unavailable && hidden.isEmpty {
             contribution.recentGroup = snapshots(availableGroup)
             contribution.recentLedger = tokens.filter { !blocked.contains($0.key) }
         }
@@ -543,6 +567,21 @@ extension DeviceSyncEngine {
                 previous: previous?.selection, sameManifest: previous?.digest == accepted.manifest.digest)
         } catch {
             try Task.checkCancellation()
+            // The published group needs no projection descriptor. A peer
+            // may have advanced its head before the local index catches up.
+            if preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
+               let failure = error as? UsageAuthoritySnapshotError {
+                switch failure {
+                case .changing, .indexBehind:
+                    if legacyUsageEnabled, context?.workspace == workspace,
+                       try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+                       try await store.closedUsageGrants(workspace: workspace) == closed {
+                        return AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
+                            hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
+                    }
+                default: break
+                }
+            }
             if previous != nil { try await invalidate() }
             throw error
         }
@@ -563,7 +602,7 @@ extension DeviceSyncEngine {
         let custom = !preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty
         let compatible = previous.flatMap { old in
             old.selection.map { prior in
-                hidden.isEmpty && old.hidden.isEmpty && !old.unavailable && old.states == states &&
+                hidden.isEmpty && old.hidden.isEmpty && !old.unavailable && !old.awaitingFirstProjection && old.states == states &&
                 old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices &&
                 selection?.canCarry(prior) == true
             }
@@ -590,12 +629,8 @@ extension DeviceSyncEngine {
                 return waiting
             }
         } else if custom && !demand && !force {
-            var pending = AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states, hidden: hidden,
-                status: .waitingForEvidence, unrecoverableThrough: loss)
-            pending.excludedCostDevices = preferences.excludedCostDevices
-            pending.selection = selection
-            pending.refreshing = true
-            return pending
+            return AdoptedUsage.deferred(digest: accepted.manifest.digest, days: days, states: states,
+                hidden: hidden, loss: loss, preferences: preferences, selection: selection)
         }
         let start = ContinuousClock.now
         let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
