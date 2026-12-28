@@ -11,6 +11,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
                        questions: [SharedUsageState.Question] = [], history: [String: SharedUsageState.History] = [:]) -> SharedUsageState {
         var state = SharedUsageState(available: true)
         state.enabled = enabled
+        state.basis = enabled ? .shared : .local
         state.localDevice = "local"
         state.publisher = here ? "local" : "peer"
         state.publisherName = here ? "Laptop" : "Studio"
@@ -80,6 +81,21 @@ final class SharedUsageSurfaceTests: XCTestCase {
         nobody.publisher = nil
         nobody.publisherName = nil
         XCTAssertEqual(try surface(nobody).hints, [Unified.pick])
+    }
+
+    func testAFollowerOnItsOwnCalculationSaysSoOnlyByTheFigures() throws {
+        var behind = state(.catchingUp)
+        behind.preference = .automatic
+        behind.following = true
+        behind.basis = .local
+        behind.fallbackReason = .newerUsage
+        let shown = try surface(behind)
+        XCTAssertFalse(shown.showsGroupTotals)
+        XCTAssertEqual(shown.overviewNotes, [L10n.Popover.Overview.Devices.note])
+        XCTAssertTrue(shown.isOn)
+        XCTAssertEqual(shown.countedBy(now: now), try surface(state()).countedBy(now: now), "the row still names who counts")
+        behind.basis = .shared
+        XCTAssertTrue(try surface(behind).showsGroupTotals)
     }
 
     func testPublisherThatLeftIsStillNamed() throws {

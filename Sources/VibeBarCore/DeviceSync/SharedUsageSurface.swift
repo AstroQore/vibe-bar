@@ -309,6 +309,9 @@ public struct SharedUsageSurface: Sendable, Equatable {
     public let publisher: String?
     public let isPublisher: Bool
     public let generatedAt: Date?
+    /// Whose calculation is behind the figures on show right now. A Mac that
+    /// follows by itself goes back to its own while the group's lag behind.
+    public let basis: SharedUsageState.Basis
     public let canCountHere: Bool
     public let notice: Notice?
     /// The Mac where a question waits, when that is not this one.
@@ -342,6 +345,7 @@ public struct SharedUsageSurface: Sendable, Equatable {
         self.publisher = publisher
         isPublisher = state.isPublisher
         generatedAt = state.generatedAt
+        basis = state.basis
         waitingFor = isOn ? state.waitingForPriceInput.map(name) : nil
 
         let answerable = state.questions.count(where: \.isAnswerable)
@@ -433,10 +437,9 @@ public struct SharedUsageSurface: Sendable, Equatable {
         return parts.joined(separator: " · ")
     }
 
-    /// Whether the figures on show are the group's. The one place that says
-    /// so: a Mac that falls back to its own calculation answers `false` here
-    /// and keeps the row in Settings as it is.
-    public var showsGroupTotals: Bool { isOn && generatedAt != nil }
+    /// Whether the figures on show are the group's. The row in Settings says
+    /// who counts either way.
+    public var showsGroupTotals: Bool { isOn && basis == .shared && generatedAt != nil }
 
     /// Under the overview's device list.
     public var overviewNotes: [String] {
@@ -511,8 +514,10 @@ public extension SharedUsageState {
     static func demo(enabled: Bool = true, publisher: String? = nil, name: String? = nil, isPublisher: Bool = false,
                      local: String, generatedAt: Date? = nil, badge: Badge = .current, notice: Notice? = nil,
                      machines: [Machine] = [], questions: [Question] = [], history: [String: History] = [:],
-                     following: Bool = false, waitingFor: String? = nil) -> Self {
+                     following: Bool = false, waitingFor: String? = nil, fallback: FallbackReason? = nil) -> Self {
         var state = Self(available: true)
+        state.basis = enabled && generatedAt != nil && fallback == nil ? .shared : .local
+        state.fallbackReason = fallback
         state.enabled = enabled
         state.localDevice = local
         state.publisher = publisher

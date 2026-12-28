@@ -13,7 +13,7 @@ enum SharedUsageDemo {
     enum Look: String {
         case off, preparing, current, here, away, removed, lost, conflict, storage, update, failed, question, elsewhere
         case busy, price, loss, incomplete, unreadable, lostPeriods
-        case following, optedOut, asleep, left, noUsage, refused, waiting, samePrice, partialPrice, importing, reconfirm
+        case following, optedOut, asleep, left, noUsage, refused, waiting, samePrice, partialPrice, importing, reconfirm, fallback
     }
 
     static let look: Look? = {
@@ -33,9 +33,9 @@ enum SharedUsageDemo {
         ]
         func remote(_ badge: SharedUsageState.Badge, at date: Date?, notice: SharedUsageState.Notice? = nil,
                     history: [String: SharedUsageState.History] = [:], following: Bool = false,
-                    waitingFor: String? = nil) -> SharedUsageState {
+                    waitingFor: String? = nil, fallback: SharedUsageState.FallbackReason? = nil) -> SharedUsageState {
             .demo(publisher: id(3), name: "Office Mac mini", local: id(1), generatedAt: date, badge: badge,
-                  notice: notice, machines: machines, history: history, following: following, waitingFor: waitingFor)
+                  notice: notice, machines: machines, history: history, following: following, waitingFor: waitingFor, fallback: fallback)
         }
         func here(_ badge: SharedUsageState.Badge, at date: Date?, notice: SharedUsageState.Notice? = nil,
                   questions: [SharedUsageState.Question] = []) -> SharedUsageState {
@@ -47,6 +47,7 @@ enum SharedUsageDemo {
         case .optedOut: .demo(enabled: false, publisher: id(3), name: "Office Mac mini", local: id(1))
         case .left: .demo(enabled: false, local: id(1), badge: .attention, notice: .demo(.removed, .enable))
         case .following: remote(.current, at: recent, following: true)
+        case .fallback: remote(.catchingUp, at: old, following: true, fallback: .newerUsage)
         case .asleep: remote(.asleep, at: old)
         case .waiting: remote(.catchingUp, at: recent, waitingFor: id(2))
         case .partialPrice: remote(.attention, at: recent, notice: .demo(.price, .reviewPrice), waitingFor: id(2))

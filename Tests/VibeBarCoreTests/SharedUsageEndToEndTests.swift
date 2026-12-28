@@ -68,37 +68,56 @@ final class SharedUsageEndToEndTests: XCTestCase {
     }
 
     private var relay: LocalDeviceSyncRelay?
-    private var retries: [String] = []
+    private var notes: [String] = []
 
-    private func relayAnswers() async -> Bool {
-        guard let port = relay?.port, let url = URL(string: "http://127.0.0.1:\(port)/health") else { return true }
-        let response = try? await URLSession(configuration: .ephemeral)
-            .data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)).1
-        return (response as? HTTPURLResponse)?.statusCode == 200
+    /// The test Relay's process can lock up inside SQLite, every handler
+    /// thread waiting to open the database while `/health`, which opens
+    /// none, still answers. The app has to live through a Relay that is
+    /// gone for a while anyway, so the test brings it back on its port.
+    private func reviveRelay(_ what: String) async throws {
+        guard let relay, let url = URL(string: "http://127.0.0.1:\(relay.port)/admin/v2/workspaces/\(relay.workspace)/suspend")
+        else { return }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.httpBody = Data(#"{"suspended":false}"#.utf8)
+        request.setValue("Bearer " + relay.adminToken, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let response = try? await URLSession(configuration: .ephemeral).data(for: request).1
+        guard (response as? HTTPURLResponse)?.statusCode != 200 else { return }
+        notes.append("\(what): the Relay was stuck and came back")
+        relay.kill()
+        try relay.start()
+    }
+
+    /// A step of the test's own against the Relay, past one such lock-up.
+    private func step<T>(_ what: String, _ body: () async throws -> T) async throws -> T {
+        do { return try await body() } catch SyncRelayError.unavailable {
+            try await reviveRelay(what)
+            return try await body()
+        }
     }
 
     private func wait(_ what: String, _ macs: [Mac], timeout: TimeInterval = 120, file: StaticString = #filePath, line: UInt = #line,
                       until done: () -> Bool) async throws {
         let end = Date().addingTimeInterval(timeout)
+        var probe = Date().addingTimeInterval(10)
         while !done() {
             guard Date() < end else {
                 let states = macs.map { "\($0.name): \($0.model.presentation.sharedUsage) activity \($0.model.sharedActivity) shows \(String(describing: $0.headline))" }
                 XCTFail("\(what)\n" + states.joined(separator: "\n"), file: file, line: line)
                 throw SyncProtocolError("test_timeout")
             }
+            if Date() > probe {
+                try await reviveRelay(what)
+                probe = Date().addingTimeInterval(10)
+            }
             for mac in macs {
                 await mac.sync(file: file, line: line)
                 // The service waits minutes after a failed publication. The
                 // row offers a retry; take it, as a person would.
                 guard mac.surface?.notice?.action == .run(.retry) else { continue }
-                retries.append("\(what): \(mac.name) \(String(describing: mac.model.presentation.sharedUsage.notice?.problem))")
-                if !(await relayAnswers()) {
-                    // The test Relay can stop answering. The app has to live
-                    // through that too.
-                    retries.append("\(what): the Relay did not answer and was restarted")
-                    relay?.kill()
-                    try relay?.start()
-                }
+                notes.append("\(what): \(mac.name) \(String(describing: mac.model.presentation.sharedUsage.notice?.problem))")
+                try await reviveRelay(what)
                 await press(.retry, on: mac)
             }
         }
@@ -128,7 +147,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
         self.relay = relay
         defer {
             relay.kill()
-            print("E2E retries: \(retries)")
+            print("E2E notes: \(notes)")
         }
         defer { PricingResolver.forgetCachedStateForTests() }
 
@@ -208,7 +227,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
 
         // 5. The Linux machine moves to the new probe: one question, on the
         // Mac that counts.
-        let writer = try await enrollWriter(host: laptop.engine, producer: producer, root: root)
+        let writer = try await step("new probe") { try await enrollWriter(host: laptop.engine, producer: producer, root: root) }
         try await wait("the question", macs) {
             laptop.model.attentionCount == 1 && studio.surface?.answerOn != nil
         }
@@ -235,7 +254,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
         // 7. The counting Mac is removed.
         let laptopID = try XCTUnwrap(laptop.model.presentation.sharedUsage.localDevice)
         await laptop.model.stop()
-        try await studio.engine.revoke(device: laptopID)
+        try await step("removal") { try await studio.engine.revoke(device: laptopID) }
         try await wait("the counting Mac left", [studio, office]) {
             if case .removed? = studio.surface?.notice?.kind { true } else { false }
         }
@@ -301,7 +320,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
     }
 
     private func enrollWriter(host: DeviceSyncEngine, producer: UUID, root: URL) async throws -> String {
-        let writer = DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("writer").path),
+        let writer = DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("writer-" + UUID().uuidString).path),
             vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 1)
         let code = try await host.announcePairing()
         let check = try await writer.join(code: code, name: "build-01 new", role: .source)
