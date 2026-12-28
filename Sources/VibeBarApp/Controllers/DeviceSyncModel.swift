@@ -1126,7 +1126,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     var canReadSyncedTranscripts: Bool { !privacyMode && !stopped && transcriptLoop != nil }
 
     func requestRefresh() {
-        guard refreshLoop != nil, !privacyMode, !stopped, presentation.operation != .leaving else { return }
+        guard refreshLoop != nil, !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
         if refreshTask != nil || manualRefreshActive { pendingRefresh = true; return }
         refreshTask = Task { [weak self] in
             guard let self else { return }

@@ -599,5 +599,8 @@ extension UsageBackgroundTests {
         XCTAssertTrue(sync.contains("await completion.first"))
         XCTAssertTrue(sync.contains("try Task.checkCancellation()"))
         XCTAssertTrue(model.contains("refreshTask != nil || manualRefreshActive"))
+        let entry = try XCTUnwrap(model.components(separatedBy: "func requestRefresh() {").last?
+            .components(separatedBy: "if refreshTask != nil").first)
+        XCTAssertTrue(entry.contains("!isLeaving"))
     }
 }
