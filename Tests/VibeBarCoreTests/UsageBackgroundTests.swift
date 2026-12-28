@@ -731,6 +731,15 @@ extension UsageBackgroundTests {
         XCTAssertTrue(DeviceSyncUsageService.canKeepAfterRace(verified))
     }
 
+    func testOverlayLocalVisibilityIsNotAuthorization() {
+        var replay = AdoptedUsage(digest: "verified", days: [], states: [])
+        replay.localProjection = true
+        replay.sourceHidden = [UPF.subject]
+        XCTAssertTrue(replay.hidden.isEmpty)
+        XCTAssertEqual(replay.authorizationHidden, [UPF.subject])
+        XCTAssertNotEqual(replay.authorizationHidden, [UPF.subject2])
+    }
+
     func testOverlayAppliedBasisWaitsForCost() throws {
         var shared = SharedUsageState(available: true)
         shared.basis = .shared

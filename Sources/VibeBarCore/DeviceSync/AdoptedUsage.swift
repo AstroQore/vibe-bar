@@ -345,6 +345,10 @@ struct AdoptedUsage: Equatable, Sendable {
     }
     var publishedAuthority: ReadAuthority?
     var localProjection = false
+    // Local replay can remove every row of a withdrawn subject. Keep the
+    // pre-replay authorization comparison independent of rendered rows.
+    var sourceHidden: Set<String>?
+    var authorizationHidden: Set<String> { sourceHidden ?? hidden }
     var selection: SelectionInput?
     var refreshing = false
     var deferredCards = Set<String>()
@@ -672,10 +676,11 @@ extension DeviceSyncEngine {
                 hidden.insert(state.subject)
             }
         }
+        let authorizationHidden = hidden
         let selection: AdoptedUsage.SelectionInput?
         do {
             let prior = previous.flatMap { old in
-                old.hidden == hidden && old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices && old.selection?.cache.retired == false
+                old.authorizationHidden == hidden && old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices && old.selection?.cache.retired == false
                     ? old.selection : nil
             }
             selection = try await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
@@ -724,15 +729,20 @@ extension DeviceSyncEngine {
             // Numeric reuse is mode-specific. Authorization invalidation
             // must reach the attached view even across a mode change.
             if let priorView {
-                priorView.selection?.cache.cancel()
-                try await invalidate()
+                let authorized = priorView.localProjection && priorView.authorizationHidden == authorizationHidden &&
+                    DeviceSyncUsageService.canKeepAfterRace(priorView)
+                let keep = authorized ? (try? await stillAuthorizes(priorView, preferences: preferences)) == true : false
+                if !keep {
+                    priorView.selection?.cache.cancel()
+                    try await invalidate()
+                }
             }
             throw error
         }
         try Task.checkCancellation()
         let status = read?.status ?? .updating
         if let previous, !previous.refreshing, let selection, previous.selection?.cache === selection.cache,
-           previous.hidden == hidden, !previous.unavailable,
+           previous.authorizationHidden == hidden, !previous.unavailable,
            previous.excludedCostDevices == preferences.excludedCostDevices {
             guard readsSharedUsage, context?.workspace == workspace,
                   try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
@@ -744,10 +754,10 @@ extension DeviceSyncEngine {
             reused.status = status
             return reused
         }
-        if localProjection, let priorView {
+        if let priorView, localProjection || priorView.localProjection {
             let valid: Bool
             if let old = priorView.selection {
-                valid = priorView.hidden == hidden && priorView.excludedCostDevices == preferences.excludedCostDevices &&
+                valid = priorView.authorizationHidden == authorizationHidden && priorView.excludedCostDevices == preferences.excludedCostDevices &&
                     selection?.sameAuthority(as: old) == true && old.excludingEarly == preferences.excludedLegacyDevices
             } else {
                 valid = (try? await stillAuthorizes(priorView, preferences: preferences)) == true
@@ -774,7 +784,7 @@ extension DeviceSyncEngine {
                 selection?.canCarry(prior) == true
             }
         } ?? false
-        if !localProjection, let previous = priorView, !previous.unavailable, !compatible,
+        if !localProjection, let previous, !previous.unavailable, !compatible,
            hidden != previous.hidden || !UsageRefreshPolicy.sameAuthority(previous.states, states) || previous.unrecoverableThrough != loss ||
            previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
             previous.selection?.cache.cancel()
@@ -816,6 +826,7 @@ extension DeviceSyncEngine {
                 throw UsageAuthoritySnapshotError.changing
             }
             adopted.localProjection = true
+            adopted.sourceHidden = authorizationHidden
         }
         // The Workbench may have signalled the old cache before
         // numeric adoption inherited its rows.
