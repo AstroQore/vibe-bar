@@ -32,7 +32,7 @@ actor UsageFallbackReplay {
                  previous: AdoptedUsage?, demand: Bool, force: Bool,
                  notify: @escaping @MainActor @Sendable () -> Void,
                  compute: @escaping @Sendable () async throws -> AdoptedUsage) -> AdoptedUsage? {
-        if let basis, !source.sameAuthority(as: basis) || basis.excludingEarly != source.excludingEarly ||
+        if let basis, !source.mark.matchesUsageAuthority(basis.mark) || !source.sameAuthority(as: basis) || basis.excludingEarly != source.excludingEarly ||
             exclusions != excluded || hidden != authorizationHidden || stamp != digest {
             reset()
         }

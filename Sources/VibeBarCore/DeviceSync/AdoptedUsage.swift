@@ -616,20 +616,18 @@ private extension SyncStore {
 
 extension DeviceSyncEngine {
     func stillAuthorizes(_ view: AdoptedUsage, preferences: DeviceSyncPreferences,
-                         currentInput: AdoptedUsage.SelectionInput? = nil,
-                         currentDigest: String? = nil) async throws -> Bool {
+                         currentInput: AdoptedUsage.SelectionInput? = nil) async throws -> Bool {
         guard readsSharedUsage, let current = context, let roster = current.pin?.latest,
               !isDisabled(), !usageAuthorityReadsPaused, current.pin?.forked == false,
               view.excludedCostDevices == preferences.excludedCostDevices,
               (view.selection?.excludingEarly ?? []) == preferences.excludedLegacyDevices else { return false }
-        let checkedSource = currentInput ?? view.selection
-        let proof = checkedSource.map {
+        let proof = view.selection.map {
             AdoptedUsage.ReadAuthority(mark: $0.mark, devices: $0.local.devices, closed: $0.input.closedGrants)
         } ?? view.publishedAuthority
         guard let proof else { return false }
         let safe = try await store.withUsageEvidence { locked in
             let mark = try locked.usageSummaryReadMark(includeDevice: true)
-            guard try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == (currentDigest ?? view.digest) else { return false }
+            guard try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == view.digest else { return false }
             let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
             let live = try AdoptedUsage.ReadAuthority(mark: mark, devices: evidence.devices,
                 closed: locked.closedUsageGrants(workspace: current.workspace))
@@ -638,7 +636,7 @@ extension DeviceSyncEngine {
                 // heads. The legacy index generation advances even for a
                 // numeric-only change on a full Mac.
                 let checked = currentInput ?? prior
-                guard checked.sameAuthority(as: prior),
+                guard checked.mark.matchesUsageAuthority(prior.mark), checked.sameAuthority(as: prior),
                       checked.local.legacyGeneration == evidence.legacyGeneration,
                       checked.mark.usageStates == mark.usageStates,
                       checked.mark.pendingUsageOwners == mark.pendingUsageOwners else { return false }
@@ -787,7 +785,11 @@ extension DeviceSyncEngine {
             guard let selection, let roster = context?.pin?.latest else { throw UsageAuthoritySnapshotError.changing }
             let digest = accepted.manifest.digest
             let members = Set(states.map(\.subject)).union(roster.devices.keys)
-            if retained?.selection == nil && retained?.digest != digest { retained = nil }
+            // Never certify old numbers with the newer descriptor. A
+            // different publication supplies its own authorized baseline.
+            if retained?.digest != digest || retained?.selection.map({
+                !$0.mark.matchesUsageAuthority(selection.mark)
+            }) == true { retained = nil }
             if retained == nil, preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
                hidden.isEmpty {
                 var published = AdoptedUsage(digest: digest, days: days, states: states, status: status, unrecoverableThrough: loss)
@@ -814,7 +816,7 @@ extension DeviceSyncEngine {
             // A newer numeric head is fine. Authorization, attribution and
             // device exclusions must still match the snapshot being served.
             if let view {
-                guard try await stillAuthorizes(view, preferences: preferences, currentInput: selection, currentDigest: digest) else {
+                guard try await stillAuthorizes(view, preferences: preferences, currentInput: selection) else {
                     try await invalidate()
                     throw UsageAuthoritySnapshotError.changing
                 }

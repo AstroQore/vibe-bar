@@ -755,7 +755,7 @@ public actor UsageSummaryService {
         value.basis = decision.basis
         value.fallbackReason = decision.reason
         value.asOf = decision.basis == .shared ? value.generatedAt : localWatermark?.at
-        let freshGap = read.status == .behind && decision.withinGrace &&
+        let freshGap = read.status == .behind && read.verifiedInputGap && decision.withinGrace &&
             read.accepted?.manifest.claim == read.authority?.digest
         value.badge = (read.status == .current || freshGap) && !decision.behind && decision.reason == nil
             ? .current : .catchingUp
