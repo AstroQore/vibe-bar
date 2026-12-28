@@ -1609,6 +1609,8 @@ private extension DeviceSyncEngine {
 }
 
 private func submitLegacyWireFixture(_ engine: DeviceSyncEngine, changes: [SyncMutation]) async throws {
+    // These transport tests intentionally exercise replay on an enabled build.
+    try await engine.bindSyntheticSummaryReader()
     let work = DeviceSyncEngine.plaintext(changes, reset: false, complete: true)
     let pending = try await engine.makeCommit("usage", work: work, authorizeUsageAuthority: .loopbackFixture)
     try await engine.store.save(pending)

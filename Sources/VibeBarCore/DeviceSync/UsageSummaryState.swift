@@ -42,6 +42,7 @@ public struct SharedUsageState: Sendable, Equatable {
     public let available: Bool
     public internal(set) var localDevice: String?
     public internal(set) var enabled = false
+    public internal(set) var waitingForPriceInput: String?
     public internal(set) var publisher: String?
     public internal(set) var publisherName: String?
     public internal(set) var isPublisher = false

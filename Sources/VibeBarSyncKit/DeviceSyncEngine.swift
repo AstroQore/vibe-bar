@@ -1503,6 +1503,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     package func summaryExplicitlyDisabled() async throws -> Bool {
         guard let current = context else { return false }
+        if !usageAvailability.available { return true }
         return try await store.metadata("usage_enabled/\(current.workspace)/\(current.device)") == .bool(false)
     }
 
@@ -1516,6 +1517,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try await catchUp()
         let mark = try await store.usageSummaryReadMark()
         let verified = try mark.usage[current.device].map { try SyncHead(SyncJSON.parse($0)) }
+        if let verified, verified.number == head.number, verified.checkpoint != head.checkpoint,
+           try await store.retiredLegacy(verified) {
+            try await store.adoptRetiredLegacy(verified, displacing: pending, at: timing.wallSeconds())
+            throw SyncProtocolError("usage_writer_changed")
+        }
         if verified?.checkpoint == head.checkpoint {
             let records = try body["records"]!.items!.map(SyncRecord.init)
             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
@@ -1523,7 +1529,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             guard (verified?.number ?? 0) == head.number - 1,
                   (verified.map { SyncJSON.string($0.checkpoint.hash) } ?? .null) == head.wire["previous"],
                   mark.usageStates[current.device] != "conflict" else { throw SyncProtocolError("legacy_outcome_pending") }
-            try await store.discardRefused(pending)
+            try await store.discardRefused(pending, reason: .retiredLegacy(head))
         }
     }
 
@@ -1787,6 +1793,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                         if conflicting.checkpoint == head.checkpoint {
                             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
                             return
+                        }
+                        if pending.collection == "usage", conflicting.number == head.number,
+                           try await store.retiredLegacy(conflicting) {
+                            try await catchUp()
+                            try await store.adoptRetiredLegacy(conflicting, displacing: pending, at: timing.wallSeconds())
+                            throw SyncProtocolError("usage_writer_changed")
                         }
                         if summary, conflicting.number == head.number {
                             try await store.discardRefused(pending, reason: .displaced(head))

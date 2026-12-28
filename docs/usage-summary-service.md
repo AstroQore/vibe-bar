@@ -67,6 +67,11 @@ Currency is signed micro-USD. Dates named `from` in a price report and
 Unix second. The manifest's `generatedAt` is a Unix second converted to
 a Foundation Date on the presentation. Keep stale totals visible with
 their original generation date. Missing price attribution is unknown.
+For an explicit takeover with incomplete usage, `waitingForPriceInput`
+identifies the first missing device. Show the available totals with
+`Price.partial` and a nil price effect. The user may wait or confirm the
+preview. A conflicting input or a missing required checkpoint still
+blocks takeover. An input change invalidates the pending approval.
 A price approval may return a second, separate loss confirmation.
 Do not reuse a confirmation after its evidence has changed.
 
@@ -90,7 +95,15 @@ copy. The command cannot repair a contradictory signed history.
   only. A losing proposal cannot replace the selected importer.
 * The scheduler coalesces signals, spaces updates by the existing
   19-times-duration rest rule and resumes refused storage work with a
-  30, 60, 120, 240, 480 second budget. Manual retry is separate.
+  30, 60, 120, 240, 480 second budget. New evidence can reopen an
+  exhausted budget after cooldown. Manual retry is separate.
+* An unavailable release preserves the local preference, closes interrupted
+  staging with deletions only and keeps consent withdrawal available.
+  The sync store retains retired head hashes with record identifiers and
+  a repair descriptor until the writer advances. If a matching retired
+  envelope arrives late, the verified feed restores its records. Other
+  signed conflicts still stop the writer. Suspension gives network
+  withdrawal 250 ms to finish before leaving it to the serialized tail.
 * The scope is local to the workspace and device. A pending signed
   envelope must settle against the verified head. Cancellation cannot
   undo bytes already accepted by the relay. Do not delete the journal

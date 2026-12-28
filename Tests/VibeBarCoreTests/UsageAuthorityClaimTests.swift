@@ -1182,6 +1182,18 @@ extension UsageAuthorityClaimTests {
             return XCTFail("Incomplete first usage head must block price consent")
         }
         XCTAssertEqual(owner, id)
+        let controller = try await service(nodes[1])
+        let result = await controller.takeOver()
+        guard case .confirmPrice(let token, let price) = result else {
+            return XCTFail("Expected partial takeover confirmation, got \(result)")
+        }
+        XCTAssertTrue(price.partial)
+        XCTAssertNil(price.priceEffect)
+        let state = await controller.state
+        XCTAssertEqual(state.waitingForPriceInput, id)
+        let accepted = await controller.confirm(token)
+        XCTAssertEqual(accepted, .completed)
+        await controller.suspend()
     }
 
     func testConcurrentRestartsConvergeWithoutReturnedHistory() async throws {
@@ -2911,6 +2923,56 @@ extension UsageAuthorityClaimTests {
         let restored = try await engine.legacyForwardingControls(now: now)
         XCTAssertFalse(restored.subjects[subject]?.sharing ?? true)
         await service.suspend()
+    }
+
+    func testSharedUsageExhaustedStorageResumesForNewEvidenceOnly() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let host = nodes[0]
+        _ = try await claim(host)
+        let (_, producer) = try await createSharedSubject(host)
+        let (writer, _, marker) = try await enrollDecisionWriter(host: host, producer: producer)
+        try await host.pull()
+        let service = try await service(host)
+        for _ in 0..<9 { try await service.simulateEvidenceWait(storage: true) }
+        let exhausted = await service.waitingAttempts
+        XCTAssertEqual(exhausted, 6)
+        try await writer.sendHeartbeat(marker.setting("app_version", .string("1")))
+        try await host.pull()
+        try await service.simulateEvidenceWait(storage: true)
+        let heartbeat = await service.waitingAttempts
+        XCTAssertEqual(heartbeat, exhausted)
+        try await writer.sendHeartbeat(marker.setting("replaces", nil))
+        try await host.pull()
+        try await service.simulateEvidenceWait(storage: true)
+        let resumed = await service.waitingAttempts
+        XCTAssertEqual(resumed, exhausted + 1)
+        await service.suspend()
+    }
+
+    func testSuspensionBoundsWithdrawalWait() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let host = try await service(nodes[0])
+        await host.simulateWithdrawalDelay()
+        let start = ContinuousClock.now
+        await host.suspend()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(800))
+    }
+
+    func testAbsentLegacySubjectCreatesNoStreamedCard() throws {
+        let hour = UPF.now - UPF.now % 3600
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1)],
+            writers: [UPF.w1: [UPF.event(UPF.w1, id: "only", t: hour, tokens: 1, cost: 1)]],
+            subjects: [UPF.revision()], handoffs: [UPF.handoff(writer: UPF.w1, hour: hour)])
+        func days(_ stream: SelectionStream?) throws -> [UsageSummaryDay] {
+            let context = try UsageProjection.prepare(input)
+            XCTAssertEqual(context.writers[UPF.w1]?.subject, UPF.subject)
+            context.legacy.removeAll()
+            try context.buildDays(stream: stream)
+            return context.computed.values.sorted { $0.id < $1.id }
+        }
+        XCTAssertEqual(try days(.arrays(input)), try days(nil))
     }
 
     func testSharedUsageExhaustedWaitResumesForNewEvidenceOnly() async throws {

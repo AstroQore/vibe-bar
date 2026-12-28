@@ -53,11 +53,17 @@ extension DeviceSyncEngine {
 
     private func authorizeLegacyUsage(_ changes: [SyncMutation], current: Context, complete: Bool,
                                       shareEpoch: String?) async throws -> UsageDecisionState {
-        let state = try await usageDecisionState(current, now: timing.wallSeconds())
+        let state = try await usageDecisionState(current, now: timing.wallSeconds(), allowMissingAccepted: Self.restoringLegacyHead)
         let selected = state.resolved
         let controls = LegacyForwardingControls(subjects: selected.subjects.selected, chains: selected.subjects.chains,
                                                 paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: selected.vias.compactMapValues(\.bound))
         let journal = try await store.legacyUsageJournal()
+        if Self.restoringLegacyHead, !usageAvailability.available {
+            guard let subject = journal?["coverage"]?["subject"]?.text,
+                  changes.allSatisfy({ $0.payload == nil && Self.legacyUsageSubject($0.identifier) == subject })
+            else { throw SyncProtocolError("legacy_sharing_changed") }
+            return state
+        }
         let planned = journal?["coverage"]
         let cleanupPlan = planned.flatMap(UsageSummaryInput.coverage)
         var withdrawalChanges: [String: SyncJSON] = [:]
@@ -152,7 +158,7 @@ extension DeviceSyncEngine {
 
     func legacyForwardingControls(now: Int64) async throws -> LegacyForwardingControls {
         let current = try await legacyForwardingMember(writing: false)
-        let selected = try await usageDecisionState(current, now: now).resolved
+        let selected = try await usageDecisionState(current, now: now, allowMissingAccepted: Self.restoringLegacyHead).resolved
         var handoffs: [String: Int64] = [:]
         let byProducer = Dictionary(grouping: selected.subjects.selected.values.filter { $0.legacyProducer != nil },
                                     by: \.legacyProducer)

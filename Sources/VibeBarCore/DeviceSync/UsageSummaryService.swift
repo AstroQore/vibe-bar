@@ -82,7 +82,16 @@ public actor UsageSummaryService {
     private var waitingForEvidenceForTest = false
     private(set) var waitingAttempts = 0
 
-    func simulateEvidenceWait() async throws {
+    private var storageWaitForTest = false
+    func simulateWithdrawalDelay() {
+        withdrawalTail = (UUID(), Task {
+            try? await Task.sleep(for: .seconds(2))
+            return .completed
+        })
+    }
+
+    func simulateEvidenceWait(storage: Bool = false) async throws {
+        storageWaitForTest = storage
         waitingForEvidenceForTest = true
         defer { waitingForEvidenceForTest = false }
         next = .distantPast
@@ -216,7 +225,18 @@ public actor UsageSummaryService {
         timer = nil
         job?.cancel()
         _ = await job?.value
-        _ = await withdrawalTail?.task.value
+        if let pending = withdrawalTail?.task {
+            // The intent is durable before network I/O. Leave the serialized
+            // tail alive, but stop waiting for it after a short grace period.
+            let (stream, signal) = AsyncStream<Void>.makeStream()
+            let deadline = Task {
+                try? await Task.sleep(for: .milliseconds(250))
+                signal.finish()
+            }
+            Task { _ = await pending.value; signal.finish() }
+            for await _ in stream {}
+            deadline.cancel()
+        }
         preview = nil
         last = nil
         if failedPublication != nil { failures = 0 }
@@ -492,8 +512,14 @@ public actor UsageSummaryService {
         if let authority = read.authority, authority.publisher == local {
             key = .init(workspace: workspace, device: local, claimDigest: authority.digest)
         } else {
-            let decision = try await engine.prepareUsageClaim(now: timestamp)
+            let decision = try await engine.prepareUsageClaim(now: timestamp, allowPartialPrice: explicit)
             switch decision {
+            case .waitingForPriceInput(let owner):
+                var waiting = state
+                waiting.waitingForPriceInput = owner
+                waiting.badge = .catchingUp
+                emit(waiting)
+                return .catchingUp
             case .alreadyProjector(let existing): key = existing
             case .ready(let plan):
                 // A peer may have won between the read and the drained preview.
@@ -525,6 +551,7 @@ public actor UsageSummaryService {
     private func prompt(_ proposal: Preview) -> Outcome {
         preview = proposal
         var value = state
+        value.waitingForPriceInput = proposal.plan.priceChange?.waitingOwner
         value.badge = .attention
         if proposal.plan.requiresPriceConfirmation && !proposal.priceApproved {
             guard let report = proposal.plan.priceChange?.difference?.comparison else { return .catchingUp }
@@ -558,7 +585,7 @@ public actor UsageSummaryService {
         if !force, fingerprint == last { return .completed }
         if !force, next > now() { schedule(after: next.timeIntervalSince(now())); return .catchingUp }
         let stop = try await engine.store.usagePublicationStorageStop(for: .init(run: key))
-        if stop != nil && !retry && (failures == 0 || failures > 5) { return storagePressure() }
+        if stop != nil && !retry && (failures == 0 || failures > 5) { return storagePressure(attempt: attempted) }
         let start = ContinuousClock.now
         try Task.checkCancellation()
         let action: UsagePublicationAction
@@ -566,14 +593,14 @@ public actor UsageSummaryService {
             #if DEBUG
             if waitingForEvidenceForTest {
                 waitingAttempts += 1
-                action = .waitForEvidence
+                action = storageWaitForTest ? .waitForStorageResume : .waitForEvidence
             } else {
                 action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
             }
             #else
             action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
             #endif
-        } catch SyncRelayError.storagePressure { return storagePressure(elapsed: start.duration(to: .now)) }
+        } catch SyncRelayError.storagePressure { return storagePressure(attempt: attempted, elapsed: start.duration(to: .now)) }
         catch {
             if !Task.isCancelled {
                 failedPublication = attempted
@@ -583,7 +610,7 @@ public actor UsageSummaryService {
         }
         try Task.checkCancellation()
         switch action {
-        case .waitForStorageResume, .retireRetainingStorageStop: return storagePressure(elapsed: start.duration(to: .now))
+        case .waitForStorageResume, .retireRetainingStorageStop: return storagePressure(attempt: attempted, elapsed: start.duration(to: .now))
         case .reclaimAdopted:
             let duration = UsageRefreshPolicy.rest(after: start.duration(to: .now))
             next = now().addingTimeInterval(duration / .seconds(1))
@@ -648,8 +675,8 @@ public actor UsageSummaryService {
         return TimeInterval(30 << (attempt - 1))
     }
 
-    private func storagePressure(elapsed: Duration = .zero) -> Outcome {
-        failedPublication = nil
+    private func storagePressure(attempt: Attempt? = nil, elapsed: Duration = .zero) -> Outcome {
+        failedPublication = attempt
         delayPublication(elapsed)
         var value = state
         value.badge = .attention
