@@ -76,6 +76,14 @@ struct AdoptedUsage: Equatable, Sendable {
             shared.state.withLock { state in
                 guard !state.retired, state.tasks[scope] == nil,
                       state.latest == nil || state.latest === self else { return }
+                // Consume only on admission, under the same lock as
+                // inheritance. A force arriving afterwards belongs to
+                // the next calculation.
+                entries.withLock { rows in
+                    if let i = rows.firstIndex(where: { $0.subjects == scope }) {
+                        rows[i].expedited = false
+                    }
+                }
                 state.tasks[scope] = Task.detached(priority: .utility) {
                     await work()
                     shared.state.withLock { $0.tasks[scope] = nil }

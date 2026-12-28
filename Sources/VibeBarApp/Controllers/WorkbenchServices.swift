@@ -49,8 +49,6 @@ final class WorkbenchServices: ObservableObject {
         guard usageRunning != active else { return }
         usageRunning = active
         deviceSync?.showUsage(active)
-        if active { usageStats.activate() }
-        else { usageStatsStorage?.stop() }
     }
 
     private var usageStatsStorage: UsageStatsViewModel?
@@ -134,6 +132,7 @@ final class WorkbenchServices: ObservableObject {
     /// re-opening is still instant and `activate()` restarts what it needs.
     func stopBackgroundWork() {
         windowPresentationChanged(false)
+        usageStatsStorage?.stop()
         if let sessionsPageStorage {
             sessionsPageStorage.stop()
         } else {

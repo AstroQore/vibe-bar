@@ -520,3 +520,72 @@ extension UsageBackgroundTests {
         }
     }
 }
+
+extension UsageBackgroundTests {
+    func testManualExpediteIsConsumedByOneAdmittedFlight() async throws {
+        let scope: Set<String> = [UPF.macA, UPF.macB]
+        let old = AdoptedUsage.ProjectionCache()
+        let next = AdoptedUsage.ProjectionCache()
+        let result = AdoptedUsage.ProjectionCache.Rows(subjects: scope, days: [], expired: [], expiredTools: [:],
+                                                       refreshAt: .now + .seconds(60))
+        try old.publish(result)
+        let current = AdoptedUsage.ProjectionCache()
+        current.inherit(old)
+        current.force()
+        let entered = expectation(description: "running")
+        let release = DispatchSemaphore(value: 0)
+        let completed = expectation(description: "forwarded")
+        current.launch(scope) {
+            entered.fulfill()
+            guard release.wait(timeout: .now() + 5) == .success else { return }
+            do { try current.publish(result) } catch { XCTFail("\(error)") }
+            completed.fulfill()
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        next.inherit(current)
+        release.signal()
+        await fulfillment(of: [completed], timeout: 2)
+        let row = try XCTUnwrap(next.lookup(scope))
+        XCTAssertTrue(row.stale)
+        XCTAssertFalse(row.expedited)
+        XCTAssertEqual(row.refreshAt, result.refreshAt)
+    }
+
+    // AppKit is outside the test target. Check the wiring at its actual
+    // lifecycle boundaries, including the retained-window close path.
+    func testWorkbenchVisibilityOnlyChangesDemand() throws {
+        let services = try appSource("Controllers/WorkbenchServices.swift")
+        let body = try XCTUnwrap(services.components(separatedBy: "private func reconcileUsage() {").last?
+            .components(separatedBy: "\n    }").first)
+        XCTAssertFalse(body.contains(".stop()"))
+        XCTAssertFalse(body.contains(".activate()"))
+        XCTAssertTrue(services.contains("usageStatsStorage?.stop()"))
+        let root = try appSource("Views/Workbench/WorkbenchRootView.swift")
+        XCTAssertTrue(root.contains("model.activate()"))
+        XCTAssertTrue(root.contains("model.stop()"))
+    }
+
+    func testPopoverDemandUsesPresentation() throws {
+        let controller = try appSource("StatusItemController.swift")
+        XCTAssertTrue(controller.contains("popoverPresentation.$isShown"))
+        XCTAssertFalse(try appSource("Views/PopoverRoot.swift").contains("deviceSync.showUsage("))
+    }
+
+    func testPopoverRootDoesNotObserveCostService() throws {
+        let root = try appSource("Views/PopoverRoot.swift").components(separatedBy: "var body: some View")[0]
+        XCTAssertFalse(root.contains(": CostUsageService"))
+    }
+
+    func testManualUsageDoesNotSurviveFailedAttempt() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        let attempt = try XCTUnwrap(model.components(separatedBy: "let ticket = manualUsage").last?
+            .components(separatedBy: "try await usage.mergeVisibleUsage").first)
+        XCTAssertTrue(attempt.contains("manualUsage = nil"))
+    }
+
+    private func appSource(_ name: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("Sources/VibeBarApp/" + name), encoding: .utf8)
+    }
+}

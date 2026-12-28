@@ -14,7 +14,6 @@ struct PopoverRoot: View {
     var onPageChange: ((OverviewPage) -> Void)? = nil
     var onHeaderHeightChange: ((CGFloat) -> Void)? = nil
 
-    @EnvironmentObject private var groupCostService: CostUsageService
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var quotaService: QuotaService
@@ -32,20 +31,22 @@ struct PopoverRoot: View {
         let contentDensity = activeDensity
         let shellContentWidth = max(0, width - shellDensity.popoverPaddingH * 2)
         VStack(alignment: .leading, spacing: 0) {
-            HeaderView(
-                title: headerTitle,
-                subtitle: headerSubtitle,
-                plan: nil,
-                lastUpdated: latestUpdated,
-                isRefreshing: isRefreshing,
-                titleFontSize: shellDensity.titleFontSize + 2,
-                subtitleFontSize: shellDensity.subtitleFontSize,
-                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
-                onRefresh: refresh,
-                onToggleMiniWindow: onToggleMiniWindow,
-                onShowWorkbench: { environment.showWorkbench() },
-                onShowSettings: { environment.showSettingsWindow() }
-            )
+            PopoverHeaderRefresh(service: environment.costService) { groupRefreshing in
+                HeaderView(
+                    title: headerTitle,
+                    subtitle: headerSubtitle,
+                    plan: nil,
+                    lastUpdated: latestUpdated,
+                    isRefreshing: groupRefreshing || isRefreshing,
+                    titleFontSize: shellDensity.titleFontSize + 2,
+                    subtitleFontSize: shellDensity.subtitleFontSize,
+                    accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
+                    onRefresh: refresh,
+                    onToggleMiniWindow: onToggleMiniWindow,
+                    onShowWorkbench: { environment.showWorkbench() },
+                    onShowSettings: { environment.showSettingsWindow() }
+                )
+            }
             .frame(height: shellDensity.headerHeight, alignment: .center)
             .padding(.bottom, max(4, shellDensity.interSectionSpacing * 0.45))
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(SurfaceCoordinates.space)).maxY } action: {
@@ -93,9 +94,7 @@ struct PopoverRoot: View {
         // accent hairline where keyboard focus lands.
         .vibeBarControlFocus()
         .readHeight(onContentHeightChange)
-        .onDisappear { environment.deviceSync.showUsage(false) }
         .onAppear {
-            environment.deviceSync.showUsage(true)
             if !hasAppliedInitialPage {
                 hasAppliedInitialPage = true
                 // A caller can name a page the strip is not showing — demo
@@ -257,7 +256,6 @@ struct PopoverRoot: View {
     }
 
     private var isRefreshing: Bool {
-        if groupCostService.refreshingGroup { return true }
         if overviewPage == .machines { return remoteProbeService.isRefreshing }
         let ids = visibleAccounts.map(\.id)
         return ids.contains { quotaService.inFlightAccountIds.contains($0) }
@@ -3141,5 +3139,17 @@ private extension View {
             }
         )
         .onPreferenceChange(HeightPreferenceKey.self, perform: onChange)
+    }
+}
+
+/// Subscribe only to the group calculation flag, outside the popover root.
+private struct PopoverHeaderRefresh<Content: View>: View {
+    let service: CostUsageService
+    let content: (Bool) -> Content
+    @State private var refreshing = false
+
+    var body: some View {
+        content(refreshing)
+            .onReceive(service.$refreshingGroup.removeDuplicates()) { refreshing = $0 }
     }
 }

@@ -313,8 +313,14 @@ struct WorkbenchRootView: View {
         case .usageStats:
             let model = workbench.usageStats
             UsageStatsPage(density: density, model: model, onOpenSession: openSession)
-                .task(id: navigation.presentationRevision) { workbench.usagePageChanged(true) }
-                .onDisappear { workbench.usagePageChanged(false) }
+                .task(id: navigation.presentationRevision) {
+                    model.activate()
+                    workbench.usagePageChanged(true)
+                }
+                .onDisappear {
+                    model.stop()
+                    workbench.usagePageChanged(false)
+                }
         case .resets:
             ResetsPage(density: density)
         case .skillsManager:

@@ -161,15 +161,16 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func showUsage(_ visible: Bool) {
         usageConsumers = max(0, usageConsumers + (visible ? 1 : -1))
-        if visible { demandUsage() }
+        if visible { demandUsage(oneShot: false) }
         else if usageConsumers == 0 { nextUsageRefresh?.cancel() }
     }
 
-    func demandUsage(force: Bool = false) {
+    func demandUsage(force: Bool = false, oneShot: Bool = true) {
         guard !costPaused(), let engine else { return }
         Task { [weak self] in
             guard await engine.legacyUsageEnabled, let self, !self.costPaused() else { return }
-            self.oneShotUsage = true
+            guard oneShot || self.usageConsumers > 0 else { return }
+            if oneShot { self.oneShotUsage = true }
             if force { self.manualUsage = UUID() }
             self.requestRefresh()
         }
@@ -699,13 +700,16 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             presentation.recoveryDevices = nil
             try await startMember(engine)
         case .syncNow:
-            if await engine.legacyUsageEnabled { manualUsage = UUID() }
             guard await !engine.pollingTerminated else { return }
             startWhenConfigured()
             await startup?.value
             try Task.checkCancellation()
             guard await !engine.pollingTerminated, refreshLoop != nil else { return }
             try await engine.pull()
+            if await engine.legacyUsageEnabled {
+                oneShotUsage = true
+                manualUsage = UUID()
+            }
             try await refresh()
             presentation.lastManualSync = Date()
         case let .officialSignIn(controlPlane):
@@ -1247,14 +1251,14 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             try await runRange(.usage) {
                 if presentation.preferences.syncUsage {
                     let ticket = manualUsage
-                    let force = ticket != nil && !costPaused()
                     let active = usageConsumers > 0 || oneShotUsage
+                    let force = active && ticket != nil && !costPaused()
+                    // One override per attempt. A new click during the await
+                    // installs a new ticket, even if this merge throws.
+                    manualUsage = nil
                     oneShotUsage = false
                     try await usage.mergeVisibleUsage(preferences: presentation.preferences,
                         demand: active && !costPaused(), force: force, computing: groupComputing,
-                        onApplied: { @MainActor [weak self] in
-                            if force && self?.manualUsage == ticket { self?.manualUsage = nil }
-                        },
                         onInvalidation: { @MainActor [weak self] in
                             self?.presentation.usage = [:]
                             self?.lastReportedCost = .empty
