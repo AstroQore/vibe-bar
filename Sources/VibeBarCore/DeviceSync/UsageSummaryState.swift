@@ -123,13 +123,15 @@ extension DeviceSyncEngine {
             return
         }
         let (workspace, owner) = try summaryIdentity()
+        // The caller supplies the running build's policy. A cold engine
+        // has not yet installed it. Explicit opt-out still fences replay.
+        usageAvailability = availability
         if try await summaryExplicitlyDisabled() {
             // Settle an interrupted envelope while its no-replay fence still applies.
             try await exclusive { try await flush("usage") }
         }
         try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", .bool(true))
         guard context?.workspace == workspace, context?.device == owner else { throw UsageAuthoritySnapshotError.changing }
-        usageAvailability = availability
         usageSummaryScope = (workspace, owner)
         usageAuthorityReadsPaused = false
         try await ensureCurrentCollections()

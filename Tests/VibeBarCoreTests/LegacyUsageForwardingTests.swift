@@ -518,6 +518,49 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertFalse(blocked)
     }
 
+    func testRestoreKeepsAvailableLegacyEnvelope() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.engine.setSummaryEnabled(true, availability: .testing)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let queued = try await f.engine.store.pending("usage")
+        let body = try XCTUnwrap(queued.first?.body)
+        await f.engine.stop()
+        let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
+            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1,
+            transport: { try await f.transport.send($0) })
+        _ = try await engine.restoreFromDisk()
+        let restored = try await engine.restoreSummary(.testing)
+        XCTAssertTrue(restored)
+        try await engine.flush("usage")
+        let sent = await f.transport.usageBodies
+        XCTAssertTrue(sent.filter { $0 == body }.count >= 2)
+        await engine.stop()
+    }
+
+    func testFlushSettlesLateRetiredHead() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish() } catch is CancellationError {}
+        let queued = try await f.engine.store.pending("usage")
+        let old = try XCTUnwrap(queued.first)
+        try await f.engine.setSummaryEnabled(false, availability: .testing)
+        try await f.publisher.publish()
+        let current = try await f.engine.member()
+        let native = try await f.engine.makeCommit("usage", work: DeviceSyncEngine.plaintext([], reset: false, complete: true))
+        try await f.engine.store.save(native)
+        _ = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: old.body)
+        try await f.engine.flush("usage")
+        let pending = try await f.engine.store.pending("usage")
+        XCTAssertTrue(pending.isEmpty)
+        try await f.publisher.publish()
+        try await f.engine.submit(collection: "usage", changes: [])
+    }
+
     func testUnavailableReleaseDrainsAndResumes() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1, count: 8)

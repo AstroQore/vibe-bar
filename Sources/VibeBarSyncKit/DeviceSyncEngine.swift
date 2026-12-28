@@ -1520,7 +1520,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if let verified, verified.number == head.number, verified.checkpoint != head.checkpoint,
            try await store.retiredLegacy(verified) {
             try await store.adoptRetiredLegacy(verified, displacing: pending, at: timing.wallSeconds())
-            throw SyncProtocolError("usage_writer_changed")
+            return
         }
         if verified?.checkpoint == head.checkpoint {
             let records = try body["records"]!.items!.map(SyncRecord.init)
@@ -1549,7 +1549,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     continue
                 }
             } else {
-                try await send(pending)
+                do { try await send(pending) }
+                catch let error as SyncProtocolError where pending.collection == "usage" && error.code == "usage_writer_changed" {
+                    // The exact retired head was adopted and the displaced
+                    // outbox cleared. Only a live producer needs to recompute.
+                    continue
+                }
             }
         }
     }
