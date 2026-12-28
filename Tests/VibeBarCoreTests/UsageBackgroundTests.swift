@@ -823,6 +823,30 @@ extension UsageBackgroundTests {
 }
 
 extension UsageBackgroundTests {
+    func testFallbackIncludesNewLinuxSubjectInFilteredGroup() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let facts = [UPF.fact("new", t: UPF.now - 7200, input: 19)]
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)],
+            feeds: [UPF.feed(facts)], subjects: [UPF.revision()])
+        var source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        source.stream = .arrays(input)
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedCostDevices = [UPF.macB]
+        let result = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA, UPF.macB],
+            digest: "old", states: [], days: [], hidden: [], status: .current, loss: nil,
+            preferences: preferences, replay: true)
+        XCTAssertEqual(result.group.first?.tokens, 19)
+        XCTAssertEqual(result.devices[UPF.subject]?.first?.tokens, 19)
+        preferences.excludedCostDevices.insert(UPF.subject)
+        let filtered = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA, UPF.macB],
+            digest: "old", states: [], days: [], hidden: [], status: .current, loss: nil,
+            preferences: preferences, replay: true)
+        XCTAssertTrue(filtered.group.isEmpty)
+    }
+
     func testFallbackFailureRestAndManualRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

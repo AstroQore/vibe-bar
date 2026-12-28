@@ -796,6 +796,7 @@ extension DeviceSyncEngine {
                 // Keep independent cards, never substitute unfiltered totals.
                 var deferred = AdoptedUsage.deferred(digest: digest, days: days, states: states, hidden: hidden,
                     loss: loss, preferences: preferences, selection: selection)
+                deferred.localProjection = true
                 deferred.pendingFallbackGroup = true
                 retained = deferred
             }

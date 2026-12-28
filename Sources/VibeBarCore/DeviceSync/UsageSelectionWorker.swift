@@ -118,7 +118,8 @@ actor UsageSelectionWorker {
                     return AdoptedUsage(digest: digest, days: [], states: states, status: .waitingForEvidence, unrecoverableThrough: loss)
                 }
                 let aliases = AdoptedUsage.writerAliases(states)
-                let included = Set(members.map { aliases[$0] ?? $0 })
+                let subjects = replay ? members.union(states.map(\.subject)) : members
+                let included = Set(subjects.map { aliases[$0] ?? $0 })
                 let excluded = Set(preferences.excludedCostDevices.map { aliases[$0] ?? $0 })
                 let scope = included.subtracting(excluded)
                 let cards = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 }.filter { !$0.hasPrefix("s-") })
