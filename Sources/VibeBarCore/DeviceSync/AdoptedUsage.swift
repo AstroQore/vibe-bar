@@ -637,7 +637,7 @@ extension DeviceSyncEngine {
         let selection: AdoptedUsage.SelectionInput?
         do {
             let prior = previous.flatMap { old in
-                old.hidden == hidden && old.unrecoverableThrough == loss && old.selection?.cache.retired == false
+                old.hidden == hidden && old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices && old.selection?.cache.retired == false
                     ? old.selection : nil
             }
             selection = try await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
@@ -676,6 +676,14 @@ extension DeviceSyncEngine {
             reused.status = status
             return reused
         }
+        if localProjection, let priorView, let old = priorView.selection,
+           priorView.hidden != hidden || priorView.excludedCostDevices != preferences.excludedCostDevices ||
+            selection?.sameAuthority(as: old) != true || old.excludingEarly != preferences.excludedLegacyDevices {
+            // Do not display the last authorized result during a potentially
+            // long replay after withdrawal, handoff or a selection change.
+            old.cache.cancel()
+            try await invalidate()
+        }
         if localProjection {
             guard let selection else { throw UsageAuthoritySnapshotError.changing }
             let result = try await UsageSelectionWorker.shared.localGroup(selection)
@@ -693,7 +701,7 @@ extension DeviceSyncEngine {
                 selection?.canCarry(prior) == true
             }
         } ?? false
-        if let previous, !previous.unavailable, !compatible,
+        if !localProjection, let previous, !previous.unavailable, !compatible,
            hidden != previous.hidden || !UsageRefreshPolicy.sameAuthority(previous.states, states) || previous.unrecoverableThrough != loss ||
            previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
             previous.selection?.cache.cancel()

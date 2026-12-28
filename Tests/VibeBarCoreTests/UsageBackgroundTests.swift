@@ -622,6 +622,18 @@ extension UsageBackgroundTests {
 }
 
 extension UsageBackgroundTests {
+    func testOverlayClampingLosesCorrectionsWithoutDuplicates() throws {
+        func total(_ tokens: Int64) throws -> Int64 {
+            let input = UPF.input(devices: [UPF.full(UPF.macA)],
+                full: [UPF.macA: UPF.covered(tokens: tokens, micros: tokens)])
+            let result = try UsageProjection.run(input).get()
+            return try XCTUnwrap(result.days.first { $0.subject == nil }).micros
+        }
+        let before = try total(100)
+        let corrected = try total(70)
+        XCTAssertEqual(before + max(0, corrected - before) - corrected, 30)
+    }
+
     func testOverlayFullProjectionAgreement() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -698,6 +710,20 @@ extension UsageBackgroundTests {
         let committed = pending.applying(cost)
         XCTAssertEqual(committed.basis, .local)
         XCTAssertEqual(committed.fallbackReason, .newerUsage)
+    }
+
+    func testOverlayAlternatingProgress() {
+        var policy = UsageFollowPolicy()
+        func sample(_ t: Int, _ a: Int64, _ b: Int64) -> SharedUsageState.Basis {
+            policy.evaluate(device: "reader", following: true, now: .seconds(t),
+                            lag: ["a": a, "b": b], status: .current, accepted: true).basis
+        }
+        XCTAssertEqual(sample(0, 1, 1), .shared)
+        XCTAssertEqual(sample(1200, 1, 1), .local)
+        XCTAssertEqual(sample(1201, 2, 1), .local)
+        XCTAssertEqual(sample(1202, 2, 2), .local)
+        XCTAssertEqual(sample(1261, 3, 2), .local)
+        XCTAssertEqual(sample(1262, 3, 3), .shared)
     }
 
     func testOverlaySleepAndIndependentOwners() {

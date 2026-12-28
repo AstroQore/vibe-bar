@@ -65,6 +65,7 @@ struct UsageFollowPolicy {
     }
     private var member: String?
     private var gaps: [String: Gap] = [:]
+    private var waitingForProgress = Set<String>()
     private var firstCovered: Duration?
     private var fallback: SharedUsageState.FallbackReason?
 
@@ -85,6 +86,7 @@ struct UsageFollowPolicy {
             fallback = status == .recoveryRequired ? .recoveryRequired : .missingEvidence
             firstCovered = nil
             gaps.removeAll()
+            waitingForProgress.removeAll()
         } else if let now {
             let old = gaps
             gaps = [:]
@@ -95,15 +97,22 @@ struct UsageFollowPolicy {
                     gaps[owner] = Gap(covered: covered, since: now)
                 }
             }
-            if gaps.values.contains(where: { now - $0.since >= Self.grace }) {
+            // Owners may advance on different pulls. Keep credit for
+            // earlier advances until a fresh stall occurs.
+            waitingForProgress = waitingForProgress.filter { owner in
+                guard let gap = gaps[owner], let prior = old[owner] else { return false }
+                return gap.covered <= prior.covered
+            }
+            let stalled = gaps.compactMap { key, gap in now - gap.since >= Self.grace ? key : nil }
+            if !stalled.isEmpty {
                 fallback = .newerUsage
+                waitingForProgress.formUnion(stalled)
                 firstCovered = nil
             } else if fallback != nil {
-                // A new gap during the stability window cancels recovery.
-                // Progress on every previously stalled input also qualifies.
-                if lag.keys.contains(where: { old[$0] == nil }) {
+                waitingForProgress.formUnion(lag.keys.filter { old[$0] == nil })
+                if !waitingForProgress.isEmpty {
                     firstCovered = nil
-                } else if lag.isEmpty || old.allSatisfy({ gaps[$0.key]?.since != $0.value.since }) {
+                } else {
                     firstCovered = min(firstCovered ?? now, now)
                 }
                 if let firstCovered, now - firstCovered >= Self.stable {

@@ -186,6 +186,16 @@ public actor DeviceSyncUsageService {
         } catch {
             try Task.checkCancellation()
             guard localProjection, !(error is CancellationError), await engine.readsSharedUsage else { throw error }
+            if let failure = error as? UsageAuthoritySnapshotError {
+                switch failure {
+                case .changing, .indexBehind:
+                    // Keep the verified attachment on numeric races. The
+                    // existing invalidation callback fences authority changes.
+                    return false
+                case .notMember, .closed: throw failure
+                default: break
+                }
+            }
             // Never leave the old shared attachment in place on a failed
             // local replay. Rebuild ordinary bounds without the failed input.
             previous?.selection?.cache.cancel()
