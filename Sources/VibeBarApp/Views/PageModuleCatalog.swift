@@ -218,7 +218,8 @@ enum PageModuleCatalog {
             )
         )
         let visibility = environment.settingsStore.displayVisibility
-        let hasCostData = self.hasCostData(environment: environment, settings: settings)
+        let issue = overviewCostIssue(environment: environment, settings: settings)
+        let hasCostData = issue == nil && self.hasCostData(environment: environment, settings: settings)
         if hasCostData {
             // The composition explorer opens the cost band rather than the
             // quota one: it measures what was spent, which is the question the
@@ -261,7 +262,7 @@ enum PageModuleCatalog {
                 ))
             }
         }
-        if hasCostData {
+        if hasCostData || issue != nil {
             result.append(
                 PageModuleDescriptor(
                     id: .costAll,
@@ -640,6 +641,17 @@ enum PageModuleCatalog {
         }
     }
 
+    @MainActor
+    static func costIssue(_ tool: ToolType, environment: AppEnvironment) -> UsageHistoryIssue? {
+        let visible = environment.settingsStore.displayVisibility
+        let tools: [ToolType] = switch tool {
+        case .gemini: ToolType.googleAIPair.filter(visible.showsUsage)
+        case .grok: visible.showsUsage(tool) ? ToolType.grokFamily : []
+        default: visible.showsUsage(tool) ? [tool] : []
+        }
+        return environment.costService.historyIssue(for: tools)
+    }
+
     /// Cost snapshot behind a provider page. Gemini's page shows the combined
     /// Gemini + AntiGravity total under one "Gemini" label.
     @MainActor
@@ -647,6 +659,7 @@ enum PageModuleCatalog {
         tool: ToolType,
         environment: AppEnvironment
     ) -> CostSnapshot? {
+        guard costIssue(tool, environment: environment) == nil else { return nil }
         switch tool {
         case .gemini:
             return googleAICostSnapshot(environment: environment)
@@ -721,6 +734,15 @@ enum PageModuleCatalog {
             groups: groups,
             labelledAs: .codex
         )
+    }
+
+    @MainActor
+    static func overviewCostIssue(environment: AppEnvironment, settings: AppSettings) -> UsageHistoryIssue? {
+        let visibility = environment.settingsStore.displayVisibility
+        var tools = overviewCostProviders(settings: settings, visibility: visibility)
+        tools.append(contentsOf: ToolType.googleAIPair.filter(visibility.showsUsage))
+        if visibility.showsUsage(.grok) { tools.append(contentsOf: ToolType.grokFamily) }
+        return environment.costService.historyIssue(for: tools)
     }
 
     /// Whether the Overview has any cost data at all.

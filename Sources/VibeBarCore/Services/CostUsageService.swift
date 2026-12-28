@@ -155,6 +155,7 @@ public final class CostUsageService: ObservableObject {
     /// imports. Keep a user-selected local view local when the picker exists.
     public func overviewUsesLocalOnly(hasPicker: Bool, selectedLocal: Bool, tools: [ToolType]) -> Bool {
         if hasPicker { return selectedLocal }
+        if adoptedUsage != nil, !mockProvider(), !isCostCollectionPaused { return false }
         return !dashboardDays.contains { tools.contains($0.tool) && $0.tokens > 0 }
     }
 
@@ -435,16 +436,16 @@ public final class CostUsageService: ObservableObject {
     // Formatting stays off the main actor. UsageSelectionWorker owns all elections.
     private actor SelectionWorker {
         func history(_ adoption: AdoptedUsage, devices: UsageDeviceSelection, local: String,
-                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) -> CostSnapshot? {
+                     tool: ToolType, start: Date, end: Date, now: Date, calendar: Calendar) throws -> CostSnapshot? {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.calendar = calendar
             formatter.timeZone = calendar.timeZone
             formatter.dateFormat = "yyyy-MM-dd"
-            let first = formatter.string(from: start)
-            let last = formatter.string(from: end.addingTimeInterval(-0.000001))
-            guard first <= last, let rows = try? adoption.rows(devices, local: local,
-                range: first...last, tools: [tool]) else { return nil }
+            let first = start == .distantPast ? "0001-01-01" : formatter.string(from: start)
+            let last = formatter.string(from: end.addingTimeInterval(-1))
+            guard first <= last else { return nil }
+            let rows = try adoption.rows(devices, local: local, range: first...last, tools: [tool])
             let group = rows.filter { $0.tool == tool && $0.day >= first && $0.day <= last }.map { row in
                 var copy = row
                 copy.scope = "group"
@@ -889,13 +890,21 @@ public final class CostUsageService: ObservableObject {
         )
     }
 
+    /// Provider and composite cards require a complete lifetime value.
+    public func historyIssue(for tools: [ToolType]) -> UsageHistoryIssue? {
+        guard !tools.isEmpty, !isCostCollectionPaused, !mockProvider(), let adoption = adoptedUsage else { return nil }
+        do { _ = try adoption.rows(.all, local: "", tools: tools); return nil }
+        catch { return adoption.issue(for: error) }
+    }
+
     public func deviceScopedHistory(for tool: ToolType, timeframe: CostTimeframe,
-                                    devices: UsageDeviceSelection, localID: String?, now: Date = Date()) async -> CostHistory {
+                                    devices: UsageDeviceSelection, localID: String?, now: Date = Date(),
+                                    calendar reader: Calendar = .current) async -> CostHistory {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !isCostCollectionPaused else { return base }
         if mockProvider() { return MockDataProvider.sampleCostHistory(for: tool, timeframe: timeframe) }
         if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
-            let calendar = Calendar.current
+            let calendar = adoptedUsage == nil ? Calendar.current : UsageAccountingDay.calendar(reader)
             let today = calendar.startOfDay(for: now)
             let offset: Int? = switch timeframe {
             case .today: 0
@@ -907,15 +916,27 @@ public final class CostUsageService: ObservableObject {
             let start = offset.flatMap { calendar.date(byAdding: .day, value: $0, to: today) } ?? .distantPast
             let end = timeframe == .yesterday ? today : now
             let snapshot: CostSnapshot?
-            if let adoption = adoptedUsage, timeframe != .all, end > start {
+            if let adoption = adoptedUsage, !devices.usesLocalLedger {
                 // Historical loss invalidates lifetime sums, not later intervals.
                 let generation = adoptionGeneration
                 guard let adoption = try? await adoption.preparing(devices, local: localID ?? ""),
                       generation == adoptionGeneration, !Task.isCancelled else { return base }
                 let worker = selectionWorker
-                snapshot = await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
-                                                start: start, end: end, now: now, calendar: calendar)
-                guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else { return base }
+                do {
+                    // Published day labels belong to the reporting calendar.
+                    // Select whole labels, including at exact local midnight.
+                    let upper = timeframe == .yesterday ? today :
+                        (calendar.date(byAdding: .day, value: 1, to: today) ?? end)
+                    snapshot = try await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
+                        start: start, end: upper, now: now, calendar: calendar)
+                    guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else {
+                        return CostHistory(tool: tool, days: [], updatedAt: now, issue: .unavailable)
+                    }
+                    return CostHistory(tool: tool, days: snapshot?.dailyHistory ?? [], updatedAt: snapshot?.updatedAt ?? now)
+                } catch {
+                    let issue: UsageHistoryIssue = generation == adoptionGeneration ? adoption.issue(for: error) : .unavailable
+                    return CostHistory(tool: tool, days: [], updatedAt: now, issue: issue)
+                }
             } else {
                 snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             }
@@ -1199,5 +1220,18 @@ public final class CostUsageService: ObservableObject {
             partition.addedAny = true
         }
         return partition
+    }
+}
+
+private extension AdoptedUsage {
+    func issue(for error: Error) -> UsageHistoryIssue {
+        switch (error as? SyncProtocolError)?.code {
+        case "usage_waiting_for_republication": .waitingForRepublication
+        case "usage_custom_history_expired": .expired
+        case "usage_history_unrecoverable": .unrecoverable
+        case "usage_summary_unavailable" where status == .recoveryRequired: .unrecoverable
+        case "usage_summary_unavailable" where status == .waitingForEvidence: .waitingForRepublication
+        default: .unavailable
+        }
     }
 }
