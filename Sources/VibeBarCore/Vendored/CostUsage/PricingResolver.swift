@@ -45,7 +45,6 @@ public enum PricingResolver {
     private static let stateLock = NSLock()
     private static var loadedState: PricingDataSet?
 
-    #if DEBUG
     @TaskLocal static var authorityProjectionTable: PricingDataSet?
     private static var authorityPriceGeneration: UInt64 = 0
 
@@ -61,12 +60,9 @@ public enum PricingResolver {
         guard authorityPriceGeneration == generation else { throw SyncProtocolError("usage_claim_changed") }
         return try body()
     }
-    #endif
 
     public static var active: PricingDataSet {
-        #if DEBUG
         if let authorityProjectionTable { return authorityProjectionTable }
-        #endif
         if let testOverride { return testOverride }
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -169,9 +165,7 @@ public enum PricingResolver {
         stateLock.lock()
         defer { stateLock.unlock() }
         let changed = loadedState != nil && loadedState != fresh
-        #if DEBUG
         if changed { authorityPriceGeneration &+= 1 }
-        #endif
         loadedState = fresh
         return changed
     }

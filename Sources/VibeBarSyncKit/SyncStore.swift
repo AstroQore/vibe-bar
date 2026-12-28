@@ -1299,7 +1299,6 @@ public actor SyncStore {
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
     }
 
-    #if DEBUG
     func saveUsagePublicationEnvelope(_ pending: Pending, key: UsagePublicationKey,
                                       mark: UsageSummaryReadMark) throws {
         let runKey = UsageProjectorRunKey(workspace: key.workspace, device: key.device, claimDigest: key.claimDigest)
@@ -1399,7 +1398,6 @@ public actor SyncStore {
         return .init(verifiedHead: head?.number ?? 0, verifiedHash: head?.checkpoint.hash,
                      records: records.sorted { SyncUsageSummary.less($0.id, $1.id) })
     }
-    #endif
 
     package func recordUsageSummaryDrain(roster: SyncRoster) throws {
         lastUsageSummaryDrain = (roster.hash, try cursor())
@@ -1463,7 +1461,6 @@ public actor SyncStore {
         }
     }
 
-    #if DEBUG
     func invalidateUsagePublicationRetry(_ pending: Pending, link: PublicationEnvelope) throws {
         let db = try db()
         try db.transaction {
@@ -1490,7 +1487,6 @@ public actor SyncStore {
             return true
         }
     }
-    #endif
 
     private static func contains(_ db: SyncDatabase, pending: Pending) throws -> Bool {
         try !db.all("SELECT 1 FROM outbox WHERE collection=? AND body=?",

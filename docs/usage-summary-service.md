@@ -1,0 +1,59 @@
+# Shared totals service for the Mac
+
+Use `DeviceSyncModel.usageSummary` for commands and
+`DeviceSyncPresentation.sharedUsage` for display. The production policy
+is `UsageSummaryAvailability.production`. Hide the entry when
+`sharedUsage.available` is false. The default policy constructs no service,
+starts no observation task and does not read or write the opt-in metadata.
+Only tests inject the alternative policy.
+
+The actor exposes `state` and `updates()` (newest value, initial value
+included). The app bridge assigns the presentation only on change.
+No getter scans the store or opens a connection.
+
+| Command | Meaning |
+| --- | --- |
+| `enable()` | Opt in on this full Mac. Follow an existing authority, or prepare an initial claim after draining evidence. |
+| `disable()` | Cancel local work and detach the adopted view. Keep the group claim, history and other readers intact. |
+| `takeOver()` | Explicitly request the next term. |
+| `recount()` | Explicit calculation or recovery using current evidence. |
+| `confirm(_:)` | Submit the identifier returned by the immediately preceding confirmation prompt. |
+| `cancelConfirmation(_:)` | Abandon that preview. A restart also abandons an unsigned prompt. |
+| `retry()` | Retry the current storage stop or failed read. |
+| `setSharing(workspace:producer:name:timeZone:enabled:)` | Grant, withdraw or regrant after explicit consent. The two UUIDs are the Linux source workspace and producer. |
+| `answer(_:sameMachine:)` | Pass the question from the state unchanged. Only the current projector can answer. |
+
+All result-bearing commands are asynchronous and return `SharedUsageResult`.
+Currency is signed micro-USD. Dates named `from` in a price report and
+`through` in recovery are calendar labels. The question's `from` is a
+Unix second. The manifest's `generatedAt` is a Unix second converted to
+a Foundation Date on the presentation. Keep stale totals visible with
+their original generation date. Missing price attribution is unknown.
+A price approval may return a second, separate loss confirmation.
+Do not reuse a confirmation after its evidence has changed.
+
+Conflicting restart roots and missing proof with neither a restart nor
+a takeover plan offer `useLocal`. Invoke `disable()` to recover local
+statistics. Preserve evidence for a later sync or a peer with a verified
+copy. The command cannot repair a contradictory signed history.
+
+## Invariants
+
+* A routine price update on the same term uses the current resolved price
+  table. Existing final records go through the original freeze rules.
+  On takeover compare the open-day results and any known price-only
+  effect. Equal totals and a proven zero effect require no prompt.
+  If the previous table is unavailable, differing totals require a
+  result-only prompt. The claim still checks its input mark, local
+  evidence and price generation before signing.
+* The importer for an existing subject comes from the pinned chain.
+  With competing new roots, the smallest owner and digest win. Readers
+  surface that importer. The forwarder processes its own selected roots
+  only. A losing proposal cannot replace the selected importer.
+* The scheduler coalesces signals, spaces updates by the existing
+  19-times-duration rest rule and resumes refused storage work with a
+  30, 60, 120, 240, 480 second budget. Manual retry is separate.
+* The scope is local to the workspace and device. A pending signed
+  envelope must settle against the verified head. Cancellation cannot
+  undo bytes already accepted by the relay. Do not delete the journal
+  or assume a lost response means refusal.

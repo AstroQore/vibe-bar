@@ -119,6 +119,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private let engine: DeviceSyncEngine?
     private let usage: DeviceSyncUsageService?
+    let usageSummary: UsageSummaryService?
+    private var summaryUpdates: Task<Void, Never>?
+    private var lastSummaryRevision: UInt64 = 0
     private let quota: DeviceSyncQuotaService?
     let sessions: DeviceSyncSessionService?
     let transcripts: DeviceSyncTranscriptService?
@@ -249,6 +252,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.controlPlaneStore = controlPlaneStore
         self.webAuthenticator = webAuthenticator
         self.usage = usage
+        self.usageSummary = usage?.summary
         self.quota = quota
         self.sessions = sessions
         self.transcripts = transcripts
@@ -276,7 +280,34 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.groupComputing = groupComputing
         self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
+        if let usageSummary {
+            summaryUpdates = Task { [weak self] in
+                for await state in await usageSummary.updates() {
+                    guard let self, !self.stopped else { return }
+                    self.applySummary(state, refreshIfNeeded: true)
+                }
+            }
+        }
         deriveSurfaces(libraryChanged: true)
+    }
+
+    private func applySummary(_ value: SharedUsageState, refreshIfNeeded: Bool) {
+        guard value.revision >= lastSummaryRevision else { return }
+        lastSummaryRevision = value.revision
+        guard !privacyMode, !costPaused(), !stopped else {
+            if presentation.sharedUsage != .unavailable { presentation.sharedUsage = .unavailable }
+            return
+        }
+        // Leaving is provisional. Keep the last visible state until
+        // teardown succeeds and reject late snapshots from either source.
+        guard !isLeaving, presentation.operation != .leaving else { return }
+        let prior = presentation.sharedUsage
+        guard prior != value else { return }
+        presentation.sharedUsage = value
+        if refreshIfNeeded && (prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
+            prior.machines != value.machines || prior.publisher != value.publisher) {
+            requestRefresh()
+        }
     }
 
     /// The name in System Settings. Not `Host.current()`, which may wait on
@@ -382,6 +413,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         guard previousPrivacy != privacyMode else { return }
         if privacyMode {
+            presentation.sharedUsage = .unavailable
             presentation.quota = .init()
             forecastActivityChanged([:])
             updateLibrary(.init())
@@ -420,6 +452,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             defer {
                 presentation.operation = nil
                 operationTask = nil
+                if case .leave = action, usageSummary != nil, presentation.isMember { requestRefresh() }
             }
             do { try await run(action, engine: engine) }
             catch is CancellationError {}
@@ -559,6 +592,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func stop() async {
+        presentation.sharedUsage = .unavailable
+        summaryUpdates?.cancel()
         stopped = true
         quotaWithdrawal?.cancel()
         await quotaWithdrawal?.value
@@ -567,6 +602,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        presentation.sharedUsage = .unavailable
+        await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
         for task in tasks { task?.cancel() }
@@ -1230,6 +1267,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func refresh() async throws {
         guard let engine, !privacyMode, !stopped else { return }
+        // A deduplicated stream will not repeat an update filtered while
+        // paused. Replay the actor's value without scheduling another pass.
+        if let usageSummary {
+            applySummary(await usageSummary.state, refreshIfNeeded: false)
+            try Task.checkCancellation()
+            guard !privacyMode, !stopped, !isLeaving else { return }
+        }
         let state = await engine.snapshot
         guard state.details.contains(where: \.isLocal) else { return }
         let writable = ![.relayUnreachable, .rejected, .revoked, .identityInUse, .conflict, .keysUnavailable, .suspended]
@@ -1275,6 +1319,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
         }
         if let usage {
+            let forced = manualUsage != nil
             try await runRange(.usage) {
                 if presentation.preferences.syncUsage {
                     let ticket = manualUsage
@@ -1308,7 +1353,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     forecastActivityChanged(activity)
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
+                if presentation.preferences.syncUsage && !costPaused() { await usageSummary?.signal() }
             }
+            if forced && rangeErrors[.usage] != nil { await usageSummary?.reportRefreshFailure() }
         }
         if let library, writable {
             do { try await library.refresh(preferences: presentation.preferences.library) }

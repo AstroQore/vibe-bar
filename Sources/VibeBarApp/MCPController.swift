@@ -369,7 +369,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         let service = environment.costService
         if service.groupUpdatePending { environment.deviceSync.demandUsage() }
         let providers = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }
-        return await service.mcpSnapshots(providers, devices: devices, local: local, now: now) {
+        return try await service.mcpSnapshots(providers, devices: devices, local: local, now: now) {
             await self.usageDeviceIDs(devices)
         }
     }
@@ -378,8 +378,10 @@ final class MCPController: ObservableObject, MCPDataSource {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let local = environment.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
         if environment.costService.groupUpdatePending { environment.deviceSync.demandUsage() }
-        return await environment.costService.deviceScopedHistory(for: tool, timeframe: timeframe.timeframe,
-                                                               devices: devices, localID: local)
+        let history = await environment.costService.deviceScopedHistory(for: tool, timeframe: timeframe.timeframe,
+                                                                      devices: devices, localID: local)
+        try Task.checkCancellation()
+        return history
     }
 
     func costSnapshots(tools: [ToolType]?) async throws -> MCPCostSnapshotsDTO {

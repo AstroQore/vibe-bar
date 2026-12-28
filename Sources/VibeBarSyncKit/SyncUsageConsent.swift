@@ -6,14 +6,12 @@ extension SyncStore {
         try syncRequire(generation.map { !closed.contains($0) } ?? closed.isEmpty, "legacy_sharing_changed")
     }
 
-    #if DEBUG
     package func hasUsageDecisionRecord(owner: String, key: Data) throws -> Bool {
         let rows = try db().all("""
             SELECT 1 FROM records WHERE collection=? AND owner=? AND key=? LIMIT 1
             """, [.text(SyncCollection.usageSummary), .text(owner), .bytes(key)])
         return !rows.isEmpty
     }
-    #endif
 
     /// Observe effective withdrawals and resolve against the same durable
     /// latch used by the importer's forwarding gate.

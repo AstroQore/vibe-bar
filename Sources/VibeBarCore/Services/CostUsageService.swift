@@ -942,7 +942,8 @@ public final class CostUsageService: ObservableObject {
     }
 
     package func mcpSnapshots(_ providers: [ToolType], devices: UsageDeviceSelection, local: String?, now: Date,
-                              resolveDevices: () async -> [String]?) async -> MCPCostSnapshotsDTO {
+                              resolveDevices: () async -> [String]?) async throws -> MCPCostSnapshotsDTO {
+        try Task.checkCancellation()
         for _ in 0..<3 {
             let generation = adoptionGeneration
             let dependsOnAdoption = !devices.usesLocalLedger && !mockProvider()
@@ -958,7 +959,8 @@ public final class CostUsageService: ObservableObject {
                     }
                 }
             }
-            if isCostCollectionPaused || Task.isCancelled { break }
+            try Task.checkCancellation()
+            if isCostCollectionPaused { break }
             if dependsOnAdoption && (generation != adoptionGeneration || revision != adoptedUsage?.selection?.cache.revision) { continue }
             return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: false,
                 tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),

@@ -27,15 +27,12 @@ extension SyncStore {
         let db = try db()
         return try db.transaction {
             guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else {
-                #if DEBUG
                 if try SyncJSON.parse(envelope.plaintext)["publication_plan"] == .bool(true) {
                     throw SyncProtocolError("usage_authority_outcome_pending")
                 }
-                #endif
                 return false
             }
             let work = try SyncJSON.parse(stored.plaintext)
-            #if DEBUG
             if work["publication_plan"] == .bool(true) {
                 let head = try SyncHead(SyncJSON.parse(envelope.body)["head"] ?? .null)
                 guard let publicationMark, try usageSummaryReadMark() == publicationMark else {
@@ -47,7 +44,6 @@ extension SyncStore {
                 }
                 try requireUsagePublicationSendEvidence(usagePublicationSendHeader(link))
             }
-            #endif
             if work["transport_attempted"] == .bool(true) { return true }
             try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
             return false
