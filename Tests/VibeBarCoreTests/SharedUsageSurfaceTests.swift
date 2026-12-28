@@ -8,7 +8,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
 
     private func state(_ badge: SharedUsageState.Badge = .current, _ notice: SharedUsageState.Notice? = nil,
                        here: Bool = false, enabled: Bool = true, machines: [SharedUsageState.Machine] = [],
-                       questions: [SharedUsageState.Question] = [], incomplete: Set<String> = []) -> SharedUsageState {
+                       questions: [SharedUsageState.Question] = [], history: [String: SharedUsageState.History] = [:]) -> SharedUsageState {
         var state = SharedUsageState(available: true)
         state.enabled = enabled
         state.localDevice = "local"
@@ -20,7 +20,8 @@ final class SharedUsageSurfaceTests: XCTestCase {
         state.notice = notice
         state.machines = machines
         state.questions = questions
-        state.incomplete = incomplete
+        state.history = history
+        state.incomplete = Set(history.keys)
         return state
     }
 
@@ -52,20 +53,52 @@ final class SharedUsageSurfaceTests: XCTestCase {
                        DeviceSyncRangeRow.rows(DeviceSyncPresentation(status: presentation.status), isSyncing: false))
     }
 
-    func testHiddenOutsideAGroupAndWithUsageOff() {
+    func testHiddenOutsideAGroupAndWaitsForUsageSync() throws {
         var outside = DeviceSyncPresentation()
         outside.sharedUsage = state()
         XCTAssertNil(SharedUsageSurface(outside, names: names))
-        var off = member(state())
-        XCTAssertNotNil(SharedUsageSurface(off, names: names))
+        var off = member(state(.attention, .init(problem: .removed, action: .takeOver)))
         off.preferences.syncUsage = false
-        XCTAssertNil(SharedUsageSurface(off, names: names))
+        let shown = try XCTUnwrap(SharedUsageSurface(off, names: names))
+        XCTAssertFalse(shown.isOn)
+        XCTAssertFalse(shown.showsGroupTotals)
+        XCTAssertNil(shown.notice)
+        XCTAssertEqual(shown.hints, [Unified.needsUsage(range: L10n.Settings.DeviceSync.Range.Usage.title)])
+        XCTAssertEqual(shown.chip.label, L10n.Common.off)
+    }
+
+    func testFollowingLooksLikeOnAndOffKeepsQuiet() throws {
+        var following = state()
+        following.preference = .automatic
+        following.following = true
+        XCTAssertEqual(try surface(following), try surface(state()))
+        XCTAssertTrue(try surface(following).isOn)
+        XCTAssertEqual(try surface(following).countedBy(now: now), [Unified.countedBy(device: "Studio"),
+            ResetCountdownFormatter.updatedAgo(from: now.addingTimeInterval(-180), now: now)].joined(separator: " · "))
+        XCTAssertTrue(try surface(state(enabled: false)).hints.isEmpty, "somebody counts; no advice to start")
+        var nobody = state(enabled: false)
+        nobody.publisher = nil
+        nobody.publisherName = nil
+        XCTAssertEqual(try surface(nobody).hints, [Unified.pick])
+    }
+
+    func testPublisherThatLeftIsStillNamed() throws {
+        var left = state(.attention, .init(problem: .removed, action: .enable), enabled: false)
+        left.publisher = nil
+        left.publisherName = nil
+        let shown = try XCTUnwrap(SharedUsageSurface(left, names: names, lastPublisher: "Studio"))
+        XCTAssertEqual(shown.notice?.text, Unified.removed(device: "Studio"))
+        XCTAssertEqual(shown.notice?.action, .run(.enable))
+        XCTAssertEqual(shown.notice?.buttonTitle, Unified.countHere)
+        XCTAssertEqual(shown.chip.tone, .attention)
+        XCTAssertTrue(shown.hints.isEmpty)
     }
 
     func testEveryBadge() throws {
         let expected: [(SharedUsageState.Badge, String, DeviceSyncTone)] = [
             (.current, L10n.Settings.DeviceSync.State.current, .good),
             (.catchingUp, L10n.Settings.DeviceSync.State.incomplete, .active),
+            (.asleep, L10n.Settings.DeviceSync.State.asleep, .quiet),
             (.offline, L10n.Settings.DeviceSync.State.offline, .quiet),
             (.attention, L10n.Status.Overview.needsAttention, .attention),
             (.failed, L10n.Settings.DeviceSync.Range.State.failed, .attention),
@@ -92,6 +125,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
             (.price, .reviewPrice, Unified.Price.title, L10n.Settings.DeviceSync.Attention.openItem, .run(.takeOver)),
             (.loss, .takeOver, Unified.Lost.title, Unified.Lost.confirm, .run(.recount)),
             (.loss, .reviewLoss, Unified.Lost.title, Unified.Lost.confirm, .run(.recount)),
+            (.missingEvidence, .enable, Unified.Lost.title, Unified.countHere, .run(.enable)),
             (.removed, .takeOver, Unified.removed(device: "Studio"), Unified.countHere, .run(.takeOver)),
             (.failure("x"), .retry, L10n.Settings.DeviceSync.Error.unexpected, L10n.Common.retryNow, .run(.retry)),
         ]
@@ -103,9 +137,13 @@ final class SharedUsageSurfaceTests: XCTestCase {
             XCTAssertEqual(notice.action, run, "\(problem)")
             XCTAssertFalse(shown.canCountHere, "one thing to do at a time")
         }
-        let retry = SharedUsageSurface.Notice(retrying: .takeOver)
+        let retry = SharedUsageSurface.Notice(.init(.takeOver, .busy))
+        XCTAssertEqual(retry.text, L10n.Settings.DeviceSync.Issue.Incomplete.title)
         XCTAssertEqual(retry.buttonTitle, L10n.Common.retryNow)
         XCTAssertEqual(retry.action, .run(.takeOver))
+        let blocked = SharedUsageSurface.Notice(.init(.enable, .needsUsage))
+        XCTAssertEqual(blocked.text, SharedUsageSurface.needsUsage)
+        XCTAssertFalse(blocked.hasButton)
     }
 
     func testQuestionsWaitOnTheCountingMacOnly() throws {
@@ -139,22 +177,47 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertEqual(member(elsewhere).attentionCount, 0)
     }
 
+    func testOnlyLegalAnswersAreOffered() throws {
+        func rows(_ question: SharedUsageState.Question) -> [DeviceSyncAttentionRow] {
+            let shared = state(.attention, .init(problem: .decision, action: .answer), here: true,
+                               machines: [machine(importer: "local", .sharing)], questions: [question])
+            return DeviceSyncAttentionGroup.groups(member(shared).attentionItems, names: names).flatMap(\.rows)
+        }
+        var again = SharedUsageState.Question(subject: "s-1", writer: "writer", from: 1_899_000_000, kind: .confirmAgain)
+        again.canAnswerDifferent = false
+        let row = try XCTUnwrap(rows(again).first)
+        XCTAssertEqual(row.choices.map(\.title), [Unified.Link.same])
+        XCTAssertTrue(row.problem.hasPrefix(Unified.Link.reconfirm), row.problem)
+        var conflict = SharedUsageState.Question(subject: "s-1", writer: "writer", from: 1_899_000_000, kind: .conflict,
+                                                 keepIfSame: "digest-a", keepIfDifferent: "digest-b")
+        XCTAssertEqual(rows(conflict).first?.choices.count, 2)
+        XCTAssertFalse(rows(conflict).first?.problem.contains("digest") ?? true)
+        conflict.canAnswerSame = false
+        XCTAssertEqual(rows(conflict).first?.choices.map(\.title), [Unified.Link.different])
+        conflict.canAnswerDifferent = false
+        XCTAssertTrue(rows(conflict).isEmpty, "nothing to press is nothing pending")
+        let waits = try surface(state(.attention, .init(problem: .decision, action: .answer), here: true, questions: [conflict]))
+        XCTAssertNil(waits.notice)
+        XCTAssertEqual(waits.badge, .catchingUp)
+    }
+
     func testMachines() throws {
         let rows = try surface(state(machines: [
             machine("a", .localOnly), machine("b", importer: "local", .sharing), machine("c", importer: "local", .withdrawn),
             machine("d", importer: "peer", .sharing), machine("e", importer: "peer", .withdrawn), machine("f", importer: "local", .paused),
-        ], incomplete: ["a", "b"])).machines
-        XCTAssertEqual(rows.map(\.isShared), [false, true, false, true, false, true])
+        ], history: ["a": .importing, "b": .importing, "d": .missing])).machines
+        XCTAssertEqual(rows.map(\.isShared), [false, true, false, true, false, false])
         XCTAssertEqual(rows.map(\.canChange), [true, true, true, true, false, true])
         XCTAssertEqual(rows.map(\.sharedFrom), [nil, nil, nil, "Studio", "Studio", nil])
         XCTAssertEqual(rows.map(\.needsAttention), [false, false, false, false, false, true])
-        XCTAssertEqual(rows.map(\.isIncomplete), [false, true, false, false, false, false])
+        XCTAssertEqual(rows.map(\.gap), [nil, Unified.importing(device: "build-01"), nil,
+                                         L10n.Popover.Overview.Devices.incomplete(device: "build-01"), nil, nil])
     }
 
     func testOverviewSaysWhatIsMissing() throws {
-        let shown = try surface(state(machines: [machine(importer: "local", .sharing)], incomplete: ["s-1", "peer"]))
+        let shown = try surface(state(machines: [machine(importer: "local", .sharing)], history: ["s-1": .importing, "peer": .unverified]))
         XCTAssertEqual(shown.overviewNotes, [L10n.Popover.Overview.Devices.unifiedNote,
-            L10n.Popover.Overview.Devices.incomplete(device: "build-01"), L10n.Popover.Overview.Devices.incomplete(device: "Studio")])
+            Unified.importing(device: "build-01"), L10n.Popover.Overview.Devices.incomplete(device: "Studio")])
         var waiting = state()
         waiting.generatedAt = nil
         XCTAssertFalse(try surface(waiting).showsGroupTotals)
@@ -165,44 +228,52 @@ final class SharedUsageSurfaceTests: XCTestCase {
         func price(_ effect: Int64?) -> SharedUsagePrompt {
             .price(UUID(), .init(from: nil, previousMicros: 10_000_000, proposedMicros: 12_500_000, priceEffect: effect, otherEffect: -500_000))
         }
-        XCTAssertEqual(price(3_000_000).lines, [Unified.Price.detail(before: "$10.00", after: "$12.50", change: "+$2.50"),
+        XCTAssertEqual(price(3_000_000).lines(waitingFor: nil), [Unified.Price.detail(before: "$10.00", after: "$12.50", change: "+$2.50"),
                                                 Unified.Price.split(price: "+$3.00", other: "-$0.50")])
-        XCTAssertEqual(price(nil).lines.count, 1, "an unknown effect is not shown as zero")
-        XCTAssertEqual(SharedUsagePrompt.loss(UUID(), through: nil).lines, [Unified.Lost.detail])
-        let lines = SharedUsagePrompt.loss(UUID(), through: "2025-11-25").lines
+        XCTAssertEqual(price(nil).lines(waitingFor: nil).count, 1, "an unknown effect is not shown as zero")
+        XCTAssertEqual(SharedUsagePrompt.loss(UUID(), through: nil).lines(waitingFor: nil), [Unified.Lost.detail])
+        let lines = SharedUsagePrompt.loss(UUID(), through: "2025-11-25").lines(waitingFor: nil)
         XCTAssertEqual(lines.count, 2)
         XCTAssertTrue(lines[1].contains("2025") && lines[1].contains("25"), lines[1])
     }
 
+    func testPriceWithoutASplitAndWithTheSameTotal() {
+        XCTAssertEqual(SharedUsagePrompt.money(1_284_200_000), "$1,284.20")
+        XCTAssertEqual(SharedUsagePrompt.money(-1_284_200_000), "-$1,284.20")
+        XCTAssertEqual(SharedUsagePrompt.money(0), "$0.00")
+        let partial = SharedUsagePrompt.price(UUID(), .init(from: nil, previousMicros: 10_000_000, proposedMicros: 11_000_000,
+            priceEffect: nil, otherEffect: 1_000_000, partial: true))
+        XCTAssertEqual(partial.lines(waitingFor: "Studio").dropFirst(), [Unified.Price.waiting(device: "Studio"), Unified.Price.partial])
+        let same = SharedUsagePrompt.price(UUID(), .init(from: nil, previousMicros: 1_284_200_000, proposedMicros: 1_284_200_000,
+            priceEffect: 0, otherEffect: 0, dailyAmountsChanged: true))
+        XCTAssertEqual(same.lines(waitingFor: nil), [Unified.Price.sameTotal(total: "$1,284.20")])
+        XCTAssertNotEqual(same.title, Unified.Price.title)
+    }
+
     func testStepsNeverLoseAClick() {
         let mine = state(here: true), theirs = state()
-        func step(_ result: SharedUsageResult, _ operation: SharedUsageOperation, _ state: SharedUsageState,
-                  before: SharedUsageState? = nil) -> SharedUsageStep {
-            .init(result, for: operation, before: before ?? state, state: state)
+        func step(_ result: SharedUsageResult, _ operation: SharedUsageOperation, _ state: SharedUsageState) -> SharedUsageStep {
+            .init(result, for: operation, state: state)
         }
         XCTAssertEqual(step(.completed, .takeOver, mine), .finished)
-        XCTAssertEqual(step(.catchingUp, .takeOver, theirs), .wait)
-        XCTAssertEqual(step(.catchingUp, .takeOver, mine, before: theirs), .finished)
-        // Another request held the lane: nothing changed, so ask again.
-        for operation in [SharedUsageOperation.takeOver, .recount, .confirm(UUID()), .retry] {
-            XCTAssertEqual(step(.catchingUp, operation, mine), .wait)
-            XCTAssertEqual(SharedUsageStep(givingUpOn: operation, state: mine), .finished)
+        let target = machine(importer: "local", .localOnly)
+        for operation in [SharedUsageOperation.enable, .takeOver, .recount, .confirm(UUID()), .retry, .share(target)] {
+            XCTAssertEqual(step(.busy, operation, mine), .refused(.busy), "not taken is never done")
         }
-        XCTAssertEqual(SharedUsageStep(givingUpOn: .takeOver, state: theirs), .failed)
-        XCTAssertEqual(step(.catchingUp, .enable, state(enabled: false)), .wait)
-        XCTAssertEqual(step(.catchingUp, .disable, theirs), .wait)
-        XCTAssertEqual(step(.failed("cancelled"), .takeOver, theirs), .wait)
-        XCTAssertEqual(step(.failed("x"), .takeOver, theirs), .failed)
+        XCTAssertEqual(step(.catchingUp, .takeOver, theirs), .refused(.busy))
+        XCTAssertEqual(step(.catchingUp, .takeOver, mine), .finished)
+        XCTAssertEqual(step(.catchingUp, .enable, theirs), .finished)
+        XCTAssertEqual(step(.catchingUp, .stopSharing(target), theirs), .finished, "a withdrawal is latched")
+        XCTAssertEqual(step(.catchingUp, .share(target), state(machines: [target])), .refused(.busy))
+        XCTAssertEqual(step(.failed("usage_sync_disabled"), .enable, theirs), .refused(.needsUsage))
+        XCTAssertEqual(step(.failed("usage_sharing_paused"), .share(target), theirs), .refused(.paused))
+        XCTAssertEqual(step(.failed("x"), .takeOver, theirs), .refused(.failed))
         let conflict = state(.attention, .init(problem: .conflict, action: .useLocal))
         XCTAssertEqual(step(.failed("usage_authority_conflict"), .takeOver, conflict), .finished)
-        let target = machine(importer: "local", .localOnly)
-        XCTAssertEqual(step(.failed("usage_machine_missing"), .share(target, true), conflict), .failed)
-        XCTAssertEqual(step(.catchingUp, .share(target, true), state(machines: [target])), .wait)
-        XCTAssertEqual(step(.catchingUp, .share(target, false), theirs), .finished, "a withdrawal is latched")
+        XCTAssertEqual(step(.failed("usage_machine_missing"), .share(target), conflict), .refused(.failed))
         let question = SharedUsageState.Question(subject: "s", writer: "w", from: 0)
-        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), state(here: true, questions: [question])), .wait)
-        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), mine,
-                            before: state(here: true, questions: [question])), .finished)
+        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), state(here: true, questions: [question])), .refused(.busy))
+        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), mine), .finished)
         let id = UUID()
         XCTAssertEqual(step(.confirmLoss(id, through: nil), .takeOver, theirs), .ask(.loss(id, through: nil)))
     }

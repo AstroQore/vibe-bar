@@ -265,8 +265,7 @@ struct DeviceSyncAmountsConsentSheet: View {
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
-                if let shared { SharedUsageSource(surface: shared, open: openShared) }
-            ForEach(shared?.overviewNotes ?? [L10n.Popover.Overview.Devices.note], id: \.self) { note in
+                ForEach(notes, id: \.self) { note in
                     Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -603,7 +602,8 @@ struct OverviewDeviceBreakdownView: View {
                 }
                 .font(.system(size: 11.5))
             }
-            ForEach(notes, id: \.self) { note in
+            if let shared, scope != .thisMac { SharedUsageSource(surface: shared, open: openShared) }
+            ForEach(shared?.overviewNotes ?? [L10n.Popover.Overview.Devices.note], id: \.self) { note in
                 Text(note)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)

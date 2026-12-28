@@ -121,7 +121,9 @@ let package = Package(
         ),
         .testTarget(
             name: "VibeBarCoreTests",
-            dependencies: ["VibeBarCore"],
+            // The app target is here for the tests that drive its models
+            // against a loopback Relay (`SharedUsageEndToEndTests`).
+            dependencies: ["VibeBarCore", "VibeBarApp"],
             resources: [
                 .copy("Fixtures/RemoteSync"),
                 .copy("Fixtures/device-sync-v2")

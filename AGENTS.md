@@ -942,11 +942,14 @@ Shared totals appear as one row after "Usage and cost" in "What syncs",
 one switch per Linux machine in place of "Cost aggregation", questions in the
 pending list, and the time, notes and unavailable state of the Overview's
 cost card. `SharedUsageSurface` (Core, tested) maps `SharedUsageState` to all
-of them, and `SharedUsageStep` decides whether a result settled a request.
+of them, and `SharedUsageStep` decides what a result means for a request.
 `DeviceSyncModel` derives the surface once per change and runs one request at
 a time (`runShared`); it is `nil` while the service is unavailable, and then
 no view of `SharedUsageViews.swift` exists and the popover observes nothing
-more (`offersSharedUsage`). A figure that cannot be read is a dash or
+more (`offersSharedUsage`). `showsGroupTotals` alone says whether the figures
+on show are the group's; then the device list names who counted them.
+`SharedUsageEndToEndTests` drives `DeviceSyncModel` over the real service and
+a loopback Relay, which is why the test target links the app. A figure that cannot be read is a dash or
 "Unavailable", never 0. In a debug build `VIBEBAR_DEMO_SHARED=<state>` lays an
 invented state over a `VIBEBAR_DEMO_DEVICE_SYNC` scenario, and
 `VIBEBAR_DEMO_RENDER=<dir>` writes these views as PNG files without opening a

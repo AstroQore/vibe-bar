@@ -415,8 +415,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
             }
         }
-        self.sharedActivity = sharedActivity
         deriveSurfaces(libraryChanged: true)
+        self.sharedActivity = sharedActivity
     }
 
     private func applySummary(_ value: SharedUsageState, refreshIfNeeded: Bool) {
