@@ -90,13 +90,15 @@ public enum SharedUsagePrompt: Sendable, Equatable {
 }
 
 /// What the App does with an answer from the service. "Catching up" means
-/// the request was not taken yet, or was taken and is still settling; the
-/// state tells which.
+/// either that another request held the lane and this one was not taken, or
+/// that it was taken and is still settling. Only a change since the request
+/// tells the second from the first, so anything else is asked again.
 public enum SharedUsageStep: Sendable, Equatable {
     case finished, wait, failed
     case ask(SharedUsagePrompt)
 
-    public init(_ result: SharedUsageResult, for operation: SharedUsageOperation, state: SharedUsageState) {
+    public init(_ result: SharedUsageResult, for operation: SharedUsageOperation,
+                before: SharedUsageState, state: SharedUsageState) {
         switch result {
         case .completed: self = .finished
         case let .confirmPrice(id, price): self = .ask(.price(id, price))
@@ -111,16 +113,28 @@ public enum SharedUsageStep: Sendable, Equatable {
             }
             self = shown && operation.machineID == nil && operation.question == nil ? .finished : .failed
         case .catchingUp:
-            let settled = switch operation {
-            case .enable: state.enabled
-            case .disable: !state.enabled
-            case .takeOver, .recount, .confirm: state.isPublisher
-            case .retry: true
             // A withdrawal is latched on this Mac before it is sent.
-            case let .share(machine, on): !on || state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
-            case let .answer(question, _): !state.questions.contains(question)
-            }
+            if case .share(_, false) = operation { self = .finished; return }
+            let settled = Self.holds(operation, in: state) && !Self.holds(operation, in: before)
             self = settled ? .finished : .wait
+        }
+    }
+
+    /// The end of the wait: what was asked for may be in place anyway, and
+    /// a retry goes on in the service, whose state says how it does.
+    public init(givingUpOn operation: SharedUsageOperation, state: SharedUsageState) {
+        self = operation == .retry || Self.holds(operation, in: state) ? .finished : .failed
+    }
+
+    /// Whether what the request asks for is in place.
+    private static func holds(_ operation: SharedUsageOperation, in state: SharedUsageState) -> Bool {
+        switch operation {
+        case .enable: state.enabled
+        case .disable: !state.enabled
+        case .takeOver, .recount, .confirm: state.isPublisher
+        case .retry: false
+        case let .share(machine, on): (state.machines.first { $0.id == machine.id }?.sharing == .sharing) == on
+        case let .answer(question, _): !state.questions.contains(question)
         }
     }
 }

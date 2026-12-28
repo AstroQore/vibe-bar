@@ -175,15 +175,19 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// one that came in between, so a click waits its turn instead of
     /// getting lost.
     private static func settle(_ operation: SharedUsageOperation, with service: UsageSummaryService) async -> SharedUsageStep {
+        let before = await service.state
         for delay in [1, 2, 4, 8, 15, 0] {
+            // Turning the totals off cancels this; an "on" that has not left
+            // yet must not follow it.
+            guard !Task.isCancelled else { return .finished }
             let result = await send(operation, to: service)
             guard !Task.isCancelled else { return .finished }
-            let step = SharedUsageStep(result, for: operation, state: await service.state)
+            let step = SharedUsageStep(result, for: operation, before: before, state: await service.state)
             guard step == .wait else { return step }
             guard delay > 0 else { break }
             do { try await Task.sleep(for: .seconds(delay)) } catch { return .finished }
         }
-        return .failed
+        return SharedUsageStep(givingUpOn: operation, state: await service.state)
     }
 
     private static func send(_ operation: SharedUsageOperation, to service: UsageSummaryService) async -> SharedUsageResult {

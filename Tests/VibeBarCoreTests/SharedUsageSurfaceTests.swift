@@ -176,12 +176,19 @@ final class SharedUsageSurfaceTests: XCTestCase {
 
     func testStepsNeverLoseAClick() {
         let mine = state(here: true), theirs = state()
-        func step(_ result: SharedUsageResult, _ operation: SharedUsageOperation, _ state: SharedUsageState) -> SharedUsageStep {
-            .init(result, for: operation, state: state)
+        func step(_ result: SharedUsageResult, _ operation: SharedUsageOperation, _ state: SharedUsageState,
+                  before: SharedUsageState? = nil) -> SharedUsageStep {
+            .init(result, for: operation, before: before ?? state, state: state)
         }
         XCTAssertEqual(step(.completed, .takeOver, mine), .finished)
         XCTAssertEqual(step(.catchingUp, .takeOver, theirs), .wait)
-        XCTAssertEqual(step(.catchingUp, .takeOver, mine), .finished)
+        XCTAssertEqual(step(.catchingUp, .takeOver, mine, before: theirs), .finished)
+        // Another request held the lane: nothing changed, so ask again.
+        for operation in [SharedUsageOperation.takeOver, .recount, .confirm(UUID()), .retry] {
+            XCTAssertEqual(step(.catchingUp, operation, mine), .wait)
+            XCTAssertEqual(SharedUsageStep(givingUpOn: operation, state: mine), .finished)
+        }
+        XCTAssertEqual(SharedUsageStep(givingUpOn: .takeOver, state: theirs), .failed)
         XCTAssertEqual(step(.catchingUp, .enable, state(enabled: false)), .wait)
         XCTAssertEqual(step(.catchingUp, .disable, theirs), .wait)
         XCTAssertEqual(step(.failed("cancelled"), .takeOver, theirs), .wait)
@@ -194,7 +201,8 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertEqual(step(.catchingUp, .share(target, false), theirs), .finished, "a withdrawal is latched")
         let question = SharedUsageState.Question(subject: "s", writer: "w", from: 0)
         XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), state(here: true, questions: [question])), .wait)
-        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), mine), .finished)
+        XCTAssertEqual(step(.catchingUp, .answer(question, sameMachine: true), mine,
+                            before: state(here: true, questions: [question])), .finished)
         let id = UUID()
         XCTAssertEqual(step(.confirmLoss(id, through: nil), .takeOver, theirs), .ask(.loss(id, through: nil)))
     }
