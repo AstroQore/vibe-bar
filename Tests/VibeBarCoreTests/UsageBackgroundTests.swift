@@ -706,6 +706,10 @@ extension UsageBackgroundTests {
             [.text(SyncCollection.usageSummary), .text(UPF.macA), .text("conflict")])
         let changed = try await store.usageSummaryReadMark()
         XCTAssertFalse(first.matchesUsageAuthority(changed))
+        let proof = AdoptedUsage.ReadAuthority(mark: first, devices: [:], closed: [])
+        XCTAssertEqual(proof, .init(mark: first, devices: [:], closed: []))
+        XCTAssertNotEqual(proof, .init(mark: first, devices: [:], closed: ["withdrawn"]))
+        XCTAssertNotEqual(proof, .init(mark: changed, devices: [:], closed: []))
     }
 
     func testOverlayInvalidationCannotBecomeAppliedSharedTotals() {

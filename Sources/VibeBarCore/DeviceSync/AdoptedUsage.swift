@@ -332,6 +332,18 @@ struct AdoptedUsage: Equatable, Sendable {
         return pending
     }
 
+    // An accepted group can be shown before the selection index catches
+    // up. Preserve its authorization separately from the optional index.
+    struct ReadAuthority: Sendable, Equatable {
+        let mark: SyncStore.UsageSummaryReadMark
+        let devices: [String: UsageAuthorityLocalEvidence.Device]
+        let closed: Set<String>
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.mark.matchesUsageAuthority(rhs.mark) && lhs.devices == rhs.devices && lhs.closed == rhs.closed
+        }
+    }
+    var publishedAuthority: ReadAuthority?
     var localProjection = false
     var selection: SelectionInput?
     var refreshing = false
@@ -600,19 +612,27 @@ extension DeviceSyncEngine {
     func stillAuthorizes(_ view: AdoptedUsage, preferences: DeviceSyncPreferences) async throws -> Bool {
         guard readsSharedUsage, let current = context, let roster = current.pin?.latest,
               !isDisabled(), !usageAuthorityReadsPaused, current.pin?.forked == false,
-              let prior = view.selection, view.excludedCostDevices == preferences.excludedCostDevices,
-              prior.excludingEarly == preferences.excludedLegacyDevices else { return false }
+              view.excludedCostDevices == preferences.excludedCostDevices,
+              (view.selection?.excludingEarly ?? []) == preferences.excludedLegacyDevices else { return false }
+        let proof = view.selection.map {
+            AdoptedUsage.ReadAuthority(mark: $0.mark, devices: $0.local.devices, closed: $0.input.closedGrants)
+        } ?? view.publishedAuthority
+        guard let proof else { return false }
         let safe = try await store.withUsageEvidence { locked in
             let mark = try locked.usageSummaryReadMark(includeDevice: true)
-            guard prior.mark.matchesUsageAuthority(mark),
-                  try locked.closedUsageGrants(workspace: current.workspace) == prior.input.closedGrants,
-                  try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == view.digest
-            else { return false }
+            guard try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == view.digest else { return false }
             let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
-            return prior.local.devices == evidence.devices && prior.local.legacyGeneration == evidence.legacyGeneration
+            let live = try AdoptedUsage.ReadAuthority(mark: mark, devices: evidence.devices,
+                closed: locked.closedUsageGrants(workspace: current.workspace))
+            if let prior = view.selection,
+               prior.local.legacyGeneration != evidence.legacyGeneration ||
+                prior.mark.usageStates != mark.usageStates || prior.mark.pendingUsageOwners != mark.pendingUsageOwners {
+                return false
+            }
+            return proof == live
         }
         return safe && readsSharedUsage && context?.pin?.latest?.hash == roster.hash &&
-            context?.device == current.device && !prior.cache.retired
+            context?.device == current.device && view.selection?.cache.retired != true
     }
 
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
@@ -673,8 +693,16 @@ extension DeviceSyncEngine {
                let pin = current.pin, !pin.forked, pin.latest?.devices[current.device]?.active == true,
                try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
                try await store.closedUsageGrants(workspace: workspace) == closed {
-                return AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
+                guard let roster = pin.latest else { throw UsageAuthoritySnapshotError.changing }
+                let proof = try await store.withUsageEvidence { locked in
+                    let mark = try locked.usageSummaryReadMark(includeDevice: true)
+                    let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
+                    return AdoptedUsage.ReadAuthority(mark: mark, devices: evidence.devices, closed: closed)
+                }
+                var fallback = AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
                     hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
+                fallback.publishedAuthority = proof
+                return fallback
             }
             if previous != nil { try await invalidate() }
             throw error

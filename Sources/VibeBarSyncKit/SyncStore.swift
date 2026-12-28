@@ -1200,12 +1200,12 @@ public actor SyncStore {
         package func matchesUsageAuthority(_ other: Self) -> Bool {
             roster == other.roster && payloadReader == other.payloadReader &&
                 summary == other.summary && visibleSummary == other.visibleSummary &&
-                summaryStates == other.summaryStates && usageStates == other.usageStates &&
-                pendingUsageOwners == other.pendingUsageOwners
+                summaryStates == other.summaryStates
         }
 
         package func matchesUsageControls(_ other: Self) -> Bool {
-            matchesUsageAuthority(other) && usage == other.usage && visibleUsage == other.visibleUsage
+            matchesUsageAuthority(other) && usage == other.usage && visibleUsage == other.visibleUsage &&
+                usageStates == other.usageStates && pendingUsageOwners == other.pendingUsageOwners
         }
     }
 
