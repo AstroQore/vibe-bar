@@ -770,6 +770,25 @@ extension UsageBackgroundTests {
         XCTAssertEqual(sample(1262, 3, 3), .shared)
     }
 
+    func testFallbackBadgeGrace() {
+        for following in [true, false] {
+            var policy = UsageFollowPolicy()
+            func behind(_ time: Int, _ head: Int64) -> Bool {
+                policy.evaluate(device: "d", following: following, now: .seconds(time),
+                    lag: ["a": head], status: .current, accepted: true).behind
+            }
+            XCTAssertFalse(behind(0, 1))
+            XCTAssertFalse(behind(599, 1))
+            XCTAssertTrue(behind(600, 1))
+            XCTAssertFalse(behind(601, 2))
+        }
+    }
+
+    func testFallbackUnchangedCostDoesNotRestartAggregation() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        XCTAssertFalse(model.contains("if cost != lastReportedCost || pendingUsageTotals != nil"))
+    }
+
     func testOverlaySleepAndIndependentOwners() {
         var policy = UsageFollowPolicy()
         func sample(_ seconds: Int?, _ lag: [String: Int64]) -> SharedUsageState.Basis {
@@ -785,7 +804,41 @@ extension UsageBackgroundTests {
         XCTAssertEqual(sample(1262, ["a": 3, "b": 5]), .shared)
         XCTAssertEqual(sample(2462, ["a": 3]), .local)
         XCTAssertEqual(sample(2463, ["a": 4]), .local)
-        XCTAssertEqual(sample(2523, ["a": 4, "c": 0]), .local)
-        XCTAssertEqual(sample(2584, ["a": 4, "c": 0]), .local)
+        XCTAssertEqual(sample(2523, ["a": 4, "c": 0]), .shared)
+        XCTAssertEqual(sample(2584, ["a": 4, "c": 0]), .shared)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testFallbackFailureRestAndManualRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let source = AdoptedUsage.SelectionInput(input: UPF.input(devices: []),
+            mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: "first", legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let queue = UsageFallbackReplay()
+        let prior = AdoptedUsage(digest: "prior", days: [], states: [])
+        func attempt(_ demand: Bool, force: Bool = false) async -> AdoptedUsage? {
+            await queue.request(source: source, digest: "prior", hidden: [], excluded: [],
+                previous: prior, demand: demand, force: force, notify: {}) {
+                    throw UsageAuthoritySnapshotError.changing
+                }
+        }
+        _ = await attempt(false)
+        let idle = await queue.starts
+        XCTAssertEqual(idle, 0)
+        let start = ContinuousClock.now
+        _ = await attempt(true)
+        await queue.waitForCompletion()
+        let waiting = await attempt(true)
+        XCTAssertEqual(waiting?.digest, "prior")
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(waiting?.refreshAt), start + .seconds(1))
+        let count = await queue.starts
+        XCTAssertEqual(count, 1)
+        _ = await attempt(true, force: true)
+        await queue.waitForCompletion()
+        let forced = await queue.starts
+        XCTAssertEqual(forced, 2)
     }
 }

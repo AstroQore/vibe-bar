@@ -4,6 +4,9 @@ import Foundation
 /// through suspension while opening a verified SQLite generation.
 actor UsageSelectionWorker {
     static let shared = UsageSelectionWorker()
+    #if DEBUG
+    @TaskLocal static var afterPin: (@Sendable () async throws -> Void)?
+    #endif
     private var busy = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -40,6 +43,9 @@ actor UsageSelectionWorker {
         guard let reopen = source.reopen else { return try work(source) }
         let snapshot = try await reopen()
         do {
+            #if DEBUG
+            try await Self.afterPin?()
+            #endif
             var loaded = source
             loaded.input = try await snapshot.facts.materialize(source.input, heads: snapshot.inputs, streaming: true)
             loaded.stream = snapshot.facts.selectionStream()
@@ -73,26 +79,38 @@ actor UsageSelectionWorker {
     /// Re-elect from verified records instead of adding positive device deltas.
     /// This shares the normal bounded SQLite lane with custom selections.
     func localGroup(_ source: AdoptedUsage.SelectionInput) async throws -> UsageProjectionResult {
-        try await withInput(source) { loaded in
-            var input = loaded.input
-            input.now = loaded.cache.clock.withLock { $0.asOf } ?? input.now
-            input.scope = .group
-            // Group finalise carries accepted frozen records. Only a
-            // custom subset lacks proof after its hourly inputs expire.
-            let result = try UsageProjection.calculate(input, stream: loaded.stream ?? .arrays(input))
-            loaded.cache.clock.withLock {
-                $0.nextChange = min($0.nextChange, result.nextPartialChange, input.now - input.now % 3600 + 3600)
-            }
-            return result
+        try await withInput(source) { try Self.localGroupLoaded($0) }
+    }
+
+    private static func localGroupLoaded(_ loaded: AdoptedUsage.SelectionInput) throws -> UsageProjectionResult {
+        var input = loaded.input
+        input.now = loaded.cache.clock.withLock { $0.asOf } ?? input.now
+        input.scope = .group
+        // Group finalise carries accepted frozen records. Only a
+        // custom subset lacks proof after its hourly inputs expire.
+        let result = try UsageProjection.calculate(input, stream: loaded.stream ?? .arrays(input))
+        loaded.cache.clock.withLock {
+            $0.nextChange = min($0.nextChange, result.nextPartialChange, input.now - input.now % 3600 + 3600)
         }
+        return result
     }
 
     func adopt(_ selection: AdoptedUsage.SelectionInput?, members: Set<String>, digest: String,
-               states: [UsageSummaryState], days: [UsageSummaryDay], hidden: Set<String>,
+               states publishedStates: [UsageSummaryState], days publishedDays: [UsageSummaryDay], hidden publishedHidden: Set<String>,
                status: SyncUsageSummary.ReadResult.Status, loss: String?,
-               preferences: DeviceSyncPreferences, computing: (@MainActor @Sendable (Bool) -> Void)? = nil) async throws -> AdoptedUsage {
-        let custom = hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty)
+               preferences: DeviceSyncPreferences, replay: Bool = false, computing: (@MainActor @Sendable (Bool) -> Void)? = nil) async throws -> AdoptedUsage {
+        let filtered = !preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty
         func build(_ loaded: AdoptedUsage.SelectionInput?) throws -> AdoptedUsage {
+            // Replay and any filtered subsets use the same pinned connection.
+            var states = publishedStates, days = publishedDays, hidden = publishedHidden
+            if replay {
+                guard let loaded else { throw UsageAuthoritySnapshotError.changing }
+                let full = try Self.localGroupLoaded(loaded)
+                days = full.days
+                states = full.states
+                hidden.formIntersection(Set(days.compactMap(\.subject)))
+            }
+            let custom = hidden.isEmpty && filtered
             var projection: UsageProjectionResult?
             var results: [Set<String>: UsageProjectionResult] = [:]
             if custom {
@@ -120,9 +138,14 @@ actor UsageSelectionWorker {
             adopted.excludedCostDevices = preferences.excludedCostDevices
             try adopted.attachSelection(loaded, excludingEarly: preferences.excludedLegacyDevices, projections: results)
             adopted.selection = selection
+            if replay {
+                adopted.localProjection = true
+                adopted.projectedAt = loaded.map { Date(timeIntervalSince1970: Double($0.input.now)) }
+                adopted.sourceHidden = publishedHidden
+            }
             return adopted
         }
-        if let selection, custom || !preferences.excludedLegacyDevices.isEmpty {
+        if let selection, replay || (publishedHidden.isEmpty && filtered) || !preferences.excludedLegacyDevices.isEmpty {
             return try await withInput(selection, computing: computing) { try build($0) }
         }
         return try build(selection)

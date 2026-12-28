@@ -115,18 +115,29 @@ sequence and hash to the manifest. A manifest does not expire just
 because a device has been idle. A peer heartbeat cannot establish that
 publication is enabled.
 
+A short gap leaves a current badge alone. The badge changes at 600 seconds
+of connected, awake time without progress, one maximum publication
+cooldown. Presence and authorization failures still take priority.
 Each uncovered owner gets its own 1,200-second grace period (two maximum
 600-second publication cooldowns). A higher included head restarts that
 owner’s timer. Progress by a different peer cannot hide a stalled one.
 Only connected, awake time counts. A drained pull establishes the online
 baseline after startup or wake. Automatic readers return to shared figures
 after 60 seconds of stable coverage or progress on the stalled inputs.
+Only owners that actually stalled enter the recovery waiting set. A new
+gap gets its own grace period without delaying recovery from an older one.
 Missing proof or recovery bypasses the grace period. Explicit readers
 keep the shared result while behind.
 
 When falling back for stalled publication with shared Linux history,
 recompute the group from the verified SQLite snapshot in the bounded
-selection worker. Reuse unchanged projections. Apply the existing grant,
+selection worker. Reuse unchanged projections. With no active demand
+defer the scan. At most one flight runs per reader. Continue serving
+authorized figures while the worker runs. Completion requests a refresh
+to apply the result, even if a newer numeric head has already arrived.
+Revalidate membership, grants, handoffs and exclusions before adoption.
+Both successful and failed scans rest for 19 times elapsed time, clamped
+to 1–600 seconds. A manual refresh may bypass the rest interval. Apply the existing grant,
 handoff, exclusion and frozen-day rules. No reader publishes this local
 projection. Without usable evidence the ordinary device calculation
 remains the fallback. Never restore an unverified historical grant.
