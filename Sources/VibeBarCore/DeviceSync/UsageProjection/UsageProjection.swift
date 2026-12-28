@@ -22,7 +22,32 @@ public enum UsageProjection {
         run(input, stream: nil)
     }
 
+    struct RejectedFeed: Error {
+        let importer: String
+        let subject: String
+    }
+
     static func prepare(_ input: UsageSummaryInput, reader: UsageAuthorityFactReader? = nil) throws -> UsageProjectionContext {
+        var candidate = input
+        while true {
+            do { return try prepareCandidate(candidate, reader: reader) }
+            catch let rejected as RejectedFeed {
+                try Task.checkCancellation()
+                // Discard the entire provisional fold, including model
+                // runs. Re-elect against the verified predecessor. Each
+                // retry removes at least one candidate from consideration.
+                guard candidate.trusted.contains(where: {
+                    $0.importer == rejected.importer && $0.subject == rejected.subject
+                }), let i = candidate.legacyFeeds.firstIndex(where: {
+                    $0.importer == rejected.importer && $0.subject == rejected.subject &&
+                        $0.coverage?.hasRejectedPart == false
+                }) else { throw SyncProtocolError("usage_legacy_digest") }
+                candidate.legacyFeeds[i].coverage?.hasRejectedPart = true
+            }
+        }
+    }
+
+    private static func prepareCandidate(_ input: UsageSummaryInput, reader: UsageAuthorityFactReader? = nil) throws -> UsageProjectionContext {
         let context = UsageProjectionContext(input)
         context.verifyCoverage(streamed: reader != nil)
         let subjects = SyncUsageSummary.selectSubjects(input)

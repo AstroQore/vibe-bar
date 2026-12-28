@@ -138,7 +138,11 @@ extension UsageProjectionContext {
             if let reader, let importer = subject.importer {
                 let key = Self.key(importer, id)
                 if let set = trusted[key], inScope(id) {
-                    try reader.streamLegacy(set, current: verified.contains(key), visit: consume)
+                    let current = verified.contains(key)
+                    do { try reader.streamLegacy(set, current: current, visit: consume) }
+                    catch let failure as SyncProtocolError where current && failure.code == "usage_legacy_digest" {
+                        throw UsageProjection.RejectedFeed(importer: importer, subject: id)
+                    }
                 }
             } else {
                 for fact in subject.facts.sorted(by: { Self.less($0.lid, $1.lid) }) { try consume(fact) }

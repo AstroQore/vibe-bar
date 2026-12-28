@@ -414,7 +414,7 @@ package actor UsageAuthorityFactReader {
             try db.rows(sql, current ? args : Array(args.prefix(2))) { row in
                 if count % 128 == 0 { try connection.checkOpen() }
                 guard count < coverage.factCount,
-                      let fact = try SyncStore.decodeIndexedLegacyFact(row, retainPayload: false),
+                      let fact = try? SyncStore.decodeIndexedLegacyFact(row, retainPayload: false),
                       current ? row[3].text == fact.lid : row[3].int == count,
                       last.map({ $0.utf8.lexicographicallyPrecedes(fact.lid.utf8) }) ?? true else { throw error }
                 hash.update(data: SyncCrypto.fields(.text(fact.lid), .text(fact.hash)))

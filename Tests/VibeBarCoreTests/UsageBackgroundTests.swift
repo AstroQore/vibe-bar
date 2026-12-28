@@ -323,3 +323,38 @@ extension UsageBackgroundTests {
         XCTAssertEqual(snapshot.readIssue, .waitingForRepublication)
     }
 }
+
+extension UsageBackgroundTests {
+    func testStreamMismatchRestoresTrustedHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        try SyncStore.prepareLegacyTrust(db)
+        let a = UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)
+        let b = UPF.fact("b", t: UPF.at("2026-12-20T04"), input: 70)
+        try db.run("INSERT INTO usage_legacy_trusted_facts VALUES (?,?,0,'codex',?,?)",
+            [.text(UPF.macA), .text(UPF.subject), .int(a.t), .bytes(try a.json.encoded())])
+        try db.run("INSERT INTO usage_legacy_facts VALUES (?,x'01',?,?,'codex',?,?,?)",
+            [.text(UPF.macA), .text(UPF.subject), .text(UPF.producer), .int(b.t), .text(b.lid), .bytes(try b.json.encoded())])
+        let connection = try await store.openUsageReadConnection(disabled: { false })
+        let reader = UsageAuthorityFactReader(connection: connection, owners: [UPF.macA])
+        let old = UsageSummaryInput.TrustedLegacySet(importer: UPF.macA, subject: UPF.subject, head: 9,
+            headHash: String(repeating: "H", count: 43), coverage: UPF.coverage([a]), facts: [a])
+        for bad in [UPF.coverage([b], count: 2), UPF.coverage([b], digest: "bad")] {
+            var input = UPF.input(devices: [UPF.full(UPF.macA)], feeds: [UPF.feed([b], coverage: bad)],
+                trusted: [old], subjects: [UPF.revision()], scope: .custom([UPF.subject]))
+            let expected = try UsageProjection.run(input).get()
+            input.trusted[0].facts = []
+            input.legacyFeeds[0].facts = []
+            let result = try UsageProjection.calculate(input, stream: reader.selectionStream())
+            XCTAssertEqual(result.days, expected.days)
+            XCTAssertEqual(result.days.first?.tokens, 100)
+            XCTAssertEqual(result.states, expected.states)
+            let context = try UsageProjection.prepare(input, reader: reader)
+            XCTAssertEqual(context.legacy[UPF.subject]?.history, "check_failed")
+        }
+    }
+}
