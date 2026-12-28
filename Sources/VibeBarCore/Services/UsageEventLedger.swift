@@ -1146,7 +1146,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     public func contentRevision() -> UInt64 {
-        contentRevisionValue &+ syncRevision
+        if syncAttachment?.adopted?.selection?.cache.consumePublication() == true { syncRevision &+= 1 }
+        return contentRevisionValue &+ syncRevision
     }
 
     func localContentRevision() -> UInt64 { contentRevisionValue }

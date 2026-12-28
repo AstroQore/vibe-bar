@@ -75,6 +75,14 @@ actor UsageSelectionWorker {
                 results = try loaded.projections(group: scope, cards: cards)
                 projection = results[scope]
             }
+            if !custom, let loaded, !preferences.excludedLegacyDevices.isEmpty {
+                let aliases = AdoptedUsage.writerAliases(states)
+                let cards = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 }
+                    .filter { !$0.hasPrefix("s-") && !hidden.contains($0) })
+                if let first = cards.first {
+                    results = try loaded.projections(group: [first], cards: cards)
+                }
+            }
             var adopted = AdoptedUsage(digest: digest, days: days, states: states, hidden: hidden,
                 custom: projection, status: status, unrecoverableThrough: loss)
             adopted.excludedCostDevices = preferences.excludedCostDevices

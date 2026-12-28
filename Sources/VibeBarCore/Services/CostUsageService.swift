@@ -933,7 +933,39 @@ public final class CostUsageService: ObservableObject {
         adoptedUsage?.updating(devices, local: local ?? "") == true && !isCostCollectionPaused
     }
 
-    package var selectionRevision: UInt64 { adoptionGeneration }
+    package func mcpSnapshots(_ providers: [ToolType], devices: UsageDeviceSelection, local: String?, now: Date,
+                              resolveDevices: () async -> [String]?) async -> MCPCostSnapshotsDTO {
+        for _ in 0..<3 {
+            let generation = adoptionGeneration
+            let revision = adoptedUsage?.selection?.cache.revision
+            let deviceIDs = await resolveDevices()
+            let updating = selectionUpdating(devices, local: local)
+            let issue = await snapshotIssue(tools: providers, devices: devices, local: local)
+            var snapshots: [CostSnapshot] = []
+            if issue == nil {
+                for tool in providers {
+                    if let snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: local, now: now) {
+                        snapshots.append(snapshot)
+                    }
+                }
+            }
+            if isCostCollectionPaused || Task.isCancelled { break }
+            guard generation == adoptionGeneration, revision == adoptedUsage?.selection?.cache.revision else { continue }
+            return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: false,
+                tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),
+                devices: deviceIDs, issue: issue, updating: updating ? true : nil)
+        }
+        let paused = isCostCollectionPaused
+        return MCPCostSnapshotsDTO(generatedAt: now, privacyModeEnabled: paused, tools: [],
+                                   issue: paused ? nil : .unavailable)
+    }
+
+    package func invalidateSelection() {
+        guard adoptedUsage != nil else { return }
+        let pending = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+        setRemoteSnapshots(remoteSnapshots, contribution: pending.contribution(now: Date(), calendar: .current),
+                           excluding: excludedSyncDevices)
+    }
 
     public func deviceScopedHistory(for tool: ToolType, timeframe: CostTimeframe,
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date(),

@@ -91,6 +91,10 @@ final class AppEnvironment: ObservableObject {
                 scheduleRemoteCostAggregation(machineIDs: settingsStore.settings.remoteCostIncludedMachineIDs)
             },
             costPaused: { [weak self] in self?.costService.isCostCollectionPaused ?? true },
+            invalidateCost: { [weak self] in
+                self?.remoteCostAggregationGeneration &+= 1
+                self?.costService.invalidateSelection()
+            },
             forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
     }()
     private let deviceSyncDemo: DeviceSyncPresentation?

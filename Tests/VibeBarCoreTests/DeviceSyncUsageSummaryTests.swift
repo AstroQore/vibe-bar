@@ -474,6 +474,8 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(again?.selection?.cache === cache)
         var filtered = DeviceSyncPreferences.default
         filtered.excludedLegacyDevices = [owner]
+        let forced = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered, reusing: current, force: true)
+        XCTAssertFalse(try XCTUnwrap(forced).unavailable)
         let firstFiltered = try await engine.readAdoptedUsage(verified, now: now, preferences: filtered)
         let runs = try XCTUnwrap(firstFiltered?.selection?.cache.runs.withLock { $0 })
         XCTAssertGreaterThan(runs, 0)

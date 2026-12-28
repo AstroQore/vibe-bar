@@ -15,6 +15,14 @@ struct AdoptedUsage: Equatable, Sendable {
             var stale = false
         }
         private let entries = Mutex<[Rows]>([])
+        private let publication = Mutex((revision: UInt64(0), pending: false))
+        var revision: UInt64 { publication.withLock { $0.revision } }
+        func consumePublication() -> Bool {
+            publication.withLock { state in
+                defer { state.pending = false }
+                return state.pending
+            }
+        }
 
         private let running = Mutex<[Set<String>: Task<Void, Never>]>([:])
         func inherit(_ old: ProjectionCache) {
@@ -66,6 +74,9 @@ struct AdoptedUsage: Equatable, Sendable {
         func publish(_ result: Rows) throws {
             try entries.withLock { rows in
                 try Task.checkCancellation()
+                if rows.contains(where: { $0.subjects == result.subjects }) {
+                    publication.withLock { $0.revision &+= 1; $0.pending = true }
+                }
                 rows.removeAll { $0.subjects == result.subjects }
                 if rows.count >= 4 { rows.removeFirst() }
                 rows.append(result)
@@ -491,7 +502,8 @@ private extension SyncStore {
 
 extension DeviceSyncEngine {
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
-                          reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false) async throws -> AdoptedUsage? {
+                          reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false,
+                          invalidate: @Sendable () async throws -> Void = {}) async throws -> AdoptedUsage? {
         guard legacyUsageEnabled, let workspace = context?.workspace else { return nil }
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
         guard read?.accepted?.manifest.digest == cached?.manifest.digest || read == nil else {
@@ -524,9 +536,16 @@ extension DeviceSyncEngine {
                 hidden.insert(state.subject)
             }
         }
-        let selection = try? await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
-            now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
-            previous: previous?.selection, sameManifest: previous?.digest == accepted.manifest.digest)
+        let selection: AdoptedUsage.SelectionInput?
+        do {
+            selection = try await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
+                now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
+                previous: previous?.selection, sameManifest: previous?.digest == accepted.manifest.digest)
+        } catch {
+            try Task.checkCancellation()
+            if previous != nil { try await invalidate() }
+            throw error
+        }
         try Task.checkCancellation()
         let status = read?.status ?? .updating
         if let previous, !previous.refreshing, let selection, previous.selection?.cache === selection.cache,
@@ -549,31 +568,34 @@ extension DeviceSyncEngine {
                 selection?.canCarry(prior) == true
             }
         } ?? false
+        if let previous, !previous.unavailable, !compatible,
+           hidden != previous.hidden || previous.states != states || previous.unrecoverableThrough != loss ||
+           previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
+            previous.selection?.cache.cancel()
+            try await invalidate()
+        }
         if compatible, let previous, let source = selection, let old = previous.selection {
             if source.cache !== old.cache { source.cache.inherit(old.cache) }
             if custom && !force && (!previous.refreshing || !demand || (previous.refreshAt ?? .now) > .now) {
+                guard legacyUsageEnabled, context?.workspace == workspace,
+                      try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+                      try await store.closedUsageGrants(workspace: workspace) == closed else {
+                    try await invalidate()
+                    throw UsageAuthoritySnapshotError.changing
+                }
                 var waiting = previous
                 waiting.selection = source
                 waiting.status = status
                 waiting.refreshing = true
                 return waiting
             }
-        } else if custom && hidden.isEmpty && ((!demand && !force) || previous?.unavailable == false) {
-            var pending = AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states,
+        } else if custom && !demand && !force {
+            var pending = AdoptedUsage(digest: accepted.manifest.digest, days: [], states: states, hidden: hidden,
                 status: .waitingForEvidence, unrecoverableThrough: loss)
             pending.excludedCostDevices = preferences.excludedCostDevices
             pending.selection = selection
             pending.refreshing = true
             return pending
-        }
-        if !hidden.isEmpty {
-            var blocked = AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
-                hidden: hidden, status: status, unrecoverableThrough: loss)
-            blocked.excludedCostDevices = preferences.excludedCostDevices
-            // Never wait behind an election to remove a withdrawn subject.
-            try blocked.attachSelection(nil, excludingEarly: preferences.excludedLegacyDevices)
-            blocked.selection = selection
-            return blocked
         }
         let start = ContinuousClock.now
         let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])

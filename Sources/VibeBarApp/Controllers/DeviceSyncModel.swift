@@ -140,6 +140,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
     private let costPaused: () -> Bool
+    private let invalidateCost: @MainActor @Sendable () -> Void
     private var usageConsumers = 0
     private var oneShotUsage = false
     private var manualUsage = false
@@ -236,6 +237,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
          costPaused: @escaping () -> Bool = { false },
+         invalidateCost: @escaping @MainActor @Sendable () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
          webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator()) {
@@ -267,6 +269,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
         self.costPaused = costPaused
+        self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
         deriveSurfaces(libraryChanged: true)
     }
@@ -1245,7 +1248,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     oneShotUsage = false
                     manualUsage = false
                     try await usage.mergeVisibleUsage(preferences: presentation.preferences,
-                        demand: active && !costPaused(), force: force && !costPaused())
+                        demand: active && !costPaused(), force: force && !costPaused(),
+                        onInvalidation: { @MainActor [weak self] in
+                            self?.presentation.usage = [:]
+                            self?.lastReportedCost = .empty
+                            self?.invalidateCost()
+                        })
                 }
                 else { await usage.detach() }
                 let totals = try await usage.deviceTotals()

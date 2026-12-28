@@ -202,3 +202,65 @@ extension UsageBackgroundTests {
         XCTAssertFalse(service.selectionUpdating(devices, local: nil))
     }
 }
+
+extension UsageBackgroundTests {
+    @MainActor
+    func testSnapshotRetriesConcurrentAdoption() async throws {
+        let service = CostUsageService(homeDirectory: "/synthetic", initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        func apply(_ tokens: Int64) {
+            let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: tokens, ledgerTokens: tokens)
+            let usage = AdoptedUsage(digest: String(tokens), days: [row], states: [])
+            service.setRemoteSnapshots([:], contribution: usage.contribution(now: now, calendar: .current), excluding: [])
+        }
+        apply(1)
+        let output = await service.mcpSnapshots([.codex], devices: .all, local: nil, now: now) {
+            apply(2)
+            return []
+        }
+        XCTAssertNil(output.issue)
+        XCTAssertEqual(output.tools.count, 1)
+    }
+
+    func testHiddenCardRetainsIndependentFrozenRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root)
+        let row = UsageSummaryDay(scope: "device", subject: UPF.macA, tool: .codex, day: "2024-01-02",
+                                  tokens: 7, sources: ["full_snapshot"], final: "frozen")
+        var adoption = AdoptedUsage(digest: "old", days: [row], states: [], hidden: [UPF.subject])
+        let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(day: row.day)])
+        let source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.macA]
+        adoption = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA], digest: "old",
+            states: [], days: [row], hidden: [UPF.subject], status: .current, loss: nil, preferences: preferences)
+        XCTAssertEqual(try adoption.rows(.devices([UPF.macA]), local: ""), [row])
+        XCTAssertThrowsError(try adoption.rows(.all, local: ""))
+    }
+
+    func testDashboardObservesBackgroundPublication() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Background")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        try SyncStore.prepareUsageIndex(try await store.db())
+        let ids: Set<String> = [UPF.w1, UPF.w2]
+        let source = AdoptedUsage.SelectionInput(input: UPF.input(devices: []), mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        var adoption = AdoptedUsage(digest: "test", days: [], states: [])
+        adoption.selection = source
+        try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+            devices: ids, adopted: adoption, published: true, authoritative: true))
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now),
+                                        devices: .devices(ids))
+        for tokens: Int64 in [11, 22] {
+            let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: tokens, ledgerTokens: tokens)
+            try source.cache.publish(.init(subjects: ids, days: [row], expired: [], expiredTools: [:]))
+            let snapshot = await aggregator.snapshot(query, now: now)
+            XCTAssertEqual(snapshot.hero.tokens.total, tokens)
+        }
+    }
+}

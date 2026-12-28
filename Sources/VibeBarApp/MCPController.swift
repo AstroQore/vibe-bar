@@ -361,24 +361,10 @@ final class MCPController: ObservableObject, MCPDataSource {
         let now = Date()
         let service = environment.costService
         if service.refreshingGroup { environment.deviceSync.demandUsage() }
-        let revision = service.selectionRevision
         let providers = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }
-        let deviceIDs = await usageDeviceIDs(devices)
-        let updating = service.selectionUpdating(devices, local: local)
-        let issue = await service.snapshotIssue(tools: providers, devices: devices, local: local)
-        var snapshots: [CostSnapshot] = []
-        if issue == nil {
-            for tool in providers {
-                if let snapshot = await service.deviceScopedSnapshot(for: tool, devices: devices, localID: local, now: now) {
-                    snapshots.append(snapshot)
-                }
-            }
+        return await service.mcpSnapshots(providers, devices: devices, local: local, now: now) {
+            await self.usageDeviceIDs(devices)
         }
-        let paused = service.isCostCollectionPaused
-        let failure: UsageHistoryIssue? = revision == service.selectionRevision ? issue : .unavailable
-        return MCPCostSnapshotsDTO(generatedAt: Date(), privacyModeEnabled: paused,
-            tools: paused || failure != nil ? [] : snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),
-            devices: deviceIDs, issue: paused ? nil : failure, updating: updating && !paused ? true : nil)
     }
 
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
