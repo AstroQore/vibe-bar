@@ -1316,12 +1316,20 @@ public actor UsageEventLedger: CostUsageEventSink {
     // Pin the selected rows before opening statements. Reject an attachment swap.
     private func prepareSelection(_ devices: UsageDeviceSelection) async throws -> AdoptedUsage? {
         guard case .devices(let ids) = devices, ids.count > 1,
-              let scope = syncAttachment, let adoption = scope.adopted else { return nil }
-        let revision = syncRevision
-        let prepared = try await adoption.preparing(devices, local: scope.localDevice)
-        try Task.checkCancellation()
-        guard revision == syncRevision else { throw UsageAuthoritySnapshotError.changing }
-        return prepared
+              let scope = syncAttachment, scope.adopted != nil else { return nil }
+        for delay in [0, 25, 75, 150] {
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            guard let latest = syncAttachment, latest.url == scope.url, latest.localDevice == scope.localDevice,
+                  let current = latest.adopted else { throw UsageAuthoritySnapshotError.changing }
+            let revision = syncRevision
+            do {
+                let prepared = try await current.preparing(devices, local: latest.localDevice)
+                try Task.checkCancellation()
+                if revision == syncRevision { return prepared }
+            } catch UsageAuthoritySnapshotError.changing { continue }
+            catch UsageAuthoritySnapshotError.indexBehind { continue }
+        }
+        throw UsageAuthoritySnapshotError.changing
     }
 
     private func authorityDays(_ filter: UsageQueryFilter, _ preparedAdoption: AdoptedUsage?) throws -> [AuthorityDay]? {

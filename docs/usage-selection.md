@@ -47,9 +47,39 @@ swift build -c release --target VibeBarCore -Xswiftc -enable-testing
 bash Scripts/benchmark_usage_selection.sh
 ```
 
-Two writers supply 730 days of 1,000 events each with matching IDs.
-Darwin reports process high-water RSS in bytes. Measure the increase over
-the loaded synthetic input, with targets of 200 MB, 5 seconds cold and
-300 ms for a recent edit. Default measures adoption of published days.
-Custom measures the array-backed election and a known independent last-day
-replacement. These timings exclude SQLite decoding, relay and publication.
+The default matrix runs 400 and 730 days. Each full Mac and the writer
+contributes 1,000 events a day. All three share portable IDs. Daily Mac
+baselines cover four tools. The update adds one unique writer event on the
+last day. The test verifies retained tokens and the number of day labels.
+
+| Scenario | Timed work |
+| --- | --- |
+| array | Mixed election with preloaded arrays |
+| sqlite | Open the synthetic store, load daily baselines, decode the event stream and elect the mixed result |
+| early | SQLite path plus removal of the first half of Mac A's baselines and recalculation of its device card |
+| legacy | SQLite path plus 1,000 imported facts per day, coverage verification and aggregation |
+
+SQLite seeding runs in a separate process. Each case removes its temporary
+store before the next case. Time starts after fixture preparation. The
+SQLite update includes the insert and opens a new read transaction. No
+network, relay, roster exchange or summary publication occurs. The
+730-day case deliberately keeps more events than production retention.
+Darwin high-water RSS in bytes is relative to the pre-computation mark.
+Report the larger of the two increases. Targets are 200 MB, 5 seconds cold
+and 300 ms for the update. Use `DAYS=2` for a smoke test or
+`WRITERS_ONLY=1` to run the original two-writer benchmark.
+
+## Reader coordination
+
+Each adoption keeps up to four successful scopes in recency order. Hits
+read under a short lock without entering the projection actor. A head
+change or an index behind the visible stream allows three retries after
+25, 75 and 150 ms. Each retry reads the latest attachment. Persistent
+failure is surfaced to the dashboard or cost history. Failed reads do
+not populate the dashboard facts cache.
+
+Closing a read connection retires its handle. An active statement holds
+its own reference until it unwinds. Scans check closure and disablement
+every 128 rows and around each batch. The close-call test sets a 150 ms
+limit while a simulated election holds a batch for 350 ms. Run with
+`VIBEBAR_LARGE_CLOSE=1` to use 400,000 indexed rows.

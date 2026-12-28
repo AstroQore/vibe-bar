@@ -399,6 +399,50 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try adoption.rows(.local, local: owner), [])
     }
 
+    func testUncachedSelectionBetweenPeerIndexAndAdoption() async throws {
+        let (pin, identity, other) = try roster(["device", "usage", summary], includeReader: true, readerKind: .full)
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
+                                          extras: SyncStore.macExtras, loopback: true)
+        let day = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: "2030-01-02",
+                                  micros: 15, tokens: 7, ledgerTokens: 5).payload
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("inputs", .array([]))
+            .setting("day_count", .int(1)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [])))
+        let batch = try parts(summary, number: 1, payloads: [claim, manifest, day], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let now = Date(timeIntervalSince1970: 1_893_600_000)
+        let viewer = SyncViewer(engine: engine)
+        let off = try await viewer.usageSummary()
+        XCTAssertNil(off)
+        let verified = try await viewer.debugUsageSummary()
+        XCTAssertEqual(verified?.status, .current)
+        let disabled = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertNil(disabled)
+        try await engine.bindSyntheticSummaryReader()
+        let offline = try await engine.readAdoptedUsage(nil, now: now, preferences: .default)
+        XCTAssertEqual(offline?.group.first?.ledgerTokens, 5)
+        XCTAssertEqual(offline?.status, .updating)
+        let current = try await engine.readAdoptedUsage(verified, now: now, preferences: .default)
+        XCTAssertEqual(current?.group.first?.micros, 15)
+        let peer = try XCTUnwrap(other)
+        let incoming = try parts("usage", number: 1,
+            payloads: [try XCTUnwrap(SyncCostAuthority.coverage.payload), costDay],
+            pin: pin, identity: peer, publishingOwner: reader)
+        try await apply(incoming, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now, prepareAuthority: true)
+        let old = try XCTUnwrap(current)
+        let selection = UsageDeviceSelection.devices([owner, reader])
+        do {
+            _ = try await old.preparing(selection, local: owner)
+            XCTFail("A stale generation read a newer peer head")
+        } catch UsageAuthoritySnapshotError.changing {}
+        let next = try await engine.readAdoptedUsage(verified, now: now, preferences: .default, reusing: old)
+        let refreshed = try XCTUnwrap(next)
+        let ready = try await refreshed.preparing(selection, local: owner)
+        XCTAssertEqual(try ready.rows(selection, local: owner).first?.tokens, 1)
+    }
+
     func testAdoptedMacReaderKeepsTheGateAndLocalCacheSeparate() async throws {
         let (pin, identity, _) = try roster(["device", "usage", summary])
         let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
@@ -812,6 +856,46 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         } catch let error as UsageAuthoritySnapshotError {
             XCTAssertEqual(error, .closed)
         }
+    }
+
+    func testSelectionCloseDuringElection() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let batch = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        try await indexUsage(engine)
+        let large = ProcessInfo.processInfo.environment["VIBEBAR_LARGE_CLOSE"] == "1"
+        try await engine.store.insertBenchmarkUsageEvents(owner: owner, count: large ? 400_000 : 8200)
+        let snapshot = try await engine.usageAuthoritySnapshot(now: 1893553200, pricing: .init(revision: "", digest: ""))
+        let entered = expectation(description: "first batch")
+        let task = Task.detached {
+            var batches = 0
+            try snapshot.facts.selectionStream().scan { _ in
+                batches += 1
+                if batches == 1 {
+                    entered.fulfill()
+                    Thread.sleep(forTimeInterval: 0.35)
+                }
+            }
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        let start = ContinuousClock.now
+        await engine.store.closeUsageReadConnections()
+        let elapsed = start.duration(to: .now)
+        print("Selection close latency", elapsed)
+        XCTAssertLessThan(elapsed, .milliseconds(150))
+        do { try await task.value; XCTFail("closed scan finished") }
+        catch { XCTAssertEqual((error as? SyncProtocolError)?.code, "usage_snapshot_closed") }
+
+        let gate = TestUsageDisableGate()
+        let connection = try await engine.store.openUsageReadConnection(disabled: { gate.disabled })
+        let reader = UsageAuthorityFactReader(connection: connection, owners: [owner])
+        var seen = 0
+        XCTAssertThrowsError(try reader.selectionStream().scan { _ in
+            seen += 1
+            gate.disable()
+        }) { XCTAssertEqual(($0 as? SyncProtocolError)?.code, "usage_snapshot_closed") }
+        XCTAssertEqual(seen, 1)
     }
 
     func testSelectionStreamChecksBothSidesOfTheDirtyBoundary() async throws {

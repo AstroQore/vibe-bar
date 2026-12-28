@@ -409,7 +409,7 @@ public final class CostUsageService: ObservableObject {
     private final class SelectionWaiters: Sendable {
         private let active = Mutex<Set<UUID>>([])
 
-        func join(_ id: UUID, task: Task<[ToolType: CostSnapshot]?, Never>) -> Bool {
+        func join(_ id: UUID, task: Task<[ToolType: CostSnapshot]?, Error>) -> Bool {
             active.withLock {
                 guard !task.isCancelled else { return false }
                 $0.insert(id)
@@ -417,7 +417,7 @@ public final class CostUsageService: ObservableObject {
             }
         }
 
-        func leave(_ id: UUID, cancelling task: Task<[ToolType: CostSnapshot]?, Never>? = nil) {
+        func leave(_ id: UUID, cancelling task: Task<[ToolType: CostSnapshot]?, Error>? = nil) {
             active.withLock {
                 guard $0.remove(id) != nil else { return }
                 if $0.isEmpty { task?.cancel() }
@@ -431,7 +431,7 @@ public final class CostUsageService: ObservableObject {
         let subjects: Set<String>
         let day: Date
         let calendar: Calendar
-        let task: Task<[ToolType: CostSnapshot]?, Never>
+        let task: Task<[ToolType: CostSnapshot]?, Error>
     }
     // Formatting stays off the main actor. UsageSelectionWorker owns all elections.
     private actor SelectionWorker {
@@ -457,8 +457,9 @@ public final class CostUsageService: ObservableObject {
         }
 
         func project(_ selection: AdoptedUsage.SelectionInput, subjects: Set<String>, digest: String,
-                     now: Date, calendar: Calendar) async -> [ToolType: CostSnapshot]? {
-            guard !Task.isCancelled, let result = try? await UsageSelectionWorker.shared.rows(selection, subjects: subjects), !Task.isCancelled else { return nil }
+                     now: Date, calendar: Calendar) async throws -> [ToolType: CostSnapshot]? {
+            let result = try await UsageSelectionWorker.shared.rows(selection, subjects: subjects)
+            try Task.checkCancellation()
             let blocked = Set(result.expiredTools.values.flatMap { $0 })
             let available = result.days.filter { !blocked.contains($0.tool) }
             return AdoptedUsage(digest: digest, days: available, states: [])
@@ -471,11 +472,11 @@ public final class CostUsageService: ObservableObject {
     private(set) var selectionProjectionCount = 0
     #endif
 
-    private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async -> [ToolType: CostSnapshot]? {
+    private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: now)
         let generation = adoptionGeneration
-        let task: Task<[ToolType: CostSnapshot]?, Never>
+        let task: Task<[ToolType: CostSnapshot]?, Error>
         let waiter = UUID()
         guard !Task.isCancelled else { return nil }
         if let cached = selectionCache, cached.subjects == subjects, cached.day == day, cached.calendar == calendar,
@@ -489,7 +490,7 @@ public final class CostUsageService: ObservableObject {
             let worker = selectionWorker
             let digest = adoption.digest
             task = Task.detached(priority: .userInitiated) {
-                await worker.project(selection, subjects: subjects, digest: digest, now: now, calendar: calendar)
+                try await worker.project(selection, subjects: subjects, digest: digest, now: now, calendar: calendar)
             }
             let cache = SelectionCache(id: UUID(), subjects: subjects, day: day, calendar: calendar, task: task)
             guard cache.waiters.join(waiter, task: task) else { return nil }
@@ -497,14 +498,15 @@ public final class CostUsageService: ObservableObject {
         }
         guard let cache = selectionCache else { return nil }
         let id = cache.id
-        let result = await withTaskCancellationHandler { await task.value } onCancel: {
+        let result = await withTaskCancellationHandler { await task.result } onCancel: {
             cache.waiters.leave(waiter, cancelling: task)
         }
         cache.waiters.leave(waiter)
         guard !Task.isCancelled else { return nil }
-        if result == nil, selectionCache?.id == id { selectionCache = nil }
-        guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else { return nil }
-        return result
+        if case .failure = result, selectionCache?.id == id { selectionCache = nil }
+        guard generation == adoptionGeneration else { throw UsageAuthoritySnapshotError.changing }
+        guard !mockProvider(), !isCostCollectionPaused else { return nil }
+        return try result.get()
     }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot], contribution: DeviceSyncCostContribution,
@@ -561,8 +563,18 @@ public final class CostUsageService: ObservableObject {
             if case let .devices(ids) = devices {
                 let deviceIDs = adoptedUsage?.normalized(ids, local: localID ?? UsageDeviceSelection.localIdentifier)
                     ?? Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
-                if let adoptedUsage, deviceIDs.count > 1 {
-                    return await selectedCosts(deviceIDs, adoption: adoptedUsage, now: now)?[tool]
+                if adoptedUsage != nil, deviceIDs.count > 1 {
+                    for delay in [0, 25, 75, 150] {
+                        if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                        guard let current = adoptedUsage, !Task.isCancelled, !mockProvider(), !isCostCollectionPaused,
+                              !current.unavailable, current.unrecoverableThrough == nil else { return nil }
+                        let subjects = current.normalized(ids, local: localID ?? UsageDeviceSelection.localIdentifier)
+                        do { return try await selectedCosts(subjects, adoption: current, now: now)?[tool] }
+                        catch UsageAuthoritySnapshotError.changing { continue }
+                        catch UsageAuthoritySnapshotError.indexBehind { continue }
+                        catch { return nil }
+                    }
+                    return nil
                 }
                 let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
                 if parts.isEmpty { return nil }
@@ -916,27 +928,33 @@ public final class CostUsageService: ObservableObject {
             let start = offset.flatMap { calendar.date(byAdding: .day, value: $0, to: today) } ?? .distantPast
             let end = timeframe == .yesterday ? today : now
             let snapshot: CostSnapshot?
-            if let adoption = adoptedUsage, !devices.usesLocalLedger {
-                // Historical loss invalidates lifetime sums, not later intervals.
-                let generation = adoptionGeneration
-                guard let adoption = try? await adoption.preparing(devices, local: localID ?? ""),
-                      generation == adoptionGeneration, !Task.isCancelled else { return base }
-                let worker = selectionWorker
-                do {
-                    // Published day labels belong to the reporting calendar.
-                    // Select whole labels, including at exact local midnight.
-                    let upper = timeframe == .yesterday ? today :
-                        (calendar.date(byAdding: .day, value: 1, to: today) ?? end)
-                    snapshot = try await worker.history(adoption, devices: devices, local: localID ?? "", tool: tool,
-                        start: start, end: upper, now: now, calendar: calendar)
-                    guard generation == adoptionGeneration, !mockProvider(), !isCostCollectionPaused else {
-                        return CostHistory(tool: tool, days: [], updatedAt: now, issue: .unavailable)
+            if adoptedUsage != nil, !devices.usesLocalLedger {
+                let unavailable = CostHistory(tool: tool, days: [], updatedAt: now, issue: .unavailable)
+                let upper = timeframe == .yesterday ? today :
+                    (calendar.date(byAdding: .day, value: 1, to: today) ?? end)
+                for delay in [0, 25, 75, 150] {
+                    if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                    guard !Task.isCancelled, !mockProvider(), !isCostCollectionPaused,
+                          let adoption = adoptedUsage else { return unavailable }
+                    let generation = adoptionGeneration
+                    do {
+                        let prepared = try await adoption.preparing(devices, local: localID ?? "")
+                        guard generation == adoptionGeneration else { continue }
+                        let value = try await selectionWorker.history(prepared, devices: devices, local: localID ?? "",
+                            tool: tool, start: start, end: upper, now: now, calendar: calendar)
+                        guard generation == adoptionGeneration else { continue }
+                        guard !Task.isCancelled, !mockProvider(), !isCostCollectionPaused else { return unavailable }
+                        return CostHistory(tool: tool, days: value?.dailyHistory ?? [], updatedAt: value?.updatedAt ?? now)
+                    } catch UsageAuthoritySnapshotError.indexBehind {
+                        continue
+                    } catch UsageAuthoritySnapshotError.changing {
+                        continue
+                    } catch {
+                        guard generation == adoptionGeneration else { continue }
+                        return CostHistory(tool: tool, days: [], updatedAt: now, issue: adoption.issue(for: error))
                     }
-                    return CostHistory(tool: tool, days: snapshot?.dailyHistory ?? [], updatedAt: snapshot?.updatedAt ?? now)
-                } catch {
-                    let issue: UsageHistoryIssue = generation == adoptionGeneration ? adoption.issue(for: error) : .unavailable
-                    return CostHistory(tool: tool, days: [], updatedAt: now, issue: issue)
                 }
+                return unavailable
             } else {
                 snapshot = await deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             }

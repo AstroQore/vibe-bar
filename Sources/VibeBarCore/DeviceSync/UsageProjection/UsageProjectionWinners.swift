@@ -66,13 +66,11 @@ extension UsageProjectionContext {
     /// deduction touches, so they put none of the device's copies in its
     /// cost baseline (§ 6 steps 5–7).
     func hasCostRow(_ device: String, _ tool: ToolType, _ day: String) -> Bool {
-        guard let data = input.full[device], data.costCoverage else { return false }
-        return data.costDays.contains { $0.tool == tool && $0.day == day && !$0.account.hasPrefix("gx-") }
+        costKeys.contains(DayKey(device, tool, day))
     }
 
     func hasTokenRow(_ device: String, _ tool: ToolType, _ day: String) -> Bool {
-        guard let data = input.full[device], data.tokenCoverage else { return false }
-        return data.tokenDays.contains { $0.tool == tool && $0.day == day }
+        tokenKeys.contains(DayKey(device, tool, day))
     }
 
     /// § 6 steps 5–6 on one axis: the winner per portable id among that

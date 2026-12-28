@@ -1175,7 +1175,7 @@ extension DeviceSyncQueryTests {
         let task = Task { try await UsageSelectionWorker.shared.rows(source, subjects: [UPF.w1, UPF.w2]) }
         do { _ = try await task.value; XCTFail("Expected cancellation") }
         catch is CancellationError {}
-        XCTAssertNil(source.cache.value.withLock { $0 })
+        XCTAssertNil(source.cache.lookup([UPF.w1, UPF.w2]))
         XCTAssertNil(source.cache.prefix.withLock { $0 })
     }
 

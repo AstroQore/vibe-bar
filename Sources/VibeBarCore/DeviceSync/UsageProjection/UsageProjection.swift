@@ -69,6 +69,20 @@ final class UsageProjectionContext {
     typealias Fact = UsageSummaryInput.LegacyFact
     typealias ModelRow = UsageSummaryInput.ModelRow
 
+    struct DayKey: Hashable {
+        let owner: String
+        let tool: ToolType
+        let day: String
+        init(_ owner: String, _ tool: ToolType, _ day: String) {
+            self.owner = owner
+            self.tool = tool
+            self.day = day
+        }
+    }
+    var costKeys = Set<DayKey>()
+    var tokenKeys = Set<DayKey>()
+    var costsByDay: [DayKey: [Input.CostDay]] = [:]
+    var tokensByDay: [DayKey: [Input.TokenDay]] = [:]
     let input: Input
     let now: Int64
     var nextPartialChange: Int64 = .max
@@ -141,6 +155,18 @@ final class UsageProjectionContext {
 
     init(_ input: Input) {
         self.input = input
+        for (owner, data) in input.full {
+            for row in data.costDays {
+                let key = DayKey(owner, row.tool, row.day)
+                costsByDay[key, default: []].append(row)
+                if data.costCoverage && !row.account.hasPrefix("gx-") { costKeys.insert(key) }
+            }
+            for row in data.tokenDays {
+                let key = DayKey(owner, row.tool, row.day)
+                tokensByDay[key, default: []].append(row)
+                if data.tokenCoverage { tokenKeys.insert(key) }
+            }
+        }
         now = input.now
         var byID: [String: Input.Device] = [:]
         for device in input.devices { byID[device.id] = device }

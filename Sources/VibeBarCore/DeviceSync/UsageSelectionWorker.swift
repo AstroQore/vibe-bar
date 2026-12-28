@@ -42,9 +42,9 @@ actor UsageSelectionWorker {
         }
     }
 
-    func rows(_ source: AdoptedUsage.SelectionInput, subjects: Set<String>) async throws -> AdoptedUsage.ProjectionCache.Rows {
+    nonisolated func rows(_ source: AdoptedUsage.SelectionInput, subjects: Set<String>) async throws -> AdoptedUsage.ProjectionCache.Rows {
         try Task.checkCancellation()
-        if let hit = source.cache.value.withLock({ $0 }), hit.subjects == subjects { return hit }
+        if let hit = source.cache.lookup(subjects) { return hit }
         return try await withInput(source) { try $0.projectedRows(subjects) }
     }
 
