@@ -248,7 +248,13 @@ struct AdoptedUsage: Equatable, Sendable {
                          hidden: Set<String>, loss: String?, preferences: DeviceSyncPreferences,
                          selection: SelectionInput?) -> AdoptedUsage {
         let aliases = writerAliases(states)
-        let filtered = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 })
+        // A bound writer has no early Mac baseline. Match attachSelection:
+        // filtering its alias would suppress an independent subject.
+        let writers = Set(selection?.input.devices.filter { $0.kind == .writer }.map(\.id) ?? [])
+        let filtered = Set(preferences.excludedLegacyDevices.compactMap { id -> String? in
+            let normalized = aliases[id] ?? id
+            return normalized.hasPrefix("s-") || writers.contains(id) ? nil : normalized
+        })
         let independent = days.filter { row in
             guard let owner = row.subject else { return false }
             return !filtered.contains(aliases[owner] ?? owner)
@@ -410,6 +416,10 @@ struct AdoptedUsage: Equatable, Sendable {
                 throw SyncProtocolError("usage_custom_history_expired")
             }
         }
+        if !selection.usesLocalLedger, awaitingFirstProjection,
+           selection == .all || unavailable {
+            throw SyncProtocolError("usage_waiting_for_republication")
+        }
         if unavailable && !selection.usesLocalLedger {
             throw SyncProtocolError("usage_summary_unavailable")
         }
@@ -420,9 +430,6 @@ struct AdoptedUsage: Equatable, Sendable {
         switch selection {
         case .all:
             guard hidden.isEmpty else { throw SyncProtocolError("usage_waiting_for_republication") }
-            if awaitingFirstProjection {
-                throw SyncProtocolError("usage_summary_unavailable")
-            }
             try requireAvailable(expired, expiredTools)
             return group
         case .local: return []
@@ -438,7 +445,7 @@ struct AdoptedUsage: Equatable, Sendable {
                 return result.days
             }
             guard let id = selected.first else { return [] }
-            if deferredCards.contains(id) { throw SyncProtocolError("usage_summary_unavailable") }
+            if deferredCards.contains(id) { throw SyncProtocolError("usage_waiting_for_republication") }
             try requireAvailable(expiredByDevice[id] ?? [], expiredCardTools[id] ?? [:])
             return devices[id] ?? []
         }

@@ -295,3 +295,31 @@ extension UsageBackgroundTests {
         XCTAssertNil(idle.contribution(now: Date(), calendar: .current).publishedTotal)
     }
 }
+
+extension UsageBackgroundTests {
+    func testIdleBoundWriterHasNoEarlyHistoryToExclude() throws {
+        let row = UsageSummaryDay(scope: "device", subject: UPF.subject, tool: .codex, day: UPF.day, tokens: 7)
+        let state = UsageSummaryState(subject: UPF.subject, link: "bound", writers: [UPF.w1], requestDetail: "partial")
+        var preferences = DeviceSyncPreferences.default
+        preferences.excludedLegacyDevices = [UPF.w1]
+        let pending = AdoptedUsage.deferred(digest: "idle", days: [row], states: [state],
+            hidden: [], loss: nil, preferences: preferences, selection: nil)
+        XCTAssertEqual(try pending.rows(.devices([UPF.w1]), local: UPF.macA), [row])
+    }
+
+    func testIdleDashboardShowsPending() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Idle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        try SyncStore.prepareUsageIndex(try await store.db())
+        let pending = AdoptedUsage.deferred(digest: "idle", days: [], states: [],
+            hidden: [], loss: nil, preferences: .default, selection: nil)
+        try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+            devices: [UPF.macB], adopted: pending, published: true, authoritative: true))
+        let now = Date()
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now))
+        let snapshot = await aggregator.snapshot(query, now: now)
+        XCTAssertEqual(snapshot.readIssue, .waitingForRepublication)
+    }
+}

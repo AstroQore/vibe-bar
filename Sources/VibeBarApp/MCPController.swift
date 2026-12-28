@@ -271,6 +271,13 @@ final class MCPController: ObservableObject, MCPDataSource {
 
     // MARK: - MCPDataSource: usage ledger
 
+    private func ledger(for selection: UsageDeviceSelection) throws -> UsageEventLedger {
+        if !selection.usesLocalLedger, let environment, !environment.costService.isCostCollectionPaused {
+            environment.deviceSync.demandUsage()
+        }
+        return try ledger()
+    }
+
     private func ledger() throws -> UsageEventLedger {
         guard let ledger = environment?.usageLedger else {
             throw MCPToolFailure(
@@ -282,14 +289,14 @@ final class MCPController: ObservableObject, MCPDataSource {
     }
 
     func usageSummary(_ filter: UsageQueryFilter) async throws -> UsageSummaryMetrics {
-        try await ledger().summary(filter)
+        try await ledger(for: filter.devices).summary(filter)
     }
 
     func usageGroupRows(
         _ filter: UsageQueryFilter,
         groupBy: MCPUsageGrouping
     ) async throws -> [MCPUsageGroupRowDTO] {
-        let ledger = try ledger()
+        let ledger = try ledger(for: filter.devices)
         switch groupBy {
         case .harness:
             // Fold the ledger's raw (tool, harness) groups first: a migrated
@@ -332,7 +339,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     }
 
     func usageTrend(_ filter: UsageQueryFilter, bucket: UsageTrendBucket?) async throws -> UsageTrendSeries {
-        try await ledger().trend(filter, bucket: bucket)
+        try await ledger(for: filter.devices).trend(filter, bucket: bucket)
     }
 
     func usageRequests(
