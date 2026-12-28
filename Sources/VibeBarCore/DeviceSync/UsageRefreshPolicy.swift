@@ -55,6 +55,7 @@ struct UsageFollowPolicy {
         let basis: SharedUsageState.Basis
         let reason: SharedUsageState.FallbackReason?
         let behind: Bool
+        var withinGrace = false
     }
 
     static let grace = UsageRefreshPolicy.maximumRest * 2
@@ -125,10 +126,11 @@ struct UsageFollowPolicy {
         let overdue = now.map { clock in
             gaps.values.contains { clock - $0.since >= UsageRefreshPolicy.maximumRest }
         } ?? false
+        let withinGrace = now != nil && accepted && !lag.isEmpty && !overdue
         if !following {
             return .init(basis: accepted || status == .recoveryRequired ? .shared : .local,
-                         reason: nil, behind: overdue)
+                         reason: nil, behind: overdue, withinGrace: withinGrace)
         }
-        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: overdue)
+        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: overdue, withinGrace: withinGrace)
     }
 }

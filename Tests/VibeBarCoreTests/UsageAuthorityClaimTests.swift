@@ -2647,6 +2647,8 @@ extension UsageAuthorityClaimTests {
         _ = await a.enable()
         _ = await a.recount()
         try await nodes[2].submit(collection: "usage", changes: [SyncTokenAuthority.coverage])
+        try await nodes[0].sendHeartbeat(.object(["name": .string("Publisher"), "platform": .string("macos"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)]))
         _ = try await sample(1202)
         let progressing = try await sample(1262)
         XCTAssertEqual(progressing.basis, .shared)

@@ -755,7 +755,10 @@ public actor UsageSummaryService {
         value.basis = decision.basis
         value.fallbackReason = decision.reason
         value.asOf = decision.basis == .shared ? value.generatedAt : localWatermark?.at
-        value.badge = read.status == .current && !decision.behind && decision.reason == nil ? .current : .catchingUp
+        let freshGap = read.status == .behind && decision.withinGrace &&
+            read.accepted?.manifest.claim == read.authority?.digest
+        value.badge = (read.status == .current || freshGap) && !decision.behind && decision.reason == nil
+            ? .current : .catchingUp
         if owner != local, let owner {
             value.applyPresence(snapshot.devices[owner] ?? detail?.state ?? .unknown)
         }
