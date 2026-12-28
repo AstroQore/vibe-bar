@@ -89,7 +89,10 @@ final class UsageSelectionReviewTests: XCTestCase {
         let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
         let query = UsageDashboardQuery(range: .week, interval: DateInterval(start: now.addingTimeInterval(-604800), end: now),
                                         project: "/Users/example/Code/none")
+        var all = query
+        all.project = nil
         var issues = 0
+        var staleYears = 0
         for round in 1...200 {
             try await ingest(round)
             async let snapshot = aggregator.snapshot(query, now: now)
@@ -98,8 +101,18 @@ final class UsageSelectionReviewTests: XCTestCase {
             let read = await snapshot
             _ = try await (written, year)
             if read.readIssue != nil { issues += 1 }
+
+            // Everything is written now: a year read during the write must not
+            // have stayed behind as the current one.
+            async let racing = aggregator.yearHeatmap(all, now: now)
+            async let more: Void = ingest(2_000 + round)
+            async let page = aggregator.snapshot(all, now: now)
+            _ = try await (racing, more, page)
+            let settled = await aggregator.yearHeatmap(all, now: now)
+            if settled.total(.tokens) != Double(7 * (1 + 3 * round)) { staleYears += 1 }
         }
         XCTAssertEqual(issues, 0)
+        XCTAssertEqual(staleYears, 0)
     }
 
     func testEligibilityMatchesLinearLookup() {

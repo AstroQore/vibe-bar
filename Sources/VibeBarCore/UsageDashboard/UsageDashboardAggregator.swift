@@ -410,9 +410,10 @@ public actor UsageDashboardAggregator {
 
     private func sessionIDs(for query: UsageDashboardQuery, key: FactsKey, ledger: UsageEventLedger) async -> Set<String> {
         if let cached = sessionIDCache[key] { return cached }
+        let revision = cacheRevision
         let projects = await rawProjects(for: query, ledger: ledger)
         let ids = (try? await ledger.dashboardSessionIDs(query.ledgerFilter, projects: projects)) ?? []
-        sessionIDCache[key] = ids
+        if revision == cacheRevision { sessionIDCache[key] = ids }
         return ids
     }
 
@@ -450,6 +451,7 @@ public actor UsageDashboardAggregator {
         unfiltered.harnesses = nil
         let key = FactsKey(unfiltered)
         if let cached = projectVariantCache[key] { return cached }
+        let revision = cacheRevision
         let rows: [(String, Int64)]
         if let facts = factsCache[key] {
             rows = facts.projects.map { ($0.key, $0.tokens) }
@@ -460,7 +462,7 @@ public actor UsageDashboardAggregator {
         for (raw, tokens) in rows {
             variants[Self.projectKey(raw), default: [:]][raw, default: 0] += tokens
         }
-        projectVariantCache[key] = variants
+        if revision == cacheRevision { projectVariantCache[key] = variants }
         return variants
     }
 }
@@ -509,6 +511,7 @@ extension UsageDashboardAggregator {
         guard dimension != .harness, let ledger else { return nil }
         if let harnesses = query.harnesses, harnesses.isEmpty { return nil }
         await syncRevision(ledger)
+        let revision = cacheRevision
         let cacheKey = BreakdownKey(facts: FactsKey(query), dimension: dimension, metric: metric, bucket: trend.bucket)
         if let cached = breakdownCache[cacheKey], cached.starts == trend.points.map(\.start) { return cached }
         guard let base = try? await facts(for: query, ledger: ledger) else { return nil }
@@ -546,7 +549,7 @@ extension UsageDashboardAggregator {
             ))
         }
         let breakdown = UsageTrendBreakdownBuilder.build(trend: trend, dimension: dimension, metric: metric, keyed: keyed)
-        breakdownCache[cacheKey] = breakdown
+        if revision == cacheRevision { breakdownCache[cacheKey] = breakdown }
         return breakdown
     }
 
@@ -565,6 +568,7 @@ extension UsageDashboardAggregator {
         guard let ledger else { return UsageYearHeatmap() }
         if let harnesses = query.harnesses, harnesses.isEmpty { return UsageYearHeatmap() }
         await syncRevision(ledger)
+        let revision = cacheRevision
         let interval = UsageYearHeatmapBuilder.interval(now: now, calendar: calendar)
         // Keyed by day, not minute: the cells are whole days.
         let year = UsageDashboardQuery(
@@ -605,7 +609,7 @@ extension UsageDashboardAggregator {
             coverageStart: coverage,
             calendar: calendar
         )
-        if isCoverageRead { yearCache[cacheKey] = heatmap }
+        if isCoverageRead, revision == cacheRevision { yearCache[cacheKey] = heatmap }
         return heatmap
     }
 
