@@ -9,7 +9,12 @@ import Foundation
 /// without a running app.
 final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
     var basis: String?
-    func usageBasis(_ selection: UsageDeviceSelection) async throws -> String? { basis }
+    func labelsUsageDetails() async -> Bool { basis != nil }
+    var switching = false
+    func usageBasis(_ selection: UsageDeviceSelection) async throws -> String? {
+        if switching { throw UsageAuthoritySnapshotError.changing }
+        return basis
+    }
     /// 2026-01-01T00:00:00Z.
     static let epoch = Date(timeIntervalSince1970: 1_767_225_600)
 

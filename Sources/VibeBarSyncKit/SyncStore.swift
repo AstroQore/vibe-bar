@@ -1197,11 +1197,15 @@ public actor SyncStore {
         package let visibleUsage: [String: Data]
         package let visibleDevice: [String: Data]
 
-        package func matchesUsageControls(_ other: Self) -> Bool {
+        package func matchesUsageAuthority(_ other: Self) -> Bool {
             roster == other.roster && payloadReader == other.payloadReader &&
                 summary == other.summary && visibleSummary == other.visibleSummary &&
-                summaryStates == other.summaryStates &&
-                usage == other.usage && visibleUsage == other.visibleUsage && usageStates == other.usageStates && pendingUsageOwners == other.pendingUsageOwners
+                summaryStates == other.summaryStates
+        }
+
+        package func matchesUsageControls(_ other: Self) -> Bool {
+            matchesUsageAuthority(other) && usage == other.usage && visibleUsage == other.visibleUsage &&
+                usageStates == other.usageStates && pendingUsageOwners == other.pendingUsageOwners
         }
     }
 

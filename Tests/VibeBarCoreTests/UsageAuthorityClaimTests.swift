@@ -7,14 +7,14 @@ final class UsageAuthorityClaimTests: XCTestCase {
     private let price = UsageSummaryInput.Pricing(revision: "test-a", digest: String(repeating: "A", count: 43))
     private let now: Int64 = 1_798_000_000
 
-    private func group(_ count: Int = 2, secondTransport: SyncRelayClient.Transport? = nil, attempts: Int = 1, enabled: Bool = true, privacy: @escaping @Sendable () -> Bool = { false }) async throws -> (LocalDeviceSyncRelay, [DeviceSyncEngine]) {
+    private func group(_ count: Int = 2, secondTransport: SyncRelayClient.Transport? = nil, attempts: Int = 1, enabled: Bool = true, timing: SyncPollTiming = .live(), privacy: @escaping @Sendable () -> Bool = { false }) async throws -> (LocalDeviceSyncRelay, [DeviceSyncEngine]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let relay = try LocalDeviceSyncRelay(root: root)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         try relay.start()
         let engines = (0..<count).map { index in
             DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("mac-\(index)").path),
-                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: attempts, transport: index == 1 ? secondTransport : nil, privacyPaused: privacy)
+                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: attempts, transport: index == 1 ? secondTransport : nil, timing: timing, privacyPaused: privacy)
         }
         let first = engines[0]
         let draft = try await first.prepareBootstrap()
@@ -2477,9 +2477,12 @@ extension UsageAuthorityClaimTests {
     }
 
     func testTrialFollowerCycleAndRecovery() async throws {
-        let (relay, nodes) = try await group(2, enabled: false)
-        defer { relay.kill() }
         let instant = Mutex(Date(timeIntervalSince1970: Double(now)))
+        let live = SyncPollTiming.live()
+        let timing = SyncPollTiming(now: { .seconds(instant.withLock { $0.timeIntervalSince1970 }) },
+            wallSeconds: live.wallSeconds, sleep: live.sleep, jitter: live.jitter, slow: live.slow)
+        let (relay, nodes) = try await group(2, enabled: false, timing: timing)
+        defer { relay.kill() }
         let leader = try await service(nodes[0])
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("Follower")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2526,6 +2529,7 @@ extension UsageAuthorityClaimTests {
         let asleep = try await sample(21_600)
         XCTAssertNotEqual(asleep.badge, .current)
         XCTAssertEqual(asleep.basis, .local)
+        XCTAssertEqual(asleep.asOf, local.asOf)
         _ = await leader.enable()
         _ = await leader.recount()
         let warming = try await sample(21_601)
@@ -2618,13 +2622,45 @@ extension UsageAuthorityClaimTests {
         XCTAssertFalse(writes)
     }
 
+    func testFollowTracksPeerProgressAndPauses() async throws {
+        let clock = Mutex(0)
+        let live = SyncPollTiming.live()
+        let timing = SyncPollTiming(now: { .seconds(clock.withLock { $0 }) }, wallSeconds: live.wallSeconds,
+                                    sleep: live.sleep, jitter: live.jitter, slow: live.slow)
+        let (relay, nodes) = try await group(3, enabled: false, timing: timing)
+        defer { relay.kill() }
+        let a = try await service(nodes[0]), b = try await service(nodes[1])
+        _ = await a.enable()
+        func sample(_ seconds: Int) async throws -> SharedUsageState {
+            clock.withLock { $0 = seconds }
+            try await nodes[1].pull()
+            _ = await b.refreshMembership()
+            return await b.state
+        }
+        _ = try await sample(0)
+        _ = await a.disable()
+        try await nodes[2].submit(collection: "usage", changes: [SyncCostAuthority.coverage])
+        let behind = try await sample(1)
+        XCTAssertNotEqual(behind.badge, .current)
+        let stalled = try await sample(1201)
+        XCTAssertEqual(stalled.fallbackReason, .newerUsage)
+        _ = await a.enable()
+        _ = await a.recount()
+        try await nodes[2].submit(collection: "usage", changes: [SyncTokenAuthority.coverage])
+        _ = try await sample(1202)
+        let progressing = try await sample(1262)
+        XCTAssertEqual(progressing.basis, .shared)
+        XCTAssertNotEqual(progressing.badge, .current)
+        await a.suspend()
+        await b.suspend()
+    }
+
     func testTrialPolicyHysteresisAndEvidence() {
         var policy = UsageFollowPolicy()
-        let start = Date(timeIntervalSince1970: Double(now))
         func sample(_ t: Double, _ behind: Bool, _ status: SyncUsageSummary.ReadResult.Status = .current,
                     following: Bool = true) -> UsageFollowPolicy.Decision {
-            policy.evaluate(device: "local", following: following, now: start.addingTimeInterval(t),
-                            behind: behind, status: status, accepted: true)
+            policy.evaluate(device: "local", following: following, now: .seconds(t),
+                            lag: behind ? ["local": 0] : [:], status: status, accepted: true)
         }
         XCTAssertEqual(sample(0, true).basis, .shared)
         XCTAssertEqual(sample(1200, true).basis, .local)

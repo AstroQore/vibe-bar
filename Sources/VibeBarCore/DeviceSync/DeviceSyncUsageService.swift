@@ -12,6 +12,11 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     var recentLedger: [ToolType: [Date: Int64]]?
     var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
+    package var appliedAsOf: Date?
+    package var appliedFallback: SharedUsageState.FallbackReason?
+    package var appliedBasis: SharedUsageState.Basis {
+        adopted?.localProjection == false ? .shared : .local
+    }
     package var nextSelectionRefresh: ContinuousClock.Instant? {
         guard let adopted, adopted.refreshing else { return nil }
         return adopted.refreshAt ?? .now
@@ -52,6 +57,8 @@ public actor DeviceSyncUsageService {
     private var forecastActivityKey: (revision: UInt64, day: Date)?
     private var cachedForecastActivity: [ToolType: QuotaActivityContext] = [:]
     private var lastCostKey: CostKey?
+    private var appliedAsOf: Date?
+    private var appliedFallback: SharedUsageState.FallbackReason?
     private var cachedCost: DeviceSyncCostContribution = .empty
 
     private struct CostKey: Equatable {
@@ -108,9 +115,21 @@ public actor DeviceSyncUsageService {
         let permitted = await engine.readsSharedUsage
         let following = await engine.usageFollower != nil
         let read = permitted ? try await viewer.usageSummary() : nil
+        if permitted, read == nil || (read?.status == .updating && read?.authorization == nil),
+           let active = await ledger.publishedUsageScope()?.adopted, Self.canKeepAfterRace(active),
+           (try? await engine.stillAuthorizes(active, preferences: preferences)) == true {
+            try Task.checkCancellation()
+            return false
+        }
         var enabled = permitted
+        var fallback: SharedUsageState.FallbackReason?
+        var localProjection = false
         if permitted, following, let summary {
-            enabled = try await summary.basisForRead(read, following: true).basis == .shared
+            let decision = try await summary.basisForRead(read, following: true)
+            enabled = decision.basis == .shared
+            fallback = decision.reason
+            localProjection = decision.reason == .newerUsage &&
+                read?.subjects?.selected.values.contains { $0.sharing && $0.legacyProducer != nil } == true
         }
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
@@ -144,39 +163,102 @@ public actor DeviceSyncUsageService {
             local = ids
         }
         try Task.checkCancellation()
-        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled)
-        var configured = attachment
-        configured?.useLegacyTotals = !requiresCostAuthority
-        configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
-        configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
-        let beforeAdoption = configured
-        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
-                reusing: previous, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
-                    var pending = beforeAdoption
-                    pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
-                    pending?.published = true
-                    pending?.authoritative = true
-                    guard try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch) else { return }
-                    await onInvalidation()
-                }) {
-            guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
-            configured?.adopted = adopted
-            configured?.published = true
-            configured?.authoritative = true
+        let configured: SyncUsageAttachment?
+        let changed: Bool
+        do {
+            let (attachment, indexed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled || localProjection)
+            var candidate = attachment
+            candidate?.useLegacyTotals = !requiresCostAuthority
+            candidate?.excludedLegacyDevices = preferences.excludedLegacyDevices
+            candidate?.excludedDevices = preferences.excludedCostDevices
+            let beforeAdoption = candidate
+            if enabled || localProjection, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
+                    reusing: previous, localProjection: localProjection, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
+                        var pending = beforeAdoption
+                        pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+                        pending?.published = true
+                        pending?.authoritative = true
+                        guard try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch) else { return }
+                        await onInvalidation()
+                    }) {
+                guard candidate != nil else { throw UsageAuthoritySnapshotError.changing }
+                candidate?.adopted = adopted
+                candidate?.published = true
+                candidate?.authoritative = true
+            }
+            configured = candidate
+            changed = indexed
+        } catch {
+            try Task.checkCancellation()
+            guard !(error is CancellationError) else { throw error }
+            if !localProjection {
+                // Indexing itself can fail before the reader gets a chance
+                // to invalidate a local view on the way back to shared.
+                if let previous, previous.localProjection,
+                   (try? await engine.stillAuthorizes(previous, preferences: preferences)) != true {
+                    previous.selection?.cache.cancel()
+                    if try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) {
+                        await onInvalidation()
+                    }
+                }
+                throw error
+            }
+            guard await engine.readsSharedUsage else { throw error }
+            if let failure = error as? UsageAuthoritySnapshotError {
+                switch failure {
+                case .changing, .indexBehind:
+                    // Controls can change after the pre-scan invalidation
+                    // check. Require fresh proof before keeping old numbers.
+                    let active = await ledger.publishedUsageScope()?.adopted
+                    if let active, Self.canKeepAfterRace(active),
+                       (try? await engine.stillAuthorizes(active, preferences: preferences)) == true {
+                        return false
+                    }
+                    try Task.checkCancellation()
+                case .notMember, .closed: throw failure
+                default: break
+                }
+            }
+            // Never leave the old shared attachment in place on a failed
+            // local replay. Rebuild ordinary bounds without the failed input.
+            previous?.selection?.cache.cancel()
+            guard try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) else { return false }
+            await onInvalidation()
+            var (ordinary, _) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now)
+            ordinary?.useLegacyTotals = !requiresCostAuthority
+            ordinary?.excludedLegacyDevices = preferences.excludedLegacyDevices
+            ordinary?.excludedDevices = preferences.excludedCostDevices
+            configured = ordinary
+            fallback = .missingEvidence
+            changed = true
         }
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
         if permitted, !(await engine.readsSharedUsage) { return false }
         guard try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch) else { return false }
-        if enabled, !(await engine.readsSharedUsage) {
+        if permitted, !(await engine.readsSharedUsage) {
             try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             return false
         }
-        lastLocalRevision = attachment == nil ? nil : revision
+        if summary != nil {
+            let timestamp = configured?.adopted?.localProjection == false
+                ? read?.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) }
+                : (fallback != nil ? await summary?.localAsOf : nil)
+            if timestamp != appliedAsOf || fallback != appliedFallback { lastCostKey = nil }
+            appliedAsOf = timestamp
+            appliedFallback = fallback
+        }
+        lastLocalRevision = configured == nil ? nil : revision
         published = configured?.published == true
         if force && configured?.adopted != nil { await onApplied() }
         return refreshed
+    }
+
+    static func canKeepAfterRace(_ view: AdoptedUsage?) -> Bool {
+        guard let view else { return false }
+        return !view.digest.isEmpty && !view.unavailable && !view.awaitingFirstProjection &&
+            view.hidden.isEmpty && view.selection?.cache.retired != true
     }
 
     public func harnessSourceStates() async -> [Harness: SyncDeviceSourceState] {
@@ -231,12 +313,16 @@ public actor DeviceSyncUsageService {
         let scope = await ledger.publishedUsageScope()
         if let adopted = scope?.adopted {
             cachedCost = adopted.contribution(now: now, calendar: calendar)
+            cachedCost.appliedAsOf = appliedAsOf
+            cachedCost.appliedFallback = appliedFallback
             lastCostKey = key
             return cachedCost
         }
         if requiresCostAuthority, scope?.authoritative != true { return .empty }
         cachedCost = try await engine.indexedCostContribution(now: now, calendar: calendar,
             scope: scope, excludingMirrorsOf: probeIDs)
+        cachedCost.appliedAsOf = appliedAsOf
+        cachedCost.appliedFallback = appliedFallback
         lastCostKey = key
         return cachedCost
     }
@@ -274,6 +360,8 @@ public actor DeviceSyncUsageService {
         forecastActivityKey = nil
         cachedForecastActivity = [:]
         lastCostKey = nil
+        appliedAsOf = nil
+        appliedFallback = nil
         cachedCost = .empty
     }
 }

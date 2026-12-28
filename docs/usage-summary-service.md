@@ -103,26 +103,41 @@ existing filters. The local date is the evaluation time, not a peer
 watermark. `generatedAt` remains the accepted manifest time. `following`
 describes the automatic relationship even while using local numbers.
 
-Compare this Mac’s acknowledged usage head and hash with its manifest
-input. A changed ledger revision or a deferred hour also counts until
-published. After restart, a nonempty ledger needs a successful publication
-before its process-local revision can be trusted. An idle manifest has no expiry. The existing publication
-cooldown caps at 600 seconds. Allow one full coalescing window and one
-retry window (1,200 seconds total). Continuous lag starts at the first
-observation and further writes do not restart it. Mark lagging readers
-as catching up immediately. Explicit opt-in keeps the shared view.
+Use the basis on `DeviceSyncPresentation.sharedUsage` for the visible
+figures. The service evaluates the next read. The app applies the basis,
+time, fallback reason and pending device totals when the corresponding
+cost contribution reaches the main actor. An unchanged local watermark
+keeps its original observation time.
 
-Automatic readers fall back on `newerUsage` after that grace period.
-`missingEvidence` and `recoveryRequired` bypass the grace period. Require
-60 seconds of observed catch-up (one regular host refresh interval)
-before switching back. A fresh gap resets that stability interval.
-Heartbeat presence cannot prove that the other Mac still runs a publisher.
-No existing wire field advertises that preference or build policy.
+The input check includes all active visible usage heads, this Mac’s
+acknowledged writer head and its unpublished ledger changes. Compare
+sequence and hash to the manifest. A manifest does not expire just
+because a device has been idle. A peer heartbeat cannot establish that
+publication is enabled.
 
-MCP cost and usage aggregate tools report `basis` while the service is
-available. Request lists report `detail` because they read individual
-requests. During a switch, reject mixed-source results and retry the
-query after the host has applied the new view.
+Each uncovered owner gets its own 1,200-second grace period (two maximum
+600-second publication cooldowns). A higher included head restarts that
+owner’s timer. Progress by a different peer cannot hide a stalled one.
+Only connected, awake time counts. A drained pull establishes the online
+baseline after startup or wake. Automatic readers return to shared figures
+after 60 seconds of stable coverage or progress on the stalled inputs.
+Missing proof or recovery bypasses the grace period. Explicit readers
+keep the shared result while behind.
+
+When falling back for stalled publication with shared Linux history,
+recompute the group from the verified SQLite snapshot in the bounded
+selection worker. Reuse unchanged projections. Apply the existing grant,
+handoff, exclusion and frozen-day rules. No reader publishes this local
+projection. Without usable evidence the ordinary device calculation
+remains the fallback. Never restore an unverified historical grant.
+
+Positive device differences cannot reconstruct an elected group. A
+deletion lowers a day, a corrected request can change the winner on two
+dates, and cloud account coverage can shrink as request detail grows.
+Compute these contributions together instead of adding clamped deltas.
+
+MCP aggregate tools label the applied basis and ask for a retry if a
+switch occurs mid-read. Request lists use `detail` independently.
 
 ## Invariants
 

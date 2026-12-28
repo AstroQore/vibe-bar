@@ -1071,6 +1071,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
+    // refreshStates establishes awakeSince only after a drained pull.
+    package var usageObservationTime: Duration? {
+        guard awakeSince != nil, !sleeping else { return nil }
+        return connectedTime
+    }
+
     package var connectedTime: Duration {
         connectedBefore + (awakeSince.map { timing.now() - $0 } ?? .zero)
     }

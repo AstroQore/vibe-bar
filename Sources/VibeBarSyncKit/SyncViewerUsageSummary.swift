@@ -46,6 +46,23 @@ extension SyncUsageSummary {
             public let collection: String
         }
         public package(set) var missingEvidence: [MissingEvidence] = []
+        // The exact inputs used to resolve subjects, including local
+        // withdrawals which can change without a new signed head.
+        package struct Authorization: Sendable {
+            package let mark: SyncStore.UsageSummaryReadMark
+            package let closed: Set<String>
+
+            package init(mark: SyncStore.UsageSummaryReadMark, closed: Set<String>) {
+                self.mark = mark
+                self.closed = closed
+            }
+
+            package func matches(_ current: SyncStore.UsageSummaryReadMark, grants: Set<String>) -> Bool {
+                closed == grants && mark.matchesUsageAuthority(current) &&
+                    mark.device == current.device && mark.visibleDevice == current.visibleDevice
+            }
+        }
+        package var authorization: Authorization? = nil
     }
 }
 
@@ -59,6 +76,7 @@ extension SyncViewer {
         let inputOwners: [String: SyncUsageSummary.InputOwner]
         let handoffs: [String: UsageSummaryInput.HandoffRecord]
         let writerMarkers: [String: String]
+        let closed: Set<String>
     }
 
     /// Restores the adopted result from local storage before starting the
@@ -116,9 +134,10 @@ extension SyncViewer {
         var status: SyncUsageSummary.ReadResult.Status = previous == nil ? .waiting : .updating
         var accepted = previous
         var dropped = Set<String>()
+        let authorization = SyncUsageSummary.ReadResult.Authorization(mark: scan.mark, closed: scan.closed)
         if scan.authority.restartConflict {
             return .init(status: .authorityConflict, accepted: previous, authority: nil, subjects: scan.subjects,
-                         droppedOwners: [], handoffs: scan.handoffs)
+                         droppedOwners: [], handoffs: scan.handoffs, authorization: authorization)
         }
         if let roster = pin.latest {
             let related = Set((scan.candidate?.manifest.inputs ?? []).map(\.owner) +
@@ -149,7 +168,7 @@ extension SyncViewer {
                 guard let exhausted = try await store.usageSummaryDrainExhausted(roster: roster, mark: scan.mark, includeDevice: true) else { return nil }
                 return .init(status: exhausted ? .recoveryRequired : .waitingForEvidence,
                              accepted: previous, authority: nil, subjects: scan.subjects,
-                             droppedOwners: [], handoffs: scan.handoffs, missingEvidence: missing)
+                             droppedOwners: [], handoffs: scan.handoffs, missingEvidence: missing, authorization: authorization)
             }
         }
         if let candidate = scan.candidate {
@@ -197,7 +216,7 @@ extension SyncViewer {
         default: usageSummaryMismatch = nil
         }
         if let owner, pin.latest?.devices[owner.publisher]?.active == false, accepted != nil { status = .stopped }
-        return .init(status: status, accepted: accepted, authority: owner, subjects: scan.subjects, droppedOwners: dropped, handoffs: scan.handoffs)
+        return .init(status: status, accepted: accepted, authority: owner, subjects: scan.subjects, droppedOwners: dropped, handoffs: scan.handoffs, authorization: authorization)
     }
 
     private static func continuityPins(candidate: SyncUsageSummary.PublishedResult, previous: SyncUsageSummary.PublishedResult?,
@@ -276,7 +295,7 @@ extension SyncViewer {
         }
         return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: controls.omittable,
                            inputOwners: controls.inputOwners,
-                           handoffs: SyncUsageSummary.validHandoffs(input), writerMarkers: writerMarkers)
+                           handoffs: SyncUsageSummary.validHandoffs(input), writerMarkers: writerMarkers, closed: evidenced.closedGrants)
     }
 
     /// The current authority's visible result, before applying a reader's A7

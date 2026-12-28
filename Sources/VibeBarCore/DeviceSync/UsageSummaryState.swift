@@ -76,6 +76,22 @@ public struct SharedUsageState: Sendable, Equatable {
         incomplete.insert(state.subject)
         history[state.subject] = status
     }
+    package func retainingAppliedView(_ current: Self) -> Self {
+        var next = self
+        next.basis = current.basis
+        next.asOf = current.asOf
+        next.fallbackReason = current.fallbackReason
+        return next
+    }
+
+    package func applying(_ contribution: DeviceSyncCostContribution) -> Self {
+        var next = self
+        next.basis = contribution.appliedBasis
+        next.asOf = contribution.appliedAsOf
+        next.fallbackReason = contribution.appliedFallback
+        return next
+    }
+
     public static let unavailable = Self(available: false)
 }
 

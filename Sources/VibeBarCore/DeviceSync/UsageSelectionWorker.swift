@@ -70,6 +70,23 @@ actor UsageSelectionWorker {
         return try await withInput(source) { try $0.projectedRows(subjects) }
     }
 
+    /// Re-elect from verified records instead of adding positive device deltas.
+    /// This shares the normal bounded SQLite lane with custom selections.
+    func localGroup(_ source: AdoptedUsage.SelectionInput) async throws -> UsageProjectionResult {
+        try await withInput(source) { loaded in
+            var input = loaded.input
+            input.now = loaded.cache.clock.withLock { $0.asOf } ?? input.now
+            input.scope = .group
+            // Group finalise carries accepted frozen records. Only a
+            // custom subset lacks proof after its hourly inputs expire.
+            let result = try UsageProjection.calculate(input, stream: loaded.stream ?? .arrays(input))
+            loaded.cache.clock.withLock {
+                $0.nextChange = min($0.nextChange, result.nextPartialChange, input.now - input.now % 3600 + 3600)
+            }
+            return result
+        }
+    }
+
     func adopt(_ selection: AdoptedUsage.SelectionInput?, members: Set<String>, digest: String,
                states: [UsageSummaryState], days: [UsageSummaryDay], hidden: Set<String>,
                status: SyncUsageSummary.ReadResult.Status, loss: String?,
