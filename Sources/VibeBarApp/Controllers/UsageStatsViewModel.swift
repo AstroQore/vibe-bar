@@ -230,6 +230,7 @@ final class UsageStatsViewModel {
         pendingUserRefresh = true
         Task { [weak self] in
             guard let self else { return }
+            await ledger?.forceSelectionRefresh()
             await self.aggregator.invalidateSessions()
             self.reload()
         }

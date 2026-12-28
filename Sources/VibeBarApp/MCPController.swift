@@ -355,25 +355,36 @@ final class MCPController: ObservableObject, MCPDataSource {
     func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let members = environment.deviceSync.presentation.status.details
-        if devices == .all, members.isEmpty { return try await costSnapshots(tools: tools) }
+        if devices == .all, members.isEmpty, !environment.costService.hasPublishedDeviceUsage { return try await costSnapshots(tools: tools) }
         let wanted = tools.map(Set.init)
         let local = members.first(where: \.isLocal)?.id
         let now = Date()
+        let service = environment.costService
+        if service.refreshingGroup { environment.deviceSync.demandUsage() }
+        let revision = service.selectionRevision
+        let providers = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }
+        let deviceIDs = await usageDeviceIDs(devices)
+        let updating = service.selectionUpdating(devices, local: local)
+        let issue = await service.snapshotIssue(tools: providers, devices: devices, local: local)
         var snapshots: [CostSnapshot] = []
-        for tool in ToolType.costAwareProviders where wanted?.contains(tool) ?? true {
-            if let snapshot = await environment.costService.deviceScopedSnapshot(for: tool, devices: devices,
-                                                                                 localID: local, now: now) {
-                snapshots.append(snapshot)
+        if issue == nil {
+            for tool in providers {
+                if let snapshot = await service.deviceScopedSnapshot(for: tool, devices: devices, localID: local, now: now) {
+                    snapshots.append(snapshot)
+                }
             }
         }
-        return MCPCostSnapshotsDTO(generatedAt: Date(),
-            privacyModeEnabled: environment.costService.isCostCollectionPaused,
-            tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)), devices: await usageDeviceIDs(devices))
+        let paused = service.isCostCollectionPaused
+        let failure: UsageHistoryIssue? = revision == service.selectionRevision ? issue : .unavailable
+        return MCPCostSnapshotsDTO(generatedAt: Date(), privacyModeEnabled: paused,
+            tools: paused || failure != nil ? [] : snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)),
+            devices: deviceIDs, issue: paused ? nil : failure, updating: updating && !paused ? true : nil)
     }
 
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let local = environment.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
+        if environment.costService.refreshingGroup { environment.deviceSync.demandUsage() }
         return await environment.costService.deviceScopedHistory(for: tool, timeframe: timeframe.timeframe,
                                                                devices: devices, localID: local)
     }

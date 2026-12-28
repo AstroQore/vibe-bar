@@ -37,6 +37,9 @@ struct UsageStatsPage: View {
                         if let issue = model.snapshot.readIssue {
                             UsageHistoryNotice(issue: issue, title: L10n.Cost.title)
                         } else {
+                            if model.snapshot.selectionUpdating {
+                                Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
+                            }
                             content(model.snapshot)
                         }
                     }
@@ -47,7 +50,8 @@ struct UsageStatsPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { UsageStallProbe.shared.start() }
+        .onAppear { UsageStallProbe.shared.start(); environment.deviceSync.showUsage(true) }
+        .onDisappear { environment.deviceSync.showUsage(false) }
         .onReceive(environment.deviceSync.$devices) { model.setDevices($0) }
     }
 

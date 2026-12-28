@@ -5,6 +5,7 @@ import Foundation
 /// array-backed callers bucket offsets, never copies of the entire input.
 struct SelectionStream: Sendable {
     typealias Event = UsageSummaryInput.Event
+    var legacyReader: UsageAuthorityFactReader? = nil
     let scan: @Sendable (([Event]) throws -> Void) throws -> Void
 
     static func arrays(_ input: UsageSummaryInput) -> Self {

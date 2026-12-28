@@ -90,6 +90,7 @@ final class AppEnvironment: ObservableObject {
                 guard let self else { return }
                 scheduleRemoteCostAggregation(machineIDs: settingsStore.settings.remoteCostIncludedMachineIDs)
             },
+            costPaused: { [weak self] in self?.costService.isCostCollectionPaused ?? true },
             forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
     }()
     private let deviceSyncDemo: DeviceSyncPresentation?
@@ -1106,6 +1107,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func refreshCostUsage() {
+        deviceSync.demandUsage(force: true)
         Task { @MainActor in
             await costService.refreshAll()
         }

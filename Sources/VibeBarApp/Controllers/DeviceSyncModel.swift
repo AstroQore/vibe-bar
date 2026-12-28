@@ -139,6 +139,39 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let quotaConsentChanged: (Bool) -> Void
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
+    private let costPaused: () -> Bool
+    private var usageConsumers = 0
+    private var oneShotUsage = false
+    private var manualUsage = false
+    private var nextUsageRefresh: Task<Void, Never>?
+
+    private func scheduleUsageRefresh(_ due: ContinuousClock.Instant?) {
+        nextUsageRefresh?.cancel()
+        nextUsageRefresh = nil
+        guard let due, usageConsumers > 0, !costPaused() else { return }
+        nextUsageRefresh = Task { [weak self] in
+            do { try await Task.sleep(until: max(due, .now + .milliseconds(250)), clock: .continuous) }
+            catch { return }
+            guard let self, self.usageConsumers > 0, !self.costPaused() else { return }
+            self.requestRefresh()
+        }
+    }
+
+    func showUsage(_ visible: Bool) {
+        usageConsumers = max(0, usageConsumers + (visible ? 1 : -1))
+        if visible { demandUsage() }
+        else if usageConsumers == 0 { nextUsageRefresh?.cancel() }
+    }
+
+    func demandUsage(force: Bool = false) {
+        guard !costPaused(), let engine else { return }
+        Task { [weak self] in
+            guard await engine.legacyUsageEnabled, let self, !self.costPaused() else { return }
+            self.oneShotUsage = true
+            self.manualUsage = self.manualUsage || force
+            self.requestRefresh()
+        }
+    }
     private let forecastActivityChanged: ([ToolType: QuotaActivityContext]) -> Void
     private var lastReportedCost: DeviceSyncCostContribution = .empty
     private var rangeErrors: [DeviceSyncRange: DeviceSyncFailure] = [:]
@@ -202,6 +235,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          quotaConsentChanged: @escaping (Bool) -> Void = { _ in },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
+         costPaused: @escaping () -> Bool = { false },
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
          webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator()) {
@@ -232,6 +266,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.quotaConsentChanged = quotaConsentChanged
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
+        self.costPaused = costPaused
         self.forecastActivityChanged = forecastActivityChanged
         deriveSurfaces(libraryChanged: true)
     }
@@ -658,6 +693,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             presentation.recoveryDevices = nil
             try await startMember(engine)
         case .syncNow:
+            if await engine.legacyUsageEnabled { manualUsage = true }
             guard await !engine.pollingTerminated else { return }
             startWhenConfigured()
             await startup?.value
@@ -1203,10 +1239,18 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         if let usage {
             try await runRange(.usage) {
-                if presentation.preferences.syncUsage { try await usage.mergeVisibleUsage(preferences: presentation.preferences) }
+                if presentation.preferences.syncUsage {
+                    let force = manualUsage
+                    let active = usageConsumers > 0 || oneShotUsage
+                    oneShotUsage = false
+                    manualUsage = false
+                    try await usage.mergeVisibleUsage(preferences: presentation.preferences,
+                        demand: active && !costPaused(), force: force && !costPaused())
+                }
                 else { await usage.detach() }
                 let totals = try await usage.deviceTotals()
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
+                scheduleUsageRefresh(cost.nextSelectionRefresh)
                 try Task.checkCancellation()
                 if presentation.usage != totals { presentation.usage = totals }
                 if cost != lastReportedCost {

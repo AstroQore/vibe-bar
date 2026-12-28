@@ -44,7 +44,14 @@ actor UsageSelectionWorker {
 
     nonisolated func rows(_ source: AdoptedUsage.SelectionInput, subjects: Set<String>) async throws -> AdoptedUsage.ProjectionCache.Rows {
         try Task.checkCancellation()
-        if let hit = source.cache.lookup(subjects) { return hit }
+        if let hit = source.cache.lookup(subjects) {
+            if hit.stale && hit.refreshAt <= .now {
+                source.cache.launch(subjects) { [self] in
+                    _ = try? await withInput(source) { try $0.projectedRows(subjects) }
+                }
+            }
+            return hit
+        }
         return try await withInput(source) { try $0.projectedRows(subjects) }
     }
 
@@ -55,6 +62,7 @@ actor UsageSelectionWorker {
         let custom = hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty)
         func build(_ loaded: AdoptedUsage.SelectionInput?) throws -> AdoptedUsage {
             var projection: UsageProjectionResult?
+            var results: [Set<String>: UsageProjectionResult] = [:]
             if custom {
                 guard let loaded else {
                     return AdoptedUsage(digest: digest, days: [], states: states, status: .waitingForEvidence, unrecoverableThrough: loss)
@@ -62,12 +70,15 @@ actor UsageSelectionWorker {
                 let aliases = AdoptedUsage.writerAliases(states)
                 let included = Set(members.map { aliases[$0] ?? $0 })
                 let excluded = Set(preferences.excludedCostDevices.map { aliases[$0] ?? $0 })
-                projection = try loaded.project(included.subtracting(excluded))
+                let scope = included.subtracting(excluded)
+                let cards = Set(preferences.excludedLegacyDevices.map { aliases[$0] ?? $0 }.filter { !$0.hasPrefix("s-") })
+                results = try loaded.projections(group: scope, cards: cards)
+                projection = results[scope]
             }
             var adopted = AdoptedUsage(digest: digest, days: days, states: states, hidden: hidden,
                 custom: projection, status: status, unrecoverableThrough: loss)
             adopted.excludedCostDevices = preferences.excludedCostDevices
-            try adopted.attachSelection(loaded, excludingEarly: preferences.excludedLegacyDevices)
+            try adopted.attachSelection(loaded, excludingEarly: preferences.excludedLegacyDevices, projections: results)
             adopted.selection = selection
             return adopted
         }

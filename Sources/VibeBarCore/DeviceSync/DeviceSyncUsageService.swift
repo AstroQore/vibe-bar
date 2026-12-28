@@ -12,6 +12,10 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     var recentLedger: [ToolType: [Date: Int64]]?
     var retainedTools: [String: [ToolType: CostSnapshot]] = [:]
     var adopted: AdoptedUsage? = nil
+    package var nextSelectionRefresh: ContinuousClock.Instant? {
+        guard let adopted, adopted.refreshing else { return nil }
+        return adopted.refreshAt ?? .now
+    }
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
 
@@ -80,7 +84,7 @@ public actor DeviceSyncUsageService {
     }
 
     @discardableResult
-    public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default) async throws -> Bool {
+    public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default, demand: Bool = true, force: Bool = false) async throws -> Bool {
         guard !DemoMode.isEnabled, !merging else { return false }
         merging = true
         defer { merging = false }
@@ -124,7 +128,7 @@ public actor DeviceSyncUsageService {
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
-        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences, reusing: previous) {
+        if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences, reusing: previous, demand: demand, force: force) {
             guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
             configured?.adopted = adopted
             configured?.published = true

@@ -92,7 +92,9 @@ struct PopoverRoot: View {
         // accent hairline where keyboard focus lands.
         .vibeBarControlFocus()
         .readHeight(onContentHeightChange)
+        .onDisappear { environment.deviceSync.showUsage(false) }
         .onAppear {
+            environment.deviceSync.showUsage(true)
             if !hasAppliedInitialPage {
                 hasAppliedInitialPage = true
                 // A caller can name a page the strip is not showing — demo
@@ -115,6 +117,7 @@ struct PopoverRoot: View {
     }
 
     private func refresh() {
+        environment.deviceSync.demandUsage(force: true)
         environment.refreshAll()
         if overviewPage == .machines, isInSyncGroup { environment.deviceSync.perform(.syncNow) }
     }
@@ -253,6 +256,7 @@ struct PopoverRoot: View {
     }
 
     private var isRefreshing: Bool {
+        if environment.costService.refreshingGroup { return true }
         if overviewPage == .machines { return remoteProbeService.isRefreshing }
         let ids = visibleAccounts.map(\.id)
         return ids.contains { quotaService.inFlightAccountIds.contains($0) }

@@ -83,3 +83,50 @@ its own reference until it unwinds. Scans check closure and disablement
 every 128 rows and around each batch. The close-call test sets a 150 ms
 limit while a simulated election holds a batch for 350 ms. Run with
 `VIBEBAR_LARGE_CLOSE=1` to use 400,000 indexed rows.
+
+## Background selections and shared scans
+
+The 400-day release gate is 200 MB additional high-water RSS and five
+seconds cold. Report 730 days as stress coverage. The original 300 ms
+single-update target was retired by the dispatcher. A compatible previous
+result stays visible with an updating indicator during background work.
+
+Use a monotonic deadline after completion. Wait 19 times the measured
+duration, clamped to 1–600 seconds. This targets 5% duty for repeated work
+between the clamps. A user refresh can bypass the wait. A scope that has
+no reader does not start a new scan. A new descriptor can inherit the
+last successful rows and their deadline only while the roster, visibility,
+grants, writer attribution, pricing and effective time boundaries permit
+it. Never retain the previous descriptor through a chain of generations.
+
+The aggregate and early-history cards each maintain their own elections.
+All receive the same complete portable-ID batches. A sole full Mac cannot
+lose a request to another owner. Its Grok rows still require the UTC
+coverage election. The original full projection is the differential oracle.
+
+The selection reader folds legacy rows in lid order inside one pinned
+SQLite snapshot. Counts, digest, strict ordering and tool payloads must
+validate before publishing. The current feed is checked while provisional
+totals are being built. Trusted fallback is verified by the paged reader.
+The per-request fingerprint dictionary remains a publisher concern.
+Custom selections fold day and UTC totals, model amounts and partial-day
+membership. Model keys are UTF-8 bytes. Flush at 4,096 keys or 2 MB of key
+bytes, use temporary files with binary merge levels, then rank only complete
+model totals including non-legacy providers. Cancellation drops provisional
+results and releases the files. There are no new SQLite tables.
+
+Run the eight cases and the sustained-demand simulation with:
+
+```sh
+swift build -c release --target VibeBarCore -Xswiftc -enable-testing
+RUN_HOUR=1 bash Scripts/benchmark_usage_selection.sh
+```
+
+For each 400-day case a separate process starts with a cold result at
+minute zero. The driver inserts one unique writer event each simulated
+minute for 60 minutes. It checks the production rest policy at each arrival,
+using measured wall time and the virtual minute clock. It measures actual
+process user plus system CPU for the eligible recalculations only, excluding
+the initial build, fixture generation, inserts and idle time. A pending
+update after the final arrival is outside the measurement. This is a
+minute-sampled simulation, not a wall-clock energy measurement.

@@ -47,6 +47,13 @@ for days in ${DAYS:-400 730}; do
         root=$(mktemp -d "$dir/store.XXXXXX")
         if [[ $scenario != array ]]; then "$dir/benchmark" "$scenario" "$days" "$root" seed; fi
         "$dir/benchmark" "$scenario" "$days" "$root"
+        if [[ $days == 400 && ${RUN_HOUR:-0} == 1 ]]; then
+            # Restore the original input after the single-change benchmark.
+            if [[ $scenario != array ]]; then
+                sqlite3 "$root/sync.sqlite3" "DELETE FROM usage_remote_events WHERE wire_id='new'"
+            fi
+            SELECTION_HOUR=1 "$dir/benchmark" "$scenario" "$days" "$root"
+        fi
         rm -rf "$root"
     done
 done

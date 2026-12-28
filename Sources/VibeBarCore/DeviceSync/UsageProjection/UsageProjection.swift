@@ -22,21 +22,33 @@ public enum UsageProjection {
         run(input, stream: nil)
     }
 
-    static func run(_ input: UsageSummaryInput, stream: SelectionStream?, prefix: [UsageSummaryDay] = [],
-                    capture: (([UsageSummaryDay]) -> Void)? = nil) -> Result<UsageProjectionResult, UsageProjectionFailure> {
-        var seen: Set<String> = []
-        var duplicates: [String] = []
-        for device in input.devices where !seen.insert(device.id).inserted { duplicates.append(device.id) }
-        if let first = duplicates.min(by: UsageProjectionContext.less) { return .failure(.duplicateDevice(first)) }
-        guard input.pricing.revision == PricingResolver.activeRevision else { return .failure(.pricingMismatch) }
+    static func prepare(_ input: UsageSummaryInput, reader: UsageAuthorityFactReader? = nil) throws -> UsageProjectionContext {
         let context = UsageProjectionContext(input)
-        context.verifyCoverage()
+        context.verifyCoverage(streamed: reader != nil)
         let subjects = SyncUsageSummary.selectSubjects(input)
         context.applySubjects(subjects)
         context.resolveHistory()
         let paused = Set(context.legacy.values.filter(\.paused).map(\.id))
         context.applyHandoffs(SyncUsageSummary.resolveHandoffs(input, subjects: subjects, coveragePaused: paused))
-        context.classifyLegacy()
+        try context.classifyLegacy(reader)
+        return context
+    }
+
+    static func run(_ input: UsageSummaryInput, stream: SelectionStream?, prefix: [UsageSummaryDay] = [],
+                    capture: (([UsageSummaryDay]) -> Void)? = nil) -> Result<UsageProjectionResult, UsageProjectionFailure> {
+        do { return .success(try calculate(input, stream: stream, prefix: prefix, capture: capture)) }
+        catch let failure as UsageProjectionFailure { return .failure(failure) }
+        catch { return .failure(.amountOverflow("unknown")) }
+    }
+
+    static func calculate(_ input: UsageSummaryInput, stream: SelectionStream?, prefix: [UsageSummaryDay] = [],
+                          capture: (([UsageSummaryDay]) -> Void)? = nil) throws -> UsageProjectionResult {
+        var seen: Set<String> = []
+        var duplicates: [String] = []
+        for device in input.devices where !seen.insert(device.id).inserted { duplicates.append(device.id) }
+        if let first = duplicates.min(by: UsageProjectionContext.less) { throw UsageProjectionFailure.duplicateDevice(first) }
+        guard input.pricing.revision == PricingResolver.activeRevision else { throw UsageProjectionFailure.pricingMismatch }
+        let context = try prepare(input, reader: stream?.legacyReader)
         #if DEBUG
         afterLegacyPricingForTesting?()
         #endif
@@ -45,20 +57,16 @@ public enum UsageProjection {
             // The last priced amount is behind us: a table that moved since
             // the entry check would have mixed two price tables (§ 6 step 8).
             guard input.pricing.revision == PricingResolver.activeRevision else {
-                return .failure(.pricingMismatch)
+                throw UsageProjectionFailure.pricingMismatch
             }
             for day in prefix { context.computed[day.id] = day }
             capture?(Array(context.computed.values))
             try context.finalise()
-        } catch let failure as UsageProjectionFailure {
-            return .failure(failure)
-        } catch {
-            return .failure(.amountOverflow("unknown"))
         }
         context.buildStates()
         var result = context.summarise()
         result.nextPartialChange = context.nextPartialChange
-        return .success(result)
+        return result
     }
 }
 
@@ -133,6 +141,10 @@ final class UsageProjectionContext {
         var day: String
     }
     var counted: [CountedFact] = []
+    var legacyTotals: [String: Accumulator] = [:]
+    var legacyUsed: [String: Set<String>] = [:]
+    var legacyUTC: [String: Int64] = [:]
+    var legacyModels: LegacyModelMerge?
     var report: [String: UsageProjectionDifference] = [:]
 
     // Steps 5–12.

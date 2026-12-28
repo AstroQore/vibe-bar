@@ -820,6 +820,8 @@ public struct MCPCostToolSnapshotDTO: Codable, Equatable, Sendable {
 }
 
 public struct MCPCostSnapshotsDTO: Codable, Equatable, Sendable {
+    public let issue: UsageHistoryIssue?
+    public let updating: Bool?
     public let generatedAt: Date
     /// True when Settings → Cost Data → Privacy mode is on. Every window is
     /// then empty by design, not because nothing was spent.
@@ -828,7 +830,10 @@ public struct MCPCostSnapshotsDTO: Codable, Equatable, Sendable {
 
     public let devices: [String]?
 
-    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO], devices: [String]? = nil) {
+    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO], devices: [String]? = nil,
+                issue: UsageHistoryIssue? = nil, updating: Bool? = nil) {
+        self.issue = issue
+        self.updating = updating
         self.devices = devices
         self.generatedAt = generatedAt
         self.privacyModeEnabled = privacyModeEnabled
@@ -851,6 +856,7 @@ public struct MCPCostHistoryPointDTO: Codable, Equatable, Sendable {
 }
 
 public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
+    public let updating: Bool?
     public let issue: UsageHistoryIssue?
     public let tool: String
     public let timeframe: String
@@ -861,6 +867,7 @@ public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
 
     public init(timeframe: String, history: CostHistory, devices: [String]? = nil) {
         self.devices = devices
+        self.updating = history.updating
         self.issue = history.issue
         self.tool = history.tool.rawValue
         self.timeframe = timeframe

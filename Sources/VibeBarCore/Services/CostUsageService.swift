@@ -475,6 +475,12 @@ public final class CostUsageService: ObservableObject {
     private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: now)
+        if let source = adoption.selection, source.cache.isUpdating(subjects) {
+            let generation = adoptionGeneration
+            let value = try await selectionWorker.project(source, subjects: subjects, digest: adoption.digest, now: now, calendar: calendar)
+            guard generation == adoptionGeneration, !isCostCollectionPaused else { return nil }
+            return value
+        }
         let generation = adoptionGeneration
         let task: Task<[ToolType: CostSnapshot]?, Error>
         let waiter = UUID()
@@ -532,6 +538,7 @@ public final class CostUsageService: ObservableObject {
         let normalized = adopted?.normalized(excluding, local: UsageDeviceSelection.localIdentifier) ?? excluding
         let changed = adoptedUsage != adopted
         if changed {
+            if adoptedUsage?.selection?.cache !== adopted?.selection?.cache { adoptedUsage?.selection?.cache.cancel() }
             selectionCache?.task.cancel()
             selectionCache = nil
             adoptionGeneration &+= 1
@@ -909,6 +916,25 @@ public final class CostUsageService: ObservableObject {
         catch { return adoption.issue(for: error) }
     }
 
+    package func snapshotIssue(tools: [ToolType], devices: UsageDeviceSelection, local: String?) async -> UsageHistoryIssue? {
+        guard !isCostCollectionPaused, !mockProvider(), !devices.usesLocalLedger, !tools.isEmpty,
+              let adoption = adoptedUsage else { return nil }
+        let generation = adoptionGeneration
+        do {
+            let prepared = try await adoption.preparing(devices, local: local ?? "")
+            guard generation == adoptionGeneration, !isCostCollectionPaused else { return .unavailable }
+            _ = try prepared.rows(devices, local: local ?? "", tools: tools)
+            return nil
+        } catch { return adoption.issue(for: error) }
+    }
+
+    package var refreshingGroup: Bool { adoptedUsage?.refreshing == true && !isCostCollectionPaused }
+    package func selectionUpdating(_ devices: UsageDeviceSelection, local: String?) -> Bool {
+        adoptedUsage?.updating(devices, local: local ?? "") == true && !isCostCollectionPaused
+    }
+
+    package var selectionRevision: UInt64 { adoptionGeneration }
+
     public func deviceScopedHistory(for tool: ToolType, timeframe: CostTimeframe,
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date(),
                                     calendar reader: Calendar = .current) async -> CostHistory {
@@ -944,7 +970,8 @@ public final class CostUsageService: ObservableObject {
                             tool: tool, start: start, end: upper, now: now, calendar: calendar)
                         guard generation == adoptionGeneration else { continue }
                         guard !Task.isCancelled, !mockProvider(), !isCostCollectionPaused else { return unavailable }
-                        return CostHistory(tool: tool, days: value?.dailyHistory ?? [], updatedAt: value?.updatedAt ?? now)
+                        return CostHistory(tool: tool, days: value?.dailyHistory ?? [], updatedAt: value?.updatedAt ?? now,
+                            updating: prepared.selection?.prepared?.stale == true || adoption.refreshing ? true : nil)
                     } catch UsageAuthoritySnapshotError.indexBehind {
                         continue
                     } catch UsageAuthoritySnapshotError.changing {
@@ -1147,6 +1174,16 @@ public final class CostUsageService: ObservableObject {
     }
 
     private func discardPublishedCosts() {
+        if let adoptedUsage {
+            adoptedUsage.selection?.cache.cancel()
+            selectionCache?.task.cancel()
+            selectionCache = nil
+            adoptionGeneration &+= 1
+            self.adoptedUsage = nil
+            publishedDeviceTotal = nil
+            publishedTokenDays = nil
+            syncedSnapshots = [:]
+        }
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []

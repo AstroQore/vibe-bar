@@ -67,31 +67,52 @@ import Foundation
             await store.close()
         }
         let baseline = peak()
-        for iteration in 0...1 {
+        let hour = ProcessInfo.processInfo.environment["SELECTION_HOUR"] == "1"
+        var deadline = Duration.zero
+        var runs = 0
+        var cpu = 0.0
+        func processSeconds() -> Double {
+            var u = rusage()
+            precondition(getrusage(RUSAGE_SELF, &u) == 0)
+            return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
+                Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1_000_000
+        }
+        for iteration in 0...(hour ? 60 : 1) {
             let begin = ContinuousClock.now
-            if iteration == 1 {
+            if iteration > 0 {
                 if scenario == "array" {
-                    input.writerEvents[UPF.w1]?.append(UPF.event(UPF.w1, id: "extra", t: UPF.now - 86401, tokens: 1, cost: 1))
+                    input.writerEvents[UPF.w1]?.append(UPF.event(UPF.w1, id: "extra-\(iteration)", t: UPF.now - 86401, tokens: 1, cost: 1))
                 } else {
                     try await store.db().run("""
                         INSERT INTO usage_remote_events(device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,
                             day,model,fresh_input,output,cache_read,cache_creation,cache_1h,reported_cost,winner)
-                        VALUES (?,x'01','new',1,1,0,'extra','codex','codex',?,'','model-a',1,0,0,0,0,1,1)
-                        """, [.text(UPF.w1), .int(UPF.now - 86401)])
+                        VALUES (?,x'01','new',1,1,0,?,'codex','codex',?,'','model-a',1,0,0,0,0,1,1)
+                        """, [.text(UPF.w1), .text("extra-\(iteration)"), .int(UPF.now - 86401)])
                 }
             }
+            let simulated = Duration.seconds(iteration * 60)
+            if hour && simulated < deadline { continue }
+            let cpuStart = processSeconds()
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: String(iteration), legacyGeneration: nil, retentionStart: nil, devices: [:]))
-                if scenario != "array" { try await load(store, selection: &selection) }
-                var subjects = Set(owners)
+            if scenario != "array" { try await load(store, selection: &selection) }
+            var subjects = Set(owners)
             if scenario == "legacy" { subjects.insert(UPF.subject) }
-            let result = try selection.project(subjects)
+            let results = try selection.projections(group: subjects, cards: scenario == "early" ? [UPF.macA] : [])
+            let result = results[subjects]!
             if scenario == "early" {
                 var adopted = AdoptedUsage(digest: "test", days: [], states: [], custom: result)
-                try adopted.attachSelection(selection, excludingEarly: [UPF.macA])
+                try adopted.attachSelection(selection, excludingEarly: [UPF.macA], projections: results)
                 precondition(adopted.devices[UPF.macA]?.isEmpty == false)
             }
             let elapsed = begin.duration(to: .now)
+            if hour {
+                deadline = simulated + elapsed + UsageRefreshPolicy.rest(after: elapsed)
+                if iteration > 0 {
+                    runs += 1
+                    cpu += processSeconds() - cpuStart
+                }
+            }
             let total = result.days.reduce(Int64(0)) { $0 + $1.tokens }
             print(scenario, days, iteration, elapsed, "delta", peak() - baseline, "tokens", total, "rows", result.days.count)
             let retained = Set(result.days.map(\.day)).count
@@ -99,6 +120,7 @@ import Foundation
             precondition(total == Int64(retained * (scenario == "legacy" ? 2000 : 1000) + iteration))
             await store.closeUsageReadConnections()
         }
+        if hour { print("HOUR", scenario, days, "runs", runs, "cpu", cpu) }
     }
 }
 
@@ -166,7 +188,7 @@ extension SelectionBenchmark {
         }
         if scenario == "legacy" {
             selection.input = try await reader.materialize(selection.input, heads: [], streaming: true)
-            precondition(selection.input.legacyFeeds.first?.facts.count == count)
+            precondition(selection.input.legacyFeeds.first?.facts.isEmpty == true)
         }
         selection.stream = reader.selectionStream()
     }
