@@ -23,6 +23,20 @@ final class MCPToolCallTests: XCTestCase {
         return try MCPTestSupport.structured(response)
     }
 
+    func testTrialBasisOnUsageAndCost() async throws {
+        for basis in ["shared", "local"] {
+            source.basis = basis
+            let history = try await call("cost.history", .object(["tool": .string("claude")]))
+            XCTAssertEqual(history["basis"]?.stringValue, basis)
+            let detail = try await call("usage.requests")
+            XCTAssertEqual(detail["basis"]?.stringValue, "detail")
+            for tool in ["cost.snapshot", "usage.summary", "usage.trend"] {
+                let result = try await call(tool)
+                XCTAssertEqual(result["basis"]?.stringValue, basis)
+            }
+        }
+    }
+
     func testUsageDeviceFilterReachesTheLedgerAndPreservesTheOldResponse() async throws {
         let baseline = try await call("usage.summary")
         XCTAssertNil(baseline["devices"])

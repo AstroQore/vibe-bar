@@ -2476,6 +2476,169 @@ extension UsageAuthorityClaimTests {
         return try XCTUnwrap(enabled.summary)
     }
 
+    func testTrialFollowerCycleAndRecovery() async throws {
+        let (relay, nodes) = try await group(2, enabled: false)
+        defer { relay.kill() }
+        let instant = Mutex(Date(timeIntervalSince1970: Double(now)))
+        let leader = try await service(nodes[0])
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Follower")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = DeviceSyncUsageService(ledger: ledger, engine: nodes[1], homeDirectory: root.path,
+            availability: .testing, clock: { instant.withLock { $0 } })
+        let reader = try XCTUnwrap(host.summary)
+        func sample(_ seconds: Double) async throws -> SharedUsageState {
+            instant.withLock { $0 = Date(timeIntervalSince1970: Double(now) + seconds) }
+            try await nodes[1].pull()
+            _ = await reader.refreshMembership()
+            _ = try await host.mergeVisibleUsage()
+            return await reader.state
+        }
+        _ = await leader.enable()
+        let first = try await sample(0)
+        XCTAssertEqual(first.basis, .shared)
+        let quiet = try await sample(10_800)
+        XCTAssertEqual(quiet.basis, .shared)
+        XCTAssertEqual(quiet.asOf, first.generatedAt)
+        try await nodes[0].sendHeartbeat(.object(["name": .string("Publisher"), "platform": .string("macos"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(true)]))
+        let date = Date(timeIntervalSince1970: Double(now))
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: [
+            UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: date, requestId: "trial"))
+        ]))
+        let late = try await sample(10_801)
+        XCTAssertNotEqual(late.badge, .current)
+        try await host.publish(localCost: .init(revision: 1, snapshots: [:]))
+        let heads = try await nodes[1].store.writerHeads()
+        XCTAssertNotNil(heads["usage"])
+        let grace = try await sample(12_000)
+        XCTAssertEqual(grace.basis, .shared)
+        let local = try await sample(12_001)
+        XCTAssertEqual(local.fallbackReason, .newerUsage)
+        XCTAssertEqual(local.basis, .local)
+        let adopted = await ledger.readsAdoptedUsage(.all)
+        XCTAssertFalse(adopted)
+        let localSummary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: date))
+        XCTAssertGreaterThan(localSummary.requests, 0)
+        let off = await leader.disable()
+        XCTAssertEqual(off, .completed)
+        try await nodes[0].sendHeartbeat(.object(["name": .string("Publisher"), "platform": .string("macos"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)]))
+        let asleep = try await sample(21_600)
+        XCTAssertNotEqual(asleep.badge, .current)
+        XCTAssertEqual(asleep.basis, .local)
+        _ = await leader.enable()
+        _ = await leader.recount()
+        let warming = try await sample(21_601)
+        XCTAssertEqual(warming.basis, .local)
+        let resumed = try await sample(21_661)
+        XCTAssertEqual(resumed.basis, .shared)
+        let sequence = [first, quiet, late, grace, local, asleep, warming, resumed].map(\.basis)
+        XCTAssertEqual(zip(sequence, sequence.dropFirst()).filter { $0 != $1 }.count, 2)
+        let restored = await ledger.readsAdoptedUsage(.all)
+        XCTAssertTrue(restored)
+        await host.detach()
+        let afterPause = try await sample(21_662)
+        let stillCurrent = try await sample(23_000)
+        XCTAssertEqual(afterPause.basis, .shared)
+        XCTAssertEqual(stillCurrent.basis, .shared)
+        XCTAssertNil(stillCurrent.fallbackReason)
+        try await nodes[1].store.eraseAcceptedForContinuityTest()
+        let recovery = try await sample(23_001)
+        XCTAssertEqual(recovery.basis, .local)
+        XCTAssertEqual(recovery.fallbackReason, .recoveryRequired)
+        let head = try await nodes[1].store.writerHeads()[SyncCollection.usageSummary]
+        XCTAssertNil(head)
+        await reader.suspend()
+        await leader.suspend()
+    }
+
+    func testTrialColdStartRespectsUsageSyncSwitch() async throws {
+        let transport = ClaimReviewTransport()
+        let (relay, nodes) = try await group(2, secondTransport: { try await transport.send($0) })
+        defer { relay.kill() }
+        let writer = nodes[1]
+        try await writer.setSummaryEnabled(true, availability: .testing)
+        let preview = try await plan(writer)
+        await transport.dropNextCommit()
+        do { _ = try await writer.commitUsageClaim(preview, currentPricing: { [price] in price }) }
+        catch is CancellationError {}
+        let before = try await writer.store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(before.count, 1)
+        await writer.stop()
+        let cold = await DeviceSyncEngine(store: writer.store, vault: writer.vault, allowLoopback: true, attempts: 1,
+                                    usageAvailability: .testing, usageSyncAllowed: { false })
+        _ = try await cold.start(automaticPull: false)
+        let enabled = await cold.legacyUsageEnabled
+        XCTAssertFalse(enabled)
+        let after = try await cold.store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(after.first?.body, before.first?.body)
+        await cold.stop()
+    }
+
+    func testTrialOptOutSurvivesLeaving() async throws {
+        let (relay, nodes) = try await group(2, enabled: false)
+        defer { relay.kill() }
+        let a = try await service(nodes[0])
+        _ = await a.enable()
+        var host = try await service(nodes[1])
+        for enable in [false, true] {
+            if enable { _ = await host.enable() } else { _ = await host.disable() }
+            await host.suspend()
+            _ = try await nodes[1].leave()
+            let code = try await nodes[0].announcePairing()
+            let check = try await nodes[1].join(code: code, name: "Return")
+            _ = try await nodes[0].approvePairing(code: code, matchingCheck: check)
+            try await nodes[1].completeJoin()
+            try await nodes[1].pull()
+            host = try await service(nodes[1])
+            _ = await host.refreshMembership()
+            let value = await host.state
+            XCTAssertEqual(value.preference, enable ? .automatic : .off)
+            XCTAssertEqual(value.following, enable)
+        }
+        await host.suspend()
+        await a.suspend()
+    }
+
+    func testTrialDisableWriteFailure() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let host = try await service(nodes[0])
+        _ = await host.enable()
+        try await nodes[0].store.db().exec("""
+            CREATE TEMP TRIGGER fail_choice BEFORE INSERT ON metadata WHEN NEW.key='usage_local_off'
+            BEGIN SELECT RAISE(ABORT, 'synthetic'); END;
+            """)
+        guard case .failed = await host.disable() else { return XCTFail("Expected failure") }
+        _ = await host.refreshMembership()
+        let value = await host.state
+        XCTAssertFalse(value.enabled)
+        XCTAssertEqual(value.preference, .off)
+        let writes = await nodes[0].legacyUsageEnabled
+        XCTAssertFalse(writes)
+    }
+
+    func testTrialPolicyHysteresisAndEvidence() {
+        var policy = UsageFollowPolicy()
+        let start = Date(timeIntervalSince1970: Double(now))
+        func sample(_ t: Double, _ behind: Bool, _ status: SyncUsageSummary.ReadResult.Status = .current,
+                    following: Bool = true) -> UsageFollowPolicy.Decision {
+            policy.evaluate(device: "local", following: following, now: start.addingTimeInterval(t),
+                            behind: behind, status: status, accepted: true)
+        }
+        XCTAssertEqual(sample(0, true).basis, .shared)
+        XCTAssertEqual(sample(1200, true).basis, .local)
+        XCTAssertEqual(sample(1201, false).basis, .local)
+        XCTAssertEqual(sample(1260, true).basis, .local)
+        XCTAssertEqual(sample(1261, false).basis, .local)
+        XCTAssertEqual(sample(1320, false).basis, .local)
+        XCTAssertEqual(sample(1321, false).basis, .shared)
+        XCTAssertEqual(sample(1322, false, .waitingForEvidence).reason, .missingEvidence)
+        XCTAssertEqual(sample(1323, true, following: false).basis, .shared)
+        XCTAssertTrue(sample(8000, true, following: false).behind)
+        XCTAssertEqual(sample(8001, true, .recoveryRequired, following: false).basis, .shared)
+    }
+
     func testSharedUsageAutomaticFollower() async throws {
         let (relay, nodes) = try await group(3, enabled: false)
         defer { relay.kill() }

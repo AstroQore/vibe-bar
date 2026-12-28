@@ -68,6 +68,10 @@ public actor SyncUsagePublisher {
     #if DEBUG
     func simulateNativePublication(_ value: Bool) { running = value }
     #endif
+    // Scan-cache invalidation does not revoke an acknowledged ledger revision.
+    // Reopening a populated ledger also starts at revision zero. Only
+    // a completed publication can establish an acknowledgement.
+    private var acknowledgedRevision: UInt64?
     private var lastInput: Input?
     private var retryAt: Int64 = 0
     private var maintenanceAt: Int64 = 0
@@ -196,6 +200,7 @@ public actor SyncUsagePublisher {
         running = true
         defer { running = false }
         try await engine.clearPublishedCollection("usage")
+        acknowledgedRevision = nil
         try await engine.store.clearLegacyUsageJournal()
         try await ledger.stopTrackingSyncHours()
         disabled = true
@@ -203,6 +208,13 @@ public actor SyncUsagePublisher {
         retryAt = 0
         maintenanceAt = 0
         deferredHour = nil
+    }
+
+    func hasUnpublishedUsage() async -> Bool {
+        let revision = await ledger.localContentRevision()
+        if let acknowledgedRevision { return revision != acknowledgedRevision }
+        if revision != 0 || deferredHour != nil { return true }
+        return (try? await ledger.hasStoredPublicationInput()) ?? true
     }
 
     public func publish(excludedDirectories: [String] = [], localCost: DeviceSyncLocalCost? = nil) async throws {
@@ -468,6 +480,7 @@ public actor SyncUsagePublisher {
             try await engine.updateLocalUsageProjects(unchanged, rules: state.rulesDigest != rules.digest ? rules.digest : nil)
         }
         lastInput = input
+        acknowledgedRevision = scheduledHour == nil ? input.revision : nil
         retryAt = nextRetry
         deferredHour = scheduledHour
         maintenanceAt = nextExpiry

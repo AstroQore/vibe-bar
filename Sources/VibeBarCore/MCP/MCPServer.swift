@@ -119,6 +119,7 @@ public protocol MCPDataSource: AnyObject, Sendable {
         pageSize: Int
     ) async throws -> UsageRequestPage
 
+    func usageBasis(_ selection: UsageDeviceSelection) async throws -> String?
     func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]?
     func costSnapshots(tools: [ToolType]?) async throws -> MCPCostSnapshotsDTO
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe) async throws -> CostHistory
@@ -161,6 +162,7 @@ public protocol MCPDataSource: AnyObject, Sendable {
 }
 
 public extension MCPDataSource {
+    func usageBasis(_ selection: UsageDeviceSelection) async throws -> String? { nil }
     func cursorHistoryBackfill(retry: Bool) async -> CursorAccountEventsDiagnostic? { nil }
 
     func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? { nil }
@@ -346,6 +348,17 @@ public final class MCPServer: @unchecked Sendable {
         do {
             if let result = try await invokeAsText(tool: name, arguments: arguments) {
                 return result
+            }
+            if name.hasPrefix("usage.") || name.hasPrefix("cost.") {
+                let selection = try arguments.deviceSelection()
+                let basis = try await dataSource.usageBasis(selection)
+                let payload = try await invoke(tool: name, arguments: arguments)
+                guard try await dataSource.usageBasis(selection) == basis else { throw UsageAuthoritySnapshotError.changing }
+                if let basis, case .object(var fields) = try MCPJSON.encoding(AnyEncodableBox(payload)) {
+                    fields["basis"] = .string(name == "usage.requests" ? "detail" : basis)
+                    return try Self.successResult(MCPJSON.object(fields))
+                }
+                return try Self.successResult(payload)
             }
             return try Self.successResult(try await invoke(tool: name, arguments: arguments))
         } catch let failure as MCPToolFailure {

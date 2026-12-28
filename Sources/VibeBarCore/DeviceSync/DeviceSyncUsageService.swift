@@ -105,8 +105,13 @@ public actor DeviceSyncUsageService {
         defer { merging = false }
         let epoch = summary == nil ? nil : await ledger.summaryEpoch
         let state = await engine.snapshot
-        let enabled = await engine.readsSharedUsage
-        let read = enabled ? try await viewer.usageSummary() : nil
+        let permitted = await engine.readsSharedUsage
+        let following = await engine.usageFollower != nil
+        let read = permitted ? try await viewer.usageSummary() : nil
+        var enabled = permitted
+        if permitted, following, let summary {
+            enabled = try await summary.basisForRead(read, following: true).basis == .shared
+        }
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
             guard try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) else { return false }
@@ -118,7 +123,8 @@ public actor DeviceSyncUsageService {
         let now = clock()
         var local: [SyncLocalUsageID]?
         var floors: [ToolType: Date] = [:]
-        if !published, lastLocalRevision != revision, !(try await engine.hasVisibleUsageCoverage()) {
+        let switchingToLocal = following && !enabled ? await ledger.readsAdoptedUsage(.all) : false
+        if ((!published && lastLocalRevision != revision) || switchingToLocal), !(try await engine.hasVisibleUsageCoverage()) {
             var ids: [SyncLocalUsageID] = []
             var cursor: UsageRequestCursor?
             let start = now.addingTimeInterval(-400 * 86_400)
@@ -161,7 +167,7 @@ public actor DeviceSyncUsageService {
         }
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
-        if enabled, !(await engine.readsSharedUsage) { return false }
+        if permitted, !(await engine.readsSharedUsage) { return false }
         guard try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch) else { return false }
         if enabled, !(await engine.readsSharedUsage) {
             try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
