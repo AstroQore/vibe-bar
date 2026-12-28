@@ -36,6 +36,7 @@ public struct DeviceUsageTotals: Sendable, Equatable {
 /// Creating the service performs no I/O. The caller owns start/stop and
 /// gates refreshes on membership and the application's privacy setting.
 public actor DeviceSyncUsageService {
+    public nonisolated let summary: UsageSummaryService?
     private let ledger: UsageEventLedger
     private let engine: DeviceSyncEngine
     private let viewer: SyncViewer
@@ -62,6 +63,7 @@ public actor DeviceSyncUsageService {
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
                 homeDirectory: String = RealHomeDirectory.path, requiresCostAuthority: Bool = false,
+                availability: UsageSummaryAvailability = .production,
                 clock: @escaping @Sendable () -> Date = { Date() }) {
         self.ledger = ledger
         self.engine = engine
@@ -69,6 +71,8 @@ public actor DeviceSyncUsageService {
         self.clock = clock
         self.requiresCostAuthority = requiresCostAuthority
         publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: homeDirectory, clock: clock)
+        summary = availability.available ? UsageSummaryService(engine: engine, publisher: publisher,
+            ledger: ledger, home: homeDirectory, availability: availability, clock: clock) : nil
     }
 
     public func hasPendingPublication() async -> Bool { await publisher.hasPendingPublication() }
@@ -148,7 +152,12 @@ public actor DeviceSyncUsageService {
         }
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
+        if enabled, !(await engine.legacyUsageEnabled) { return false }
         try await ledger.attachSyncedUsage(configured, indexChanged: refreshed)
+        if enabled, !(await engine.legacyUsageEnabled) {
+            try await ledger.attachSyncedUsage(nil)
+            return false
+        }
         lastLocalRevision = attachment == nil ? nil : revision
         published = configured?.published == true
         if force && configured?.adopted != nil { await onApplied() }
@@ -236,6 +245,7 @@ public actor DeviceSyncUsageService {
     }
 
     public func detach() async {
+        await summary?.suspend()
         await publisher.pause()
         try? await ledger.attachSyncedUsage(nil)
         lastLocalRevision = nil

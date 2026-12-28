@@ -95,18 +95,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
     package var usageAuthorityReadsPaused = false
-    #if DEBUG
     package var usageClaimRetry: (body: Data, validate: @Sendable () async throws -> Bool)?
 
     package var publicationPrice: (@Sendable () throws -> UsageSummaryInput.Pricing)?
-    var usagePublicationSuspended: Bool {
+    package var usagePublicationSuspended: Bool {
         !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || rosterForked || sleeping
     }
-    #endif
-    package var legacyUsageDebugScope: (workspace: String, owner: String)?
+    package var usageAvailability = UsageSummaryAvailability.production
+    package var usageSummaryScope: (workspace: String, owner: String)?
     package var legacyUsageEnabled: Bool {
-        guard let scope = legacyUsageDebugScope, let context,
-              context.configuration.origin.url.host == "127.0.0.1" else { return false }
+        guard usageAvailability.available, let scope = usageSummaryScope, let context else { return false }
         return scope.workspace == context.workspace && scope.owner == context.device
     }
     package var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
@@ -551,10 +549,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     public func stop() async {
         usageAuthorityReadsPaused = true
-        legacyUsageDebugScope = nil
-        #if DEBUG
+        usageSummaryScope = nil
         usageClaimRetry = nil
-        #endif
         sleepHeartbeat?.cancel()
         await store.closeUsageReadConnections()
         try? await exclusive {
@@ -1268,8 +1264,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                    sign: @Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
         case projector(UsageProjectorRunKey)
         case legacyConsent(@Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
-        #if DEBUG
         case decision(SyncJSON, sign: @Sendable (isolated SyncStore, @Sendable () throws -> SyncJSON) throws -> SyncJSON)
+        #if DEBUG
         case loopbackFixture
         #endif
     }
@@ -1302,11 +1298,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
         try syncRequire(evidenceUnchanged, "usage_claim_changed")
         var withdrawing = false
-        #if DEBUG
         if case let .decision(payload, _) = authorization {
             withdrawing = payload["kind"] == .string("usage_summary_consent") && payload["action"] == .string("withdraw")
         }
-        #endif
         // Privacy withdrawal is independent of projector authority.
         try syncRequire(withdrawing || !controls.authority.restartConflict, "usage_authority_conflict")
         switch authorization {
@@ -1326,9 +1320,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 (claim.reason != "initial" || controls.claims.isEmpty) &&
                 (requiresCheckpoint ? changes.count == 2 && validCheckpoint : changes.count == 1), "usage_claim_changed")
         case .legacyConsent: break
-        #if DEBUG
         case let .decision(payload, _):
-            try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1" &&
+            try syncRequire(legacyUsageEnabled &&
                 changes.count == 1 && changes.first?["payload"] == payload &&
                 changes.first?["deleted"] == .bool(false), "usage_decision_scope")
             if let handoff = UsageSummaryInput.handoff(payload, owner: current.device) {
@@ -1341,7 +1334,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 try syncRequire(UsageSummaryInput.subjectRevision(payload, owner: current.device) != nil ||
                     (try? SyncUsageSummary.Consent(payload, owner: current.device)) != nil, "usage_decision_payload")
             }
-        #endif
         case let .projector(key):
             try syncRequire(key.workspace == current.workspace && key.device == current.device &&
                 controls.authority.current?.digest == key.claimDigest, "usage_projector_superseded")
@@ -1439,7 +1431,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 .setting("operation_id", .string(claim.digest)).setting("retry_evidence", work["claim_retry_evidence"])
         case let .legacyConsent(guardedSign):
             signature = try await store.withUsageEvidence { isolatedStore in try guardedSign(isolatedStore, sign) }
-        #if DEBUG
         case let .decision(payload, guardedSign):
             guard let key = records.first?.key else { throw SyncProtocolError("usage_decision_payload") }
             let signed = try await store.withUsageEvidence { isolatedStore in
@@ -1456,7 +1447,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             else { kind = .subjectDecision }
             localWork = work.setting("operation_kind", .string(kind.rawValue))
                 .setting("operation_id", work["operation_id"] ?? payload["id"]).setting("retry_evidence", .string(signed.1))
-        #endif
         case let .projector(key):
             let signed = try await store.withUsageEvidence { isolatedStore in
                 let witness: String?
@@ -1534,9 +1524,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let outcome = SyncStore.UsageEnvelopeOutcome.reconcile(expected: head.checkpoint, verified: verified?.checkpoint,
             successorPrevious: verified?.wire["previous"]?.text, last: last, incomplete: incomplete)
         if outcome == .committed {
-            #if DEBUG
             if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
-            #endif
             let records = try body["records"]!.items!.map(SyncRecord.init)
             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
             return
@@ -1546,21 +1534,18 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             throw SyncProtocolError("usage_claim_restart_required")
         }
         if outcome == .waitingEvidence { throw SyncProtocolError("usage_authority_outcome_pending") }
-        #if DEBUG
         if !allowReplay, try await store.discardUnattemptedRetiredPublication(pending, scope: head.scope) { return }
-        #endif
         guard allowReplay, legacyUsageEnabled, !usageAuthorityReadsPaused else {
             throw SyncProtocolError("usage_authority_outcome_pending")
         }
         let work = try SyncJSON.parse(pending.plaintext)
         let operation = work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) ?? .claim
-        #if DEBUG
         let link = try SyncStore.PublicationEnvelope(work, scope: head.scope)
         if work["retry_invalidated"] == .bool(true) || work["claim_retry_invalidated"] == .bool(true) {
             if let link { try await store.invalidateUsagePublicationRetry(pending, link: link) }
             throw SyncStore.UsageSettlementError.retryInvalidated
         }
-        guard allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
+        guard legacyUsageEnabled,
               !stoppedWriting, !rosterForked, current.pin?.forked == false,
               (verified?.number ?? 0) == head.number - 1,
               ((verified?.checkpoint.hash).map(SyncJSON.string) ?? .null) == head.wire["previous"] else {
@@ -1607,9 +1592,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
         }
         throw SyncStore.UsageSettlementError.retryInvalidated
-        #else
-        throw SyncProtocolError("usage_authority_outcome_pending")
-        #endif
     }
 
     private func mayRetryUsageWithdrawal(_ work: SyncJSON, current: Context, pin: SyncRosterPin,
@@ -1670,9 +1652,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 // cannot hide an earlier request whose result is still unknown.
                 let envelope = pending
                 let policy = priorPolicy
+                let managedUsage = (summary || Self.isLegacyUsagePublication(pending)) && usageAvailability.available
                 let receipt = try await current.relay.commits(current.workspace, token: current.identity.token,
                     bytes: envelope.body, retry: !summary && !quota, beforeTransport: { [self] in
                         try Task.checkCancellation()
+                        if managedUsage && usagePublicationSuspended { throw CancellationError() }
                         try checkQuotaSendPolicy(policy, hasAmounts: hasAmounts)
                         if unattempted, let work {
                             _ = try await store.markQuotaTransportAttempt(envelope)

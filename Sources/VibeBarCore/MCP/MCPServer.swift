@@ -507,16 +507,22 @@ public final class MCPServer: @unchecked Sendable {
 
     private func costSnapshot(_ arguments: MCPArguments) async throws -> MCPCostSnapshotsDTO {
         let tools = try arguments.optionalEnumList("tools", ToolType.self)
-        return try await dataSource.costSnapshots(tools: tools, devices: arguments.deviceSelection())
+        try Task.checkCancellation()
+        let snapshots = try await dataSource.costSnapshots(tools: tools, devices: arguments.deviceSelection())
+        try Task.checkCancellation()
+        return snapshots
     }
 
     private func costHistory(_ arguments: MCPArguments) async throws -> MCPCostHistoryDTO {
         let tool = try arguments.requiredEnum("tool", ToolType.self)
         let timeframe = try arguments.optionalEnum("timeframe", MCPCostHistoryTimeframe.self) ?? .thirtyDays
         let devices = try arguments.deviceSelection()
+        try Task.checkCancellation()
         let history = try await dataSource.costHistory(tool: tool, timeframe: timeframe, devices: devices)
-        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history,
-                                 devices: await dataSource.usageDeviceIDs(devices))
+        try Task.checkCancellation()
+        let ids = await dataSource.usageDeviceIDs(devices)
+        try Task.checkCancellation()
+        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history, devices: ids)
     }
 
     /// The narrowing both session tools share. `since` is `sessions.list`'s

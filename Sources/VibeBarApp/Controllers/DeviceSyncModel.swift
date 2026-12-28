@@ -119,6 +119,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private let engine: DeviceSyncEngine?
     private let usage: DeviceSyncUsageService?
+    let usageSummary: UsageSummaryService?
+    private var summaryUpdates: Task<Void, Never>?
     private let quota: DeviceSyncQuotaService?
     let sessions: DeviceSyncSessionService?
     let transcripts: DeviceSyncTranscriptService?
@@ -249,6 +251,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.controlPlaneStore = controlPlaneStore
         self.webAuthenticator = webAuthenticator
         self.usage = usage
+        self.usageSummary = usage?.summary
         self.quota = quota
         self.sessions = sessions
         self.transcripts = transcripts
@@ -276,6 +279,21 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.groupComputing = groupComputing
         self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
+        if let usageSummary {
+            summaryUpdates = Task { [weak self] in
+                for await state in await usageSummary.updates() {
+                    guard let self, !self.stopped else { return }
+                    if self.presentation.sharedUsage != state {
+                        let prior = self.presentation.sharedUsage
+                        self.presentation.sharedUsage = state
+                        if !self.privacyMode && (prior.enabled != state.enabled || prior.generatedAt != state.generatedAt ||
+                            prior.machines != state.machines || prior.publisher != state.publisher) {
+                            self.requestRefresh()
+                        }
+                    }
+                }
+            }
+        }
         deriveSurfaces(libraryChanged: true)
     }
 
@@ -559,6 +577,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func stop() async {
+        summaryUpdates?.cancel()
         stopped = true
         quotaWithdrawal?.cancel()
         await quotaWithdrawal?.value
@@ -567,6 +586,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
         for task in tasks { task?.cancel() }
@@ -1275,6 +1295,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
         }
         if let usage {
+            let forced = manualUsage != nil
             try await runRange(.usage) {
                 if presentation.preferences.syncUsage {
                     let ticket = manualUsage
@@ -1308,7 +1329,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     forecastActivityChanged(activity)
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
+                if presentation.preferences.syncUsage && !costPaused() { await usageSummary?.signal() }
             }
+            if forced && rangeErrors[.usage] != nil { await usageSummary?.reportRefreshFailure() }
         }
         if let library, writable {
             do { try await library.refresh(preferences: presentation.preferences.library) }

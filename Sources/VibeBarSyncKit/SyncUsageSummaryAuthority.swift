@@ -61,6 +61,7 @@ extension SyncUsageSummary {
         public let claim: String
         public let inputs: [InputHead]
         public let projectionVersion: Int64
+        public let generatedAt: Int64
         public let pricingRevision: String
         public let pricingDigest: String
         public let summaryDigest: String
@@ -82,7 +83,7 @@ extension SyncUsageSummary {
             summaryDigest = try f.text("summary_digest", digestText)
             dayCount = try f.number("day_count", 0...SyncJSON.limit)
             stateCount = try f.number("state_count", 0...SyncJSON.limit)
-            _ = try f.number("generated_at")
+            generatedAt = try f.number("generated_at")
             _ = try f.nullable("unrecoverable_through", dayText)
             digest = try SyncUsageSummary.digest(Kind.manifest.label, value)
             payload = value

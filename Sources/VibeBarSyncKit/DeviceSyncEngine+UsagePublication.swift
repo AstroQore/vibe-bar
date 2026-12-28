@@ -1,15 +1,14 @@
 import Foundation
 
-#if DEBUG
 extension DeviceSyncEngine {
     /// One D2 transition. Only fixtures can call this while the publishing
     /// loop and reader adoption are being wired in D3.
     @discardableResult
-    package func debugStepUsagePublication(_ key: UsageProjectorRunKey, triggered: Bool = true,
+    package func stepUsagePublication(_ key: UsageProjectorRunKey, triggered: Bool = true,
                                            execute: Bool = true) async throws -> UsagePublicationAction {
         try await exclusive(reportFailures: false) {
             let member = try await self.member()
-            try requirePublicationLoopback(member, key: key)
+            try requirePublicationScope(member, key: key)
             if !usagePublicationSuspended,
                member.pin?.latest?.devices[member.device]?.active == true {
                 try await catchUp()
@@ -103,17 +102,17 @@ extension DeviceSyncEngine {
         }
     }
 
-    private func requirePublicationLoopback(_ current: Context, key: UsageProjectorRunKey) throws {
-        try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1" &&
-            current.workspace == key.workspace && current.device == key.device, "usage_publication_requires_loopback")
+    private func requirePublicationScope(_ current: Context, key: UsageProjectorRunKey) throws {
+        try syncRequire(legacyUsageEnabled &&
+            current.workspace == key.workspace && current.device == key.device, "usage_publication_disabled")
     }
 
     /// A new term starts with the actual owner stream. The caller can build
     /// the plan with the returned mirror after this verified transition.
-    package func debugRebuildUsagePublicationOwnerMirror(_ key: UsageProjectorRunKey) async throws -> UsagePublicationOwnerMirror {
+    package func rebuildUsagePublicationOwnerMirror(_ key: UsageProjectorRunKey) async throws -> UsagePublicationOwnerMirror {
         try await exclusive(reportFailures: false) {
             let current = try await self.member(writing: true)
-            try requirePublicationLoopback(current, key: key)
+            try requirePublicationScope(current, key: key)
             try syncRequire(!usagePublicationSuspended, "usage_publication_suspended")
             try await catchUp()
             let mark = try await store.usageSummaryReadMark()
@@ -270,7 +269,6 @@ extension DeviceSyncEngine {
             closed: closed, stable: stable && handoffSourcesStable, handoffDigest: handoffDigest, inputOwners: controls.inputOwners)
     }
 }
-#endif
 
 extension UsagePublicationPlan.Header {
     func envelope(index: Int) -> SyncStore.UsageProjectionEnvelope {
@@ -332,10 +330,8 @@ struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
     }
 }
 
-#if DEBUG
 extension SyncViewer.UsageSummaryControls {
     package func publicationConfigurationDigest() throws -> String {
         try Self.handoffDigest(revisions.map(\.digest).sorted())
     }
 }
-#endif

@@ -486,7 +486,6 @@ extension SyncStore {
         try journalWrite(db, category: "run", id: stop.plan.runID, value: updated)
     }
 
-    #if DEBUG
     func usagePublicationSendHeader(_ link: PublicationEnvelope) throws -> UsagePublicationPlan.Header {
         let db = try db()
         guard let run = try Self.journalRead(db, category: "run", id: link.key.runID, as: UsagePublicationRun.self),
@@ -497,7 +496,6 @@ extension SyncStore {
         }
         return try Self.journalHeader(db, key: link.key)
     }
-    #endif
 
     static func invalidatePublication(_ key: UsagePublicationKey, reason: String, in db: SyncDatabase) throws {
         guard var run = try journalRead(db, category: "run", id: key.runID, as: UsagePublicationRun.self),

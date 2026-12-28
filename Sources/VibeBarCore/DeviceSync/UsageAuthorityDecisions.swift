@@ -64,7 +64,6 @@ extension DeviceSyncEngine {
     }
 }
 
-#if DEBUG
 enum UsageDecisionOperation: Sendable {
     case legacyRoot(workspace: UUID, producer: UUID, name: String, timeZone: String)
     case writerRoot(writer: String)
@@ -118,17 +117,16 @@ extension DeviceSyncEngine {
     private func usageDecisionMember(writing: Bool, allowPaused: Bool = false) async throws -> Context {
         let current = try await member(writing: writing)
         try syncRequire(legacyUsageEnabled && (allowPaused || !usageAuthorityReadsPaused), "usage_decision_disabled")
-        try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1" &&
-                        current.pin?.latest?.devices[current.device]?.kind == .full, "usage_decision_requires_loopback_full")
+        try syncRequire(current.pin?.latest?.devices[current.device]?.kind == .full, "usage_decision_requires_full")
         return current
     }
 
-    func debugUsageDecisions(now: Int64) async throws -> SyncUsageSummary.ResolvedInput {
+    func usageDecisions(now: Int64) async throws -> SyncUsageSummary.ResolvedInput {
         let current = try await usageDecisionMember(writing: false)
         return try await usageDecisionState(current, now: now).resolved
     }
 
-    func debugPrepareUsageDecision(_ operation: UsageDecisionOperation, now: Int64) async throws -> UsageDecisionPlan {
+    func prepareUsageDecision(_ operation: UsageDecisionOperation, now: Int64) async throws -> UsageDecisionPlan {
         try await exclusive(reportFailures: false) {
             _ = try await usageDecisionMember(writing: !operation.isWithdrawal, allowPaused: operation.isWithdrawal)
             if !operation.isWithdrawal { try await catchUp() }
@@ -138,7 +136,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func debugResumeUsageWithdrawals(now: Int64) async throws {
+    func resumeUsageWithdrawals(now: Int64) async throws {
         let current = try await exclusive(reportFailures: false) {
             _ = try await usageDecisionMember(writing: true)
             try await catchUp()
@@ -154,12 +152,12 @@ extension DeviceSyncEngine {
                   state.resolved.subjects.grants[subject]?.verifiedWithdrawals.isEmpty == true else { continue }
             let plan = try Self.usageDecisionPlan(.withdraw(subject: subject), current: current, state: state,
                                                   now: now, operationID: operation)
-            _ = try await debugCommitUsageDecision(plan)
+            _ = try await commitUsageDecision(plan)
         }
     }
 
     @discardableResult
-    func debugCommitUsageDecision(_ plan: UsageDecisionPlan, beforeSigning: () async throws -> Void = {}) async throws -> String {
+    func commitUsageDecision(_ plan: UsageDecisionPlan, beforeSigning: () async throws -> Void = {}) async throws -> String {
         if case .withdraw = plan.operation {
             try syncRequire(legacyUsageEnabled, "usage_decision_disabled")
             guard let workspace = plan.confirmation["workspace"]?.text, let device = plan.confirmation["operator"]?.text else {
@@ -406,4 +404,3 @@ extension DeviceSyncEngine {
         ]).setting("marker_head", marker["head"]).setting("marker_hash", marker["hash"])
     }
 }
-#endif

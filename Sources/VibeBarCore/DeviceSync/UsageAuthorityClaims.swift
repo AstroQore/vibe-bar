@@ -1,6 +1,5 @@
 import Foundation
 
-#if DEBUG
 /// Signed micro-USD changes from the predecessor to the proposed result.
 /// The caller calculates these against the pinned snapshot before asking for consent.
 struct UsageAuthorityPriceDifference: Sendable {
@@ -25,6 +24,11 @@ struct UsageAuthorityClaimPlan: Sendable {
     let inputs: [SyncUsageSummary.InputHead]
     let requiredInputs: [SyncUsageSummary.InputHead]
     let priceChange: PriceChange?
+    var requiresPriceConfirmation: Bool {
+        guard let priceChange, predecessor?.owner != key.device else { return false }
+        guard let report = priceChange.difference?.comparison else { return true }
+        return report.requiresTakeoverConfirmation
+    }
     fileprivate let pricing: UsageSummaryInput.Pricing
     fileprivate let priceGeneration: UInt64?
     fileprivate let mark: SyncStore.UsageSummaryReadMark
@@ -55,19 +59,7 @@ struct UsageAuthorityInputConflict: Error, Equatable, Sendable {
     let collection = SyncCollection.usage
 }
 
-struct UsageRefreshPricePreview: Sendable {
-    let key: UsageProjectorRunKey
-    let manifest: String
-    let proposed: UsageSummaryInput.Pricing
-    let difference: UsageAuthorityPriceDifference
-    let generation: UInt64
-    let mark: SyncStore.UsageSummaryReadMark
-    let local: UsageAuthorityLocalEvidence
-    let hour: Int64
-}
-
 enum UsageAuthorityClaimDecision: Sendable {
-    case confirmRefreshPrice(UsageRefreshPricePreview)
     case ready(UsageAuthorityClaimPlan)
     case alreadyProjector(UsageProjectorRunKey)
     case confirmPrice(UsageAuthorityClaimPlan)
@@ -91,9 +83,9 @@ enum UsageAuthorityClaimStatus: Equatable, Sendable {
 }
 
 extension DeviceSyncEngine {
-    /// Preparation is an explicit debug action, and pins evidence without
+    /// Preparation is an local preview, and pins evidence without
     /// adopting a new result. A preview alone never creates a claim.
-    func debugPrepareUsageClaim(
+    func prepareUsageClaim(
         now: Int64, pricing: UsageSummaryInput.Pricing? = nil,
         priceDifference: (UsageAuthoritySnapshot, SyncUsageSummary.PublishedResult) async throws -> UsageAuthorityPriceDifference? = { _, _ in nil }
     ) async throws
@@ -166,17 +158,6 @@ extension DeviceSyncEngine {
         }
         if let parent, parent.publisher == current.device {
             let key = UsageProjectorRunKey(workspace: current.workspace, device: current.device, claimDigest: parent.digest)
-            if let generation = priceGeneration, let accepted = snapshot.lastAccepted,
-               accepted.manifest.claim == parent.digest,
-               accepted.manifest.pricingRevision != pricing.revision || accepted.manifest.pricingDigest != pricing.digest {
-                if let owner = unreadyPriceOwner() { return .waitingForPriceInput(owner: owner.id) }
-                guard let difference = try await priceDifference(snapshot, accepted) else {
-                    throw SyncProtocolError("usage_publication_confirmation_required")
-                }
-                return .confirmRefreshPrice(.init(key: key, manifest: accepted.manifest.digest, proposed: pricing,
-                    difference: difference, generation: generation, mark: snapshot.mark,
-                    local: snapshot.localEvidence, hour: now / 3600))
-            }
             return .alreadyProjector(key)
         }
         let candidate = try await snapshot.facts.usageSummaryCandidate(viewer: SyncViewer(engine: self), authority: authority)
@@ -277,7 +258,7 @@ extension DeviceSyncEngine {
                 missingParents: missing.sorted(), finalResultsUnverifiableThrough: lostThrough,
                 regenerableOwners: snapshot.inputs.map(\.owner)))
         }
-        if priceChange != nil { return .confirmPrice(plan) }
+        if plan.requiresPriceConfirmation { return .confirmPrice(plan) }
         return .ready(plan)
     }
 
@@ -349,7 +330,7 @@ extension DeviceSyncEngine {
 
     /// The only claim write entry. Re-drain before building the envelope;
     /// bind the confirmation to the same evidence immediately before signing.
-    func debugCommitUsageClaim(_ plan: UsageAuthorityClaimPlan, confirmPrice: Bool = false, confirmRestart: Bool = false,
+    func commitUsageClaim(_ plan: UsageAuthorityClaimPlan, confirmPrice: Bool = false, confirmRestart: Bool = false,
                                confirmLoss: Bool = false,
                                currentPricing: @escaping @Sendable () throws -> UsageSummaryInput.Pricing = {
                                    try UsageAuthorityPricing.current()
@@ -358,7 +339,7 @@ extension DeviceSyncEngine {
                                beforeSigning: @escaping @Sendable () async throws -> Void = {},
                                afterPreviewCheck: @escaping @Sendable () async throws -> Void = {}) async throws -> UsageProjectorRunKey {
         try await exclusive(reportFailures: false) {
-            try syncRequire((plan.priceChange == nil || (confirmPrice && plan.priceChange?.difference != nil))
+            try syncRequire((!plan.requiresPriceConfirmation || (confirmPrice && plan.priceChange?.difference != nil))
                 && (plan.claim.reason != "restart" || confirmRestart)
                 && (plan.claim.reason != "takeover" || plan.predecessor != nil || confirmLoss),
                             "usage_claim_confirmation")
@@ -416,7 +397,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func debugUsageClaimStatus(_ key: UsageProjectorRunKey) async throws -> UsageAuthorityClaimStatus {
+    func usageClaimStatus(_ key: UsageProjectorRunKey) async throws -> UsageAuthorityClaimStatus {
         try await exclusive(reportFailures: false) {
             let current = try await usageClaimMember(writing: false)
             guard current.workspace == key.workspace, current.device == key.device,
@@ -435,7 +416,7 @@ extension DeviceSyncEngine {
     /// Call inside an exclusive write operation, immediately before signing
     /// projector output. A competing claim can depose this run without
     /// invalidating its historical records.
-    func debugAuthorizeUsageProjector(_ key: UsageProjectorRunKey) async throws {
+    func authorizeUsageProjector(_ key: UsageProjectorRunKey) async throws {
         let current = try await usageClaimMember(writing: true)
         try syncRequire(current.workspace == key.workspace && current.device == key.device, "usage_claim_changed")
         let controls = try await visibleUsageClaimControls(current)
@@ -446,7 +427,7 @@ extension DeviceSyncEngine {
 
     /// D can retire local bookkeeping after a different, selected claim has
     /// a locally accepted result. Merely observing a new claim is too early.
-    func debugCanRetireUsageRun(_ key: UsageProjectorRunKey) async throws -> Bool {
+    func canRetireUsageRun(_ key: UsageProjectorRunKey) async throws -> Bool {
         try await exclusive(reportFailures: false) {
             let current = try await usageClaimMember(writing: false)
             guard current.workspace == key.workspace, current.device == key.device else { return false }
@@ -460,8 +441,7 @@ extension DeviceSyncEngine {
 
     private func usageClaimMember(writing: Bool) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1"
-            && !usageAuthorityReadsPaused, "usage_claim_requires_loopback")
+        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "usage_claim_disabled")
         try Self.requireFull(current)
         try syncRequire(current.pin?.latest?.devices[current.device]?.kind == .full, "unauthorized_signer")
         return current
@@ -515,4 +495,3 @@ extension SyncStore {
             && (metadata("usage_summary_adopted")?.text == plan.key.workspace) == plan.previouslyAdopted
     }
 }
-#endif

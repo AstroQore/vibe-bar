@@ -15,7 +15,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await enable(f)
         try await f.publisher.publish()
         let seconds = Int64(now.timeIntervalSince1970)
-        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.engine.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: seconds)
         await f.transport.inject(.storagePressure(after: 0))
         try await f.publisher.publish()
@@ -161,7 +161,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await enable(f, partBudget: 900, batchBudget: 2300)
         try await interruptLegacyBatch(f)
         let seconds = Int64(now.timeIntervalSince1970)
-        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.engine.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: seconds)
         let previous = try await f.engine.usagePublicationState()
         XCTAssertFalse(previous.complete, label)
@@ -265,7 +265,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await seed(f.remote, sequence: 1, count: 8)
         try await enable(f)
         try await f.publisher.publish()
-        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.engine.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
         await f.transport.inject(.storagePressure(after: 0, count: refusals))
         // Keep native pricing unready until every injected refusal has
@@ -334,7 +334,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await seed(f.remote, sequence: 1, count: 8)
         try await enable(f, partBudget: 900, batchBudget: 2300)
         try await interruptLegacyBatch(f)
-        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.engine.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
         await f.transport.inject(.storagePressure(after: 0, count: 2))
         try await ingestLocal(f, input: 194, revision: 1)
@@ -365,7 +365,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
                 boundTo: writer.binding, expectedHead: head, complete: false)
             XCTFail("Expected 507 before constructing the repair marker")
         } catch SyncRelayError.storagePressure {}
-        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.engine.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
         let before = await f.transport.usageEnvelopes
         let marker = coverage.setting("state", .string("catching_up"))
@@ -423,7 +423,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         ]))
         let before = await f.transport.usageEnvelopes
         await f.transport.refuseNextUsageAfter {
-            try await peer.debugShareLegacyHistory(workspace: self.remoteWorkspace, producer: self.producer,
+            try await peer.shareLegacyHistory(workspace: self.remoteWorkspace, producer: self.producer,
                 name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(self.now.timeIntervalSince1970))
         }
         do {
@@ -450,7 +450,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let writer = try await f.engine.legacyForwardingWriter(now: Int64(now.timeIntervalSince1970))
         try await f.engine.submitLegacyUsage([.init(identifier: id, payload: payload)], boundTo: writer.binding,
                                              expectedHead: try XCTUnwrap(writer.head), complete: false)
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
                                                       name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         let before = await f.transport.usageEnvelopes
         do {
@@ -535,7 +535,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await enable(f, partBudget: 900, batchBudget: 2300)
         try await interruptLegacyBatch(f)
         _ = try await f.engine.usagePublicationState()
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         let before = await f.transport.usageEnvelopes
         try await f.publisher.publish()
@@ -555,14 +555,14 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let batch = try Self.body(workspace: otherWorkspace, producer: producer, sequence: 1)
         _ = try await f.remote.importBatch(batch, sequence: 1, receivedAt: now)
         try await enable(f)
-        try await f.publisher.debugShareLegacyHistory(workspace: otherWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: otherWorkspace, producer: producer,
             name: "Other workspace", timeZone: "UTC", enabled: true)
         try await f.publisher.publish()
         let before = try await f.records()
         XCTAssertEqual(Set(before.compactMap(UsageSummaryInput.legacyHour).map(\.subject)), [first, second])
         XCTAssertEqual(Set(before.compactMap(UsageSummaryInput.coverage).map(\.subject)), [first, second])
 
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         try await f.publisher.publish()
         let after = try await f.records()
@@ -673,7 +673,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await enable(f, partBudget: 900, batchBudget: 2300)
         try await interruptLegacyBatch(f)
         _ = try await f.engine.usagePublicationState()
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         try await restoreSharing(f)
         try await f.publisher.publish()
@@ -739,7 +739,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         _ = try await f.remote.importBatch(second, sequence: 2, receivedAt: now)
         let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { clock.read() })
         try await publisher.debugConfigureLegacyForwarding(ledger: f.remote)
-        try await publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: true)
         try await publisher.publish()
         let first = try await f.parts()
@@ -757,7 +757,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let clock = TestClock(before)
         let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { clock.read() })
         try await publisher.debugConfigureLegacyForwarding(ledger: f.remote)
-        try await publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: true)
         try await publisher.publish()
         let earlier = try await f.parts()
@@ -866,7 +866,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         }
         try await f.publisher.debugConfigureLegacyForwarding(ledger: f.remote)
         for (index, id) in producers.enumerated() {
-            try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: id,
+            try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: id,
                 name: "Synthetic Linux \(index)", timeZone: "UTC", enabled: true)
         }
         let clock = ContinuousClock()
@@ -1268,7 +1268,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         try await seed(f.remote, sequence: 1)
         try await enable(f)
         try await f.publisher.publish()
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
                                                      name: "Synthetic Linux", timeZone: "UTC", enabled: false)
         try await f.publisher.publish()
         let withdrawn = try await f.coverage()
@@ -1398,14 +1398,14 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let subject = UsageSummaryInput.subjectID(workspace: remoteWorkspace.uuidString.lowercased(),
                                                   producer: producer.uuidString.lowercased())
         let withdrawal = try XCTUnwrap(controls.grants[subject]?.verifiedWithdrawals.sorted().first)
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
             name: "Synthetic Linux", timeZone: "UTC", enabled: true, restoring: withdrawal)
     }
 
     private func enable(_ f: Fixture, partBudget: Int = SyncUsagePublisher.partBudget,
                         batchBudget: Int = SyncUsagePublisher.batchBudget) async throws {
         try await f.publisher.debugConfigureLegacyForwarding(ledger: f.remote, partBudget: partBudget, batchBudget: batchBudget)
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+        try await f.publisher.shareLegacyHistory(workspace: remoteWorkspace, producer: producer,
                                                      name: "Synthetic Linux", timeZone: "UTC", enabled: true)
     }
 
@@ -1416,7 +1416,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         _ = try await ledger.importBatch(batch, sequence: Int64(sequence), receivedAt: now)
     }
 
-    private static func body(workspace: UUID, producer: UUID, sequence: Int, tool: String = "codex", hour: String = "06",
+    static func body(workspace: UUID, producer: UUID, sequence: Int, tool: String = "codex", hour: String = "06",
                              input: Int64 = 13, count: Int = 1, eventOffset: Int = 0, totalOnly: Int64? = nil,
                              minute: String = "00") throws -> RemoteIngestPayload {
         let instant = "2026-08-03T\(hour):\(minute):00Z"

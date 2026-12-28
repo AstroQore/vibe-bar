@@ -1,6 +1,5 @@
 import Foundation
 
-#if DEBUG
 enum UsageAuthorityPriceHistory {
     private struct Entry: Codable {
         let digest: String
@@ -86,6 +85,12 @@ struct UsageAuthorityPriceComparison: Sendable {
     let lastDay: String?
     let missingOldTable: Bool
 
+    // A verified counterfactual isolates repricing from new facts. If
+    // the old table is unavailable, disclose only the observed delta.
+    var requiresTakeoverConfirmation: Bool {
+        previousMicros != proposedMicros && priceEffect != 0
+    }
+
     private static func total(_ values: [Int64]) throws -> Int64 {
         try values.reduce(0) { total, value in
             let (next, overflow) = total.addingReportingOverflow(value)
@@ -163,4 +168,3 @@ struct UsageAuthorityPriceComparison: Sendable {
                      deduplicationAndAttribution: 0, comparison: comparison)
     }
 }
-#endif

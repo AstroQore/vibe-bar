@@ -1,3 +1,4 @@
+import Synchronization
 import Foundation
 import SQLite3
 import XCTest
@@ -47,10 +48,10 @@ final class UsagePublicationTransportTests: XCTestCase {
         let draft = try await engine.prepareBootstrap()
         try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
         try await engine.debugEnableLegacyUsage()
-        guard case let .ready(claim) = try await engine.debugPrepareUsageClaim(now: now) else {
+        guard case let .ready(claim) = try await engine.prepareUsageClaim(now: now) else {
             return XCTFail("Expected an initial claim")
         }
-        let key = try await engine.debugCommitUsageClaim(claim)
+        let key = try await engine.commitUsageClaim(claim)
         let usageScope = SyncScope(workspace: key.workspace, collection: SyncCollection.usage, owner: key.device)
         var inputs: [SyncHead] = []
         if fault == .network {
@@ -58,12 +59,12 @@ final class UsagePublicationTransportTests: XCTestCase {
             let native = try await engine.store.head(usageScope, phase: .writer)
             inputs = [try XCTUnwrap(native)]
         }
-        let mirror = try await engine.debugRebuildUsagePublicationOwnerMirror(key)
+        let mirror = try await engine.rebuildUsagePublicationOwnerMirror(key)
         let plan = try makePlan(key, mirror: mirror, inputs: inputs)
         XCTAssertTrue(mirror.records.isEmpty)
         try await engine.store.installUsagePublicationPlan(plan, fingerprints: .init(
             targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: [:]))
-        let prepare = try await engine.debugStepUsagePublication(key)
+        let prepare = try await engine.stepUsagePublication(key)
         XCTAssertEqual(prepare, .prepareRecords)
 
         let context = try await engine.member()
@@ -81,7 +82,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         if fault == .storage { try constrainRelay(root, workspace: context.workspace, stopped: true) }
         await transport.arm(fault, competitor: competitor)
         do {
-            let action = try await engine.debugStepUsagePublication(key)
+            let action = try await engine.stepUsagePublication(key)
             XCTAssertEqual(fault, .duplicate)
             XCTAssertEqual(action, .writeRecords)
         } catch SyncRelayError.storagePressure {
@@ -115,7 +116,7 @@ final class UsagePublicationTransportTests: XCTestCase {
 
         let restarted = makeEngine(directory, vault: vault, transport: transport)
         try await restarted.debugEnableLegacyUsage()
-        let selected = try await restarted.debugStepUsagePublication(key, execute: false)
+        let selected = try await restarted.stepUsagePublication(key, execute: false)
         var reference = Model.State()
         let events: [Model.Event] = [.plan, .advance, .prepareBatch, .persistSigned, .markAttempted, modelEvent]
             + (fault == .duplicate ? [.ack] : []) + [.crash, .restart, .pull]
@@ -130,7 +131,7 @@ final class UsagePublicationTransportTests: XCTestCase {
 
         if fault == .storage || fault == .conflict {
             if fault == .conflict {
-                let action = try await restarted.debugStepUsagePublication(key)
+                let action = try await restarted.stepUsagePublication(key)
                 XCTAssertEqual(action, .retire)
             }
             try await restarted.submit(collection: SyncCollection.usage, changes: [nativeUsage()])
@@ -154,7 +155,7 @@ final class UsagePublicationTransportTests: XCTestCase {
                 await restarted.stop()
                 let replacement = makeEngine(directory, vault: vault, transport: transport)
                 try await replacement.debugEnableLegacyUsage()
-                let recovered = try await replacement.debugRebuildUsagePublicationOwnerMirror(key)
+                let recovered = try await replacement.rebuildUsagePublicationOwnerMirror(key)
                 XCTAssertEqual(recovered.verifiedHead, base + 1)
                 XCTAssertEqual(recovered.records.map(\.id), [try XCTUnwrap(dayPayload("2026-01-02")["id"]?.text)])
                 let input = try await replacement.store.head(usageScope, phase: .visible)
@@ -175,7 +176,7 @@ final class UsagePublicationTransportTests: XCTestCase {
                     WHEN NEW.category='receipt' BEGIN SELECT RAISE(ABORT, 'fixture'); END;
                     """)
                 do {
-                    try await restarted.debugStepUsagePublication(key)
+                    try await restarted.stepUsagePublication(key)
                     XCTFail("A failed receipt insert must roll back acknowledgement")
                 } catch let error as SyncStoreError {
                     guard case .sqlite = error else { throw error }
@@ -187,7 +188,7 @@ final class UsagePublicationTransportTests: XCTestCase {
                 try db.exec("DROP TRIGGER fail_receipt")
             }
             if selected == .settleAndMayRetry {
-                let action = try await restarted.debugStepUsagePublication(key)
+                let action = try await restarted.stepUsagePublication(key)
                 XCTAssertEqual(action, .settleAndMayRetry)
             }
             let receipt = try await restarted.store.usagePublicationReceipt(for: plan.key, batch: 0)
@@ -198,13 +199,13 @@ final class UsagePublicationTransportTests: XCTestCase {
             XCTAssertTrue(pending.isEmpty)
             let sent = await transport.sent
             XCTAssertEqual(sent, fault == .loseReceipt ? [initialBody] : [initialBody, initialBody])
-            let advance = try await restarted.debugStepUsagePublication(key)
+            let advance = try await restarted.stepUsagePublication(key)
             XCTAssertEqual(advance, .advanceConfirmed)
-            let manifest = try await restarted.debugStepUsagePublication(key)
+            let manifest = try await restarted.stepUsagePublication(key)
             XCTAssertEqual(manifest, .verifyTargetAndWriteManifest)
-            let advanceManifest = try await restarted.debugStepUsagePublication(key)
+            let advanceManifest = try await restarted.stepUsagePublication(key)
             XCTAssertEqual(advanceManifest, .advanceConfirmed)
-            let next = try await restarted.debugStepUsagePublication(key)
+            let next = try await restarted.stepUsagePublication(key)
             XCTAssertEqual(next, .verifyAdoption)
             let accepted = try await restarted.store.acceptedUsageSummary(workspace: key.workspace)
             XCTAssertNil(accepted)
@@ -234,26 +235,26 @@ final class UsagePublicationTransportTests: XCTestCase {
         let check = try await source.join(code: code, name: "Source fixture")
         _ = try await publisher.approvePairing(code: code, matchingCheck: check)
         try await source.completeJoin()
-        guard case let .ready(claim) = try await publisher.debugPrepareUsageClaim(now: now) else {
+        guard case let .ready(claim) = try await publisher.prepareUsageClaim(now: now) else {
             return XCTFail("Expected an initial claim")
         }
-        let key = try await publisher.debugCommitUsageClaim(claim)
+        let key = try await publisher.commitUsageClaim(claim)
         try await source.submit(collection: SyncCollection.usage, changes: [nativeUsage()], reset: true)
         let sourceContext = try await source.member()
         let scope = SyncScope(workspace: key.workspace, collection: SyncCollection.usage, owner: sourceContext.device)
         let initial = try await source.store.head(scope, phase: .writer)
         let input = try XCTUnwrap(initial)
-        let mirror = try await publisher.debugRebuildUsagePublicationOwnerMirror(key)
+        let mirror = try await publisher.rebuildUsagePublicationOwnerMirror(key)
         let plan = try makePlan(key, mirror: mirror, inputs: [input])
         try await publisher.store.installUsagePublicationPlan(plan, fingerprints: .init(
             targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: [:]))
         for expected in [UsagePublicationAction.prepareRecords, .writeRecords, .advanceConfirmed] {
-            let action = try await publisher.debugStepUsagePublication(key)
+            let action = try await publisher.stepUsagePublication(key)
             XCTAssertEqual(action, expected)
         }
         await transport.arm(.network, competitor: nil)
         do {
-            try await publisher.debugStepUsagePublication(key)
+            try await publisher.stepUsagePublication(key)
             XCTFail("Expected the manifest request to fail")
         } catch SyncRelayError.unavailable {}
         let pending = try await publisher.store.pending(SyncCollection.usageSummary).first
@@ -261,7 +262,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         let before = try await publisher.store.summaryRetryWitness(workspace: key.workspace, owner: key.device)
         try await source.submit(collection: SyncCollection.usage, changes: [], reset: true)
         try await publisher.revoke(device: sourceContext.device)
-        let action = try await publisher.debugStepUsagePublication(key, execute: false)
+        let action = try await publisher.stepUsagePublication(key, execute: false)
         XCTAssertEqual(action, .settleAndMayRetry)
         let after = try await publisher.store.summaryRetryWitness(workspace: key.workspace, owner: key.device)
         XCTAssertNotEqual(after, before)
@@ -274,7 +275,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         XCTAssertEqual(restored?.manifest, plan.manifest)
         XCTAssertEqual(restored?.evidence.inputBases, [sourceContext.device: input.base])
         do {
-            try await publisher.debugStepUsagePublication(key)
+            try await publisher.stepUsagePublication(key)
         } catch SyncRelayError.rosterConflict {
             // The Relay can refuse an old generation. Its response cannot
             // settle the earlier uncertain attempt.
@@ -300,7 +301,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         if loseManifestReceipt {
             await f.transport.arm(.loseReceipt, competitor: nil)
             do {
-                try await f.engine.debugStepUsagePublication(f.key)
+                try await f.engine.stepUsagePublication(f.key)
                 XCTFail("Expected the manifest receipt to be lost")
             } catch is CancellationError {}
         } else {
@@ -341,7 +342,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         await f.transport.arm(.storage, competitor: nil)
         let restarted = try await restart(f)
         do {
-            try await restarted.debugStepUsagePublication(f.key)
+            try await restarted.stepUsagePublication(f.key)
             XCTFail("Expected the first transport to receive a real 507")
         } catch SyncRelayError.storagePressure {}
         let sent = await f.transport.sent
@@ -543,7 +544,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         let claim = try SyncUsageSummary.Claim(initial, owner: owner)
         let restart = try SyncUsageSummary.Claim(initial.setting("reason", .string("restart"))
             .setting("predecessor_manifest", .string(UPF.claimA)), owner: owner)
-        let mirror = try await f.engine.debugRebuildUsagePublicationOwnerMirror(f.key)
+        let mirror = try await f.engine.rebuildUsagePublicationOwnerMirror(f.key)
         let checkpointPlan = try makePlan(.init(workspace: f.key.workspace, device: owner, claimDigest: restart.digest), mirror: mirror)
         let missingCheckpoint = UsagePublicationReplayEvidence(
             authority: .init(chain: [restart], validClaims: [:], checkpoints: [:], orphaned: []),
@@ -588,10 +589,10 @@ final class UsagePublicationTransportTests: XCTestCase {
             let draft = try await engine.prepareBootstrap()
             try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
             try await engine.debugEnableLegacyUsage()
-            guard case let .ready(claim) = try await engine.debugPrepareUsageClaim(now: now) else {
+            guard case let .ready(claim) = try await engine.prepareUsageClaim(now: now) else {
                 throw SyncProtocolError("fixture_initial_claim")
             }
-            let key = try await engine.debugCommitUsageClaim(claim)
+            let key = try await engine.commitUsageClaim(claim)
             var inputs: [SyncHead] = []
             if withUsage {
                 try await engine.submit(collection: SyncCollection.usage, changes: [nativeUsage()])
@@ -599,7 +600,7 @@ final class UsagePublicationTransportTests: XCTestCase {
                                                             owner: key.device), phase: .writer)
                 inputs = [try XCTUnwrap(head)]
             }
-            let mirror = try await engine.debugRebuildUsagePublicationOwnerMirror(key)
+            let mirror = try await engine.rebuildUsagePublicationOwnerMirror(key)
             let subject = UsageSummaryInput.subjectID(workspace: key.workspace, producer: UPF.producer)
             let plan = try makePlan(key, mirror: mirror, inputs: inputs, consentGenerations: grant ? [subject: UPF.claimA] : [:])
             try await install(plan, on: engine)
@@ -625,7 +626,7 @@ final class UsagePublicationTransportTests: XCTestCase {
 
     private func step(_ expected: UsagePublicationAction, _ engine: DeviceSyncEngine, _ key: UsageProjectorRunKey,
                       file: StaticString = #filePath, line: UInt = #line) async throws {
-        let action = try await engine.debugStepUsagePublication(key)
+        let action = try await engine.stepUsagePublication(key)
         XCTAssertEqual(action, expected, file: file, line: line)
     }
 
@@ -797,28 +798,64 @@ extension UsagePublicationTransportTests {
         let draft = try await engine.prepareBootstrap()
         try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
         try await engine.debugEnableLegacyUsage()
-        guard case let .ready(claim) = try await engine.debugPrepareUsageClaim(now: now) else {
+        guard case let .ready(claim) = try await engine.prepareUsageClaim(now: now) else {
             return XCTFail("Expected first claim")
         }
-        let key = try await engine.debugCommitUsageClaim(claim)
-        let mirror = try await engine.debugRebuildUsagePublicationOwnerMirror(key)
+        let key = try await engine.commitUsageClaim(claim)
+        let mirror = try await engine.rebuildUsagePublicationOwnerMirror(key)
         let plan = try makePlan(key, mirror: mirror)
         try await engine.store.installUsagePublicationPlan(plan, fingerprints: .init(
             targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: [:]))
-        let written = try await engine.debugPublishUsage(key, now: now, steps: 3)
+        let written = try await engine.publishUsage(key, now: now, steps: 3)
         XCTAssertEqual(written, .advanceConfirmed)
         try constrainRelay(root, workspace: key.workspace, stopped: true)
-        let paused = try await engine.debugPublishUsage(key, now: now)
+        let paused = try await engine.publishUsage(key, now: now)
         XCTAssertEqual(paused, .waitForStorageResume)
         let refused = try await engine.store.usagePublicationStorageStop(for: plan.key)
         let stop = try XCTUnwrap(refused)
         XCTAssertEqual(stop.operation, .manifest)
         try constrainRelay(root, workspace: key.workspace, stopped: false)
-        let stillPaused = try await engine.debugPublishUsage(key, now: now + 1)
+        let stillPaused = try await engine.publishUsage(key, now: now + 1)
         XCTAssertEqual(stillPaused, .waitForStorageResume)
-        let resumed = try await engine.debugPublishUsage(key, now: now + 2, resume: stop)
+        let resumed = try await engine.publishUsage(key, now: now + 2, resume: stop)
         XCTAssertEqual(resumed, .reclaimAdopted)
         let accepted = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
         XCTAssertEqual(accepted?.manifest.digest, plan.manifestDigest)
+    }
+}
+
+extension UsagePublicationTransportTests {
+    func testSharedUsageAutomaticRecoveryAfterStoragePressure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill(); try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("publisher")
+        let engine = makeEngine(home, vault: DeviceSyncTestVault(), transport: FaultTransport())
+        let draft = try await engine.prepareBootstrap()
+        try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        try await engine.setSummaryEnabled(true, availability: .testing)
+        let (workspace, _) = try await engine.summaryIdentity()
+        let ledger = try UsageEventLedger(url: home.appendingPathComponent("local.sqlite3"))
+        let clock = Mutex(Date(timeIntervalSince1970: Double(now)))
+        let service = try XCTUnwrap(DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path,
+            availability: .testing, clock: { clock.withLock { $0 } }).summary)
+        try constrainRelay(root, workspace: workspace, stopped: true)
+        let first = await service.enable()
+        XCTAssertEqual(first, .failed("storage_pressure"))
+        let blocked = await service.state
+        XCTAssertEqual(blocked.notice?.action, .retry)
+        XCTAssertEqual(blocked.nextRetry, clock.withLock { $0.addingTimeInterval(30) })
+        try constrainRelay(root, workspace: workspace, stopped: false)
+        clock.withLock { $0.addTimeInterval(31) }
+        await service.signal()
+        for _ in 0..<100 {
+            if await service.state.generatedAt != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let recovered = await service.state
+        XCTAssertNotNil(recovered.generatedAt)
+        XCTAssertNil(recovered.nextRetry)
+        await service.suspend()
     }
 }

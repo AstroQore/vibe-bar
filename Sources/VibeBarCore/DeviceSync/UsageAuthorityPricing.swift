@@ -1,6 +1,5 @@
 import Foundation
 
-#if DEBUG
 enum UsageAuthorityPricing {
     static func current() throws -> UsageSummaryInput.Pricing {
         try snapshot().pricing
@@ -55,4 +54,3 @@ enum UsageAuthorityPricing {
         return .init(revision: revision, digest: digest)
     }
 }
-#endif

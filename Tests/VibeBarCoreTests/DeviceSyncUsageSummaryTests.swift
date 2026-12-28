@@ -1603,7 +1603,8 @@ private extension DeviceSyncEngine {
         guard let context, context.configuration.origin.url.host == "127.0.0.1" else {
             throw SyncProtocolError("fixture_requires_loopback")
         }
-        legacyUsageDebugScope = (context.workspace, context.device)
+        usageAvailability = .testing
+        usageSummaryScope = (context.workspace, context.device)
     }
 }
 
@@ -1663,7 +1664,7 @@ extension DeviceSyncUsageSummaryTests {
         let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
         let claim = try fixture("usage_summary_authority")
         let key = try UsageProjectorRunKey(workspace: workspace, device: owner, claimDigest: SyncUsageSummary.Claim(claim).digest)
-        let disabled = try await engine.debugPublishUsage(key, now: 1)
+        let disabled = try await engine.publishUsage(key, now: 1)
         XCTAssertEqual(disabled, .suspend)
         let batch = try parts("usage", number: 1, payloads: [costDay, XCTUnwrap(SyncCostAuthority.coverage.payload)], pin: pin, identity: identity)
         try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }

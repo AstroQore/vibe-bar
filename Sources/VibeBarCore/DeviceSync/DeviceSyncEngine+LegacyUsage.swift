@@ -140,8 +140,7 @@ extension DeviceSyncEngine {
 
     private func legacyForwardingMember(writing: Bool = true) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused && allowLoopback &&
-            current.configuration.origin.url.host == "127.0.0.1", "legacy_forwarding_disabled")
+        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "legacy_forwarding_disabled")
         try Self.requireFull(current)
         return current
     }
@@ -166,25 +165,28 @@ extension DeviceSyncEngine {
 
 #if DEBUG
     func debugEnableLegacyUsage() async throws {
+        usageAvailability = .testing
         let current = try await member()
         try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1",
                         "legacy_forwarding_requires_loopback")
         try Self.requireFull(current)
-        legacyUsageDebugScope = (current.workspace, current.device)
+        usageSummaryScope = (current.workspace, current.device)
         usageAuthorityReadsPaused = false
         do { try await ensureCurrentCollections() }
         catch {
-            legacyUsageDebugScope = nil
+            usageSummaryScope = nil
             throw error
         }
     }
 
-    func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
+#endif
+    func shareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
                                  enabled: Bool, now: Int64, restoring withdrawal: String? = nil) async throws {
         _ = try await legacyForwardingMember()
         try await pull()
         let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(), producer: producer.uuidString.lowercased())
         let selected = try await legacyForwardingControls(now: now).subjects[subject]
+        if enabled, let selected, selected.importer != context?.device { throw SyncProtocolError("usage_other_importer") }
         if selected?.sharing == enabled || (selected == nil && !enabled) { return }
         let operation: UsageDecisionOperation
         if let selected {
@@ -197,9 +199,7 @@ extension DeviceSyncEngine {
         } else {
             operation = .legacyRoot(workspace: workspace, producer: producer, name: name, timeZone: timeZone)
         }
-        let plan = try await debugPrepareUsageDecision(operation, now: now)
-        _ = try await debugCommitUsageDecision(plan)
+        let plan = try await prepareUsageDecision(operation, now: now)
+        _ = try await commitUsageDecision(plan)
     }
-#endif
-
 }

@@ -186,6 +186,7 @@ public enum DeviceSyncCreatedOutcome: Sendable, Equatable {
 }
 
 public struct DeviceSyncPresentation: Sendable, Equatable {
+    public var sharedUsage: SharedUsageState = .unavailable
     public var status: SyncDeviceSnapshot
     /// A creation this Mac stored and is still finishing.
     public var finishing: DeviceSyncFinishingGroup?

@@ -1,15 +1,14 @@
 import Foundation
 
-#if DEBUG
 extension UsageProjectorRunKey {
     var seedKey: String { "usage_seed/\(workspace)/\(device)/\(claimDigest)" }
 }
 
 extension DeviceSyncEngine {
-    /// Explicit loopback pump. A call may finish one publication, never
+    /// Bounded publication pump. A call may finish one publication, never
     /// implicitly start the next. A bounded caller can simulate process loss.
-    func debugPublishUsage(_ key: UsageProjectorRunKey, now: Int64, steps: Int = 256,
-                           refresh: Bool = false, confirmedPrice: UsageRefreshPricePreview? = nil,
+    func publishUsage(_ key: UsageProjectorRunKey, now: Int64, steps: Int = 256,
+                           refresh: Bool = false,
                            resume: UsagePublicationStorageStop? = nil) async throws
         -> UsagePublicationAction {
         guard legacyUsageEnabled, context?.workspace == key.workspace, context?.device == key.device else { return .suspend }
@@ -20,7 +19,7 @@ extension DeviceSyncEngine {
         for _ in 0..<max(0, steps) {
             try Task.checkCancellation()
             let action: UsagePublicationAction
-            do { action = try await debugStepUsagePublication(key) }
+            do { action = try await stepUsagePublication(key) }
             catch SyncRelayError.storagePressure {
                 guard try await store.usagePublicationStorageStop(for: .init(run: key)) != nil else {
                     throw SyncRelayError.storagePressure
@@ -31,10 +30,10 @@ extension DeviceSyncEngine {
             switch action {
             case .createPlan, .reclaimAdopted, .reconcileRetired:
                 guard action == .createPlan || start else { return action }
-                let mirror = try await debugRebuildUsagePublicationOwnerMirror(key)
-                if let writer = try await prepareProjection(key, now: now, mirror: mirror, confirmedPrice: confirmedPrice) {
-                    let plan = try await debugPrepareUsageDecision(.writerRoot(writer: writer), now: now)
-                    _ = try await debugCommitUsageDecision(plan)
+                let mirror = try await rebuildUsagePublicationOwnerMirror(key)
+                if let writer = try await prepareProjection(key, now: now, mirror: mirror) {
+                    let plan = try await prepareUsageDecision(.writerRoot(writer: writer), now: now)
+                    _ = try await commitUsageDecision(plan)
                 } else {
                     start = false
                 }
@@ -65,7 +64,7 @@ extension DeviceSyncEngine {
     }
 
     private func prepareProjection(_ key: UsageProjectorRunKey, now: Int64,
-                                   mirror: UsagePublicationOwnerMirror, confirmedPrice: UsageRefreshPricePreview?) async throws -> String? {
+                                   mirror: UsagePublicationOwnerMirror) async throws -> String? {
         _ = try await indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: Double(now)),
                                         prepareAuthority: true)
         let price = try UsageAuthorityPricing.snapshot()
@@ -78,17 +77,8 @@ extension DeviceSyncEngine {
               claim.publisher == key.device else { throw SyncProtocolError("usage_publication_changed") }
         let previous = snapshot.lastAccepted
         let inherited = previous?.manifest.claim != claim.digest
-        // After first adoption the seed is discarded. The verified manifest
-        // carries the confirmed table for every further refresh of this term.
-        if !inherited, let manifest = previous?.manifest,
-           manifest.pricingRevision != price.pricing.revision || manifest.pricingDigest != price.pricing.digest {
-            guard let preview = confirmedPrice, preview.key == key, preview.manifest == manifest.digest,
-                  preview.proposed == price.pricing, preview.generation == price.generation,
-                  preview.mark == snapshot.mark, preview.local == snapshot.localEvidence,
-                  preview.hour == now / 3600 else {
-                throw SyncProtocolError("usage_publication_confirmation_required")
-            }
-        }
+        // Routine refresh uses the current table. The first publication
+        // of a new term still requires its evidence-bound claim seed.
         var source = previous
         if inherited {
             guard let seed = try await store.metadata(key.seedKey),
@@ -110,7 +100,16 @@ extension DeviceSyncEngine {
             }
         }
         input.term = .init(startedAt: claim.createdAt, inheritanceVerified: source != nil || claim.reason == "initial")
-        let output = try UsageProjection.run(input).get()
+        try Task.checkCancellation()
+        let output = try PricingResolver.$authorityProjectionTable.withValue(price.table) {
+            try UsageProjection.run(input).get()
+        }
+        try Task.checkCancellation()
+        if source?.manifest.pricingDigest != price.pricing.digest {
+            let base = await store.databaseURL.deletingLastPathComponent().deletingLastPathComponent()
+            try UsageAuthorityPriceHistory.remember(price.table, identity: price.pricing,
+                                                    at: VibeBarLocalStore.usageAuthorityPriceHistory(in: base))
+        }
         if let draft = output.writerRevisionDrafts.first { return draft.subject }
         let plan = try snapshot.projectionPlan(key, output: output, mirror: mirror, now: now,
                                                pricing: price.pricing, generation: price.generation)
@@ -163,4 +162,3 @@ extension UsageAuthoritySnapshot {
                          states: output.states.map(\.payload), mirror: mirror)
     }
 }
-#endif

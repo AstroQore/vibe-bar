@@ -94,7 +94,7 @@ public actor SyncUsagePublisher {
     public func debugForwardLegacyHistory(ledger: RemoteUsageLedger, workspace: UUID, producer: UUID,
                                           name: String, timeZone: String) async throws -> UsageSummaryInput.Coverage? {
         try await debugConfigureLegacyForwarding(ledger: ledger)
-        try await debugShareLegacyHistory(workspace: workspace, producer: producer, name: name, timeZone: timeZone, enabled: true)
+        try await shareLegacyHistory(workspace: workspace, producer: producer, name: name, timeZone: timeZone, enabled: true)
         let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString, producer: producer.uuidString)
         let id = "v1cov/\(subject)"
         var last: UsageSummaryInput.Coverage?
@@ -116,13 +116,27 @@ public actor SyncUsagePublisher {
                                  partBudget: partBudget, batchBudget: batchBudget)
     }
 
-    func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
+#endif
+    func resumeSummaryForwarding() async throws {
+        if let legacyForwarding { try await legacyForwarding.resume() }
+    }
+
+    func configureSummaryLedger(_ ledger: RemoteUsageLedger?) throws {
+        guard ledger == nil || !running else { throw SyncProtocolError("usage_publisher_busy") }
+        legacyForwarding = ledger.map { ledger in
+            .init(ledger: ledger, reader: LegacyUsageForwarding.Reader(url: ledger.location), engine: engine,
+                  partBudget: Self.partBudget, batchBudget: Self.batchBudget)
+        }
+    }
+
+    func shareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
                                  enabled: Bool, restoring withdrawal: String? = nil) async throws {
         guard !running, legacyForwarding != nil else { throw SyncProtocolError("legacy_forwarding_disabled") }
-        try await engine.debugShareLegacyHistory(workspace: workspace, producer: producer,
+        try await engine.shareLegacyHistory(workspace: workspace, producer: producer,
             name: name, timeZone: timeZone, enabled: enabled, now: Int64(clock().timeIntervalSince1970), restoring: withdrawal)
     }
 
+    #if DEBUG
     func debugLegacyDifferenceReport(producer: UUID) async throws -> SyncJSON? {
         try await legacyForwarding?.differenceReport(producer: producer)
     }
@@ -153,7 +167,7 @@ public actor SyncUsagePublisher {
     }
 
     private func publishLegacyUsage(now: Int64) async throws {
-        guard let legacyForwarding else { return }
+        guard let legacyForwarding, await engine.legacyUsageEnabled else { return }
         do {
             try await legacyForwarding.run(now: now)
         } catch let error as SyncProtocolError where

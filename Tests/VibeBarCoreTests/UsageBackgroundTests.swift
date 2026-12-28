@@ -228,14 +228,14 @@ extension UsageBackgroundTests {
             service.setRemoteSnapshots([:], contribution: usage.contribution(now: now, calendar: .current), excluding: [])
         }
         apply(1)
-        let output = await service.mcpSnapshots([.codex], devices: .all, local: nil, now: now) {
+        let output = try await service.mcpSnapshots([.codex], devices: .all, local: nil, now: now) {
             apply(2)
             return []
         }
         XCTAssertNil(output.issue)
         XCTAssertEqual(output.tools.count, 1)
         var changes: Int64 = 2
-        let local = await service.mcpSnapshots([.codex], devices: .local, local: nil, now: now) {
+        let local = try await service.mcpSnapshots([.codex], devices: .local, local: nil, now: now) {
             changes += 1
             apply(changes)
             return []
