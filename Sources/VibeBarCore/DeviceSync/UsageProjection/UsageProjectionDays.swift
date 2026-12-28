@@ -81,13 +81,13 @@ extension UsageProjectionContext {
 
     /// Digest of one full device's raw rows for a tool and day (fingerprints).
     func fullDigest(_ device: String, _ tool: ToolType, _ day: String) -> String {
-        guard let data = input.full[device] else { return "" }
+        let key = DayKey(device, tool, day)
         var rows: [SyncJSON] = []
-        for row in data.costDays where row.tool == tool && row.day == day {
+        for row in costsByDay[key] ?? [] {
             rows.append(.array([.string("cost"), .string(row.account), .int(row.tokens), .int(row.micros),
                                 .array(row.models.map { .array([.string($0.name), .int($0.tokens), .int($0.micros)]) })]))
         }
-        for row in data.tokenDays where row.tool == tool && row.day == day {
+        for row in tokensByDay[key] ?? [] {
             rows.append(.array([.string("tokens"), .int(row.tokens), .int(row.previousUTC), .int(row.nextUTC)]))
         }
         let encoded = rows.map { (try? $0.encoded()) ?? Data() }.sorted { $0.lexicographicallyPrecedes($1) }

@@ -225,7 +225,22 @@ public actor UsageDashboardAggregator {
                 yearCache.removeAll()
             }
             let key = FactsKey(query)
-            inputs.ledger = await facts(for: query, ledger: ledger)
+            do {
+                inputs.ledger = try await facts(for: query, ledger: ledger)
+            } catch {
+                // When this Mac's own ledger fails, the cards read from the
+                // session index still stand.
+                if await ledger.readsAdoptedUsage(query.devices) {
+                    var unavailable = UsageDashboardSnapshot.empty(query: query, now: now)
+                    switch (error as? SyncProtocolError)?.code {
+                    case "usage_waiting_for_republication": unavailable.readIssue = .waitingForRepublication
+                    case "usage_custom_history_expired": unavailable.readIssue = .expired
+                    case "usage_history_unrecoverable": unavailable.readIssue = .unrecoverable
+                    default: unavailable.readIssue = .unavailable
+                    }
+                    return unavailable
+                }
+            }
             inputs.ledgerSessions = await sessionTotals(ledger: ledger, revision: revision)
             if query.model != nil {
                 inputs.ledgerSessionIDsInQuery = await sessionIDs(for: query, key: key, ledger: ledger)
@@ -260,7 +275,7 @@ public actor UsageDashboardAggregator {
         guard revision == cacheRevision else { return }
         for query in queries {
             if Task.isCancelled { return }
-            _ = await facts(for: query, ledger: ledger)
+            _ = try? await facts(for: query, ledger: ledger)
         }
     }
 
@@ -365,14 +380,17 @@ public actor UsageDashboardAggregator {
 
     /// Facts for the query's range, model and project, every harness in —
     /// the builder applies the chips — so a chip toggle is a cache hit.
-    private func facts(for query: UsageDashboardQuery, ledger: UsageEventLedger) async -> UsageLedgerDashboardFacts {
+    private func facts(for query: UsageDashboardQuery, ledger: UsageEventLedger) async throws -> UsageLedgerDashboardFacts {
         var allHarnesses = query
         allHarnesses.harnesses = nil
         let key = FactsKey(allHarnesses)
         if let cached = factsCache[key] { return cached }
+        let revision = cacheRevision
         let projects = await rawProjects(for: query, ledger: ledger)
-        let facts = (try? await ledger.dashboardFacts(query.ledgerFilterAllHarnesses, projects: projects))
-            ?? UsageLedgerDashboardFacts()
+        let facts = try await ledger.dashboardFacts(query.ledgerFilterAllHarnesses, projects: projects)
+        // The ledger moved on while this was read: good for this answer, stale
+        // for the next.
+        guard revision == cacheRevision else { return facts }
         factsCache[key] = facts
         factsOrder.append(key)
         // Room for the visible range, the warmed presets, a trend split's
@@ -392,9 +410,10 @@ public actor UsageDashboardAggregator {
 
     private func sessionIDs(for query: UsageDashboardQuery, key: FactsKey, ledger: UsageEventLedger) async -> Set<String> {
         if let cached = sessionIDCache[key] { return cached }
+        let revision = cacheRevision
         let projects = await rawProjects(for: query, ledger: ledger)
         let ids = (try? await ledger.dashboardSessionIDs(query.ledgerFilter, projects: projects)) ?? []
-        sessionIDCache[key] = ids
+        if revision == cacheRevision { sessionIDCache[key] = ids }
         return ids
     }
 
@@ -432,6 +451,7 @@ public actor UsageDashboardAggregator {
         unfiltered.harnesses = nil
         let key = FactsKey(unfiltered)
         if let cached = projectVariantCache[key] { return cached }
+        let revision = cacheRevision
         let rows: [(String, Int64)]
         if let facts = factsCache[key] {
             rows = facts.projects.map { ($0.key, $0.tokens) }
@@ -442,7 +462,7 @@ public actor UsageDashboardAggregator {
         for (raw, tokens) in rows {
             variants[Self.projectKey(raw), default: [:]][raw, default: 0] += tokens
         }
-        projectVariantCache[key] = variants
+        if revision == cacheRevision { projectVariantCache[key] = variants }
         return variants
     }
 }
@@ -491,9 +511,10 @@ extension UsageDashboardAggregator {
         guard dimension != .harness, let ledger else { return nil }
         if let harnesses = query.harnesses, harnesses.isEmpty { return nil }
         await syncRevision(ledger)
+        let revision = cacheRevision
         let cacheKey = BreakdownKey(facts: FactsKey(query), dimension: dimension, metric: metric, bucket: trend.bucket)
         if let cached = breakdownCache[cacheKey], cached.starts == trend.points.map(\.start) { return cached }
-        let base = await facts(for: query, ledger: ledger)
+        guard let base = try? await facts(for: query, ledger: ledger) else { return nil }
         var totals: [String: Double] = [:]
         switch dimension {
         case .model:
@@ -520,7 +541,7 @@ extension UsageDashboardAggregator {
             case .project: narrowed.project = key
             case .harness: break
             }
-            let facts = await facts(for: narrowed, ledger: ledger)
+            guard let facts = try? await facts(for: narrowed, ledger: ledger) else { return nil }
             keyed.append((
                 key,
                 dimension == .model ? UsageModelNaming.canonicalDisplayName(key) : UsageProjectIdentity.displayName(for: key),
@@ -528,7 +549,7 @@ extension UsageDashboardAggregator {
             ))
         }
         let breakdown = UsageTrendBreakdownBuilder.build(trend: trend, dimension: dimension, metric: metric, keyed: keyed)
-        breakdownCache[cacheKey] = breakdown
+        if revision == cacheRevision { breakdownCache[cacheKey] = breakdown }
         return breakdown
     }
 
@@ -547,6 +568,7 @@ extension UsageDashboardAggregator {
         guard let ledger else { return UsageYearHeatmap() }
         if let harnesses = query.harnesses, harnesses.isEmpty { return UsageYearHeatmap() }
         await syncRevision(ledger)
+        let revision = cacheRevision
         let interval = UsageYearHeatmapBuilder.interval(now: now, calendar: calendar)
         // Keyed by day, not minute: the cells are whole days.
         let year = UsageDashboardQuery(
@@ -561,8 +583,14 @@ extension UsageDashboardAggregator {
         if let cached = yearCache[cacheKey] { return cached }
         var readQuery = year
         readQuery.interval = interval
-        let facts = await facts(for: readQuery, ledger: ledger)
-        var coverage = try? await ledger.earliestUsageDate(harnesses: query.harnesses, devices: query.devices)
+        guard let facts = try? await facts(for: readQuery, ledger: ledger) else { return UsageYearHeatmap() }
+        var coverage: Date?
+        var isCoverageRead = true
+        do {
+            coverage = try await ledger.earliestUsageDate(harnesses: query.harnesses, devices: query.devices)
+        } catch {
+            isCoverageRead = false
+        }
         if query.project != nil, let floor = facts.detailFloorDay {
             let formatter = DateFormatter()
             formatter.calendar = calendar
@@ -581,7 +609,7 @@ extension UsageDashboardAggregator {
             coverageStart: coverage,
             calendar: calendar
         )
-        yearCache[cacheKey] = heatmap
+        if isCoverageRead, revision == cacheRevision { yearCache[cacheKey] = heatmap }
         return heatmap
     }
 

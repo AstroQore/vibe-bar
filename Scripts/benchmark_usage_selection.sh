@@ -9,25 +9,44 @@ trap 'rm -rf "$dir"' EXIT
 tests=Tests/VibeBarCoreTests
 {
     sed '/^enum UPF {/,$!d; /^}/q' "$tests/UsageProjection/UsageProjectionFixtures.swift"
-    echo '@main enum Benchmark {'
-    sed -n '/^    func testCustomSelectionHistoryBenchmark()/,/^    }$/p' "$tests/DeviceSyncQueryTests.swift" |
-        sed 's/func testCustomSelectionHistoryBenchmark()/static func main()/'
-    echo '}'
-} > "$dir/body"
-{
     echo '@testable import VibeBarCore'
     echo 'import Foundation'
-    echo 'func XCTAssertEqual<T: Equatable>(_ a: T, _ b: T) { precondition(a == b) }'
-    echo 'func XCTAssertNotEqual<T: Equatable>(_ a: T, _ b: T) { precondition(a != b) }'
-    echo 'func XCTAssertTrue(_ a: Bool) { precondition(a) }'
-    echo 'func XCTAssertFalse(_ a: Bool) { precondition(!a) }'
-    echo 'func XCTAssertNotNil<T>(_ a: T?) { precondition(a != nil) }'
-    cat "$dir/body"
-} > "$dir/Benchmark.swift"
+} > "$dir/Fixtures.swift"
+source=Scripts/UsageSelectionBenchmark.swift
+if [[ ${WRITERS_ONLY:-0} == 1 ]]; then
+    source="$dir/Benchmark.swift"
+    {
+        echo '@main enum Benchmark {'
+        sed -n '/^    func testCustomSelectionHistoryBenchmark()/,/^    }$/p' "$tests/DeviceSyncQueryTests.swift" |
+            sed 's/func testCustomSelectionHistoryBenchmark()/static func main()/'
+        echo '}'
+    } > "$dir/body"
+    {
+        echo '@testable import VibeBarCore'
+        echo 'import Foundation'
+        echo 'func XCTAssertEqual<T: Equatable>(_ a: T, _ b: T) { precondition(a == b) }'
+        echo 'func XCTAssertNotEqual<T: Equatable>(_ a: T, _ b: T) { precondition(a != b) }'
+        echo 'func XCTAssertTrue(_ a: Bool) { precondition(a) }'
+        echo 'func XCTAssertFalse(_ a: Bool) { precondition(!a) }'
+        echo 'func XCTAssertNotNil<T>(_ a: T?) { precondition(a != nil) }'
+        cat "$dir/body"
+    } > "$source"
+fi
 package=$(basename "$PWD" | tr -c "a-zA-Z0-9_\n" "_")
 swiftc -Xcc -fmodule-map-file=.build/out/Intermediates.noindex/GeneratedModuleMaps/CZstd.modulemap \
     -target "$(uname -m)-apple-macosx26.0" -O -parse-as-library -package-name "$package" \
-    -I "$bin" "$dir/Benchmark.swift" "$bin"/*.o \
+    -I "$bin" "$dir/Fixtures.swift" "$source" "$bin"/*.o \
     -lsqlite3 -lz -o "$dir/benchmark"
 for bundle in "$bin"/*.bundle; do ln -s "$PWD/$bundle" "$dir/"; done
-VIBEBAR_LARGE_SELECTION=1 "$dir/benchmark"
+if [[ ${WRITERS_ONLY:-0} == 1 ]]; then
+    VIBEBAR_LARGE_SELECTION=1 "$dir/benchmark"
+    exit
+fi
+for days in ${DAYS:-400 730}; do
+    for scenario in ${SCENARIOS:-array sqlite early legacy}; do
+        root=$(mktemp -d "$dir/store.XXXXXX")
+        if [[ $scenario != array ]]; then "$dir/benchmark" "$scenario" "$days" "$root" seed; fi
+        "$dir/benchmark" "$scenario" "$days" "$root"
+        rm -rf "$root"
+    done
+done

@@ -318,7 +318,8 @@ public enum MCPToolCatalog {
         title: "Daily cost history for one provider",
         description: """
             Day-by-day cost and token totals for a single provider across all synced devices by default. Use it for 'how has my spend moved \
-            this month'; use cost.snapshot for the current totals.
+            this month'; use cost.snapshot for the current totals. If issue is present (waiting_for_republication, expired, \
+            unrecoverable or unavailable), empty days mean unreadable history, never zero usage.
             """,
         inputSchema: object(
             properties: [

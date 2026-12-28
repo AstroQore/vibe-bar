@@ -1,0 +1,173 @@
+import Foundation
+@testable import VibeBarCore
+
+@main enum SelectionBenchmark {
+    typealias Input = UsageSummaryInput
+    static let scenario = CommandLine.arguments[1]
+    static let days = Int(CommandLine.arguments[2])!
+    static let count = days * 1000
+    static let start = UPF.now - UPF.now % 86400 - Int64(days * 86400)
+    static let tools: [ToolType] = [.codex, .claude, .gemini, .antigravity]
+    static let owners = [UPF.macA, UPF.macB, UPF.w1]
+    static let labels = (0..<days).map { UsageProjectionContext.utcLabel(start + Int64($0 * 86400)) }
+
+    static func peak() -> Int {
+        var usage = rusage()
+        precondition(getrusage(RUSAGE_SELF, &usage) == 0)
+        return Int(usage.ru_maxrss)
+    }
+
+    static func fixture(arrays: Bool) -> Input {
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB), UPF.writer(UPF.w1)])
+        for owner in owners {
+            var full = Input.Full(costCoverage: true, tokenCoverage: true)
+            var events: [Input.Event] = []
+            if arrays { events.reserveCapacity(count) }
+            for (index, day) in labels.enumerated() {
+                for tool in tools {
+                    full.costDays.append(UPF.cost(day, tool: tool, tokens: 250, micros: 250))
+                    full.tokenDays.append(UPF.ledger(day, tool: tool, tokens: 250))
+                }
+                if arrays {
+                    for i in 0..<1000 {
+                        let n = index * 1000 + i
+                        events.append(UPF.event(owner, id: "id-\(n)", t: start + Int64(index * 86400 + i * 60),
+                            tokens: 1, cost: 1, sourceDay: day, position: Int64(n), tool: tools[i % 4]))
+                    }
+                }
+            }
+            if owner == UPF.w1 { input.writerEvents[owner] = events }
+            else { full.events = events; input.full[owner] = full }
+        }
+        return input
+    }
+
+    static func main() async throws {
+        try await Task.detached { try await measure() }.value
+    }
+
+    static func measure() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[3])
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let mark = try await store.usageSummaryReadMark()
+        var input = fixture(arrays: scenario == "array")
+        if scenario != "array" {
+            if CommandLine.arguments.count > 4 {
+                try await seed(store)
+                return
+            }
+            if scenario == "legacy" {
+                var coverage = UPF.coverage([], count: Int64(count),
+                    digest: try String(contentsOf: root.appendingPathComponent("digest"), encoding: .utf8))
+                coverage.firstT = start
+                coverage.lastT = start + Int64((days - 1) * 86400 + 999 * 60)
+                input.legacyFeeds = [UPF.feed([], coverage: coverage)]
+                input.subjects = [UPF.revision()]
+            }
+            await store.close()
+        }
+        let baseline = peak()
+        for iteration in 0...1 {
+            let begin = ContinuousClock.now
+            if iteration == 1 {
+                if scenario == "array" {
+                    input.writerEvents[UPF.w1]?.append(UPF.event(UPF.w1, id: "extra", t: UPF.now - 86401, tokens: 1, cost: 1))
+                } else {
+                    try await store.db().run("""
+                        INSERT INTO usage_remote_events(device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,
+                            day,model,fresh_input,output,cache_read,cache_creation,cache_1h,reported_cost,winner)
+                        VALUES (?,x'01','new',1,1,0,'extra','codex','codex',?,'','model-a',1,0,0,0,0,1,1)
+                        """, [.text(UPF.w1), .int(UPF.now - 86401)])
+                }
+            }
+            var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: String(iteration), legacyGeneration: nil, retentionStart: nil, devices: [:]))
+                if scenario != "array" { try await load(store, selection: &selection) }
+                var subjects = Set(owners)
+            if scenario == "legacy" { subjects.insert(UPF.subject) }
+            let result = try selection.project(subjects)
+            if scenario == "early" {
+                var adopted = AdoptedUsage(digest: "test", days: [], states: [], custom: result)
+                try adopted.attachSelection(selection, excludingEarly: [UPF.macA])
+                precondition(adopted.devices[UPF.macA]?.isEmpty == false)
+            }
+            let elapsed = begin.duration(to: .now)
+            let total = result.days.reduce(Int64(0)) { $0 + $1.tokens }
+            print(scenario, days, iteration, elapsed, "delta", peak() - baseline, "tokens", total, "rows", result.days.count)
+            let retained = Set(result.days.map(\.day)).count
+            precondition(retained + result.expiredDays.count == days)
+            precondition(total == Int64(retained * (scenario == "legacy" ? 2000 : 1000) + iteration))
+            await store.closeUsageReadConnections()
+        }
+    }
+}
+
+extension SelectionBenchmark {
+    static func seed(_ store: SyncStore) async throws {
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        let toolCase = tools.enumerated().map { "WHEN \($0.offset) THEN '\($0.element.rawValue)'" }.joined(separator: " ")
+        try db.transaction {
+            for owner in owners {
+                let writer = owner == UPF.w1
+                if !writer {
+                    try db.run("INSERT INTO usage_cost_coverage VALUES (?,x'00')", [.text(owner)])
+                    try db.run("INSERT INTO usage_token_coverage VALUES (?,x'00')", [.text(owner)])
+                    for (i, day) in labels.enumerated() {
+                        for tool in tools {
+                            let values: [SyncDatabase.Value] = [.text(owner), .bytes(Data((day + tool.rawValue).utf8)),
+                                .text(tool.rawValue), .text(day), .int(i < days / 2 ? 1 : 0)]
+                            try db.run("INSERT INTO usage_cost_days VALUES (?,?,?,?,?,250,250,CAST('[[\"model-a\",250,250]]' AS BLOB),'')", values)
+                            try db.run("INSERT INTO usage_token_days VALUES (?,?,?,?,250,?)", values)
+                        }
+                    }
+                }
+                try db.run("""
+                    WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<?),
+                    data AS (SELECT i, ? + (i/1000)*86400 + (i%1000)*60 AS t, CASE i%4 \(toolCase) END AS tool FROM seq)
+                    INSERT INTO usage_remote_events(device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,
+                        day,model,fresh_input,output,cache_read,cache_creation,cache_1h,reported_cost,winner,source_day,basis_cost)
+                    SELECT ?,CAST(i/60 AS BLOB),'hour',?,1,i,'id-'||i,tool,tool,t,date(t,'unixepoch'),'model-a',
+                        1,0,0,0,0,1,0,date(t,'unixepoch'),1 FROM data
+                    """, [.int(Int64(count)), .int(start), .text(owner), .int(writer ? 1 : 0)])
+            }
+            if scenario == "legacy" {
+                var fields = Data()
+                for i in 0..<count {
+                    let t = start + Int64(i / 1000 * 86400 + i % 1000 * 60)
+                    let lid = String(format: "%042dA", i)
+                    let raw = UPF.factJSON(lid: lid, t: t, input: 1)
+                    let h = t - t % 3600
+                    let fact = Input.legacyFact(raw, tool: "codex", hour: h)!
+                    fields.append(SyncCrypto.fields([.text(lid), .text(fact.hash)]))
+                    try db.run("INSERT INTO usage_legacy_facts VALUES (?,x'01',?,?,'codex',?,?,?)",
+                        [.text(UPF.macA), .text(UPF.subject), .text(UPF.producer), .int(h), .text(lid), .bytes(try raw.encoded())])
+                }
+                try SyncCrypto.b64(SyncCrypto.sha(fields)).write(to: URL(fileURLWithPath: CommandLine.arguments[3])
+                    .appendingPathComponent("digest"), atomically: true, encoding: .utf8)
+            }
+        }
+        await store.close()
+    }
+
+    static func load(_ store: SyncStore, selection: inout AdoptedUsage.SelectionInput) async throws {
+        _ = try await store.db()
+        let connection = try await store.openUsageReadConnection(disabled: { false })
+        let reader = UsageAuthorityFactReader(connection: connection, owners: Set(owners))
+        for owner in [UPF.macA, UPF.macB] {
+            var data = try connection.read { try SyncStore.authorityDayRows($0, owner: owner) }
+            if scenario == "early", owner == UPF.macA {
+                data.costDays.removeAll { $0.early }
+                data.tokenDays.removeAll { $0.early }
+                selection.excludingEarly = [owner]
+            }
+            selection.input.full[owner] = data
+        }
+        if scenario == "legacy" {
+            selection.input = try await reader.materialize(selection.input, heads: [], streaming: true)
+            precondition(selection.input.legacyFeeds.first?.facts.count == count)
+        }
+        selection.stream = reader.selectionStream()
+    }
+}

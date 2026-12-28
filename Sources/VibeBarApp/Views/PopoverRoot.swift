@@ -897,7 +897,7 @@ private struct OverviewModuleContext {
     let rollup: CostRollup?
 }
 
-private struct UsageHistoryNotice: View {
+struct UsageHistoryNotice: View {
     let issue: UsageHistoryIssue
     let title: String
 

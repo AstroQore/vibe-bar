@@ -34,7 +34,11 @@ struct UsageStatsPage: View {
                     } else if HarnessSelection.isNothing(model.selectedHarnesses) {
                         noHarnessCard
                     } else {
-                        content(model.snapshot)
+                        if let issue = model.snapshot.readIssue {
+                            UsageHistoryNotice(issue: issue, title: L10n.Cost.title)
+                        } else {
+                            content(model.snapshot)
+                        }
                     }
                 }
                 .padding(.horizontal, density.popoverPaddingH)

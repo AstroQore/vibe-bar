@@ -81,7 +81,7 @@ package actor UsageAuthorityFactReader {
     fileprivate let connection: SyncUsageReadConnection
     private static let pageSize: Int64 = 512
 
-    fileprivate init(connection: SyncUsageReadConnection, owners: Set<String>) {
+    init(connection: SyncUsageReadConnection, owners: Set<String>) {
         self.connection = connection
         self.owners = owners
     }
@@ -182,6 +182,7 @@ package actor UsageAuthorityFactReader {
         SelectionStream { [connection, owners] consume in
             try connection.read { db in
                 var batch: [UsageSummaryInput.Event] = []
+                var visited = 0
                 let source = cut == nil ? "usage_remote_events" : "usage_remote_events INDEXED BY usage_remote_ts"
                 let predicate = cut == nil ? "" : "ts>=? AND "
                 for condition in ["IS NOT NULL ORDER BY native_id", "IS NULL"] {
@@ -192,15 +193,20 @@ package actor UsageAuthorityFactReader {
                         FROM \(source) WHERE \(predicate)via IS NULL AND native_id \(condition)
                         """, cut.map { [.int($0)] } ?? []) { row in
                         try Task.checkCancellation()
+                        visited += 1
+                        if visited % 128 == 0 { try connection.checkOpen() }
                         guard let owner = row[0].text, owners.contains(owner) else { return }
                         let event = try Self.decodeEvent(row, owner: owner)
                         if batch.count >= 4096, event.nativeID == nil || batch.last?.nativeID != event.nativeID {
+                            try connection.checkOpen()
                             try consume(batch)
+                            try connection.checkOpen()
                             batch.removeAll(keepingCapacity: true)
                         }
                         batch.append(event)
                     }
                 }
+                try connection.checkOpen()
                 if !batch.isEmpty { try consume(batch) }
             }
         }
@@ -574,7 +580,7 @@ extension SyncStore {
         return .init(verified: device != nil, name: device?["name"]?.text, timeZone: device?["time_zone"]?.text, marker: marker)
     }
 
-    private static func authorityDayRows(_ db: SyncDatabase, owner: String) throws -> UsageSummaryInput.Full {
+    static func authorityDayRows(_ db: SyncDatabase, owner: String) throws -> UsageSummaryInput.Full {
         let binding: [SyncDatabase.Value] = [.text(owner)]
         var full = try UsageSummaryInput.Full(
             costCoverage: !db.all("SELECT 1 FROM usage_cost_coverage WHERE device=?", binding).isEmpty,

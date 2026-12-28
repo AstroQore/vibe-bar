@@ -1674,13 +1674,25 @@ package final class SyncUsageReadConnection: @unchecked Sendable {
         database = db
     }
 
+    // Retire the handle immediately. An in-flight read owns a strong
+    // lease until it observes retirement and unwinds its SQLite statement.
+    private let access = NSLock()
+
     package func close() { lock.withLock { database = nil } }
 
+    package func checkOpen() throws {
+        try Task.checkCancellation()
+        if disabled() { close() }
+        guard lock.withLock({ database != nil }) else { throw SyncProtocolError("usage_snapshot_closed") }
+    }
+
     package func read<T>(_ body: (SyncDatabase) throws -> T) throws -> T {
-        try lock.withLock {
-            if disabled() { database = nil }
-            guard let database else { throw SyncProtocolError("usage_snapshot_closed") }
-            return try body(database)
+        try access.withLock {
+            try checkOpen()
+            guard let handle = lock.withLock({ database }) else { throw SyncProtocolError("usage_snapshot_closed") }
+            let result = try body(handle)
+            try checkOpen()
+            return result
         }
     }
 }

@@ -12,7 +12,25 @@ struct AdoptedUsage: Equatable, Sendable {
             let expired: [String]
             let expiredTools: [String: Set<ToolType>]
         }
-        let value = Mutex<Rows?>(nil)
+        private let entries = Mutex<[Rows]>([])
+
+        func lookup(_ subjects: Set<String>) -> Rows? {
+            entries.withLock { rows in
+                guard let i = rows.firstIndex(where: { $0.subjects == subjects }) else { return nil }
+                let hit = rows.remove(at: i)
+                rows.append(hit)
+                return hit
+            }
+        }
+
+        func publish(_ result: Rows) throws {
+            try entries.withLock { rows in
+                try Task.checkCancellation()
+                rows.removeAll { $0.subjects == result.subjects }
+                if rows.count >= 4 { rows.removeFirst() }
+                rows.append(result)
+            }
+        }
         let prefix = Mutex<SelectionPrefix?>(nil)
         struct Clock {
             var asOf: Int64?
@@ -55,22 +73,20 @@ struct AdoptedUsage: Equatable, Sendable {
             }
         }
 
-        // The ledger requests several date ranges from one immutable
-        // generation. Cache only a single successful scope, never failures.
+        // The shared worker serializes misses. Never hold the cache
+        // lock over SQLite or projection work.
         func projectedRows(_ subjects: Set<String>) throws -> ProjectionCache.Rows {
             try Task.checkCancellation()
             if let prepared, prepared.subjects == subjects { return prepared }
-            return try cache.value.withLock { entry in
-                if let entry, entry.subjects == subjects { return entry }
-                #if DEBUG
-                cache.calculations.withLock { $0 += 1 }
-                #endif
-                let projection = try project(subjects)
-                let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days, expired: projection.expiredDays, expiredTools: projection.expiredTools)
-                try Task.checkCancellation()
-                entry = rows
-                return rows
-            }
+            if let hit = cache.lookup(subjects) { return hit }
+            #if DEBUG
+            cache.calculations.withLock { $0 += 1 }
+            #endif
+            let projection = try project(subjects)
+            let rows = ProjectionCache.Rows(subjects: subjects, days: projection.days,
+                expired: projection.expiredDays, expiredTools: projection.expiredTools)
+            try cache.publish(rows)
+            return rows
         }
 
         func project(_ subjects: Set<String>) throws -> UsageProjectionResult {
