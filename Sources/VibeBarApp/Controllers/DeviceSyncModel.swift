@@ -344,8 +344,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func didApplyUsageCost(_ contribution: DeviceSyncCostContribution) {
-        guard usageSummary != nil, presentation.isMember, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
         costAggregationPending = false
+        guard usageSummary != nil, presentation.isMember, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
         var updated = presentation
         updated.sharedUsage = updated.sharedUsage.applying(contribution)
         if contribution == lastReportedCost, let pendingUsageTotals {

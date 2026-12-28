@@ -353,7 +353,8 @@ struct AdoptedUsage: Equatable, Sendable {
     var selection: SelectionInput?
     var refreshing = false
     var deferredCards = Set<String>()
-    var awaitingFirstProjection: Bool { refreshing && refreshAt == nil }
+    var pendingFallbackGroup = false
+    var awaitingFirstProjection: Bool { refreshing && (refreshAt == nil || pendingFallbackGroup) }
     var refreshAt: ContinuousClock.Instant?
     func updating(_ devices: UsageDeviceSelection, local: String) -> Bool {
         if case .devices(let ids) = devices {
@@ -789,6 +790,14 @@ extension DeviceSyncEngine {
                 var published = AdoptedUsage(digest: digest, days: days, states: states, status: status, unrecoverableThrough: loss)
                 published.selection = selection
                 retained = published
+            }
+            if retained == nil {
+                // There is no authorized aggregate for this scope yet.
+                // Keep independent cards, never substitute unfiltered totals.
+                var deferred = AdoptedUsage.deferred(digest: digest, days: days, states: states, hidden: hidden,
+                    loss: loss, preferences: preferences, selection: selection)
+                deferred.pendingFallbackGroup = true
+                retained = deferred
             }
             let view = await replay.request(source: selection, digest: digest, hidden: authorizationHidden,
                 excluded: preferences.excludedCostDevices, previous: retained, demand: demand, force: force,

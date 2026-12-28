@@ -770,6 +770,19 @@ extension UsageBackgroundTests {
         XCTAssertEqual(sample(1262, 3, 3), .shared)
     }
 
+    func testFallbackPausedToggleResetsRecovery() {
+        var policy = UsageFollowPolicy()
+        func sample(_ time: Int?, _ following: Bool) -> SharedUsageState.Basis {
+            policy.evaluate(device: "reader", following: following, now: time.map { .seconds($0) },
+                lag: ["a": 1], status: .current, accepted: true).basis
+        }
+        XCTAssertEqual(sample(0, true), .shared)
+        XCTAssertEqual(sample(1200, true), .local)
+        XCTAssertEqual(sample(nil, false), .shared)
+        XCTAssertEqual(sample(nil, true), .shared)
+        XCTAssertEqual(sample(1201, true), .shared)
+    }
+
     func testFallbackBadgeGrace() {
         for following in [true, false] {
             var policy = UsageFollowPolicy()

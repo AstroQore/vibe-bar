@@ -2688,7 +2688,8 @@ extension UsageAuthorityClaimTests {
             let host = DeviceSyncUsageService(ledger: ledger, engine: follower, homeDirectory: home.path,
                 availability: .testing, clock: { instant.addingTimeInterval(Double(seconds.withLock { $0 })) })
             let reader = try XCTUnwrap(host.summary)
-            let replay = try XCTUnwrap(host.fallbackReplay)
+            let pendingReplay = await host.fallbackReplay
+            let replay = try XCTUnwrap(pendingReplay)
             let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
                                                        producer: producer.uuidString.lowercased())
             func tick(_ t: Int, demand: Bool = true) async throws -> AdoptedUsage? {

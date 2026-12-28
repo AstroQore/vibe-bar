@@ -64,6 +64,7 @@ struct UsageFollowPolicy {
         let since: Duration
     }
     private var member: String?
+    private var wasFollowing = false
     private var gaps: [String: Gap] = [:]
     private var waitingForProgress = Set<String>()
     private var firstCovered: Duration?
@@ -73,9 +74,10 @@ struct UsageFollowPolicy {
     // owner cannot hide an unrelated stalled one.
     mutating func evaluate(device: String, following: Bool, now: Duration?, lag: [String: Int64],
                            status: SyncUsageSummary.ReadResult.Status?, accepted: Bool) -> Decision {
-        if member != device {
+        if member != device || wasFollowing != following {
             self = Self()
             member = device
+            wasFollowing = following
         }
         if !accepted || status == .waitingForEvidence || status == .recoveryRequired ||
             status == .authorityConflict || status == .unsupportedVersion || status == .stopped {
