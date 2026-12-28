@@ -62,16 +62,18 @@ package final class APICreditDisplayCache {
             let limit = APICreditCardProjection.collapsedGrantLimit
             initial = wallets + grants.prefix(limit)
             more = Array(grants.dropFirst(limit))
-            collapsed = Self.groups(initial)
-            expanded = Self.groups(initial + more)
+            // A number tells accounts apart; with one account shown it says nothing.
+            let numbered = Set((initial + more).map(\.accountNumber)).count > 1
+            collapsed = Self.groups(initial, numbered: numbered)
+            expanded = Self.groups(initial + more, numbered: numbered)
         }
 
-        private static func groups(_ rows: [Row]) -> [Group] {
+        private static func groups(_ rows: [Row], numbered: Bool) -> [Group] {
             let grouped = Dictionary(grouping: rows, by: \.accountNumber)
             var seen = Set<Int?>()
             return rows.compactMap { row in
                 guard seen.insert(row.accountNumber).inserted else { return nil }
-                return Group(accountNumber: row.accountNumber, rows: grouped[row.accountNumber] ?? [])
+                return Group(accountNumber: numbered ? row.accountNumber : nil, rows: grouped[row.accountNumber] ?? [])
             }
         }
     }
