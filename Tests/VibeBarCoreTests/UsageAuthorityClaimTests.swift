@@ -2800,6 +2800,31 @@ extension UsageAuthorityClaimTests {
         await service.suspend()
     }
 
+    func testSharedUsageExhaustedWaitResumesForNewEvidenceOnly() async throws {
+        let (relay, nodes) = try await group(1)
+        defer { relay.kill() }
+        let host = nodes[0]
+        _ = try await claim(host)
+        let (_, producer) = try await createSharedSubject(host)
+        let (writer, _, marker) = try await enrollDecisionWriter(host: host, producer: producer)
+        try await host.pull()
+        let service = try await service(host)
+        for _ in 0..<9 { try await service.simulateEvidenceWait() }
+        let exhausted = await service.waitingAttempts
+        XCTAssertEqual(exhausted, 6)
+        try await writer.sendHeartbeat(marker.setting("app_version", .string("1")))
+        try await host.pull()
+        try await service.simulateEvidenceWait()
+        let heartbeat = await service.waitingAttempts
+        XCTAssertEqual(heartbeat, exhausted)
+        try await writer.sendHeartbeat(marker.setting("replaces", nil))
+        try await host.pull()
+        try await service.simulateEvidenceWait()
+        let resumed = await service.waitingAttempts
+        XCTAssertEqual(resumed, exhausted + 1)
+        await service.suspend()
+    }
+
     func testSharedUsageMarkerChangesPublicationInputs() async throws {
         let (relay, nodes) = try await group(1)
         defer { relay.kill() }

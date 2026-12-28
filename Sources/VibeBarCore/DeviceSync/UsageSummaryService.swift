@@ -21,6 +21,16 @@ public actor UsageSummaryService {
     private var explicitlyOff = false
     private var next = Date.distantPast
     private var failures = 0
+    private var failedPublication: Attempt?
+
+    private struct Attempt: Equatable {
+        let input: Input
+        let mark: SyncStore.UsageSummaryReadMark
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.input == rhs.input && lhs.mark.matchesUsageControls(rhs.mark)
+        }
+    }
     private var last: Input?
     private var preview: Preview?
     private var completed: UUID?
@@ -69,6 +79,18 @@ public actor UsageSummaryService {
     private func remove(_ id: UUID) { subscribers[id] = nil }
 
     #if DEBUG
+    private var waitingForEvidenceForTest = false
+    private(set) var waitingAttempts = 0
+
+    func simulateEvidenceWait() async throws {
+        waitingForEvidenceForTest = true
+        defer { waitingForEvidenceForTest = false }
+        next = .distantPast
+        _ = try await perform(.automatic)
+        timer?.cancel()
+        timer = nil
+    }
+
     func simulateDelayedRead() async {
         let stale = state
         let pass = Task { () -> Outcome in
@@ -166,6 +188,7 @@ public actor UsageSummaryService {
         preview = nil
         last = nil
         failures = 0
+        failedPublication = nil
         next = .distantPast
         var failure: Error?
         do { try await engine.setSummaryEnabled(false, availability: availability) }
@@ -193,6 +216,8 @@ public actor UsageSummaryService {
         _ = await withdrawalTail?.task.value
         preview = nil
         last = nil
+        if failedPublication != nil { failures = 0 }
+        failedPublication = nil
         completed = nil
         emit(.init(available: availability.available))
     }
@@ -284,11 +309,20 @@ public actor UsageSummaryService {
         let date = now()
         let timestamp = Int64(date.timeIntervalSince1970)
         if case .automatic = request, failures > 0 {
-            if failures > 5 { return .catchingUp }
             if next > date {
                 schedule(after: next.timeIntervalSince(date))
                 return .catchingUp
             }
+            // Respect the cooldown even on a busy feed. Exhaustion applies
+            // only to the last attempted evidence, never to a later head.
+            if let failedPublication {
+                let key = failedPublication.input.key
+                if try await attempt(key, timestamp) != failedPublication {
+                    failures = 0
+                    self.failedPublication = nil
+                }
+            }
+            if failures > 5 { return .catchingUp }
         }
         if remote == nil, FileManager.default.fileExists(atPath: remoteURL.path) {
             let opened = try RemoteUsageLedger(url: remoteURL, readOnly: true)
@@ -326,6 +360,7 @@ public actor UsageSummaryService {
         } else { preview = nil; try await engine.pull() }
         if case .retry = request {
             failures = 0
+            failedPublication = nil
             next = .distantPast
             try await publisher.resumeSummaryForwarding()
         }
@@ -383,6 +418,7 @@ public actor UsageSummaryService {
         }
         if let authority = read.authority, !explicit, authority.publisher != local {
             failures = 0
+            failedPublication = nil
             next = .distantPast
             last = nil
             return .completed
@@ -440,15 +476,21 @@ public actor UsageSummaryService {
     }
 
     func inputs(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Input {
+        try await attempt(key, timestamp).input
+    }
+
+    private func attempt(_ key: UsageProjectorRunKey, _ timestamp: Int64) async throws -> Attempt {
         let mark = try await engine.store.usageSummaryReadMark(includeDevice: true)
         guard let roster = await engine.context?.pin?.latest else { throw UsageAuthoritySnapshotError.notMember }
         let evidence = try await engine.store.usageAuthorityLocalEvidence(roster: roster, mark: mark)
-        return try .init(key: key, heads: mark.visibleUsage, controls: mark.visibleSummary, roster: mark.roster,
+        let input = try Input(key: key, heads: mark.visibleUsage, controls: mark.visibleSummary, roster: mark.roster,
                          devices: evidence.devices, day: (timestamp - 36000) / 86400, pricing: UsageAuthorityPricing.current())
+        return Attempt(input: input, mark: mark)
     }
 
     private func publish(_ key: UsageProjectorRunKey, at timestamp: Int64, force: Bool, retry: Bool) async throws -> Outcome {
-        let fingerprint = try await inputs(key, timestamp)
+        let attempted = try await attempt(key, timestamp)
+        let fingerprint = attempted.input
         if !force, fingerprint == last { return .completed }
         if !force, next > now() { schedule(after: next.timeIntervalSince(now())); return .catchingUp }
         let stop = try await engine.store.usagePublicationStorageStop(for: .init(run: key))
@@ -457,10 +499,22 @@ public actor UsageSummaryService {
         try Task.checkCancellation()
         let action: UsagePublicationAction
         do {
+            #if DEBUG
+            if waitingForEvidenceForTest {
+                waitingAttempts += 1
+                action = .waitForEvidence
+            } else {
+                action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
+            }
+            #else
             action = try await engine.publishUsage(key, now: timestamp, refresh: true, resume: stop)
+            #endif
         } catch SyncRelayError.storagePressure { return storagePressure(elapsed: start.duration(to: .now)) }
         catch {
-            if !Task.isCancelled { delayPublication(start.duration(to: .now)) }
+            if !Task.isCancelled {
+                failedPublication = attempted
+                delayPublication(start.duration(to: .now))
+            }
             throw error
         }
         try Task.checkCancellation()
@@ -470,6 +524,7 @@ public actor UsageSummaryService {
             let duration = UsageRefreshPolicy.rest(after: start.duration(to: .now))
             next = now().addingTimeInterval(duration / .seconds(1))
             failures = 0
+            failedPublication = nil
             timer?.cancel()
             timer = nil
             let read = try await inspect(timestamp)
@@ -492,6 +547,7 @@ public actor UsageSummaryService {
             next = now().addingTimeInterval(UsageRefreshPolicy.rest(after: start.duration(to: .now)) / .seconds(1))
             return .catchingUp
         default:
+            failedPublication = attempted
             delayPublication(start.duration(to: .now))
             return .catchingUp
         }
@@ -529,6 +585,7 @@ public actor UsageSummaryService {
     }
 
     private func storagePressure(elapsed: Duration = .zero) -> Outcome {
+        failedPublication = nil
         delayPublication(elapsed)
         var value = state
         value.badge = .attention
