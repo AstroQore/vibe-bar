@@ -228,14 +228,18 @@ public actor UsageDashboardAggregator {
             do {
                 inputs.ledger = try await facts(for: query, ledger: ledger)
             } catch {
-                var unavailable = UsageDashboardSnapshot.empty(query: query, now: now)
-                switch (error as? SyncProtocolError)?.code {
-                case "usage_waiting_for_republication": unavailable.readIssue = .waitingForRepublication
-                case "usage_custom_history_expired": unavailable.readIssue = .expired
-                case "usage_history_unrecoverable": unavailable.readIssue = .unrecoverable
-                default: unavailable.readIssue = .unavailable
+                // When this Mac's own ledger fails, the cards read from the
+                // session index still stand.
+                if await ledger.readsAdoptedUsage(query.devices) {
+                    var unavailable = UsageDashboardSnapshot.empty(query: query, now: now)
+                    switch (error as? SyncProtocolError)?.code {
+                    case "usage_waiting_for_republication": unavailable.readIssue = .waitingForRepublication
+                    case "usage_custom_history_expired": unavailable.readIssue = .expired
+                    case "usage_history_unrecoverable": unavailable.readIssue = .unrecoverable
+                    default: unavailable.readIssue = .unavailable
+                    }
+                    return unavailable
                 }
-                return unavailable
             }
             inputs.ledgerSessions = await sessionTotals(ledger: ledger, revision: revision)
             if query.model != nil {
@@ -384,8 +388,9 @@ public actor UsageDashboardAggregator {
         let revision = cacheRevision
         let projects = await rawProjects(for: query, ledger: ledger)
         let facts = try await ledger.dashboardFacts(query.ledgerFilterAllHarnesses, projects: projects)
-        try Task.checkCancellation()
-        guard revision == cacheRevision else { throw UsageAuthoritySnapshotError.changing }
+        // The ledger moved on while this was read: good for this answer, stale
+        // for the next.
+        guard revision == cacheRevision else { return facts }
         factsCache[key] = facts
         factsOrder.append(key)
         // Room for the visible range, the warmed presets, a trend split's
@@ -575,7 +580,13 @@ extension UsageDashboardAggregator {
         var readQuery = year
         readQuery.interval = interval
         guard let facts = try? await facts(for: readQuery, ledger: ledger) else { return UsageYearHeatmap() }
-        var coverage = try? await ledger.earliestUsageDate(harnesses: query.harnesses, devices: query.devices)
+        var coverage: Date?
+        var isCoverageRead = true
+        do {
+            coverage = try await ledger.earliestUsageDate(harnesses: query.harnesses, devices: query.devices)
+        } catch {
+            isCoverageRead = false
+        }
         if query.project != nil, let floor = facts.detailFloorDay {
             let formatter = DateFormatter()
             formatter.calendar = calendar
@@ -594,7 +605,7 @@ extension UsageDashboardAggregator {
             coverageStart: coverage,
             calendar: calendar
         )
-        yearCache[cacheKey] = heatmap
+        if isCoverageRead { yearCache[cacheKey] = heatmap }
         return heatmap
     }
 

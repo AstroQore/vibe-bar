@@ -70,6 +70,38 @@ final class UsageSelectionReviewTests: XCTestCase {
         XCTAssertEqual(retry.hero.tokens.total, 11)
     }
 
+    /// No synced usage here: a scan landing while the page reads must not
+    /// turn a good read into an error.
+    func testLocalReadsSurviveConcurrentIngests() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("ConcurrentIngest")
+        let now = self.now
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "/Users/example/.codex/sessions/base.jsonl"
+        func ingest(_ index: Int) async throws {
+            try await ledger.ingest(UsageLedgerFixtures.batch(
+                path: index == 0 ? path : "/Users/example/.codex/sessions/s\(index).jsonl",
+                events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(
+                    date: now.addingTimeInterval(-3600), input: 7, output: 0, messageId: "m\(index)", requestId: "r\(index)"
+                ))]
+            ))
+        }
+        try await ingest(0)
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: DateInterval(start: now.addingTimeInterval(-604800), end: now),
+                                        project: "/Users/example/Code/none")
+        var issues = 0
+        for round in 1...200 {
+            try await ingest(round)
+            async let snapshot = aggregator.snapshot(query, now: now)
+            async let written: Void = ingest(1_000 + round)
+            async let year = aggregator.yearHeatmap(query, now: now)
+            let read = await snapshot
+            _ = try await (written, year)
+            if read.readIssue != nil { issues += 1 }
+        }
+        XCTAssertEqual(issues, 0)
+    }
+
     func testEligibilityMatchesLinearLookup() {
         for cost in [false, true] {
             for token in [false, true] {

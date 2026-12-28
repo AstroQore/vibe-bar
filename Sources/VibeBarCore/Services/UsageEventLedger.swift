@@ -1313,6 +1313,12 @@ public actor UsageEventLedger: CostUsageEventSink {
         let models: [SyncCostAuthority.ModelDay]
     }
 
+    /// Whether a query answers from the group's published result instead of
+    /// this Mac's own ledger.
+    func readsAdoptedUsage(_ devices: UsageDeviceSelection) -> Bool {
+        syncAttachment?.adopted != nil && !devices.usesLocalLedger
+    }
+
     // Pin the selected rows before opening statements. Reject an attachment swap.
     private func prepareSelection(_ devices: UsageDeviceSelection) async throws -> AdoptedUsage? {
         guard case .devices(let ids) = devices, ids.count > 1,
