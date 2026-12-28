@@ -98,11 +98,36 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertTrue(try surface(behind).showsGroupTotals)
     }
 
+    func testFiguresKeepTheirOwnTime() throws {
+        var newer = state()
+        newer.asOf = now.addingTimeInterval(-3600)
+        let shown = try surface(newer)
+        let old = ResetCountdownFormatter.updatedAgo(from: now.addingTimeInterval(-3600), now: now)
+        XCTAssertEqual(shown.shownAsOf, newer.asOf)
+        XCTAssertTrue(try XCTUnwrap(shown.countedBy(now: now, besideFigures: true)).hasSuffix(old))
+        XCTAssertFalse(try XCTUnwrap(shown.countedBy(now: now)).hasSuffix(old), "the row tells of the newest publication")
+    }
+
+    func testAKeptSurfaceFollowsTheLanguage() throws {
+        let before = AppLocalization.languageOverride
+        defer { AppLocalization.languageOverride = before }
+        AppLocalization.languageOverride = .english
+        var shared = state(.attention, .init(problem: .removed, action: .takeOver), machines: [machine(importer: "local", .sharing)],
+                           history: ["s-1": .importing, "ffff-1": .missing])
+        shared.publisher = "abcd-1"
+        shared.publisherName = nil
+        let shown = try surface(shared)
+        let english = [shown.gaps.joined(), shown.publisher ?? "", shown.notice?.text ?? "", shown.overviewNotes.joined()]
+        AppLocalization.languageOverride = .simplifiedChinese
+        let chinese = [shown.gaps.joined(), shown.publisher ?? "", shown.notice?.text ?? "", shown.overviewNotes.joined()]
+        for (one, other) in zip(english, chinese) { XCTAssertNotEqual(one, other) }
+    }
+
     func testPublisherThatLeftIsStillNamed() throws {
         var left = state(.attention, .init(problem: .removed, action: .enable), enabled: false)
         left.publisher = nil
         left.publisherName = nil
-        let shown = try XCTUnwrap(SharedUsageSurface(left, names: names, lastPublisher: "Studio"))
+        let shown = try XCTUnwrap(SharedUsageSurface(left, names: names, lastPublisher: .init(name: "Studio")))
         XCTAssertEqual(shown.notice?.text, Unified.removed(device: "Studio"))
         XCTAssertEqual(shown.notice?.action, .run(.enable))
         XCTAssertEqual(shown.notice?.buttonTitle, Unified.countHere)

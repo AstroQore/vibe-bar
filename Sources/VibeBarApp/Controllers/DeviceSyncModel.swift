@@ -40,7 +40,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     @Published private(set) var sharedActivity = SharedUsageActivity()
     private var sharedTask: Task<Void, Never>?
     /// Who counted last, for the notice that they left the group.
-    private var lastSharedPublisher: String?
+    private var lastSharedPublisher: SharedUsageSurface.Label?
     /// Settings › Device Sync shows the shared totals' row when it opens.
     @Published var showsSharedRow = false
     /// Skills by name, with their sync state and what can be done.
@@ -78,7 +78,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let groups = DeviceSyncAttentionGroup.groups(items, names: names)
         if groups != attentionGroups { attentionGroups = groups }
         if items.count != attentionCount { attentionCount = items.count }
-        if let publisher = sharedSurface?.publisher { lastSharedPublisher = publisher }
+        if let publisher = sharedSurface?.publisherLabel { lastSharedPublisher = publisher }
         let shared = SharedUsageSurface(presentation, names: names, lastPublisher: lastSharedPublisher)
         if shared != sharedSurface { sharedSurface = shared }
         if let failed = sharedActivity.failed,

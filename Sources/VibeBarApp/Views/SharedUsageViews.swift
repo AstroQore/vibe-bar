@@ -330,7 +330,7 @@ struct SharedUsageSource: View {
             Button(action: open) {
                 HStack(spacing: 4) {
                     PageClock(interval: 30) { now in
-                        Text(surface.countedBy(now: now) ?? "")
+                        Text(surface.countedBy(now: now, besideFigures: true) ?? "")
                     }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
@@ -357,7 +357,7 @@ struct SharedUsageTimestamp: View {
 
     var body: some View {
         let surface = model.sharedSurface
-        let date = surface?.showsGroupTotals == true ? surface?.generatedAt : fallback
+        let date = surface?.showsGroupTotals == true ? surface?.shownAsOf : fallback
         // With no date the card itself says "Unavailable" and opens Settings.
         if surface?.notice != nil, let date {
             Button(action: openSettings) {

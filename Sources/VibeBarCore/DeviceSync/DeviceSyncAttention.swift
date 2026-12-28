@@ -5,7 +5,7 @@ public enum DeviceSyncAttentionDestination: Equatable, Sendable {
     case range(DeviceSyncRange)
     case library(DeviceSyncLibraryItemID)
     /// A question about the shared totals, with the machine it is about.
-    case sharedUsage(machine: String)
+    case sharedUsage(machine: SharedUsageSurface.Label)
 
     public var range: DeviceSyncRange {
         switch self {
@@ -52,7 +52,7 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
         switch destination {
         case let .range(range): DeviceSyncRangeRow.title(range)
         case let .library(item): DeviceSyncActivityRow.itemName(item)
-        case let .sharedUsage(machine): machine
+        case let .sharedUsage(machine): machine.text
         }
     }
 
