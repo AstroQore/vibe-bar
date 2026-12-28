@@ -189,9 +189,11 @@ public actor DeviceSyncUsageService {
             if let failure = error as? UsageAuthoritySnapshotError {
                 switch failure {
                 case .changing, .indexBehind:
-                    // Keep the verified attachment on numeric races. The
-                    // existing invalidation callback fences authority changes.
-                    return false
+                    // A numeric race may keep a verified view. If authority
+                    // changed, the invalidation callback already replaced it
+                    // with a waiting marker. Rebuild ordinary bounds below.
+                    let active = await ledger.publishedUsageScope()?.adopted
+                    if Self.canKeepAfterRace(active) { return false }
                 case .notMember, .closed: throw failure
                 default: break
                 }
@@ -229,6 +231,12 @@ public actor DeviceSyncUsageService {
         published = configured?.published == true
         if force && configured?.adopted != nil { await onApplied() }
         return refreshed
+    }
+
+    static func canKeepAfterRace(_ view: AdoptedUsage?) -> Bool {
+        guard let view else { return false }
+        return !view.digest.isEmpty && !view.unavailable && !view.awaitingFirstProjection &&
+            view.hidden.isEmpty && view.selection?.cache.retired != true
     }
 
     public func harnessSourceStates() async -> [Harness: SyncDeviceSourceState] {

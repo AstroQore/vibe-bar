@@ -696,6 +696,14 @@ extension UsageBackgroundTests {
         XCTAssertTrue(subset.expired.contains(day))
     }
 
+    func testOverlayInvalidationCannotBecomeAppliedSharedTotals() {
+        let waiting = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+        let verified = AdoptedUsage(digest: "verified", days: [], states: [])
+        XCTAssertFalse(DeviceSyncUsageService.canKeepAfterRace(waiting))
+        XCTAssertFalse(DeviceSyncUsageService.canKeepAfterRace(nil))
+        XCTAssertTrue(DeviceSyncUsageService.canKeepAfterRace(verified))
+    }
+
     func testOverlayAppliedBasisWaitsForCost() throws {
         var shared = SharedUsageState(available: true)
         shared.basis = .shared
