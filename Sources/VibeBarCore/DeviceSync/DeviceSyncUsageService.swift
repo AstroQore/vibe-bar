@@ -95,12 +95,13 @@ public actor DeviceSyncUsageService {
         guard !DemoMode.isEnabled, !merging else { return false }
         merging = true
         defer { merging = false }
+        let epoch = summary == nil ? nil : await ledger.summaryEpoch
         let state = await engine.snapshot
         let enabled = await engine.legacyUsageEnabled
         let read = enabled ? try await viewer.usageSummary() : nil
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
-            try await ledger.attachSyncedUsage(nil)
+            try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             lastLocalRevision = nil
             published = false
             return false
@@ -142,7 +143,7 @@ public actor DeviceSyncUsageService {
                     pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
                     pending?.published = true
                     pending?.authoritative = true
-                    try await ledger.attachSyncedUsage(pending)
+                    try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch)
                     await onInvalidation()
                 }) {
             guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
@@ -153,9 +154,9 @@ public actor DeviceSyncUsageService {
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
         if enabled, !(await engine.legacyUsageEnabled) { return false }
-        try await ledger.attachSyncedUsage(configured, indexChanged: refreshed)
+        try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch)
         if enabled, !(await engine.legacyUsageEnabled) {
-            try await ledger.attachSyncedUsage(nil)
+            try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             return false
         }
         lastLocalRevision = attachment == nil ? nil : revision
@@ -247,7 +248,7 @@ public actor DeviceSyncUsageService {
     public func detach() async {
         await summary?.suspend()
         await publisher.pause()
-        try? await ledger.attachSyncedUsage(nil)
+        try? await ledger.retireSummary()
         lastLocalRevision = nil
         published = false
         resultRevision = nil

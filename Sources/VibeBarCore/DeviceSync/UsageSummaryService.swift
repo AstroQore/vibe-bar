@@ -78,7 +78,10 @@ public actor UsageSummaryService {
     public func enable() async -> Outcome { await submit(.enable) }
     public func takeOver() async -> Outcome { await submit(.takeOver) }
     public func recount() async -> Outcome { await submit(.recount) }
-    public func retry() async -> Outcome { await submit(.retry) }
+    public func retry() async -> Outcome {
+        if explicitlyOff { return await disable() }
+        return await submit(.retry)
+    }
     public func cancelConfirmation(_ id: UUID) {
         guard preview?.id == id else { return }
         preview = nil
@@ -110,15 +113,19 @@ public actor UsageSummaryService {
         last = nil
         failures = 0
         next = .distantPast
-        do {
-            try await engine.setSummaryEnabled(false, availability: availability)
-            _ = await running?.value
-            try await publisher.configureSummaryLedger(nil)
-            remote = nil
-            try await ledger.attachSyncedUsage(nil)
-            emit(.init(available: true))
-            return .completed
-        } catch { return fail(error) }
+        var failure: Error?
+        do { try await engine.setSummaryEnabled(false, availability: availability) }
+        catch { failure = error }
+        _ = await running?.value
+        await publisher.configureSummaryLedger(nil)
+        remote = nil
+        // A failed detach must not resurrect the presentation. Retire
+        // all earlier merge tickets, including in the failure case.
+        emit(.init(available: true))
+        do { try await ledger.retireSummary() }
+        catch { failure = failure ?? error }
+        if let failure { return fail(failure) }
+        return .completed
     }
 
     public func suspend() async {
@@ -128,6 +135,10 @@ public actor UsageSummaryService {
         timer = nil
         job?.cancel()
         _ = await job?.value
+        preview = nil
+        last = nil
+        completed = nil
+        emit(.init(available: availability.available))
     }
 
     /// The host signals this after a pulled or locally published head.
@@ -224,7 +235,7 @@ public actor UsageSummaryService {
         }
         if remote == nil, FileManager.default.fileExists(atPath: remoteURL.path) {
             let opened = try RemoteUsageLedger(url: remoteURL, readOnly: true)
-            try await publisher.configureSummaryLedger(opened)
+            await publisher.configureSummaryLedger(opened)
             remote = opened
         }
         if case .confirm(let id) = request {

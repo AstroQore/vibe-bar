@@ -2589,3 +2589,78 @@ extension UsageAuthorityClaimTests {
         }
     }
 }
+
+extension UsageAuthorityClaimTests {
+    func testSharedUsageDisableAfterEngineStop() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let engine = nodes[0]
+        let service = try await service(engine)
+        let first = await service.enable()
+        XCTAssertEqual(first, .completed)
+        await service.suspend()
+        let paused = await service.state
+        XCTAssertNil(paused.publisher)
+        await engine.stop()
+        let closed = await service.disable()
+        XCTAssertEqual(closed, .completed)
+        await engine.stop()
+        _ = try await engine.restoreFromDisk()
+        let restored = try await engine.restoreSummary(.testing)
+        XCTAssertFalse(restored)
+    }
+
+    func testSharedUsageFailedDetachCanRetry() async throws {
+        let (relay, nodes) = try await group(1, enabled: false)
+        defer { relay.kill() }
+        let engine = nodes[0]
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("DisableFailure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try XCTUnwrap(DeviceSyncUsageService(ledger: ledger, engine: engine,
+            homeDirectory: root.path, availability: .testing).summary)
+        let first = await service.enable()
+        XCTAssertEqual(first, .completed)
+        try await ledger.attachSyncedUsage(.init(url: root.appendingPathComponent("peer.sqlite3"),
+            localDevice: UPF.macA, devices: [UPF.macB], adopted: .init(digest: "prior", days: [], states: []), published: true))
+        await ledger.failNextSummaryDetach()
+        let failed = await service.disable()
+        guard case .failed = failed else { return XCTFail("Expected detach failure") }
+        let state = await service.state
+        XCTAssertFalse(state.enabled)
+        let detached = await ledger.publishedUsageScope()
+        XCTAssertNil(detached)
+        let retry = await service.retry()
+        XCTAssertEqual(retry, .completed)
+        let enabled = await engine.legacyUsageEnabled
+        XCTAssertFalse(enabled)
+    }
+
+    func testSharedUsageLedgerDuringNativeRun() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("NativeRun")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = DeviceSyncEngine(store: SyncStore(directory: root.appendingPathComponent("sync")),
+            vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true)
+        let publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: root.path)
+        let remote = try RemoteUsageLedger(url: root.appendingPathComponent("remote.sqlite3"))
+        await publisher.simulateNativePublication(true)
+        await publisher.configureSummaryLedger(remote)
+        await publisher.simulateNativePublication(false)
+    }
+}
+
+extension UsageAuthorityClaimTests {
+    func testSharedUsageRetiredMergeCannotRestoreLedger() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("Retired")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let epoch = await ledger.summaryEpoch
+        let stale = SyncUsageAttachment(url: root.appendingPathComponent("peer.sqlite3"),
+            localDevice: UPF.macA, devices: [UPF.macB], adopted: .init(digest: "old", days: [], states: []), published: true)
+        try await ledger.retireSummary()
+        do {
+            try await ledger.attachSyncedUsage(stale, expectedSummaryEpoch: epoch)
+            XCTFail("Stale merge accepted after opt-out")
+        } catch UsageAuthoritySnapshotError.changing {}
+        let attached = await ledger.publishedUsageScope()
+        XCTAssertNil(attached)
+    }
+}

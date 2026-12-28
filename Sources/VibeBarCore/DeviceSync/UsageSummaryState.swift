@@ -77,9 +77,14 @@ extension DeviceSyncEngine {
             usageClaimRetry = nil
             publicationPrice = nil
             await store.closeUsageReadConnections()
-            if let workspace = scope?.workspace ?? identity?.0, let owner = scope?.owner ?? identity?.1 {
-                try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", nil)
+            // stop() discards the engine context. The persisted membership
+            // still identifies the local preference after a privacy pause.
+            let config = try await store.metadata("configuration")
+            guard let workspace = scope?.workspace ?? identity?.0 ?? config?["workspace"]?.text,
+                  let owner = scope?.owner ?? identity?.1 ?? config?["device"]?.text else {
+                throw SyncProtocolError("usage_disable_identity_missing")
             }
+            try await store.setMetadata("usage_enabled/\(workspace)/\(owner)", nil)
             return
         }
         let (workspace, owner) = try summaryIdentity()

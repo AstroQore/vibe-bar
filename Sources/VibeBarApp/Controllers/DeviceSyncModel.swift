@@ -283,6 +283,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             summaryUpdates = Task { [weak self] in
                 for await state in await usageSummary.updates() {
                     guard let self, !self.stopped else { return }
+                    guard !self.privacyMode, !self.costPaused(), !self.isLeaving else { continue }
                     if self.presentation.sharedUsage != state {
                         let prior = self.presentation.sharedUsage
                         self.presentation.sharedUsage = state
@@ -400,6 +401,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         guard previousPrivacy != privacyMode else { return }
         if privacyMode {
+            presentation.sharedUsage = .unavailable
             presentation.quota = .init()
             forecastActivityChanged([:])
             updateLibrary(.init())
@@ -577,6 +579,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func stop() async {
+        presentation.sharedUsage = .unavailable
         summaryUpdates?.cancel()
         stopped = true
         quotaWithdrawal?.cancel()
@@ -586,6 +589,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        presentation.sharedUsage = .unavailable
         await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]

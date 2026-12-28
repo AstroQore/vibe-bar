@@ -65,6 +65,9 @@ public actor SyncUsagePublisher {
     private let costHistory: CostHistoryStore
     private let clock: @Sendable () -> Date
     private var running = false
+    #if DEBUG
+    func simulateNativePublication(_ value: Bool) { running = value }
+    #endif
     private var lastInput: Input?
     private var retryAt: Int64 = 0
     private var maintenanceAt: Int64 = 0
@@ -121,8 +124,9 @@ public actor SyncUsagePublisher {
         if let legacyForwarding { try await legacyForwarding.resume() }
     }
 
-    func configureSummaryLedger(_ ledger: RemoteUsageLedger?) throws {
-        guard ledger == nil || !running else { throw SyncProtocolError("usage_publisher_busy") }
+    func configureSummaryLedger(_ ledger: RemoteUsageLedger?) {
+        // publishLegacyUsage pins its forwarder in a local constant.
+        // Replacing the next run's reader does not mutate that forwarder.
         legacyForwarding = ledger.map { ledger in
             .init(ledger: ledger, reader: LegacyUsageForwarding.Reader(url: ledger.location), engine: engine,
                   partBudget: Self.partBudget, batchBudget: Self.batchBudget)

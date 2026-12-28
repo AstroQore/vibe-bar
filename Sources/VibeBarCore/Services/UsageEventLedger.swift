@@ -121,6 +121,29 @@ public actor UsageEventLedger: CostUsageEventSink {
     private var legacyPublication: (revision: Int64, retention: Int64, hours: [Int64: Int64],
                                     fallback: [CostHistoryStore.SyncDay], records: [SyncMutation])?
     private var syncAttachment: SyncUsageAttachment?
+    private(set) var summaryEpoch: UInt64 = 0
+
+    private var needsSummaryDetach = false
+
+    func retireSummary() throws {
+        summaryEpoch &+= 1
+        do { try attachSyncedUsage(nil) }
+        catch {
+            // A physical DETACH failure must not leave the logical
+            // selection readable. Retry cleanup before any new attachment.
+            if let previous = syncAttachment {
+                previous.adopted?.selection?.cache.cancel()
+                syncAttachment = nil
+                needsSummaryDetach = true
+                syncRevision &+= 1
+            }
+            throw error
+        }
+    }
+    #if DEBUG
+    private var failDetach = false
+    func failNextSummaryDetach() { failDetach = true }
+    #endif
     /// See `optimizeStorage`.
     private var didOptimizeStorage = false
     /// Picker inputs the Usage Stats page re-asks for on every reload. Both
@@ -1220,7 +1243,19 @@ public actor UsageEventLedger: CostUsageEventSink {
         legacyPublication = nil
     }
 
-    func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
+    func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false,
+                           expectedSummaryEpoch: UInt64? = nil) throws {
+        // This check and the attachment write share the ledger actor.
+        if let expectedSummaryEpoch, expectedSummaryEpoch != summaryEpoch {
+            throw UsageAuthoritySnapshotError.changing
+        }
+        #if DEBUG
+        if attachment == nil && failDetach { failDetach = false; throw UsageAuthoritySnapshotError.closed }
+        #endif
+        if needsSummaryDetach {
+            try execute("DETACH DATABASE device_usage")
+            needsSummaryDetach = false
+        }
         if attachment != syncAttachment {
             if attachment?.adopted?.selection?.cache.continues(syncAttachment?.adopted?.selection?.cache) != true {
                 syncAttachment?.adopted?.selection?.cache.cancel()
