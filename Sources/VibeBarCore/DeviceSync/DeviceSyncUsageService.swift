@@ -189,11 +189,14 @@ public actor DeviceSyncUsageService {
             if let failure = error as? UsageAuthoritySnapshotError {
                 switch failure {
                 case .changing, .indexBehind:
-                    // A numeric race may keep a verified view. If authority
-                    // changed, the invalidation callback already replaced it
-                    // with a waiting marker. Rebuild ordinary bounds below.
+                    // Controls can change after the pre-scan invalidation
+                    // check. Require fresh proof before keeping old numbers.
                     let active = await ledger.publishedUsageScope()?.adopted
-                    if Self.canKeepAfterRace(active) { return false }
+                    if let active, Self.canKeepAfterRace(active),
+                       (try? await engine.stillAuthorizes(active, preferences: preferences)) == true {
+                        return false
+                    }
+                    try Task.checkCancellation()
                 case .notMember, .closed: throw failure
                 default: break
                 }

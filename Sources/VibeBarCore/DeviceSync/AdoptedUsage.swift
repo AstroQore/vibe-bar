@@ -597,6 +597,24 @@ private extension SyncStore {
 }
 
 extension DeviceSyncEngine {
+    func stillAuthorizes(_ view: AdoptedUsage, preferences: DeviceSyncPreferences) async throws -> Bool {
+        guard readsSharedUsage, let current = context, let roster = current.pin?.latest,
+              !isDisabled(), !usageAuthorityReadsPaused, current.pin?.forked == false,
+              let prior = view.selection, view.excludedCostDevices == preferences.excludedCostDevices,
+              prior.excludingEarly == preferences.excludedLegacyDevices else { return false }
+        let safe = try await store.withUsageEvidence { locked in
+            let mark = try locked.usageSummaryReadMark(includeDevice: true)
+            guard prior.mark.matchesUsageAuthority(mark),
+                  try locked.closedUsageGrants(workspace: current.workspace) == prior.input.closedGrants,
+                  try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == view.digest
+            else { return false }
+            let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
+            return prior.local.devices == evidence.devices && prior.local.legacyGeneration == evidence.legacyGeneration
+        }
+        return safe && readsSharedUsage && context?.pin?.latest?.hash == roster.hash &&
+            context?.device == current.device && !prior.cache.retired
+    }
+
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
                           reusing priorView: AdoptedUsage? = nil, localProjection: Bool = false, demand: Bool = true, force: Bool = false,
                           computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },

@@ -696,6 +696,18 @@ extension UsageBackgroundTests {
         XCTAssertTrue(subset.expired.contains(day))
     }
 
+    func testOverlayAuthorityDoesNotSurviveControlChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let first = try await store.usageSummaryReadMark()
+        XCTAssertTrue(first.matchesUsageAuthority(first))
+        try await store.db().run("INSERT INTO streams (collection,owner,state) VALUES (?,?,?)",
+            [.text(SyncCollection.usageSummary), .text(UPF.macA), .text("conflict")])
+        let changed = try await store.usageSummaryReadMark()
+        XCTAssertFalse(first.matchesUsageAuthority(changed))
+    }
+
     func testOverlayInvalidationCannotBecomeAppliedSharedTotals() {
         let waiting = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
         let verified = AdoptedUsage(digest: "verified", days: [], states: [])
