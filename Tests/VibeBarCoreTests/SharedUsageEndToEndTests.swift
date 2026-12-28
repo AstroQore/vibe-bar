@@ -43,6 +43,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
                 guard let self else { return }
                 let contribution = (try? await model.costContribution(excludingMirrorsOf: [])) ?? .empty
                 cost.setRemoteSnapshots([:], contribution: contribution, excluding: [])
+                model.didApplyUsageCost(contribution)
             }
         }
 

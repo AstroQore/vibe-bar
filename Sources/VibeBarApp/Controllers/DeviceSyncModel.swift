@@ -177,7 +177,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             case let .refused(reason):
                 // A question that ran out is asked again from the start.
                 let again: SharedUsageOperation = if case .confirm = operation { .takeOver } else { operation }
-                setSharedActivity(.init(failed: .init(again, reason)))
+                setSharedActivity(.init(failed: .init(again, reason, wasPublisher: state.isPublisher)))
             }
         }
     }

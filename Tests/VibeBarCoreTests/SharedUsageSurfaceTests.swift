@@ -276,6 +276,13 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertFalse(moot(.takeOver, in: later), "a newer total is not the answer to it")
         XCTAssertTrue(moot(.takeOver, in: state(here: true)))
         XCTAssertTrue(moot(.takeOver, in: state(enabled: false)))
+        for operation in [SharedUsageOperation.recount, .takeOver] {
+            let failure = SharedUsageActivity.Failure(operation, .failed, wasPublisher: true)
+            XCTAssertFalse(failure.isMoot(in: state(.catchingUp, here: true), hasUsage: true), "it counted before, too")
+            XCTAssertFalse(failure.isMoot(in: state(.attention, .init(problem: .missingEvidence, action: .takeOver), here: true),
+                                          hasUsage: true))
+            XCTAssertTrue(failure.isMoot(in: state(here: true), hasUsage: true))
+        }
         XCTAssertFalse(moot(.enable, in: state(enabled: false)))
         XCTAssertTrue(moot(.enable, in: later))
         XCTAssertFalse(moot(.disable, in: later))

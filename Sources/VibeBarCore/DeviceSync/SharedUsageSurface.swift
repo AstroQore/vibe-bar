@@ -164,10 +164,14 @@ public struct SharedUsageActivity: Sendable, Equatable {
     public struct Failure: Sendable, Equatable {
         public let operation: SharedUsageOperation
         public let reason: SharedUsageRefusal
+        /// This Mac counted already when the request failed, so counting is
+        /// no sign that it went through.
+        private let wasPublisher: Bool
 
-        public init(_ operation: SharedUsageOperation, _ reason: SharedUsageRefusal) {
+        public init(_ operation: SharedUsageOperation, _ reason: SharedUsageRefusal, wasPublisher: Bool = false) {
             self.operation = operation
             self.reason = reason
+            self.wasPublisher = wasPublisher
         }
 
         public var text: String {
@@ -185,7 +189,8 @@ public struct SharedUsageActivity: Sendable, Equatable {
             return switch operation {
             case .enable: state.enabled
             case .disable: !state.enabled
-            case .takeOver, .recount, .confirm: state.isPublisher || !state.enabled
+            case .takeOver, .recount, .confirm:
+                !state.enabled || (state.isPublisher && (!wasPublisher || state.notice == nil && state.badge == .current))
             case .retry: state.notice == nil
             case let .share(machine): state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
             case let .stopSharing(machine): !state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
