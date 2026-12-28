@@ -586,6 +586,12 @@ extension UsageBackgroundTests {
         XCTAssertFalse(root.contains(": CostUsageService"))
     }
 
+    func testFollowerDemandAndManualRefreshUseReadPermission() throws {
+        let model = try appSource("Controllers/DeviceSyncModel.swift")
+        XCTAssertTrue(model.contains("guard await engine.readsSharedUsage"))
+        XCTAssertTrue(model.contains("let exclusive = await engine.readsSharedUsage"))
+    }
+
     func testManualUsageDoesNotSurviveFailedAttempt() throws {
         let model = try appSource("Controllers/DeviceSyncModel.swift")
         let attempt = try XCTUnwrap(model.components(separatedBy: "let ticket = manualUsage").last?

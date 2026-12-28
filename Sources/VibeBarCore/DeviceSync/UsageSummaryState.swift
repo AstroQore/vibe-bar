@@ -9,7 +9,7 @@ public struct SharedUsageState: Sendable, Equatable {
     public internal(set) var history: [String: History] = [:]
     public enum Badge: Sendable, Equatable { case current, catchingUp, asleep, offline, attention, failed }
     public enum Action: Sendable, Equatable {
-        case retry, takeOver, reviewPrice, reviewLoss, answer, updateApp, useLocal, waitForOwner(String)
+        case retry, enable, takeOver, reviewPrice, reviewLoss, answer, updateApp, useLocal, waitForOwner(String)
     }
     public enum Problem: Sendable, Equatable {
         case storage, conflict, missingEvidence, unsupported, decision, price, loss, removed, failure(String)
@@ -56,7 +56,7 @@ public struct SharedUsageState: Sendable, Equatable {
         switch presence {
         case .asleep: badge = .asleep
         case .stale, .relayUnreachable: badge = .offline
-        case .revoked, .rejected: notice = .init(problem: .removed, action: .takeOver)
+        case .revoked, .rejected: notice = .init(problem: .removed, action: preference == .on ? .takeOver : .enable)
         default: break
         }
     }
@@ -134,6 +134,10 @@ extension DeviceSyncEngine {
         try await ensureCurrentCollections()
     }
 
+    func stopFollowingUsage() {
+        usageFollower = nil
+    }
+
     func pauseSummaryAccess() async {
         usageFollower = nil
         usageSummaryScope = nil
@@ -163,8 +167,10 @@ extension DeviceSyncEngine {
         usageFollower = nil
         guard let owner = controls?.authority.current?.publisher else { return value }
         guard roster.devices[owner]?.active == true else {
-            value.notice = .init(problem: .removed, action: .takeOver)
-            value.badge = .attention
+            if syncUsage && value.preference == .automatic {
+                value.notice = .init(problem: .removed, action: .enable)
+                value.badge = .attention
+            }
             return value
         }
         value.publisher = owner

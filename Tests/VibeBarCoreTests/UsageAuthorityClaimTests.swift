@@ -2489,6 +2489,16 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(off.publisher, leader.publisher)
         let accepted = try await SyncViewer(engine: nodes[1]).usageSummary()
         XCTAssertNotNil(accepted?.accepted)
+        await b.reportRefreshFailure()
+        let retried = await b.retry()
+        XCTAssertEqual(retried, .completed)
+        let recovered = await b.state
+        XCTAssertTrue(recovered.following)
+        XCTAssertNotEqual(recovered.badge, .failed)
+        await b.suspend()
+        let pausedRead = await nodes[1].readsSharedUsage
+        XCTAssertFalse(pausedRead)
+        _ = await b.refreshMembership()
         await b.suspend(usageSyncOff: true)
         let muted = await b.state
         XCTAssertFalse(muted.following)
@@ -2510,6 +2520,10 @@ extension UsageAuthorityClaimTests {
         XCTAssertFalse(stopped.following)
         XCTAssertFalse(stopped.enabled)
         XCTAssertNil(stopped.publisher)
+        XCTAssertEqual(stopped.notice?.action, .enable)
+        _ = await c.refreshMembership()
+        let inactive = await c.state
+        XCTAssertNil(inactive.notice)
         let final = try await nodes[1].store.writerHeads()
         XCTAssertNil(final[SyncCollection.usageSummary])
         await a.suspend()

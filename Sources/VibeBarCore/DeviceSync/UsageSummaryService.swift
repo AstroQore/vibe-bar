@@ -222,6 +222,7 @@ public actor UsageSummaryService {
         if failedPublication != nil { failures = 0 }
         failedPublication = nil
         completed = nil
+        await engine.stopFollowingUsage()
         if usageSyncOff {
             let generation = serial
             await engine.pauseSummaryAccess()
@@ -309,12 +310,17 @@ public actor UsageSummaryService {
     private func perform(_ request: Request) async throws -> Outcome {
         try Task.checkCancellation()
         let allowed = await syncUsage()
-        if case .automatic = request {
-            if !allowed { await engine.pauseSummaryAccess() }
-            let optedIn = allowed && !explicitlyOff
-            let active = optedIn ? try await engine.restoreSummary(availability) : false
+        if !allowed {
+            guard case .automatic = request else { return .failed("usage_sync_disabled") }
+            await engine.pauseSummaryAccess()
+        }
+        switch request {
+        case .automatic, .retry:
+            let eligible = allowed && !explicitlyOff
+            let active = eligible ? try await engine.restoreSummary(availability) : false
             if !active {
-                let membership = try await engine.discoverSummary(availability, syncUsage: allowed && !explicitlyOff)
+                if case .retry = request { try await engine.pull() }
+                let membership = try await engine.discoverSummary(availability, syncUsage: eligible)
                 try Task.checkCancellation()
                 if membership.following {
                     _ = try await inspect(Int64(now().timeIntervalSince1970), following: true)
@@ -324,8 +330,8 @@ public actor UsageSummaryService {
                 }
                 return .completed
             }
+        default: break
         }
-        guard allowed else { return .failed("usage_sync_disabled") }
         if case .enable = request {
             if !(await engine.legacyUsageEnabled) { try await engine.setSummaryEnabled(true, availability: availability) }
         } else if !(try await engine.restoreSummary(availability)) {
@@ -694,9 +700,9 @@ public actor UsageSummaryService {
         }
         switch read.status {
         case .authorityConflict: value.notice = .init(problem: .conflict, action: .useLocal)
-        case .recoveryRequired: value.notice = .init(problem: .missingEvidence, action: .takeOver)
+        case .recoveryRequired: value.notice = .init(problem: .missingEvidence, action: following ? .enable : .takeOver)
         case .unsupportedVersion: value.notice = .init(problem: .unsupported, action: .updateApp)
-        case .stopped: value.notice = .init(problem: .removed, action: .takeOver)
+        case .stopped: value.notice = .init(problem: .removed, action: following ? .enable : .takeOver)
         default: break
         }
         if let owner, value.notice == nil {

@@ -43,6 +43,11 @@ Reading the choice does not write a migration record.
 * `publisher` and `publisherName` identify the group authority even
   when this Mac has opted out. Use the identifier if no name is known.
   Removal ends automatic reading and returns to local calculation.
+  Route the automatic reader’s `enable` notice action to explicit opt-in.
+  A Mac that explicitly opted out gets no prompt on removal. Only an opted-in
+  member gets a takeover action. Retry on a follower pulls fresh evidence
+  and repeats the read without changing consent. Manual refresh and MCP
+  demand use read permission independently of write permission.
 * Badge `asleep` reflects the existing sleeping device state. `offline`
   reflects stale or unreachable peers. A sleeping marker can outlast
   the freshness window, so avoid implying a specific elapsed time.
