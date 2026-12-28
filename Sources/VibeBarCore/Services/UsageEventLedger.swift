@@ -1243,12 +1243,11 @@ public actor UsageEventLedger: CostUsageEventSink {
         legacyPublication = nil
     }
 
+    @discardableResult
     func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false,
-                           expectedSummaryEpoch: UInt64? = nil) throws {
+                           expectedSummaryEpoch: UInt64? = nil) throws -> Bool {
         // This check and the attachment write share the ledger actor.
-        if let expectedSummaryEpoch, expectedSummaryEpoch != summaryEpoch {
-            throw UsageAuthoritySnapshotError.changing
-        }
+        if let expectedSummaryEpoch, expectedSummaryEpoch != summaryEpoch { return false }
         #if DEBUG
         if attachment == nil && failDetach { failDetach = false; throw UsageAuthoritySnapshotError.closed }
         #endif
@@ -1274,6 +1273,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         } else if indexChanged {
             syncRevision &+= 1
         }
+        return true
     }
 
     /// Screenshots of several devices: a demo home may ship the projection a

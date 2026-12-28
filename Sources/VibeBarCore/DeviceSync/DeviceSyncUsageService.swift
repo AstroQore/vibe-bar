@@ -101,7 +101,7 @@ public actor DeviceSyncUsageService {
         let read = enabled ? try await viewer.usageSummary() : nil
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
-            try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
+            guard try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) else { return false }
             lastLocalRevision = nil
             published = false
             return false
@@ -143,7 +143,7 @@ public actor DeviceSyncUsageService {
                     pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
                     pending?.published = true
                     pending?.authoritative = true
-                    try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch)
+                    guard try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch) else { return }
                     await onInvalidation()
                 }) {
             guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
@@ -154,7 +154,7 @@ public actor DeviceSyncUsageService {
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
         if enabled, !(await engine.legacyUsageEnabled) { return false }
-        try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch)
+        guard try await ledger.attachSyncedUsage(configured, indexChanged: refreshed, expectedSummaryEpoch: epoch) else { return false }
         if enabled, !(await engine.legacyUsageEnabled) {
             try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch)
             return false

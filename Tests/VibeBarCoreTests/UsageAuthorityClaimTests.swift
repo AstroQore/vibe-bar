@@ -2656,10 +2656,8 @@ extension UsageAuthorityClaimTests {
         let stale = SyncUsageAttachment(url: root.appendingPathComponent("peer.sqlite3"),
             localDevice: UPF.macA, devices: [UPF.macB], adopted: .init(digest: "old", days: [], states: []), published: true)
         try await ledger.retireSummary()
-        do {
-            try await ledger.attachSyncedUsage(stale, expectedSummaryEpoch: epoch)
-            XCTFail("Stale merge accepted after opt-out")
-        } catch UsageAuthoritySnapshotError.changing {}
+        let applied = try await ledger.attachSyncedUsage(stale, expectedSummaryEpoch: epoch)
+        XCTAssertFalse(applied)
         let attached = await ledger.publishedUsageScope()
         XCTAssertNil(attached)
     }

@@ -283,19 +283,25 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             summaryUpdates = Task { [weak self] in
                 for await state in await usageSummary.updates() {
                     guard let self, !self.stopped else { return }
-                    guard !self.privacyMode, !self.costPaused(), !self.isLeaving else { continue }
-                    if self.presentation.sharedUsage != state {
-                        let prior = self.presentation.sharedUsage
-                        self.presentation.sharedUsage = state
-                        if !self.privacyMode && (prior.enabled != state.enabled || prior.generatedAt != state.generatedAt ||
-                            prior.machines != state.machines || prior.publisher != state.publisher) {
-                            self.requestRefresh()
-                        }
-                    }
+                    self.applySummary(state, refreshIfNeeded: true)
                 }
             }
         }
         deriveSurfaces(libraryChanged: true)
+    }
+
+    private func applySummary(_ value: SharedUsageState, refreshIfNeeded: Bool) {
+        guard !privacyMode, !costPaused(), !isLeaving, !stopped else {
+            if presentation.sharedUsage != .unavailable { presentation.sharedUsage = .unavailable }
+            return
+        }
+        let prior = presentation.sharedUsage
+        guard prior != value else { return }
+        presentation.sharedUsage = value
+        if refreshIfNeeded && (prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
+            prior.machines != value.machines || prior.publisher != value.publisher) {
+            requestRefresh()
+        }
     }
 
     /// The name in System Settings. Not `Host.current()`, which may wait on
@@ -1254,6 +1260,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func refresh() async throws {
         guard let engine, !privacyMode, !stopped else { return }
+        // A deduplicated stream will not repeat an update filtered while
+        // paused. Replay the actor's value without scheduling another pass.
+        if let usageSummary {
+            applySummary(await usageSummary.state, refreshIfNeeded: false)
+            try Task.checkCancellation()
+            guard !privacyMode, !stopped, !isLeaving else { return }
+        }
         let state = await engine.snapshot
         guard state.details.contains(where: \.isLocal) else { return }
         let writable = ![.relayUnreachable, .rejected, .revoked, .identityInUse, .conflict, .keysUnavailable, .suspended]
