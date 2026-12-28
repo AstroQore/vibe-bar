@@ -24,6 +24,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
             if presentation.ranges != oldValue.ranges || presentation.library != oldValue.library
                 || presentation.operation != oldValue.operation || presentation.status != oldValue.status
+                || presentation.sharedUsage != oldValue.sharedUsage
                 || presentation.lastManualSync != oldValue.lastManualSync {
                 deriveSurfaces(libraryChanged: presentation.library != oldValue.library || presentation.status != oldValue.status)
             }
@@ -33,6 +34,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     @Published private(set) var rangeRows: [DeviceSyncRangeRow] = []
     /// The one-line state; `nil` outside a group.
     @Published private(set) var overall: DeviceSyncOverallStatus?
+    /// The shared totals' row, machines and notes; `nil` hides all of them.
+    @Published private(set) var sharedSurface: SharedUsageSurface?
+    /// The one request about them in flight, its question or its failure.
+    @Published private(set) var sharedActivity = SharedUsageActivity()
+    private var sharedTask: Task<Void, Never>?
     /// Skills by name, with their sync state and what can be done.
     @Published private(set) var skillEntries: [String: DeviceSyncLibraryEntry] = [:]
     @Published private(set) var instructionsEntry: DeviceSyncLibraryEntry?
@@ -68,6 +74,19 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let groups = DeviceSyncAttentionGroup.groups(items, names: names)
         if groups != attentionGroups { attentionGroups = groups }
         if items.count != attentionCount { attentionCount = items.count }
+        let shared = SharedUsageSurface(presentation, names: names)
+        if shared != sharedSurface {
+            sharedSurface = shared
+            // A new state outdates what failed before it.
+            if sharedActivity.running == nil, sharedActivity.failed != nil { setSharedActivity(.init()) }
+        }
+        // Pausing, leaving or stopping hides the surface, and the service
+        // has dropped its question by then.
+        if shared == nil, usageSummary != nil {
+            sharedTask?.cancel()
+            sharedTask = nil
+            setSharedActivity(.init())
+        }
         guard libraryChanged else { return }
         let skills = DeviceSyncLibraryEntry.skills(presentation.library, names: names)
         if skills != skillEntries { skillEntries = skills }
@@ -112,6 +131,83 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             self?.libraryBusy = nil
         }
     }
+
+    // MARK: - Shared totals
+
+    /// Whether the overview may show the group's totals. The shipping policy
+    /// builds no service, so the popover then observes nothing more.
+    var offersSharedUsage: Bool {
+        usageSummary != nil || (DemoMode.isEnabled && presentation.sharedUsage.available)
+    }
+
+    private func setSharedActivity(_ next: SharedUsageActivity) {
+        if next != sharedActivity { sharedActivity = next }
+    }
+
+    /// Runs one request at a time. Turning the totals off never waits for
+    /// another request; the service cancels what it was doing.
+    func runShared(_ operation: SharedUsageOperation) {
+        guard let usageSummary, sharedSurface != nil else { return }
+        guard operation == .disable ? sharedActivity.running != .disable : sharedActivity.running == nil else { return }
+        sharedTask?.cancel()
+        let prompt: SharedUsagePrompt? = if case .confirm = operation { sharedActivity.prompt } else { nil }
+        setSharedActivity(.init(running: operation, prompt: prompt))
+        sharedTask = Task { [weak self] in
+            let end = await Self.settle(operation, with: usageSummary)
+            // The state the request left behind arrives before the busy mark
+            // goes, so a switch never flips back in between.
+            let state = await usageSummary.state
+            guard !Task.isCancelled, let self else { return }
+            applySummary(state, refreshIfNeeded: true)
+            guard !Task.isCancelled else { return }
+            sharedTask = nil
+            switch end {
+            case .finished, .wait: setSharedActivity(.init())
+            case let .ask(prompt): setSharedActivity(.init(prompt: prompt))
+            // A question that ran out is asked again from the start.
+            case .failed: if case .confirm = operation { setSharedActivity(.init(failed: .takeOver)) }
+                else { setSharedActivity(.init(failed: operation)) }
+            }
+        }
+    }
+
+    /// The service runs one request at a time and answers "catching up" for
+    /// one that came in between, so a click waits its turn instead of
+    /// getting lost.
+    private static func settle(_ operation: SharedUsageOperation, with service: UsageSummaryService) async -> SharedUsageStep {
+        for delay in [1, 2, 4, 8, 15, 0] {
+            let result = await send(operation, to: service)
+            guard !Task.isCancelled else { return .finished }
+            let step = SharedUsageStep(result, for: operation, state: await service.state)
+            guard step == .wait else { return step }
+            guard delay > 0 else { break }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return .finished }
+        }
+        return .failed
+    }
+
+    private static func send(_ operation: SharedUsageOperation, to service: UsageSummaryService) async -> SharedUsageResult {
+        switch operation {
+        case .enable: await service.enable()
+        case .disable: await service.disable()
+        case .takeOver: await service.takeOver()
+        case .recount: await service.recount()
+        case .retry: await service.retry()
+        case let .confirm(id): await service.confirm(id)
+        case let .share(machine, enabled):
+            await service.setSharing(workspace: machine.workspace, producer: machine.producer, name: machine.name,
+                                     timeZone: TimeZone.current.identifier, enabled: enabled)
+        case let .answer(question, same): await service.answer(question, sameMachine: same)
+        }
+    }
+
+    /// Closes the service's question without an answer.
+    func cancelSharedPrompt() {
+        guard sharedActivity.running == nil, let prompt = sharedActivity.prompt else { return }
+        setSharedActivity(.init())
+        Task { [usageSummary] in await usageSummary?.cancelConfirmation(prompt.id) }
+    }
+
     /// The group as the views list it, derived once per status change.
     @Published private(set) var devices: [DeviceSyncDevice]
     /// The same without the removed ones whose usage has aged out.
@@ -247,7 +343,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          invalidateCost: @escaping @MainActor @Sendable () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
-         webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator()) {
+         webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator(),
+         sharedActivity: SharedUsageActivity = .init()) {
         self.engine = engine
         self.controlPlaneStore = controlPlaneStore
         self.webAuthenticator = webAuthenticator
@@ -288,6 +385,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
             }
         }
+        self.sharedActivity = sharedActivity
         deriveSurfaces(libraryChanged: true)
     }
 

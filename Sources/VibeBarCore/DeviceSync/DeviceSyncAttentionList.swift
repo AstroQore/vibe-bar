@@ -12,7 +12,9 @@ public struct DeviceSyncAttentionGroup: Sendable, Equatable, Identifiable {
     public let rows: [DeviceSyncAttentionRow]
 
     public var id: String { range.rawValue }
-    public var title: String { DeviceSyncRangeRow.title(range) }
+    public var title: String {
+        rows.contains { $0.place != .sharedUsage } ? DeviceSyncRangeRow.title(range) : L10n.Settings.DeviceSync.Unified.title
+    }
 
     /// Groups in the order the items come (Core sorts them by range).
     public static func groups(_ items: [DeviceSyncAttentionItem], names: [String: String]) -> [Self] {
@@ -34,6 +36,8 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         case instructions
         case setting(DeviceSyncLibrarySetting)
         case range(DeviceSyncRange)
+        /// Decided in the list itself.
+        case sharedUsage
     }
 
     /// One side of a skill or AGENTS.md: whose, when it last changed and,
@@ -86,7 +90,15 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         case .updateAvailable: return L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
         case let .itemError(error): return error.message
         case let .rangeError(failure): return failure.backgroundMessage
+        case let .sameMachine(from):
+            return L10n.Settings.DeviceSync.Unified.Link.question(writer: list, machine: title,
+                when: AppLocale.string(Date(timeIntervalSince1970: TimeInterval(from)), dateStyle: .medium, timeStyle: .short))
         }
+    }
+
+    public func isAnswered(by operation: SharedUsageOperation?) -> Bool {
+        guard let question = operation?.question else { return false }
+        return item.actions.contains(.answerSharedUsage(question, sameMachine: true))
     }
 
     public var values: [String] {
@@ -147,6 +159,7 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
     public var place: Place {
         switch item.destination {
         case let .range(range): .range(range)
+        case .sharedUsage: .sharedUsage
         case let .library(.skill(name)): .skill(name)
         case .library(.instructions): .instructions
         case let .library(.setting(key)): .setting(key)
@@ -166,6 +179,8 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         }
         switch action {
         case .retrySync: return L10n.Settings.Remote.syncNow
+        case let .answerSharedUsage(_, same):
+            return same ? L10n.Settings.DeviceSync.Unified.Link.same : L10n.Settings.DeviceSync.Unified.Link.different
         case let .reviewInstructions(selection, _):
             return from(L10n.Settings.DeviceSync.Library.Instructions.resolve, selection)
         case let .library(library):

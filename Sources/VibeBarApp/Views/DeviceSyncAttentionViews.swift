@@ -35,8 +35,9 @@ struct DeviceSyncAttentionSheet: View {
                             ForEach(group.rows) { row in
                                 DeviceSyncAttentionRowView(
                                     row: row,
-                                    isBusy: model.libraryBusy != nil,
-                                    isRunning: row.libraryItem != nil && model.libraryBusy == row.libraryItem,
+                                    isBusy: model.libraryBusy != nil || model.sharedActivity.running != nil,
+                                    isRunning: row.libraryItem != nil && model.libraryBusy == row.libraryItem
+                                        || row.isAnswered(by: model.sharedActivity.running),
                                     open: { open(row) },
                                     choose: { choose(row, $0) }
                                 )
@@ -59,6 +60,13 @@ struct DeviceSyncAttentionSheet: View {
             .frame(minHeight: 160, maxHeight: 460)
             if let failure = model.libraryFailure {
                 DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: failure.message)
+            }
+            if let failed = model.sharedActivity.failed, failed.question != nil {
+                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                                 title: L10n.Settings.DeviceSync.Error.unexpected) {
+                    Button(L10n.Common.retryNow) { model.runShared(failed) }
+                        .controlSize(.small)
+                }
             }
             HStack {
                 Spacer()
@@ -91,6 +99,7 @@ private struct DeviceSyncAttentionRowView: View, Equatable {
         case .instructions: "doc.text"
         case .setting: "gearshape"
         case .range: "exclamationmark.triangle"
+        case .sharedUsage: "server.rack"
         }
     }
 
@@ -112,9 +121,12 @@ private struct DeviceSyncAttentionRowView: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                Button(L10n.Settings.DeviceSync.Attention.openItem, action: open)
-                    .buttonStyle(.link)
-                    .font(.caption)
+                // The answer to a question about the totals is right here.
+                if row.place != .sharedUsage {
+                    Button(L10n.Settings.DeviceSync.Attention.openItem, action: open)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
             }
             if !row.values.isEmpty || !row.versions.isEmpty || row.sections != nil {
                 VStack(alignment: .leading, spacing: 3) {

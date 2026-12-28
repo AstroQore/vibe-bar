@@ -937,6 +937,20 @@ items in each relation, a synced quota and a multi-device overview, with
 `VIBEBAR_DEMO_REMOTE_SESSION=<n>` and `VIBEBAR_DEMO_SYNC_OPEN=<card|skill:name|offered|resolve>`
 opening one of them.
 
+Shared totals appear as one row after "Usage and cost" in "What syncs",
+one switch per Linux machine in place of "Cost aggregation", questions in the
+pending list, and the time, notes and unavailable state of the Overview's
+cost card. `SharedUsageSurface` (Core, tested) maps `SharedUsageState` to all
+of them, and `SharedUsageStep` decides whether a result settled a request.
+`DeviceSyncModel` derives the surface once per change and runs one request at
+a time (`runShared`); it is `nil` while the service is unavailable, and then
+no view of `SharedUsageViews.swift` exists and the popover observes nothing
+more (`offersSharedUsage`). A figure that cannot be read is a dash or
+"Unavailable", never 0. In a debug build `VIBEBAR_DEMO_SHARED=<state>` lays an
+invented state over a `VIBEBAR_DEMO_DEVICE_SYNC` scenario, and
+`VIBEBAR_DEMO_RENDER=<dir>` writes these views as PNG files without opening a
+window (`SharedUsageDemo`).
+
 The second set of surfaces reads `DeviceSyncSurfaces` (Core, tested): Settings'
 summary line and "What syncs" rows (`DeviceSyncRangeRow`), the compact indicator
 (`DeviceSyncOverallStatus`) on the popover's Devices page and the Workbench
@@ -3449,7 +3463,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.46.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.47.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
