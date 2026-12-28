@@ -472,9 +472,10 @@ public final class CostUsageService: ObservableObject {
     private(set) var selectionProjectionCount = 0
     #endif
 
-    private func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
+    func selectedCosts(_ subjects: Set<String>, adoption: AdoptedUsage, now: Date) async throws -> [ToolType: CostSnapshot]? {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: now)
+        guard adoption.hidden.isDisjoint(with: subjects), !isCostCollectionPaused else { return nil }
         if let source = adoption.selection, source.cache.isUpdating(subjects) {
             let generation = adoptionGeneration
             let value = try await selectionWorker.project(source, subjects: subjects, digest: adoption.digest, now: now, calendar: calendar)
@@ -538,8 +539,10 @@ public final class CostUsageService: ObservableObject {
         let normalized = adopted?.normalized(excluding, local: UsageDeviceSelection.localIdentifier) ?? excluding
         let changed = adoptedUsage != adopted
         if changed {
-            if adoptedUsage?.selection?.cache !== adopted?.selection?.cache { adoptedUsage?.selection?.cache.cancel() }
-            selectionCache?.task.cancel()
+            if adopted?.selection?.cache.continues(adoptedUsage?.selection?.cache) != true {
+                adoptedUsage?.selection?.cache.cancel()
+                selectionCache?.task.cancel()
+            }
             selectionCache = nil
             adoptionGeneration &+= 1
             adoptedUsage = adopted
@@ -928,7 +931,12 @@ public final class CostUsageService: ObservableObject {
         } catch { return adoption.issue(for: error) }
     }
 
-    package var refreshingGroup: Bool { adoptedUsage?.refreshing == true && !isCostCollectionPaused }
+    package var groupUpdatePending: Bool { adoptedUsage?.refreshing == true && !isCostCollectionPaused }
+    @Published package private(set) var refreshingGroup = false
+    package func setGroupComputing(_ active: Bool) {
+        refreshingGroup = active && !isCostCollectionPaused
+    }
+    package var usesUnifiedSelection: Bool { adoptedUsage != nil && !isCostCollectionPaused }
     package func selectionUpdating(_ devices: UsageDeviceSelection, local: String?) -> Bool {
         adoptedUsage?.updating(devices, local: local ?? "") == true && !isCostCollectionPaused
     }
@@ -1207,6 +1215,7 @@ public final class CostUsageService: ObservableObject {
     }
 
     private func discardPublishedCosts() {
+        if refreshingGroup { refreshingGroup = false }
         if let adoptedUsage {
             adoptedUsage.selection?.cache.cancel()
             selectionCache?.task.cancel()

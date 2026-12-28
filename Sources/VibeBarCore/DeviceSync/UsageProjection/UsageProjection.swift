@@ -34,11 +34,9 @@ public enum UsageProjection {
             catch let rejected as RejectedFeed {
                 try Task.checkCancellation()
                 // Discard the entire provisional fold, including model
-                // runs. Re-elect against the verified predecessor. Each
+                // runs. Re-elect without the damaged feed. Each
                 // retry removes at least one candidate from consideration.
-                guard candidate.trusted.contains(where: {
-                    $0.importer == rejected.importer && $0.subject == rejected.subject
-                }), let i = candidate.legacyFeeds.firstIndex(where: {
+                guard let i = candidate.legacyFeeds.firstIndex(where: {
                     $0.importer == rejected.importer && $0.subject == rejected.subject &&
                         $0.coverage?.hasRejectedPart == false
                 }) else { throw SyncProtocolError("usage_legacy_digest") }
@@ -126,6 +124,7 @@ final class UsageProjectionContext {
     // Step 1.
     var trusted: [String: Input.TrustedLegacySet] = [:]
     var verified: Set<String> = []
+    var streamedRead = false
     var failed: Set<String> = []
     var feeds: [String: Input.LegacyFeed] = [:]
 

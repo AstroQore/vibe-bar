@@ -367,7 +367,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         let local = members.first(where: \.isLocal)?.id
         let now = Date()
         let service = environment.costService
-        if service.refreshingGroup { environment.deviceSync.demandUsage() }
+        if service.groupUpdatePending { environment.deviceSync.demandUsage() }
         let providers = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }
         return await service.mcpSnapshots(providers, devices: devices, local: local, now: now) {
             await self.usageDeviceIDs(devices)
@@ -377,7 +377,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let local = environment.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
-        if environment.costService.refreshingGroup { environment.deviceSync.demandUsage() }
+        if environment.costService.groupUpdatePending { environment.deviceSync.demandUsage() }
         return await environment.costService.deviceScopedHistory(for: tool, timeframe: timeframe.timeframe,
                                                                devices: devices, localID: local)
     }

@@ -226,11 +226,12 @@ final class UsageStatsViewModel {
         isBuildingIndex = false
     }
 
-    func refresh() {
+    func refresh(forceSelection: Bool = false) {
+        isLoading = true
         pendingUserRefresh = true
         Task { [weak self] in
             guard let self else { return }
-            await ledger?.forceSelectionRefresh()
+            if forceSelection { await ledger?.forceSelectionRefresh() }
             await self.aggregator.invalidateSessions()
             self.reload()
         }

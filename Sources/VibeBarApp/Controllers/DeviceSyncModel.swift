@@ -143,7 +143,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let invalidateCost: @MainActor @Sendable () -> Void
     private var usageConsumers = 0
     private var oneShotUsage = false
-    private var manualUsage = false
+    private var manualUsage: UUID?
+    private let groupComputing: @MainActor @Sendable (Bool) -> Void
     private var nextUsageRefresh: Task<Void, Never>?
 
     private func scheduleUsageRefresh(_ due: ContinuousClock.Instant?) {
@@ -169,7 +170,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         Task { [weak self] in
             guard await engine.legacyUsageEnabled, let self, !self.costPaused() else { return }
             self.oneShotUsage = true
-            self.manualUsage = self.manualUsage || force
+            if force { self.manualUsage = UUID() }
             self.requestRefresh()
         }
     }
@@ -237,6 +238,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
          costPaused: @escaping () -> Bool = { false },
+         groupComputing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
          invalidateCost: @escaping @MainActor @Sendable () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
@@ -269,6 +271,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
         self.costPaused = costPaused
+        self.groupComputing = groupComputing
         self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
         deriveSurfaces(libraryChanged: true)
@@ -696,7 +699,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             presentation.recoveryDevices = nil
             try await startMember(engine)
         case .syncNow:
-            if await engine.legacyUsageEnabled { manualUsage = true }
+            if await engine.legacyUsageEnabled { manualUsage = UUID() }
             guard await !engine.pollingTerminated else { return }
             startWhenConfigured()
             await startup?.value
@@ -1243,12 +1246,15 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if let usage {
             try await runRange(.usage) {
                 if presentation.preferences.syncUsage {
-                    let force = manualUsage
+                    let ticket = manualUsage
+                    let force = ticket != nil && !costPaused()
                     let active = usageConsumers > 0 || oneShotUsage
                     oneShotUsage = false
-                    manualUsage = false
                     try await usage.mergeVisibleUsage(preferences: presentation.preferences,
-                        demand: active && !costPaused(), force: force && !costPaused(),
+                        demand: active && !costPaused(), force: force, computing: groupComputing,
+                        onApplied: { @MainActor [weak self] in
+                            if force && self?.manualUsage == ticket { self?.manualUsage = nil }
+                        },
                         onInvalidation: { @MainActor [weak self] in
                             self?.presentation.usage = [:]
                             self?.lastReportedCost = .empty

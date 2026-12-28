@@ -143,6 +143,9 @@ public actor UsageDashboardAggregator {
     private let activity: SessionActivityStore?
     private let calendar: Calendar
 
+    #if DEBUG
+    var cachedReadCounts: [Int] { [factsCache.count, yearCache.count] }
+    #endif
     private var factsCache: [FactsKey: UsageLedgerDashboardFacts] = [:]
     private var factsOrder: [FactsKey] = []
     private var sessionTotals: (revision: UInt64, rows: [UsageLedgerDashboardFacts.SessionRow])?
@@ -394,7 +397,7 @@ public actor UsageDashboardAggregator {
         let facts = try await ledger.dashboardRead(query.ledgerFilterAllHarnesses, projects: projects)
         // The ledger moved on while this was read: good for this answer, stale
         // for the next.
-        guard !updating, !Task.isCancelled, revision == cacheRevision else { return facts }
+        guard !updating, revision == cacheRevision else { return facts }
         factsCache[key] = facts
         factsOrder.append(key)
         // Room for the visible range, the warmed presets, a trend split's
@@ -613,7 +616,7 @@ extension UsageDashboardAggregator {
             coverageStart: coverage,
             calendar: calendar
         )
-        if isCoverageRead, !Task.isCancelled, await !ledger.selectionUpdating(query.devices), revision == cacheRevision { yearCache[cacheKey] = heatmap }
+        if isCoverageRead, await !ledger.selectionUpdating(query.devices), revision == cacheRevision { yearCache[cacheKey] = heatmap }
         return heatmap
     }
 

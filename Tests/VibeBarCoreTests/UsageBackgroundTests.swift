@@ -123,10 +123,15 @@ extension UsageBackgroundTests {
     }
 
     func testBoundedModelMerge() throws {
-        let merge = LegacyModelMerge(limit: 3)
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let directory = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let merge = LegacyModelMerge(limit: 3, directory: directory)
         for n in (0..<1000).shuffled() {
             try merge.add(.init(day: "one", model: "m\(n % 50)", tokens: 1, micros: 2))
         }
+        XCTAssertTrue(merge.privateUnlinkedRuns)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
         var count = 0
         try merge.finish { row in
             XCTAssertEqual(row.tokens, 20)
@@ -156,24 +161,33 @@ extension UsageBackgroundTests {
         let ids: Set<String> = [UPF.macA, UPF.subject]
         var input = UPF.input(devices: [UPF.full(UPF.macA)], feeds: [UPF.feed(facts)],
             subjects: [UPF.revision()], scope: .custom(ids))
-        let expected = try UsageProjection.run(input).get()
         input.legacyFeeds[0].facts = []
         let mark = try await store.usageSummaryReadMark()
         let stream = reader.selectionStream()
         let worker = UsageSelectionWorker.shared
-        for bad in [false, true] {
-            if bad { input.legacyFeeds[0].coverage?.factsDigest = "bad" }
+        input.full[UPF.macA] = UPF.covered(tokens: 17, micros: 3)
+        for i in 0..<16 {
+            let variant = i % 4
+            let sample = facts.shuffled()
+            var coverage = UPF.coverage(sample)
+            var reference = input
+            if variant == 1 { coverage.factsDigest = "bad" }
+            if variant == 2 { coverage.factCount += 1 }
+            if variant == 3 { coverage = UPF.coverage(Array(sample.dropLast())) }
+            input.legacyFeeds[0].coverage = coverage
+            reference.legacyFeeds = [UPF.feed(sample, coverage: coverage)]
+            let oracle = try UsageProjection.run(reference).get()
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
             selection.stream = stream
-            do {
-                let rows = try await worker.rows(selection, subjects: ids)
-                XCTAssertFalse(bad)
-                XCTAssertEqual(rows.days, expected.days)
-                XCTAssertFalse(rows.days.isEmpty)
-            } catch {
-                if !bad { throw error }
-                XCTAssertNil(selection.cache.lookup(ids))
+            let rows = try await worker.rows(selection, subjects: ids)
+            XCTAssertEqual(rows.days, oracle.days)
+            XCTAssertEqual(rows.expiredTools, oracle.expiredTools)
+            if variant != 0 {
+                XCTAssertEqual(try UsageProjection.prepare(input, reader: reader).legacy[UPF.subject]?.history, "check_failed")
+                XCTAssertEqual(rows.days.first?.tokens, 17)
+                XCTAssertTrue(try UsageProjection.prepare(input, reader: reader).failed.contains(
+                    UsageProjectionContext.key(UPF.macA, UPF.subject)))
             }
         }
     }
@@ -355,6 +369,154 @@ extension UsageBackgroundTests {
             XCTAssertEqual(result.states, expected.states)
             let context = try UsageProjection.prepare(input, reader: reader)
             XCTAssertEqual(context.legacy[UPF.subject]?.history, "check_failed")
+        }
+    }
+}
+
+extension UsageBackgroundTests {
+    func testCompletedCancelledReadsCanBeReused() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("CancelledCompleted")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let aggregator = UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil)
+        let query = UsageDashboardQuery(range: .week, interval: .init(start: now.addingTimeInterval(-604800), end: now))
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = await aggregator.snapshot(query, now: now)
+            _ = await aggregator.yearHeatmap(query, now: now)
+        }.value
+        let counts = await aggregator.cachedReadCounts
+        XCTAssertEqual(counts, [2, 1])
+    }
+
+    func testAuthorityIgnoresForwardingProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mark = try await SyncStore(directory: root).usageSummaryReadMark()
+        var old = AdoptedUsage.SelectionInput(input: UPF.input(devices: []), mark: mark,
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        old.input.reference.states = [.init(subject: UPF.subject, link: "bound", writers: [UPF.w1], requestDetail: "partial", forwardedThrough: 1)]
+        var fresh = old
+        fresh.input.reference.states[0].forwardedThrough = 2
+        XCTAssertTrue(fresh.canCarry(old))
+        fresh.input.reference.states[0].history = "withdrawn"
+        XCTAssertFalse(fresh.canCarry(old))
+    }
+
+    func testPublishedFallbackForUndrainedPeer() {
+        XCTAssertTrue(UsageAuthoritySnapshotError.revokedOwnerNotDrained(owner: UPF.macA, collection: "usage").allowsPublishedFallback)
+        XCTAssertFalse(UsageAuthoritySnapshotError.notMember.allowsPublishedFallback)
+    }
+
+    @MainActor
+    func testHiddenStaleSelectionAndWaitingIndicator() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope: Set<String> = [UPF.macA, UPF.macB]
+        var hidden = AdoptedUsage(digest: "hidden", days: [], states: [], hidden: [UPF.macA])
+        hidden.selection = .init(input: UPF.input(devices: []), mark: try await SyncStore(directory: root).usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: 17)
+        try hidden.selection?.cache.publish(.init(subjects: scope, days: [row], expired: [], expiredTools: [:],
+            refreshAt: .now + .seconds(600), stale: true))
+        hidden.refreshing = true
+        let service = CostUsageService(homeDirectory: root.path, initialSnapshots: [:])
+        let now = Date(timeIntervalSince1970: Double(UPF.now))
+        service.setRemoteSnapshots([:], contribution: hidden.contribution(now: now, calendar: .current), excluding: [])
+        let result = try await service.selectedCosts(scope, adoption: hidden, now: now)
+        XCTAssertNil(result)
+        XCTAssertFalse(service.refreshingGroup)
+    }
+
+    func testSlowReadAdvancesThroughNumericGenerations() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("GenerationOverlap")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root.appendingPathComponent("sync"))
+        let mark = try await store.usageSummaryReadMark()
+        let scope: Set<String> = [UPF.w1, UPF.w2]
+        var prior: AdoptedUsage.SelectionInput?
+        var latest: Int64 = 0
+        for generation in 1...40 {
+            let input = UPF.input(devices: [UPF.writer(UPF.w1), UPF.writer(UPF.w2)],
+                writers: [UPF.w1: [UPF.event(UPF.w1, id: "test", t: UPF.now, tokens: Int64(generation), cost: 1)]])
+            var source = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: String(generation), legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            if let prior {
+                source.cache.inherit(prior.cache)
+                source.cache.force()
+                source.stream = SelectionStream { consume in
+                    Thread.sleep(forTimeInterval: 0.3)
+                    try SelectionStream.arrays(input).scan(consume)
+                }
+            }
+            var adopted = AdoptedUsage(digest: String(generation), days: [], states: [])
+            adopted.selection = source
+            try await ledger.attachSyncedUsage(.init(url: await store.databaseURL, localDevice: UPF.macA,
+                devices: scope, adopted: adopted, published: true, authoritative: true))
+            let rows = try await UsageSelectionWorker.shared.rows(source, subjects: scope)
+            latest = rows.days.first?.tokens ?? 0
+            prior = source
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        print("Overlap generation 40 displayed", latest)
+        XCTAssertGreaterThan(latest, 1)
+        try await ledger.attachSyncedUsage(nil)
+    }
+}
+
+extension UsageBackgroundTests {
+    func testRetiredFlightCannotPublishEvenIfComputationIgnoresCancellation() async throws {
+        let old = AdoptedUsage.ProjectionCache()
+        let latest = AdoptedUsage.ProjectionCache()
+        let subjects: Set<String> = [UPF.w1, UPF.w2]
+        let row = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: UPF.day, tokens: 10)
+        try old.publish(.init(subjects: subjects, days: [row], expired: [], expiredTools: [:]))
+        let started = expectation(description: "running")
+        let stopped = expectation(description: "cancelled")
+        old.launch(subjects) {
+            started.fulfill()
+            do { try await Task.sleep(for: .seconds(10)) }
+            catch { stopped.fulfill() }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        latest.inherit(old)
+        latest.cancel()
+        await fulfillment(of: [stopped], timeout: 2)
+        XCTAssertThrowsError(try old.publish(.init(subjects: subjects, days: [], expired: [], expiredTools: [:])))
+        XCTAssertEqual(latest.lookup(subjects)?.days, [row])
+        let restored = AdoptedUsage.ProjectionCache()
+        restored.inherit(latest)
+        XCTAssertNil(restored.lookup(subjects))
+    }
+
+    func testDuplicateAndMissingStreamDoNotPoisonCards() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let db = try await store.db()
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec(SyncStore.legacyUsageIndexSchema)
+        let fact = UPF.fact("duplicate", t: UPF.now - 3600, input: 42)
+        let mark = try await store.usageSummaryReadMark()
+        for copies in [0, 2] {
+            for index in 0..<copies {
+                try db.run("INSERT INTO usage_legacy_facts VALUES (?,?,?,?,'codex',?,?,?)",
+                    [.text(UPF.macA), .bytes(Data([UInt8(index)])), .text(UPF.subject), .text(UPF.producer),
+                     .int(fact.t - fact.t % 3600), .text(fact.lid), .bytes(try fact.json.encoded())])
+            }
+            let connection = try await store.openUsageReadConnection(disabled: { false })
+            let reader = UsageAuthorityFactReader(connection: connection, owners: [UPF.macA])
+            let input = UPF.input(devices: [UPF.full(UPF.macA)], full: [UPF.macA: UPF.covered(tokens: 17)],
+                feeds: [UPF.feed([], coverage: UPF.coverage([fact]))], subjects: [UPF.revision()])
+            var source = AdoptedUsage.SelectionInput(input: input, mark: mark,
+                local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+            source.stream = reader.selectionStream()
+            let result = try await Task.detached { [source] in
+                try source.projections(group: [UPF.macA, UPF.subject], cards: [UPF.macA])
+            }.value
+            XCTAssertEqual(result.count, 2)
+            for value in result.values { XCTAssertEqual(value.days.map(\.tokens), [17]) }
+            connection.close()
         }
     }
 }

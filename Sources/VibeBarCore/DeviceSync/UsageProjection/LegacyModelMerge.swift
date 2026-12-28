@@ -2,7 +2,8 @@ import Darwin
 import Foundation
 
 /// Exact UTF-8 model totals. Compact equal keys before spilling, then merge
-/// binary runs with one lookahead per level. tmpfile unlinks on close.
+/// binary runs with one lookahead per level. The store-local mode-0600
+/// file is unlinked immediately after creation, before writing any data.
 final class LegacyModelMerge {
     struct Item: Codable {
         let day: String
@@ -23,8 +24,18 @@ final class LegacyModelMerge {
 
     private final class Run {
         let file: UnsafeMutablePointer<FILE>
-        init() throws {
-            guard let handle = tmpfile() else { throw CocoaError(.fileWriteUnknown) }
+        init(directory: URL) throws {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            var path = directory.appendingPathComponent("usage-merge-XXXXXX").path.utf8CString
+            let fd = path.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            guard path.withUnsafeBufferPointer({ unlink($0.baseAddress!) }) == 0,
+                  fchmod(fd, 0o600) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                  let handle = fdopen(fd, "w+b") else {
+                close(fd)
+                throw CocoaError(.fileWriteUnknown)
+            }
             file = handle
         }
         deinit { fclose(file) }
@@ -51,11 +62,24 @@ final class LegacyModelMerge {
         }
     }
 
+    #if DEBUG
+    var privateUnlinkedRuns: Bool {
+        !levels.isEmpty && levels.values.allSatisfy { run in
+            var info = stat()
+            return fstat(fileno(run.file), &info) == 0 && info.st_nlink == 0 && (info.st_mode & 0o777) == 0o600
+        }
+    }
+    #endif
+
     private var rows: [Data: Item] = [:]
     private var levels: [Int: Run] = [:]
     private var bytes = 0
     private let limit: Int
-    init(limit: Int = 4096) { self.limit = limit }
+    private let directory: URL
+    init(limit: Int = 4096, directory: URL = VibeBarLocalStore.baseDirectory) {
+        self.limit = limit
+        self.directory = directory
+    }
 
     func add(_ item: Item) throws {
         let key = item.key
@@ -68,7 +92,7 @@ final class LegacyModelMerge {
     private func merge(_ a: Run, _ b: Run) throws -> Run {
         try a.start()
         try b.start()
-        let result = try Run()
+        let result = try Run(directory: directory)
         var x = try a.next(), y = try b.next()
         while x != nil || y != nil {
             if var left = x, let right = y, left.key == right.key {
@@ -88,7 +112,7 @@ final class LegacyModelMerge {
     }
 
     private func spill() throws {
-        var run = try Run()
+        var run = try Run(directory: directory)
         for key in rows.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
             try Task.checkCancellation()
             if let item = rows[key] { try run.append(item) }

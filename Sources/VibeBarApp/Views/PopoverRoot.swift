@@ -14,6 +14,7 @@ struct PopoverRoot: View {
     var onPageChange: ((OverviewPage) -> Void)? = nil
     var onHeaderHeightChange: ((CGFloat) -> Void)? = nil
 
+    @EnvironmentObject private var groupCostService: CostUsageService
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var quotaService: QuotaService
@@ -256,7 +257,7 @@ struct PopoverRoot: View {
     }
 
     private var isRefreshing: Bool {
-        if environment.costService.refreshingGroup { return true }
+        if groupCostService.refreshingGroup { return true }
         if overviewPage == .machines { return remoteProbeService.isRefreshing }
         let ids = visibleAccounts.map(\.id)
         return ids.contains { quotaService.inFlightAccountIds.contains($0) }

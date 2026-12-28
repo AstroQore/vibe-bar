@@ -24,37 +24,66 @@ struct AdoptedUsage: Equatable, Sendable {
             }
         }
 
-        private let running = Mutex<[Set<String>: Task<Void, Never>]>([:])
+        // One flight per scope spans compatible numeric generations.
+        // The lane owns no snapshot chain. Only its latest destination
+        // may receive the completed result as a newer stale value.
+        private final class Lane: Sendable {
+            struct State {
+                weak var latest: ProjectionCache?
+                var tasks: [Set<String>: Task<Void, Never>] = [:]
+                var retired = false
+            }
+            let state = Mutex(State())
+        }
+        private let laneRef = Mutex(Lane())
+        private var lane: Lane { laneRef.withLock { $0 } }
+
         func inherit(_ old: ProjectionCache) {
-            let deadline = old.clock.withLock { $0.nextChange }
-            clock.withLock { $0.nextChange = min($0.nextChange, deadline) }
-            let prior = old.entries.withLock { $0 }
-            entries.withLock { rows in
-                rows = prior.map { row in
-                    var copy = row
-                    copy.stale = true
-                    return copy
+            guard old !== self else { return }
+            let shared = old.lane
+            shared.state.withLock { state in
+                guard !state.retired else { return }
+                let deadline = old.clock.withLock { $0.nextChange }
+                clock.withLock { $0.nextChange = min($0.nextChange, deadline) }
+                let prior = old.entries.withLock { $0 }
+                entries.withLock { rows in
+                    rows = prior.map { row in
+                        var copy = row
+                        copy.stale = true
+                        return copy
+                    }
                 }
+                laneRef.withLock { $0 = shared }
+                state.latest = self
             }
         }
+
+        var retired: Bool { lane.state.withLock { $0.retired } }
+
+        func continues(_ old: ProjectionCache?) -> Bool { lane === old?.lane }
+
         func force() {
             entries.withLock { rows in
                 for i in rows.indices where rows[i].stale { rows[i].refreshAt = .now }
             }
         }
         func launch(_ scope: Set<String>, work: @escaping @Sendable () async -> Void) {
-            running.withLock { tasks in
-                guard tasks[scope] == nil else { return }
-                tasks[scope] = Task.detached(priority: .utility) { [weak self] in
+            let shared = lane
+            shared.state.withLock { state in
+                guard !state.retired, state.tasks[scope] == nil,
+                      state.latest == nil || state.latest === self else { return }
+                state.tasks[scope] = Task.detached(priority: .utility) {
                     await work()
-                    self?.running.withLock { $0[scope] = nil }
+                    shared.state.withLock { $0.tasks[scope] = nil }
                 }
             }
         }
+
         func cancel() {
-            let tasks = running.withLock { current in
-                defer { current.removeAll() }
-                return Array(current.values)
+            let tasks = lane.state.withLock { state in
+                state.retired = true
+                state.latest = nil
+                return Array(state.tasks.values)
             }
             for task in tasks { task.cancel() }
         }
@@ -72,8 +101,24 @@ struct AdoptedUsage: Equatable, Sendable {
         }
 
         func publish(_ result: Rows) throws {
-            try entries.withLock { rows in
+            try lane.state.withLock { state in
                 try Task.checkCancellation()
+                guard !state.retired else { throw CancellationError() }
+                if let latest = state.latest, latest !== self {
+                    var forwarded = result
+                    forwarded.stale = true
+                    let deadline = clock.withLock { $0.nextChange }
+                    latest.clock.withLock { $0.nextChange = min($0.nextChange, deadline) }
+                    latest.install(forwarded, replacingStaleOnly: true)
+                } else {
+                    install(result, replacingStaleOnly: false)
+                }
+            }
+        }
+
+        private func install(_ result: Rows, replacingStaleOnly: Bool) {
+            entries.withLock { rows in
+                if replacingStaleOnly && rows.contains(where: { $0.subjects == result.subjects && !$0.stale }) { return }
                 if rows.count >= 4 || rows.contains(where: { $0.subjects == result.subjects }) {
                     publication.withLock { $0.revision &+= 1; $0.pending = true }
                 }
@@ -534,6 +579,7 @@ private extension SyncStore {
 extension DeviceSyncEngine {
     func readAdoptedUsage(_ read: SyncUsageSummary.ReadResult?, now: Date, preferences: DeviceSyncPreferences,
                           reusing previous: AdoptedUsage? = nil, demand: Bool = true, force: Bool = false,
+                          computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
                           invalidate: @Sendable () async throws -> Void = {}) async throws -> AdoptedUsage? {
         guard legacyUsageEnabled, let workspace = context?.workspace else { return nil }
         let cached = try await store.acceptedUsageSummary(workspace: workspace)
@@ -569,25 +615,26 @@ extension DeviceSyncEngine {
         }
         let selection: AdoptedUsage.SelectionInput?
         do {
+            let prior = previous.flatMap { old in
+                old.hidden == hidden && old.unrecoverableThrough == loss && old.selection?.cache.retired == false
+                    ? old.selection : nil
+            }
             selection = try await selectionInput(excludingEarly: preferences.excludedLegacyDevices,
                 now: now, manifest: accepted.manifest.digest, acceptedDays: days, closed: closed,
-                previous: previous?.selection, sameManifest: previous?.digest == accepted.manifest.digest)
+                previous: prior, sameManifest: previous?.digest == accepted.manifest.digest)
         } catch {
             try Task.checkCancellation()
             // The published group needs no projection descriptor. A peer
             // may have advanced its head before the local index catches up.
             if preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
-               let failure = error as? UsageAuthoritySnapshotError {
-                switch failure {
-                case .changing, .indexBehind:
-                    if legacyUsageEnabled, context?.workspace == workspace,
-                       try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
-                       try await store.closedUsageGrants(workspace: workspace) == closed {
-                        return AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
-                            hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
-                    }
-                default: break
-                }
+               (error as? UsageAuthoritySnapshotError)?.allowsPublishedFallback != false,
+               legacyUsageEnabled, context?.workspace == workspace,
+               let current = context, current.configuration.phase == .member,
+               let pin = current.pin, !pin.forked, pin.latest?.devices[current.device]?.active == true,
+               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
+               try await store.closedUsageGrants(workspace: workspace) == closed {
+                return AdoptedUsage(digest: accepted.manifest.digest, days: days, states: states,
+                    hidden: hidden, status: read?.status ?? .updating, unrecoverableThrough: loss)
             }
             if previous != nil { try await invalidate() }
             throw error
@@ -609,13 +656,13 @@ extension DeviceSyncEngine {
         let custom = !preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty
         let compatible = previous.flatMap { old in
             old.selection.map { prior in
-                hidden.isEmpty && old.hidden.isEmpty && !old.unavailable && !old.awaitingFirstProjection && old.states == states &&
+                hidden.isEmpty && old.hidden.isEmpty && !old.unavailable && !old.awaitingFirstProjection && UsageRefreshPolicy.sameAuthority(old.states, states) &&
                 old.unrecoverableThrough == loss && old.excludedCostDevices == preferences.excludedCostDevices &&
                 selection?.canCarry(prior) == true
             }
         } ?? false
         if let previous, !previous.unavailable, !compatible,
-           hidden != previous.hidden || previous.states != states || previous.unrecoverableThrough != loss ||
+           hidden != previous.hidden || !UsageRefreshPolicy.sameAuthority(previous.states, states) || previous.unrecoverableThrough != loss ||
            previous.selection.map({ selection?.sameAuthority(as: $0) == true }) != true {
             previous.selection?.cache.cancel()
             try await invalidate()
@@ -643,7 +690,7 @@ extension DeviceSyncEngine {
         let members = Set(states.map(\.subject)).union(context?.pin?.latest?.devices.keys.map { $0 } ?? [])
         let digest = accepted.manifest.digest
         var adopted = try await UsageSelectionWorker.shared.adopt(selection, members: members, digest: digest,
-            states: states, days: days, hidden: hidden, status: status, loss: loss, preferences: preferences)
+            states: states, days: days, hidden: hidden, status: status, loss: loss, preferences: preferences, computing: computing)
         try Task.checkCancellation()
         guard legacyUsageEnabled, context?.workspace == workspace,
               try await store.acceptedUsageSummary(workspace: workspace)?.manifest.digest == accepted.manifest.digest,
@@ -716,5 +763,14 @@ enum UsageAccountingDay {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = reader.timeZone
         return calendar
+    }
+}
+
+extension UsageAuthoritySnapshotError {
+    var allowsPublishedFallback: Bool {
+        switch self {
+        case .notMember: false
+        default: true
+        }
     }
 }

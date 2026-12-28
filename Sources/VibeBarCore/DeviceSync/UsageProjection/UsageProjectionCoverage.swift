@@ -6,6 +6,7 @@ extension UsageProjectionContext {
     /// § 6 step 1, the pure half: recount and redigest each feed against its
     /// coverage; a match becomes the subject's trusted set.
     func verifyCoverage(streamed: Bool) {
+        streamedRead = streamed
         // Facts are kept in `lid` order (UTF-8) so a trusted set never
         // depends on the order its parts arrived in.
         // Two rows for one importer and subject: the later head wins, by a
@@ -109,7 +110,7 @@ extension UsageProjectionContext {
                     coverage = set.coverage
                     checkFailed = true
                 } else {
-                    subject.history = "unknown"
+                    subject.history = streamedRead && failed.contains(key) ? "check_failed" : "unknown"
                     subject.historyReason = "coverage_missing"
                     continue
                 }

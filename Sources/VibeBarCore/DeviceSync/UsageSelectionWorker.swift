@@ -18,9 +18,24 @@ actor UsageSelectionWorker {
     }
 
     private func withInput<T: Sendable>(_ source: AdoptedUsage.SelectionInput,
+        computing: (@MainActor @Sendable (Bool) -> Void)? = nil,
         _ work: (AdoptedUsage.SelectionInput) throws -> T) async throws -> T {
         await acquire()
         defer { release() }
+        try Task.checkCancellation()
+        await computing?(true)
+        do {
+            let result = try await runInput(source, work)
+            await computing?(false)
+            return result
+        } catch {
+            await computing?(false)
+            throw error
+        }
+    }
+
+    private func runInput<T: Sendable>(_ source: AdoptedUsage.SelectionInput,
+        _ work: (AdoptedUsage.SelectionInput) throws -> T) async throws -> T {
         try Task.checkCancellation()
         guard let reopen = source.reopen else { return try work(source) }
         let snapshot = try await reopen()
@@ -58,7 +73,7 @@ actor UsageSelectionWorker {
     func adopt(_ selection: AdoptedUsage.SelectionInput?, members: Set<String>, digest: String,
                states: [UsageSummaryState], days: [UsageSummaryDay], hidden: Set<String>,
                status: SyncUsageSummary.ReadResult.Status, loss: String?,
-               preferences: DeviceSyncPreferences) async throws -> AdoptedUsage {
+               preferences: DeviceSyncPreferences, computing: (@MainActor @Sendable (Bool) -> Void)? = nil) async throws -> AdoptedUsage {
         let custom = hidden.isEmpty && (!preferences.excludedCostDevices.isEmpty || !preferences.excludedLegacyDevices.isEmpty)
         func build(_ loaded: AdoptedUsage.SelectionInput?) throws -> AdoptedUsage {
             var projection: UsageProjectionResult?
@@ -91,7 +106,7 @@ actor UsageSelectionWorker {
             return adopted
         }
         if let selection, custom || !preferences.excludedLegacyDevices.isEmpty {
-            return try await withInput(selection) { try build($0) }
+            return try await withInput(selection, computing: computing) { try build($0) }
         }
         return try build(selection)
     }

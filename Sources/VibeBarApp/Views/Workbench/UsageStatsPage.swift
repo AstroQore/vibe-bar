@@ -50,8 +50,7 @@ struct UsageStatsPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { UsageStallProbe.shared.start(); environment.deviceSync.showUsage(true) }
-        .onDisappear { environment.deviceSync.showUsage(false) }
+        .onAppear { UsageStallProbe.shared.start() }
         .onReceive(environment.deviceSync.$devices) { model.setDevices($0) }
     }
 

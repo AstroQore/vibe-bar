@@ -85,6 +85,8 @@ public actor DeviceSyncUsageService {
 
     @discardableResult
     public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default, demand: Bool = true, force: Bool = false,
+                                  computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+                                  onApplied: @escaping @MainActor @Sendable () -> Void = {},
                                   onInvalidation: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
         guard !DemoMode.isEnabled, !merging else { return false }
         merging = true
@@ -131,7 +133,7 @@ public actor DeviceSyncUsageService {
         let previous = await ledger.publishedUsageScope()?.adopted
         let beforeAdoption = configured
         if enabled, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
-                reusing: previous, demand: demand, force: force, invalidate: { [ledger] in
+                reusing: previous, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
                     var pending = beforeAdoption
                     pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
                     pending?.published = true
@@ -149,6 +151,7 @@ public actor DeviceSyncUsageService {
         try await ledger.attachSyncedUsage(configured, indexChanged: refreshed)
         lastLocalRevision = attachment == nil ? nil : revision
         published = configured?.published == true
+        if force && configured?.adopted != nil { await onApplied() }
         return refreshed
     }
 

@@ -225,7 +225,7 @@ struct WorkbenchRootView: View {
         switch page {
         case .usageStats:
             environment.deviceSync.demandUsage(force: true)
-            workbench.usageStats.refresh()
+            workbench.usageStats.refresh(forceSelection: environment.costService.usesUnifiedSelection)
         case .sessionManager: workbench.sessions.refreshIndex()
         case .resets: environment.refreshAll()
         case .skillsManager: workbench.skills.refresh()
@@ -313,8 +313,8 @@ struct WorkbenchRootView: View {
         case .usageStats:
             let model = workbench.usageStats
             UsageStatsPage(density: density, model: model, onOpenSession: openSession)
-                .task(id: navigation.presentationRevision) { model.activate() }
-                .onDisappear { model.stop() }
+                .task(id: navigation.presentationRevision) { workbench.usagePageChanged(true) }
+                .onDisappear { workbench.usagePageChanged(false) }
         case .resets:
             ResetsPage(density: density)
         case .skillsManager:

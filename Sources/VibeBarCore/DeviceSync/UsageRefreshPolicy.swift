@@ -1,6 +1,19 @@
 import Foundation
 
 enum UsageRefreshPolicy {
+    // Progress, gaps and partial dates affect the next calculation,
+    // not the right to display the last authorized result.
+    static func sameAuthority(_ lhs: [UsageSummaryState], _ rhs: [UsageSummaryState]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs.sorted { $0.subject < $1.subject }, rhs.sorted { $0.subject < $1.subject }).allSatisfy { a, b in
+            a.subject == b.subject && a.revision == b.revision && a.timeZone == b.timeZone &&
+                a.handoffs == b.handoffs && a.link == b.link && a.writers == b.writers &&
+                a.legacyVia == b.legacyVia && a.grant == b.grant && a.bindings == b.bindings &&
+                a.requestDetail == b.requestDetail && (a.history == "withdrawn") == (b.history == "withdrawn") &&
+                (a.historyReason == "sharing_paused") == (b.historyReason == "sharing_paused")
+        }
+    }
+
     // 1 part work to 19 parts rest, capped so long legacy scans do
     // not suppress an active page indefinitely.
     static func rest(after elapsed: Duration) -> Duration {
@@ -24,7 +37,7 @@ extension AdoptedUsage.SelectionInput {
               input.unavailableSummaryOwners == old.input.unavailableSummaryOwners,
               input.consents.map(\.digest) == old.input.consents.map(\.digest),
               input.bindingReceipts.map(\.digest) == old.input.bindingReceipts.map(\.digest),
-              input.reference.states == old.input.reference.states
+              UsageRefreshPolicy.sameAuthority(input.reference.states, old.input.reference.states)
         else { return false }
         return input.devices.map(\.id) == old.input.devices.map(\.id)
             && input.devices.map(\.unavailable) == old.input.devices.map(\.unavailable)

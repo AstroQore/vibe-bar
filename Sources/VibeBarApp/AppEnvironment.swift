@@ -91,6 +91,7 @@ final class AppEnvironment: ObservableObject {
                 scheduleRemoteCostAggregation(machineIDs: settingsStore.settings.remoteCostIncludedMachineIDs)
             },
             costPaused: { [weak self] in self?.costService.isCostCollectionPaused ?? true },
+            groupComputing: { [weak self] active in self?.costService.setGroupComputing(active) },
             invalidateCost: { [weak self] in
                 self?.remoteCostAggregationGeneration &+= 1
                 self?.costService.invalidateSelection()

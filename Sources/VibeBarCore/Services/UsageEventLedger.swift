@@ -1222,7 +1222,7 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
         if attachment != syncAttachment {
-            if attachment?.adopted?.selection?.cache !== syncAttachment?.adopted?.selection?.cache {
+            if attachment?.adopted?.selection?.cache.continues(syncAttachment?.adopted?.selection?.cache) != true {
                 syncAttachment?.adopted?.selection?.cache.cancel()
             }
             if attachment?.url != syncAttachment?.url {
