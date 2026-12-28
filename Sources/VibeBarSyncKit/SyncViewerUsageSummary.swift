@@ -63,6 +63,7 @@ extension SyncUsageSummary {
             }
         }
         package var authorization: Authorization? = nil
+        package var verifiedInputGap = false
     }
 }
 
@@ -171,6 +172,7 @@ extension SyncViewer {
                              droppedOwners: [], handoffs: scan.handoffs, missingEvidence: missing, authorization: authorization)
             }
         }
+        var verifiedInputGap = false
         if let candidate = scan.candidate {
             switch SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner, authority: scan.authority,
                                               days: candidate.days, states: candidate.states, previousInputs: previous?.manifest.inputs ?? [],
@@ -196,7 +198,20 @@ extension SyncViewer {
                 if case .current = status {
                     dropped = Set(previous?.manifest.inputs.map(\.owner) ?? []).subtracting(candidate.manifest.inputs.map(\.owner))
                 }
-            case .watermark, .checkpointFloor, .awaitingFloor, .inputHashConflict, .missingInputOwner: status = .behind
+            case .missingInputOwner:
+                status = .behind
+                // The old accepted manifest can predate a peer's first
+                // visible usage. No grace for an unknown or revoked input.
+                let included = Set(candidate.manifest.inputs.map(\.owner))
+                let missing = scan.inputOwners.filter { $0.value.isInput && !included.contains($0.key) }
+                verifiedInputGap = previous?.manifest.digest == candidate.manifest.digest &&
+                    !missing.isEmpty && missing.allSatisfy { owner, input in
+                        !input.revoked && input.verified && input.complete &&
+                            scan.mark.visibleUsage[owner] != nil &&
+                            scan.mark.visibleUsage[owner] == scan.mark.usage[owner] &&
+                            scan.mark.usageStates[owner] == "current"
+                    }
+            case .watermark, .checkpointFloor, .awaitingFloor, .inputHashConflict: status = .behind
             case .unsupportedVersion: status = .unsupportedVersion
             case .wrongAuthority, .resultMismatch: break
             }
@@ -216,7 +231,7 @@ extension SyncViewer {
         default: usageSummaryMismatch = nil
         }
         if let owner, pin.latest?.devices[owner.publisher]?.active == false, accepted != nil { status = .stopped }
-        return .init(status: status, accepted: accepted, authority: owner, subjects: scan.subjects, droppedOwners: dropped, handoffs: scan.handoffs, authorization: authorization)
+        return .init(status: status, accepted: accepted, authority: owner, subjects: scan.subjects, droppedOwners: dropped, handoffs: scan.handoffs, authorization: authorization, verifiedInputGap: verifiedInputGap)
     }
 
     private static func continuityPins(candidate: SyncUsageSummary.PublishedResult, previous: SyncUsageSummary.PublishedResult?,

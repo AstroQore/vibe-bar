@@ -46,6 +46,7 @@ public actor DeviceSyncUsageService {
     private let engine: DeviceSyncEngine
     private let viewer: SyncViewer
     private let publisher: SyncUsagePublisher
+    let fallbackReplay: UsageFallbackReplay?
     private let clock: @Sendable () -> Date
     private let requiresCostAuthority: Bool
     private var lastLocalRevision: UInt64?
@@ -73,6 +74,7 @@ public actor DeviceSyncUsageService {
                 availability: UsageSummaryAvailability = .production,
                 syncUsage: @escaping @MainActor @Sendable () -> Bool = { true },
                 clock: @escaping @Sendable () -> Date = { Date() }) {
+        fallbackReplay = availability.available ? UsageFallbackReplay() : nil
         self.ledger = ledger
         self.engine = engine
         viewer = SyncViewer(engine: engine)
@@ -105,6 +107,7 @@ public actor DeviceSyncUsageService {
     @discardableResult
     public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default, demand: Bool = true, force: Bool = false,
                                   computing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+                                  onReplay: @escaping @MainActor @Sendable () -> Void = {},
                                   onApplied: @escaping @MainActor @Sendable () -> Void = {},
                                   onInvalidation: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
         guard !DemoMode.isEnabled, !merging else { return false }
@@ -128,9 +131,13 @@ public actor DeviceSyncUsageService {
             let decision = try await summary.basisForRead(read, following: true)
             enabled = decision.basis == .shared
             fallback = decision.reason
+            let roster = await engine.context?.pin?.latest
             localProjection = decision.reason == .newerUsage &&
-                read?.subjects?.selected.values.contains { $0.sharing && $0.legacyProducer != nil } == true
+                read?.subjects?.selected.values.contains {
+                    $0.sharing && $0.legacyProducer != nil && $0.importer.flatMap { roster?.devices[$0]?.active } == true
+                } == true
         }
+        if !localProjection { await fallbackReplay?.reset() }
         guard state.details.contains(where: \.isLocal),
               state.details.contains(where: { !$0.isLocal }) || read?.accepted != nil || read?.status == .recoveryRequired else {
             guard try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) else { return false }
@@ -174,7 +181,7 @@ public actor DeviceSyncUsageService {
             candidate?.excludedDevices = preferences.excludedCostDevices
             let beforeAdoption = candidate
             if enabled || localProjection, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
-                    reusing: previous, localProjection: localProjection, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
+                    reusing: previous, replay: localProjection ? fallbackReplay : nil, onReplay: onReplay, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
                         var pending = beforeAdoption
                         pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
                         pending?.published = true
@@ -242,9 +249,16 @@ public actor DeviceSyncUsageService {
             return false
         }
         if summary != nil {
-            let timestamp = configured?.adopted?.localProjection == false
-                ? read?.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) }
-                : (fallback != nil ? await summary?.localAsOf : nil)
+            let timestamp: Date?
+            if let view = configured?.adopted, view.localProjection {
+                timestamp = view.projectedAt
+            } else if let view = configured?.adopted {
+                fallback = nil
+                timestamp = read?.accepted?.manifest.digest == view.digest
+                    ? read?.accepted.map { Date(timeIntervalSince1970: Double($0.manifest.generatedAt)) } : appliedAsOf
+            } else {
+                timestamp = fallback != nil ? await summary?.localAsOf : nil
+            }
             if timestamp != appliedAsOf || fallback != appliedFallback { lastCostKey = nil }
             appliedAsOf = timestamp
             appliedFallback = fallback
@@ -346,6 +360,7 @@ public actor DeviceSyncUsageService {
     }
 
     public func detach(usageSyncOff: Bool = false) async {
+        await fallbackReplay?.reset()
         await summary?.suspend(usageSyncOff: usageSyncOff)
         await publisher.pause()
         if summary == nil {

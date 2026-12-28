@@ -2641,18 +2641,116 @@ extension UsageAuthorityClaimTests {
         _ = await a.disable()
         try await nodes[2].submit(collection: "usage", changes: [SyncCostAuthority.coverage])
         let behind = try await sample(1)
-        XCTAssertNotEqual(behind.badge, .current)
+        XCTAssertEqual(behind.badge, .current)
         let stalled = try await sample(1201)
         XCTAssertEqual(stalled.fallbackReason, .newerUsage)
         _ = await a.enable()
         _ = await a.recount()
         try await nodes[2].submit(collection: "usage", changes: [SyncTokenAuthority.coverage])
+        try await nodes[0].sendHeartbeat(.object(["name": .string("Publisher"), "platform": .string("macos"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)]))
         _ = try await sample(1202)
         let progressing = try await sample(1262)
         XCTAssertEqual(progressing.basis, .shared)
-        XCTAssertNotEqual(progressing.badge, .current)
+        XCTAssertEqual(progressing.badge, .current)
         await a.suspend()
         await b.suspend()
+    }
+
+    func testFallbackLinuxReplayLifecycle() async throws {
+        for end in ["recover", "withdraw", "revoke"] {
+            let seconds = Mutex(0)
+            let live = SyncPollTiming.live()
+            let timing = SyncPollTiming(now: { .seconds(seconds.withLock { $0 }) }, wallSeconds: live.wallSeconds,
+                                        sleep: live.sleep, jitter: live.jitter, slow: live.slow)
+            let (relay, nodes) = try await group(3, enabled: false, timing: timing)
+            defer { relay.kill() }
+            let leader = try await service(nodes[0])
+            _ = await leader.enable()
+            let importer = nodes[2], follower = nodes[1]
+            try await importer.pull()
+            let (local, root) = try UsageLedgerFixtures.makeLedger("Importer")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let remote = try RemoteUsageLedger(url: root.appendingPathComponent("remote.sqlite3"))
+            let workspace = UUID(), producer = UUID()
+            let batch = try LegacyUsageForwardingTests.body(workspace: workspace, producer: producer, sequence: 1, count: 8)
+            let instant = Date(timeIntervalSince1970: Double(now))
+            _ = try await remote.importBatch(batch, sequence: 1, receivedAt: instant)
+            let publisher = SyncUsagePublisher(ledger: local, engine: importer, homeDirectory: root.path, clock: { instant })
+            try await importer.submit(collection: "usage", changes: [])
+            await local.debugSetSyncPricingInProgress(true)
+            try await publisher.debugConfigureLegacyForwarding(ledger: remote)
+            try await publisher.shareLegacyHistory(workspace: workspace, producer: producer, name: "Linux",
+                                                   timeZone: "UTC", enabled: true)
+            try await publisher.publish()
+            let published = await leader.recount()
+            XCTAssertEqual(published, .completed)
+            let (ledger, home) = try UsageLedgerFixtures.makeLedger("Follower")
+            defer { try? FileManager.default.removeItem(at: home) }
+            let host = DeviceSyncUsageService(ledger: ledger, engine: follower, homeDirectory: home.path,
+                availability: .testing, clock: { instant.addingTimeInterval(Double(seconds.withLock { $0 })) })
+            let reader = try XCTUnwrap(host.summary)
+            let pendingReplay = await host.fallbackReplay
+            let replay = try XCTUnwrap(pendingReplay)
+            let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
+                                                       producer: producer.uuidString.lowercased())
+            func tick(_ t: Int, demand: Bool = true) async throws -> AdoptedUsage? {
+                seconds.withLock { $0 = t }
+                try await follower.pull()
+                _ = await reader.refreshMembership()
+                _ = try await host.mergeVisibleUsage(demand: demand)
+                return await ledger.publishedUsageScope()?.adopted
+            }
+            func check(_ view: AdoptedUsage?, tokens: Int64) {
+                XCTAssertEqual(view?.devices[subject]?.reduce(Int64(0)) { $0 + $1.tokens }, tokens, end)
+                XCTAssertEqual(view?.group.reduce(Int64(0)) { $0 + $1.tokens }, tokens, end)
+            }
+            let first = try await tick(0)
+            let tokens = try XCTUnwrap(first?.devices[subject]?.reduce(Int64(0)) { $0 + $1.tokens })
+            XCTAssertGreaterThan(tokens, 0)
+            check(first, tokens: tokens)
+            _ = await leader.disable()
+            try await importer.submit(collection: "usage", changes: [SyncCostAuthority.coverage])
+            check(try await tick(1), tokens: tokens)
+            check(try await tick(1201, demand: false), tokens: tokens)
+            let idle = await replay.starts
+            XCTAssertEqual(idle, 0)
+            let arrived = Mutex(false)
+            let previous = try await UsageSelectionWorker.$afterPin.withValue({
+                try await importer.submit(collection: "usage", changes: [SyncTokenAuthority.coverage])
+                try await follower.pull()
+                arrived.withLock { $0 = true }
+            }) { try await tick(1202) }
+            check(previous, tokens: tokens)
+            await replay.waitForCompletion()
+            XCTAssertTrue(arrived.withLock { $0 })
+            let computed = try await tick(1203)
+            XCTAssertTrue(computed?.localProjection == true)
+            XCTAssertTrue(computed?.refreshing == true)
+            check(computed, tokens: tokens)
+            switch end {
+            case "withdraw":
+                let withdrawn = await importer.withdrawHistory(workspace: workspace, producer: producer, now: now)
+                XCTAssertEqual(withdrawn, .completed)
+            case "revoke":
+                let id = try await owner(importer)
+                try await nodes[0].revoke(device: id)
+            default:
+                _ = await leader.enable()
+                _ = await leader.recount()
+                check(try await tick(1204), tokens: tokens)
+                let restored = try await tick(1265)
+                check(restored, tokens: tokens)
+                XCTAssertFalse(restored?.localProjection ?? true)
+            }
+            if end != "recover" {
+                let after = try await tick(1205, demand: false)
+                XCTAssertTrue(after?.devices[subject]?.isEmpty ?? true, end)
+                XCTAssertTrue(after?.group.isEmpty ?? true, end)
+            }
+            await host.detach()
+            await leader.suspend()
+        }
     }
 
     func testTrialPolicyHysteresisAndEvidence() {
@@ -2666,8 +2764,8 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(sample(1200, true).basis, .local)
         XCTAssertEqual(sample(1201, false).basis, .local)
         XCTAssertEqual(sample(1260, true).basis, .local)
-        XCTAssertEqual(sample(1261, false).basis, .local)
-        XCTAssertEqual(sample(1320, false).basis, .local)
+        XCTAssertEqual(sample(1261, false).basis, .shared)
+        XCTAssertEqual(sample(1320, false).basis, .shared)
         XCTAssertEqual(sample(1321, false).basis, .shared)
         XCTAssertEqual(sample(1322, false, .waitingForEvidence).reason, .missingEvidence)
         XCTAssertEqual(sample(1323, true, following: false).basis, .shared)

@@ -122,6 +122,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     let usageSummary: UsageSummaryService?
     private var summaryUpdates: Task<Void, Never>?
     private var requestedSummary = SharedUsageState.unavailable
+    private var costAggregationPending = false
     private var pendingUsageTotals: [String: DeviceUsageTotals]?
     private var lastSummaryRevision: UInt64 = 0
     private let quota: DeviceSyncQuotaService?
@@ -343,6 +344,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func didApplyUsageCost(_ contribution: DeviceSyncCostContribution) {
+        costAggregationPending = false
         guard usageSummary != nil, presentation.isMember, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
         var updated = presentation
         updated.sharedUsage = updated.sharedUsage.applying(contribution)
@@ -652,6 +654,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private func pause() async {
         presentation.sharedUsage = .unavailable
         pendingUsageTotals = nil
+        costAggregationPending = false
         requestedSummary = .unavailable
         await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
@@ -774,6 +777,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             forecastActivityChanged([:])
             presentation.keyRemovalDeferred = outcome == .keyRemovalDeferred
             pendingUsageTotals = nil
+            costAggregationPending = false
             requestedSummary = .unavailable
             lastReportedCost = .empty
             rangeErrors = [:]
@@ -1388,9 +1392,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     oneShotUsage = false
                     try await usage.mergeVisibleUsage(preferences: presentation.preferences,
                         demand: active && !costPaused(), force: force, computing: groupComputing,
+                        onReplay: { [weak self] in self?.requestRefresh() },
                         onInvalidation: { @MainActor [weak self] in
                             self?.presentation.usage = [:]
                             self?.pendingUsageTotals = nil
+                            self?.costAggregationPending = false
                             self?.lastReportedCost = .empty
                             self?.invalidateCost()
                         })
@@ -1403,7 +1409,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
                     pendingUsageTotals = totals
                 } else if presentation.usage != totals { presentation.usage = totals }
-                if cost != lastReportedCost || pendingUsageTotals != nil {
+                if cost != lastReportedCost || (pendingUsageTotals != nil && !costAggregationPending) {
+                    costAggregationPending = usageSummary != nil
                     lastReportedCost = cost
                     usageChanged()
                 }
