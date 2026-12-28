@@ -13,6 +13,7 @@ struct AdoptedUsage: Equatable, Sendable {
             let expiredTools: [String: Set<ToolType>]
             var refreshAt: ContinuousClock.Instant = .now
             var stale = false
+            var expedited = false
         }
         private let entries = Mutex<[Rows]>([])
         private let publication = Mutex((revision: UInt64(0), pending: false))
@@ -64,7 +65,10 @@ struct AdoptedUsage: Equatable, Sendable {
 
         func force() {
             entries.withLock { rows in
-                for i in rows.indices where rows[i].stale { rows[i].refreshAt = .now }
+                for i in rows.indices where rows[i].stale {
+                    rows[i].refreshAt = .now
+                    rows[i].expedited = true
+                }
             }
         }
         func launch(_ scope: Set<String>, work: @escaping @Sendable () async -> Void) {
@@ -122,9 +126,16 @@ struct AdoptedUsage: Equatable, Sendable {
                 if rows.count >= 4 || rows.contains(where: { $0.subjects == result.subjects }) {
                     publication.withLock { $0.revision &+= 1; $0.pending = true }
                 }
+                var replacement = result
+                // Completion from an older flight must not consume a
+                // refresh requested for the newer generation.
+                if replacingStaleOnly, rows.contains(where: { $0.subjects == result.subjects && $0.expedited }) {
+                    replacement.refreshAt = .now
+                    replacement.expedited = true
+                }
                 rows.removeAll { $0.subjects == result.subjects }
                 if rows.count >= 4 { rows.removeFirst() }
-                rows.append(result)
+                rows.append(replacement)
             }
         }
         let prefix = Mutex<SelectionPrefix?>(nil)
@@ -649,6 +660,7 @@ extension DeviceSyncEngine {
                   try await store.closedUsageGrants(workspace: workspace) == closed else {
                 throw UsageAuthoritySnapshotError.changing
             }
+            if force { selection.cache.force() }
             var reused = previous
             reused.status = status
             return reused
@@ -697,6 +709,9 @@ extension DeviceSyncEngine {
               try await store.closedUsageGrants(workspace: workspace) == closed else {
             throw UsageAuthoritySnapshotError.changing
         }
+        // The Workbench may have signalled the old cache before
+        // numeric adoption inherited its rows.
+        if force { adopted.selection?.cache.force() }
         if custom { adopted.refreshAt = .now + UsageRefreshPolicy.rest(after: start.duration(to: .now)) }
         return adopted
     }

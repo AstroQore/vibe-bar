@@ -445,6 +445,21 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let refreshed = try XCTUnwrap(next)
         let ready = try await refreshed.preparing(selection, local: owner)
         XCTAssertEqual(try ready.rows(selection, local: owner).first?.tokens, 1)
+        let scope: Set<String> = [owner, reader]
+        var prior = refreshed
+        let source = try XCTUnwrap(refreshed.selection)
+        prior.selection = .init(input: source.input, mark: source.mark, local: .init(
+            usageGeneration: "prior", legacyGeneration: source.local.legacyGeneration,
+            retentionStart: source.local.retentionStart, devices: source.local.devices))
+        let cache = try XCTUnwrap(prior.selection?.cache)
+        try cache.publish(.init(subjects: scope, days: [], expired: [], expiredTools: [:],
+                                refreshAt: .now + .seconds(600)))
+        cache.force() // The UI can run before adoption makes the rows stale.
+        let forced = try await engine.readAdoptedUsage(verified, now: now, preferences: .default,
+                                                       reusing: prior, force: true)
+        let inherited = try XCTUnwrap(forced?.selection?.cache.lookup(scope))
+        XCTAssertTrue(inherited.stale)
+        XCTAssertLessThanOrEqual(inherited.refreshAt, .now)
     }
 
     func testAdoptedMacReaderKeepsTheGateAndLocalCacheSeparate() async throws {
