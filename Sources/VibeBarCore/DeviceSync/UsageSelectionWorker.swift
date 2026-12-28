@@ -77,6 +77,8 @@ actor UsageSelectionWorker {
             var input = loaded.input
             input.now = loaded.cache.clock.withLock { $0.asOf } ?? input.now
             input.scope = .group
+            // Group finalise carries accepted frozen records. Only a
+            // custom subset lacks proof after its hourly inputs expire.
             let result = try UsageProjection.calculate(input, stream: loaded.stream ?? .arrays(input))
             loaded.cache.clock.withLock {
                 $0.nextChange = min($0.nextChange, result.nextPartialChange, input.now - input.now % 3600 + 3600)

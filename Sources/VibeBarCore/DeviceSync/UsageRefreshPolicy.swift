@@ -101,8 +101,9 @@ struct UsageFollowPolicy {
             } else if fallback != nil {
                 // A new gap during the stability window cancels recovery.
                 // Progress on every previously stalled input also qualifies.
-                if !lag.isEmpty && old.isEmpty { firstCovered = nil }
-                if lag.isEmpty || (!old.isEmpty && old.allSatisfy({ gaps[$0.key]?.since != $0.value.since })) {
+                if lag.keys.contains(where: { old[$0] == nil }) {
+                    firstCovered = nil
+                } else if lag.isEmpty || old.allSatisfy({ gaps[$0.key]?.since != $0.value.since }) {
                     firstCovered = min(firstCovered ?? now, now)
                 }
                 if let firstCovered, now - firstCovered >= Self.stable {

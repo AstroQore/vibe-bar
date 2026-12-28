@@ -157,26 +157,47 @@ public actor DeviceSyncUsageService {
             local = ids
         }
         try Task.checkCancellation()
-        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled || localProjection)
-        var configured = attachment
-        configured?.useLegacyTotals = !requiresCostAuthority
-        configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
-        configured?.excludedDevices = preferences.excludedCostDevices
         let previous = await ledger.publishedUsageScope()?.adopted
-        let beforeAdoption = configured
-        if enabled || localProjection, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
-                reusing: previous, localProjection: localProjection, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
-                    var pending = beforeAdoption
-                    pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
-                    pending?.published = true
-                    pending?.authoritative = true
-                    guard try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch) else { return }
-                    await onInvalidation()
-                }) {
-            guard configured != nil else { throw UsageAuthoritySnapshotError.changing }
-            configured?.adopted = adopted
-            configured?.published = true
-            configured?.authoritative = true
+        let configured: SyncUsageAttachment?
+        let changed: Bool
+        do {
+            let (attachment, indexed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now, prepareAuthority: enabled || localProjection)
+            var candidate = attachment
+            candidate?.useLegacyTotals = !requiresCostAuthority
+            candidate?.excludedLegacyDevices = preferences.excludedLegacyDevices
+            candidate?.excludedDevices = preferences.excludedCostDevices
+            let beforeAdoption = candidate
+            if enabled || localProjection, let adopted = try await engine.readAdoptedUsage(read, now: now, preferences: preferences,
+                    reusing: previous, localProjection: localProjection, demand: demand, force: force, computing: computing, invalidate: { [ledger] in
+                        var pending = beforeAdoption
+                        pending?.adopted = AdoptedUsage(digest: "", days: [], states: [], status: .waitingForEvidence)
+                        pending?.published = true
+                        pending?.authoritative = true
+                        guard try await ledger.attachSyncedUsage(pending, expectedSummaryEpoch: epoch) else { return }
+                        await onInvalidation()
+                    }) {
+                guard candidate != nil else { throw UsageAuthoritySnapshotError.changing }
+                candidate?.adopted = adopted
+                candidate?.published = true
+                candidate?.authoritative = true
+            }
+            configured = candidate
+            changed = indexed
+        } catch {
+            try Task.checkCancellation()
+            guard localProjection, !(error is CancellationError), await engine.readsSharedUsage else { throw error }
+            // Never leave the old shared attachment in place on a failed
+            // local replay. Rebuild ordinary bounds without the failed input.
+            previous?.selection?.cache.cancel()
+            guard try await ledger.attachSyncedUsage(nil, expectedSummaryEpoch: epoch) else { return false }
+            await onInvalidation()
+            var (ordinary, _) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now)
+            ordinary?.useLegacyTotals = !requiresCostAuthority
+            ordinary?.excludedLegacyDevices = preferences.excludedLegacyDevices
+            ordinary?.excludedDevices = preferences.excludedCostDevices
+            configured = ordinary
+            fallback = .missingEvidence
+            changed = true
         }
         let refreshed = changed || previous != configured?.adopted
         try Task.checkCancellation()
@@ -194,7 +215,7 @@ public actor DeviceSyncUsageService {
             appliedAsOf = timestamp
             appliedFallback = fallback
         }
-        lastLocalRevision = attachment == nil ? nil : revision
+        lastLocalRevision = configured == nil ? nil : revision
         published = configured?.published == true
         if force && configured?.adopted != nil { await onApplied() }
         return refreshed

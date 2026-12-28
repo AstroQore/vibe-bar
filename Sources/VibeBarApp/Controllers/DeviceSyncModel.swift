@@ -334,10 +334,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         requestedSummary = value
         // The service describes the next read. Keep the visible label
         // attached to the numbers until cost aggregation commits them.
-        var visible = value
-        visible.basis = presentation.sharedUsage.basis
-        visible.asOf = presentation.sharedUsage.asOf
-        visible.fallbackReason = presentation.sharedUsage.fallbackReason
+        let visible = value.retainingAppliedView(presentation.sharedUsage)
         if presentation.sharedUsage != visible { presentation.sharedUsage = visible }
         if refreshIfNeeded && (prior.basis != value.basis || prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
             prior.machines != value.machines || prior.publisher != value.publisher) {
@@ -348,9 +345,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func didApplyUsageCost(_ contribution: DeviceSyncCostContribution) {
         guard usageSummary != nil, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
         var updated = presentation
-        updated.sharedUsage.basis = contribution.appliedBasis
-        updated.sharedUsage.asOf = contribution.appliedAsOf
-        updated.sharedUsage.fallbackReason = contribution.appliedFallback
+        updated.sharedUsage = updated.sharedUsage.applying(contribution)
         if contribution == lastReportedCost, let pendingUsageTotals {
             updated.usage = pendingUsageTotals
             self.pendingUsageTotals = nil
@@ -1302,6 +1297,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func costContribution(excludingMirrorsOf probes: Set<String>) async throws -> DeviceSyncCostContribution {
         guard !privacyMode, !stopped, presentation.preferences.syncUsage, let usage else { return .empty }
+        // Apply the exact cost snapshot paired with the pending device rows.
+        if pendingUsageTotals != nil, probes == selectedProbes() { return lastReportedCost }
         return try await usage.costContribution(excludingMirrorsOf: probes)
     }
 
@@ -1391,6 +1388,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                         demand: active && !costPaused(), force: force, computing: groupComputing,
                         onInvalidation: { @MainActor [weak self] in
                             self?.presentation.usage = [:]
+                            self?.pendingUsageTotals = nil
                             self?.lastReportedCost = .empty
                             self?.invalidateCost()
                         })
@@ -1403,7 +1401,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
                     pendingUsageTotals = totals
                 } else if presentation.usage != totals { presentation.usage = totals }
-                if cost != lastReportedCost {
+                if cost != lastReportedCost || pendingUsageTotals != nil {
                     lastReportedCost = cost
                     usageChanged()
                 }

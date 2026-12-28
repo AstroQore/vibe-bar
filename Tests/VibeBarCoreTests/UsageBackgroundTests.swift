@@ -664,6 +664,42 @@ extension UsageBackgroundTests {
         XCTAssertEqual(different, 0)
     }
 
+    func testOverlayGroupKeepsFrozenDayWhileSubsetExpires() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let day = "2024-01-01"
+        let card = UsageSummaryDay(scope: "device", subject: UPF.w1, tool: .codex, day: day,
+                                   micros: 10, tokens: 12, sources: ["writer_hour"], final: "frozen")
+        var total = card
+        total.scope = "group"
+        total.subject = nil
+        let input = UPF.input(devices: [UPF.writer(UPF.w1)], reference: .init(days: [card, total]))
+        var source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        source.stream = .arrays(input)
+        let group = try await UsageSelectionWorker.shared.localGroup(source)
+        XCTAssertEqual(group.days.first { $0.subject == nil }, total)
+        let subset = try await UsageSelectionWorker.shared.rows(source, subjects: [UPF.w1])
+        XCTAssertTrue(subset.expired.contains(day))
+    }
+
+    func testOverlayAppliedBasisWaitsForCost() throws {
+        var shared = SharedUsageState(available: true)
+        shared.basis = .shared
+        shared.asOf = Date(timeIntervalSince1970: 42)
+        var local = SharedUsageState(available: true)
+        local.fallbackReason = .newerUsage
+        let pending = local.retainingAppliedView(shared)
+        XCTAssertEqual(pending.basis, .shared)
+        XCTAssertEqual(pending.asOf, shared.asOf)
+        var cost = DeviceSyncCostContribution.empty
+        cost.appliedFallback = .newerUsage
+        let committed = pending.applying(cost)
+        XCTAssertEqual(committed.basis, .local)
+        XCTAssertEqual(committed.fallbackReason, .newerUsage)
+    }
+
     func testOverlaySleepAndIndependentOwners() {
         var policy = UsageFollowPolicy()
         func sample(_ seconds: Int?, _ lag: [String: Int64]) -> SharedUsageState.Basis {
@@ -677,5 +713,9 @@ extension UsageBackgroundTests {
         XCTAssertEqual(sample(1201, ["a": 1, "b": 3]), .local)
         XCTAssertEqual(sample(1202, ["a": 2, "b": 4]), .local)
         XCTAssertEqual(sample(1262, ["a": 3, "b": 5]), .shared)
+        XCTAssertEqual(sample(2462, ["a": 3]), .local)
+        XCTAssertEqual(sample(2463, ["a": 4]), .local)
+        XCTAssertEqual(sample(2523, ["a": 4, "c": 0]), .local)
+        XCTAssertEqual(sample(2584, ["a": 4, "c": 0]), .local)
     }
 }
