@@ -4,11 +4,14 @@ import Foundation
 public enum DeviceSyncAttentionDestination: Equatable, Sendable {
     case range(DeviceSyncRange)
     case library(DeviceSyncLibraryItemID)
+    /// A question about the shared totals, with the machine it is about.
+    case sharedUsage(machine: SharedUsageSurface.Label)
 
     public var range: DeviceSyncRange {
         switch self {
         case let .range(range): range
         case let .library(item): item.scope.range
+        case .sharedUsage: .usage
         }
     }
 }
@@ -18,6 +21,7 @@ public enum DeviceSyncAttentionAction: Equatable, Sendable {
     case library(DeviceSyncLibraryAction)
     case reviewInstructions(DeviceSyncLibrarySelection, expectedLocalHash: String?)
     case retrySync
+    case answerSharedUsage(SharedUsageState.Question, sameMachine: Bool)
 }
 
 public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
@@ -25,6 +29,8 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
         case newSkill, conflict, removed, updateAvailable
         case itemError(DeviceSyncLibraryError)
         case rangeError(DeviceSyncFailure)
+        /// The reporting device says it took over from the machine then.
+        case sameMachine(SharedUsageState.Question)
     }
 
     public let id: String
@@ -46,6 +52,7 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
         switch destination {
         case let .range(range): DeviceSyncRangeRow.title(range)
         case let .library(item): DeviceSyncActivityRow.itemName(item)
+        case let .sharedUsage(machine): machine.text
         }
     }
 
@@ -154,7 +161,7 @@ public extension DeviceSyncPresentation {
             return .rangeError(range, failure)
         }
         let order = DeviceSyncRangeRow.order
-        return (libraryItems + failures).map { $0.identifyingLocalDevice(local) }.sorted {
+        return (libraryItems + failures + sharedUsageAttention).map { $0.identifyingLocalDevice(local) }.sorted {
             let left = order.firstIndex(of: $0.category) ?? order.count
             let right = order.firstIndex(of: $1.category) ?? order.count
             return (left, $0.id) < (right, $1.id)

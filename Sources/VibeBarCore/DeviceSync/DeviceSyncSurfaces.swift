@@ -111,7 +111,9 @@ public struct DeviceSyncRangeRow: Sendable, Equatable, Identifiable {
     public static let order: [DeviceSyncRange] = [.usage, .quota, .sessions, .transcripts, .skills, .instructions, .settings]
 
     public static func rows(_ presentation: DeviceSyncPresentation, isSyncing: Bool) -> [Self] {
-        let counts = Dictionary(grouping: presentation.attentionItems, by: \.category).mapValues(\.count)
+        // A question about the shared totals waits on their own row.
+        let items = presentation.attentionItems.filter { if case .sharedUsage = $0.destination { false } else { true } }
+        let counts = Dictionary(grouping: items, by: \.category).mapValues(\.count)
         let registered = presentation.ranges.keys.filter { !order.contains($0) }.sorted { $0.rawValue < $1.rawValue }
         return (order + registered).compactMap { range in
             guard var status = presentation.ranges[range] else { return nil }

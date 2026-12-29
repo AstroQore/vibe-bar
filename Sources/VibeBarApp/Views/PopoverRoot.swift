@@ -1535,7 +1535,10 @@ private struct OverviewCostSummaryCard: View {
                     devicesChip(breakdown)
                 }
                 Spacer()
-                if let lastRefreshed = costService.lastRefreshedAt {
+                if !thisMacOnly, environment.deviceSync.offersSharedUsage {
+                    SharedUsageTimestamp(model: environment.deviceSync, fallback: costService.lastRefreshedAt,
+                                         fontSize: max(9, density.subtitleFontSize - 1), openSettings: openSharedRow)
+                } else if let lastRefreshed = costService.lastRefreshedAt {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastRefreshed, now: Date()))
                         .font(.system(size: max(9, density.subtitleFontSize - 1)))
                         .foregroundStyle(.tertiary)
@@ -1553,14 +1556,18 @@ private struct OverviewCostSummaryCard: View {
             if !thisMacOnly, let issue = costService.historyIssue(for: visibleCostProviders),
                issue != .unrecoverable || overview.unavailableStatus != nil {
                 UsageHistoryNotice(issue: issue, title: L10n.Cost.History.allProviders)
+                if overview.unavailableStatus != nil { sharedSettingsButton }
             } else if !thisMacOnly && overview.groupWaitingForRepublication {
                 Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                     .foregroundStyle(.secondary)
                     .frame(maxHeight: .infinity)
             } else if !thisMacOnly && (overview.unavailableStatus != nil || !overview.expiredDays.isEmpty) {
-                Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "clock.badge.exclamationmark")
-                    .foregroundStyle(.secondary)
-                    .frame(maxHeight: .infinity)
+                HStack(spacing: 10) {
+                    Label(L10n.Quota.Forecast.Metric.unavailable, systemImage: "clock.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                    if overview.unavailableStatus != nil { sharedSettingsButton }
+                }
+                .frame(maxWidth: overview.unavailableStatus != nil ? .infinity : nil, maxHeight: .infinity)
             } else {
                 // 4 × 3 summary: durable all-time/peak context first, followed by
                 // matching cost and token timeframes. The flexible gaps use the
@@ -1622,6 +1629,16 @@ private struct OverviewCostSummaryCard: View {
         }
     }
 
+    private func openSharedRow() {
+        environment.deviceSync.showsSharedRow = true
+        environment.showSettings(.page(.remote))
+    }
+
+    private var sharedSettingsButton: some View {
+        Button(L10n.Common.openSettings, action: openSharedRow)
+            .controlSize(.small)
+    }
+
     private func devicesChip(_ breakdown: OverviewDeviceBreakdown) -> some View {
         Button {
             showsDevices.toggle()
@@ -1647,7 +1664,7 @@ private struct OverviewCostSummaryCard: View {
             OverviewDeviceBreakdownView(breakdown: breakdown, scope: Binding(
                 get: { deviceScope },
                 set: { deviceScopeRaw = $0.rawValue }
-            ))
+            ), shared: environment.deviceSync.sharedSurface, openShared: openSharedRow)
         }
     }
 
@@ -3153,3 +3170,12 @@ private struct PopoverHeaderRefresh<Content: View>: View {
             .onReceive(service.$refreshingGroup.removeDuplicates()) { refreshing = $0 }
     }
 }
+
+#if DEBUG
+/// The Overview's cost card on its own, for `SharedUsageDemo`'s renders.
+struct DemoCostCard: View {
+    let density: Theme.Density
+
+    var body: some View { OverviewCostSummaryCard(density: density) }
+}
+#endif

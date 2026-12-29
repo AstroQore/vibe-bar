@@ -77,6 +77,10 @@ enum DeviceSyncDemo {
         case .choose:
             state.recoveryDevices = [id(2): .full, id(3): .full, id(4): .source]
         }
+        #if DEBUG
+        if let shared = SharedUsageDemo.state { state.sharedUsage = shared }
+        if SharedUsageDemo.look == .noUsage { state.preferences.syncUsage = false }
+        #endif
         return state
     }
 
@@ -381,7 +385,19 @@ extension DeviceSyncDemo {
 
     static var overviewPreview: (([ToolType]) -> DeviceSyncCostOverview)? {
         guard isSynced else { return nil }
+        #if DEBUG
+        return { _ in SharedUsageDemo.overview(demoOverview) }
+        #else
         return { _ in demoOverview }
+        #endif
+    }
+
+    static var sharedActivity: SharedUsageActivity {
+        #if DEBUG
+        SharedUsageDemo.activity
+        #else
+        .init()
+        #endif
     }
 
     static var libraryPreview: (any DeviceSyncLibraryControlling)? {
