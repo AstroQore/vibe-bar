@@ -952,7 +952,13 @@ a time (`runShared`); it is `nil` while the service is unavailable, and then
 no view of `SharedUsageViews.swift` exists and the popover observes nothing
 more (`offersSharedUsage`). `showsGroupTotals` alone says whether the figures
 on show are the group's (`basis`); then the device list names who counted
-them. A follower back on its own calculation keeps the row and drops both.
+them. A follower back on its own calculation (`fallbackReason`) keeps the row,
+which then says why instead of when, and drops both. A question with no legal
+answer reads as catching up until it has lasted `UsageRefreshPolicy.maximumRest`
+(`SharedUsageQuestionClock`); then it joins the pending list without a button.
+With the switch off, `machines` holds only what is still shared, by any Mac,
+and the page offers to stop it and nothing else. A build that cannot update
+itself (`AppUpdateController.isConfigured`) shows no "Check for updates" button.
 `SharedUsageEndToEndTests` drives `DeviceSyncModel` over the real service and
 a loopback Relay, which is why the test target links the app. A figure that cannot be read is a dash or
 "Unavailable", never 0. In a debug build `VIBEBAR_DEMO_SHARED=<state>` lays an

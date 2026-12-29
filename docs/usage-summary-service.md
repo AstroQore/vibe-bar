@@ -57,6 +57,10 @@ Reading the choice does not write a migration record.
   totals or forward Linux history. Explicitly enable before taking over.
 * `publisher` and `publisherName` identify the group authority even
   when this Mac has opted out. Use the identifier if no name is known.
+* `machines` lists every known machine while `enabled` is true. While it is
+  false the list holds only shares whose withdrawal is still possible
+  (`sharing` or `paused`), whichever Mac imports them. Offer `setSharing(enabled:
+  false)` for them and nothing else. The list refreshes after a withdrawal.
   Removal ends automatic reading and returns to local calculation.
   Route the automatic reader’s `enable` notice action to explicit opt-in.
   A Mac that explicitly opted out gets no prompt on removal. Only an opted-in

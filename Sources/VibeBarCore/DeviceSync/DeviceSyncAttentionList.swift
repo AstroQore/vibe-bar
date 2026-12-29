@@ -90,12 +90,18 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         case .updateAvailable: return L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
         case let .itemError(error): return error.message
         case let .rangeError(failure): return failure.backgroundMessage
+        case .unmatchedMachine: return Self.stuck(machine: title, writer: list)
         case let .sameMachine(question):
             let text = L10n.Settings.DeviceSync.Unified.Link.question(writer: list, machine: title,
                 when: AppLocale.string(Date(timeIntervalSince1970: TimeInterval(question.from)), dateStyle: .medium, timeStyle: .short))
             // Two paragraphs, not one sentence made of two.
             return question.kind == .confirmAgain ? L10n.Settings.DeviceSync.Unified.Link.reconfirm + "\n" + text : text
         }
+    }
+
+    /// Nothing about it can be done here or anywhere else.
+    static func stuck(machine: String, writer: String) -> String {
+        L10n.Settings.DeviceSync.Unified.Link.stuck(machine: machine, writer: writer)
     }
 
     public func isAnswered(by operation: SharedUsageOperation?) -> Bool {

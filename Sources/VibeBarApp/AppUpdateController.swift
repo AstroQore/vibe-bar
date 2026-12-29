@@ -11,7 +11,9 @@ final class AppUpdateController: NSObject, ObservableObject, SPUUpdaterDelegate 
     @Published private(set) var updateChannel: UpdateChannel
 
     private let bundle: Bundle
-    private let isConfigured: Bool
+    /// Whether this build can update itself at all. Where it cannot, no
+    /// surface offers to look for an update.
+    let isConfigured: Bool
     private var canCheckObservation: NSKeyValueObservation?
 
     private lazy var standardUpdaterController = SPUStandardUpdaterController(

@@ -31,6 +31,23 @@ public struct SharedUsageState: Sendable, Equatable {
         public let name: String
         public let importer: String?
         public let sharing: Sharing
+
+        init(id: String, workspace: UUID, producer: UUID, name: String, importer: String?, sharing: Sharing) {
+            self.id = id
+            self.workspace = workspace
+            self.producer = producer
+            self.name = name
+            self.importer = importer
+            self.sharing = sharing
+        }
+
+        /// A machine whose history the group knows; `nil` for any other subject.
+        init?(_ subject: UsageSummaryInput.SubjectRevision, paused: Bool) {
+            guard let workspace = subject.legacyWorkspace.flatMap(UUID.init),
+                  let producer = subject.legacyProducer.flatMap(UUID.init) else { return nil }
+            self.init(id: subject.subject, workspace: workspace, producer: producer, name: subject.name,
+                      importer: subject.importer, sharing: paused ? .paused : subject.sharing ? .sharing : .withdrawn)
+        }
     }
     public struct Question: Sendable, Equatable {
         public let subject: String
@@ -208,6 +225,18 @@ extension DeviceSyncEngine {
             value.enabled = true
         }
         return value
+    }
+
+    /// Machines whose sharing can still be withdrawn. Withdrawal does not
+    /// depend on this Mac's switch, so neither does the list of them.
+    func withdrawableMachines(now: Int64) async throws -> [SharedUsageState.Machine] {
+        _ = try summaryIdentity()
+        guard let current = context else { throw UsageAuthoritySnapshotError.notMember }
+        let subjects = try await usageDecisionState(current, now: now, allowMissingAccepted: true).resolved.subjects
+        return subjects.selected.values.filter { subjects.grants[$0.subject]?.verifiedWithdrawals.isEmpty == true }
+            .compactMap { SharedUsageState.Machine($0, paused: subjects.paused.contains($0.subject)) }
+            .filter { $0.sharing != .withdrawn }
+            .sorted { $0.id < $1.id }
     }
 
     func restoreSummary(_ availability: UsageSummaryAvailability, localOnly: Bool = false) async throws -> Bool {

@@ -3063,6 +3063,22 @@ extension UsageAuthorityClaimTests {
         XCTAssertNotEqual(afterWithdrawal.machines.first?.sharing, .sharing)
         let reopened = await share(a, true)
         XCTAssertEqual(reopened, .completed)
+        // Off on this Mac: what is still shared stays in reach, to stop.
+        try await nodes[1].pull()
+        _ = await b.disable()
+        let off = await b.state
+        XCTAssertFalse(off.enabled)
+        XCTAssertEqual(off.machines.map(\.producer), [producer])
+        XCTAssertEqual(off.machines.first?.sharing, .sharing)
+        XCTAssertEqual(off.machines.first?.importer, original)
+        _ = await b.refreshMembership()
+        let refreshed = await b.state
+        XCTAssertEqual(refreshed.machines, off.machines)
+        let stopped = await share(b, false)
+        XCTAssertEqual(stopped, .completed)
+        let empty = await b.state
+        XCTAssertFalse(empty.enabled)
+        XCTAssertEqual(empty.machines, [])
         await a.suspend()
         await b.suspend()
     }

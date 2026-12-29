@@ -176,8 +176,24 @@ public actor UsageSummaryService {
         if generation == serial, !paused, !explicitlyOff, await engine.legacyUsageEnabled {
             _ = try? await inspect(timestamp)
             schedule(after: outcome == .completed ? 1 : 30)
+        } else if generation == serial, !state.enabled, !state.machines.isEmpty, let value = try? await discover(syncUsage: false) {
+            // The switch is off here; the list of what is still shared is not.
+            if generation == serial, !state.enabled { emit(value) }
         }
         return outcome
+    }
+
+    /// The membership, with what is still shared when the switch is off.
+    private func discover(syncUsage: Bool) async throws -> SharedUsageState {
+        var value = try await engine.discoverSummary(availability, syncUsage: syncUsage)
+        if explicitlyOff { value.preference = .off }
+        guard value.available, !value.enabled else { return value }
+        do { value.machines = try await engine.withdrawableMachines(now: Int64(now().timeIntervalSince1970)) }
+        catch {
+            // A read that raced with a pull leaves the last list in place.
+            value.machines = state.machines.filter { $0.sharing == .sharing || $0.sharing == .paused }
+        }
+        return value
     }
 
     public func answer(_ question: SharedUsageState.Question, sameMachine: Bool) async -> Outcome {
@@ -214,7 +230,7 @@ public actor UsageSummaryService {
         // all earlier merge tickets, including in the failure case.
         var off = SharedUsageState(available: true)
         off.preference = .off
-        if let discovered = try? await engine.discoverSummary(availability, syncUsage: false) { off = discovered }
+        if let discovered = try? await discover(syncUsage: false) { off = discovered }
         off.preference = .off
         off.enabled = false
         emit(off)
@@ -252,7 +268,7 @@ public actor UsageSummaryService {
         if usageSyncOff {
             let generation = serial
             await engine.pauseSummaryAccess()
-            let discovered = try? await engine.discoverSummary(availability, syncUsage: false)
+            let discovered = try? await discover(syncUsage: false)
             guard generation == serial, paused else { return }
             var value = discovered ?? .init(available: availability.available)
             if explicitlyOff { value.preference = .off }
@@ -348,8 +364,7 @@ public actor UsageSummaryService {
             let active = eligible ? try await engine.restoreSummary(availability) : false
             if !active {
                 if case .retry = request { try await engine.pull() }
-                var membership = try await engine.discoverSummary(availability, syncUsage: eligible)
-                if explicitlyOff { membership.preference = .off }
+                let membership = try await discover(syncUsage: eligible)
                 try Task.checkCancellation()
                 if membership.following {
                     _ = try await inspect(Int64(now().timeIntervalSince1970), following: true)
@@ -772,11 +787,8 @@ public actor UsageSummaryService {
         }
         if let subjects = read.subjects {
             for (id, subject) in subjects.selected where subject.legacyProducer != nil {
-                let status: SharedUsageState.Machine.Sharing = subjects.paused.contains(id)
-                    ? .paused : (subject.sharing ? .sharing : .withdrawn)
-                guard let server = subject.legacyWorkspace.flatMap(UUID.init),
-                      let producer = subject.legacyProducer.flatMap(UUID.init) else { continue }
-                machines[id] = .init(id: id, workspace: server, producer: producer, name: subject.name, importer: subject.importer, sharing: status)
+                guard let machine = SharedUsageState.Machine(subject, paused: subjects.paused.contains(id)) else { continue }
+                machines[id] = machine
             }
         }
         value.machines = machines.values.sorted { $0.id < $1.id }

@@ -153,10 +153,10 @@ struct DeviceSyncSettingsSection: View {
         .onAppear { sheet = sheet ?? DeviceSyncDemo.takeSheet() }
     }
 
-    /// Which Linux machines share their history; `nil` leaves the older
-    /// feature's own switches in place.
+    /// Which Linux machines share their history. The older feature's own
+    /// switches stay in place while the totals are off here.
     private var sharedMachines: SharedMachinesInput? {
-        guard let surface = model.sharedSurface, surface.isOn else { return nil }
+        guard let surface = model.sharedSurface, surface.isOn || !surface.machines.isEmpty else { return nil }
         return SharedMachinesInput(surface: surface, activity: model.sharedActivity) { [model] in model.runShared($0) }
     }
 

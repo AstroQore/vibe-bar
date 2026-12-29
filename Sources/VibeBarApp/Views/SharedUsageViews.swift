@@ -121,7 +121,7 @@ struct SharedUsageRow: View {
 
     private func noticeView(_ notice: SharedUsageSurface.Notice) -> some View {
         DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: notice.text) {
-            if notice.hasButton {
+            if notice.hasButton, notice.action != .checkForUpdates || environment.updateController.isConfigured {
                 Button(notice.buttonTitle) {
                     switch notice.action {
                     case let .run(operation): run(operation)
@@ -191,6 +191,8 @@ struct SharedUsagePromptSheet: View {
 struct SharedMachinesInput {
     let surface: SharedUsageSurface
     var machines: [SharedUsageSurface.Machine] = []
+    /// With the totals off here, what is still shared can only be stopped.
+    var onlyStops: Bool { !surface.isOn }
     let activity: SharedUsageActivity
     let run: (SharedUsageOperation) -> Void
 }
@@ -206,11 +208,14 @@ struct SharedMachinesSection: View {
     @State private var stopping: SharedUsageSurface.Machine?
 
     var body: some View {
-        SettingsSectionCard(title: L10n.Settings.Remote.costAggregation, density: density) {
-            Text(L10n.Settings.DeviceSync.Unified.Share.intro)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        SettingsSectionCard(title: input.onlyStops ? L10n.Settings.DeviceSync.Unified.title : L10n.Settings.Remote.costAggregation,
+                            density: density) {
+            if !input.onlyStops {
+                Text(L10n.Settings.DeviceSync.Unified.Share.intro)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(input.machines) { row($0) }
             if let failed = input.activity.failed, let machine = input.machines.first(where: { $0.id == failed.operation.machineID }) {
                 DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: failed.text) {
@@ -225,7 +230,7 @@ struct SharedMachinesSection: View {
             }
         }
         .sheet(item: $sharing) { machine in
-            SharedMachineConsentSheet(name: machine.name) { input.run(.share(machine.source)) }
+            SharedMachineConsentSheet(name: machine.name, timeZoneNote: machine.timeZoneNote()) { input.run(.share(machine.source)) }
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
@@ -274,21 +279,29 @@ struct SharedMachinesSection: View {
             } else if machine.needsAttention {
                 DeviceSyncStateChip(label: L10n.Status.Overview.needsAttention, tone: .attention, fontSize: 10.5)
             }
-            Toggle(machine.name, isOn: Binding(
-                get: { running ?? machine.isShared },
-                set: { on in if on { sharing = machine } else { stopping = machine } }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(!machine.canChange || (machine.isShared ? running != nil : input.activity.running != nil))
-            .accessibilityLabel(L10n.Settings.DeviceSync.Unified.Share.title(device: machine.name))
+            if input.onlyStops {
+                Button(L10n.Settings.DeviceSync.Unified.Share.Stop.confirm) { stopping = machine }
+                    .controlSize(.small)
+                    .disabled(running != nil)
+                    .accessibilityLabel(L10n.Settings.DeviceSync.Unified.Share.Stop.title(device: machine.name))
+            } else {
+                Toggle(machine.name, isOn: Binding(
+                    get: { running ?? machine.isShared },
+                    set: { on in if on { sharing = machine } else { stopping = machine } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!machine.canChange || (machine.isShared ? running != nil : input.activity.running != nil))
+                .accessibilityLabel(L10n.Settings.DeviceSync.Unified.Share.title(device: machine.name))
+            }
         }
     }
 }
 
 struct SharedMachineConsentSheet: View {
     let name: String
+    let timeZoneNote: String?
     let agree: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -300,6 +313,12 @@ struct SharedMachineConsentSheet: View {
             Text(L10n.Settings.DeviceSync.Unified.Share.detail)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
+            if let timeZoneNote {
+                Text(timeZoneNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button(L10n.Settings.DeviceSync.Library.Choice.notNow) { dismiss() }

@@ -25,6 +25,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             if presentation.ranges != oldValue.ranges || presentation.library != oldValue.library
                 || presentation.operation != oldValue.operation || presentation.status != oldValue.status
                 || presentation.sharedUsage != oldValue.sharedUsage
+                || presentation.stuckUsageQuestions != oldValue.stuckUsageQuestions
                 || presentation.lastManualSync != oldValue.lastManualSync {
                 deriveSurfaces(libraryChanged: presentation.library != oldValue.library || presentation.status != oldValue.status)
             }
@@ -225,6 +226,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var summaryUpdates: Task<Void, Never>?
     private var requestedSummary = SharedUsageState.unavailable
     private var costAggregationPending = false
+    private var questionClock = SharedUsageQuestionClock()
+    private var questionWait: Task<Void, Never>?
+    /// This Mac's awake time; a test sets its own.
+    var questionTime: () -> Duration = {
+        let clock = SuspendingClock(), beginning = clock.now
+        return { beginning.duration(to: clock.now) }
+    }()
     private var pendingUsageTotals: [String: DeviceUsageTotals]?
     private var lastSummaryRevision: UInt64 = 0
     private let quota: DeviceSyncQuotaService?
@@ -440,10 +448,29 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         // The service describes the next read. Keep the visible label
         // attached to the numbers until cost aggregation commits them.
         let visible = value.retainingAppliedView(presentation.sharedUsage)
-        if presentation.sharedUsage != visible { presentation.sharedUsage = visible }
+        show(visible)
         if refreshIfNeeded && (prior.basis != value.basis || prior.enabled != value.enabled || prior.generatedAt != value.generatedAt ||
             prior.machines != value.machines || prior.publisher != value.publisher) {
             requestRefresh()
+        }
+    }
+
+    /// Shows a state, with the questions that have waited too long for data
+    /// by then, and comes back when the next one has.
+    func show(_ shared: SharedUsageState) {
+        let now = questionTime()
+        let (stuck, next) = questionClock.stuck(in: shared, now: now)
+        var updated = presentation
+        updated.sharedUsage = shared
+        updated.stuckUsageQuestions = stuck
+        if updated != presentation { presentation = updated }
+        questionWait?.cancel()
+        questionWait = next.map { next in
+            Task { [weak self] in
+                try? await Task.sleep(for: next - now, clock: .suspending)
+                guard !Task.isCancelled, let self, !stopped else { return }
+                show(presentation.sharedUsage)
+            }
         }
     }
 

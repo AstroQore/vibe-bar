@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import XCTest
 @testable import VibeBarApp
 @testable import VibeBarCore
@@ -11,7 +12,9 @@ final class SharedUsageEndToEndTests: XCTestCase {
         let name: String
         let home: URL
         let engine: DeviceSyncEngine
-        let cost: CostUsageService
+        private let ledger: UsageEventLedger
+        private(set) var cost: CostUsageService
+        private var local: DeviceSyncLocalCost
         private(set) var model: DeviceSyncModel!
         private(set) var unreadable = 0
         private var generation = 0
@@ -20,19 +23,30 @@ final class SharedUsageEndToEndTests: XCTestCase {
             self.name = name
             self.home = home
             self.engine = engine
-            let ledger = try UsageEventLedger(url: home.appendingPathComponent("usage_events.sqlite3"))
-            var builder = RemoteCostSnapshotBuilder(tool: .codex, now: Date(), calendar: .current)
-            builder.add(occurredAt: Calendar.current.startOfDay(for: Date()), model: "example", tokens: Int(dollars * 1000),
-                        costUSD: dollars, requestCount: 1, dailyOnly: true)
-            let snapshots = [ToolType.codex: builder.snapshot(sourceCount: 1)]
-            cost = CostUsageService(homeDirectory: home.path, usageLedger: ledger, initialSnapshots: snapshots)
+            ledger = try UsageEventLedger(url: home.appendingPathComponent("usage_events.sqlite3"))
+            local = .init(revision: 1, snapshots: Self.snapshots(dollars))
+            cost = CostUsageService(homeDirectory: home.path, usageLedger: ledger, initialSnapshots: local.snapshots)
             let usage = DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path,
                                                requiresCostAuthority: true, availability: .testing)
             model = DeviceSyncModel(engine: engine, usage: usage,
                 overview: { [weak self] in self?.overview($0) ?? .init(total: .empty, byDevice: [:]) },
-                localCost: { .init(revision: 1, snapshots: snapshots) },
+                localCost: { [weak self] in self?.local },
                 usageChanged: { [weak self] in self?.aggregate() })
             model.showUsage(true)
+        }
+
+        private static func snapshots(_ dollars: Double) -> [ToolType: CostSnapshot] {
+            var builder = RemoteCostSnapshotBuilder(tool: .codex, now: Date(), calendar: .current)
+            builder.add(occurredAt: Calendar.current.startOfDay(for: Date()), model: "example", tokens: Int(dollars * 1000),
+                        costUSD: dollars, requestCount: 1, dailyOnly: true)
+            return [.codex: builder.snapshot(sourceCount: 1)]
+        }
+
+        /// A new scan of this Mac's own logs.
+        func spend(_ dollars: Double) {
+            local = .init(revision: local.revision + 1, snapshots: Self.snapshots(dollars))
+            cost = CostUsageService(homeDirectory: home.path, usageLedger: ledger, initialSnapshots: local.snapshots)
+            aggregate()
         }
 
         private func overview(_ tools: [ToolType]) -> DeviceSyncCostOverview {
@@ -122,30 +136,12 @@ final class SharedUsageEndToEndTests: XCTestCase {
         }
         defer { PricingResolver.forgetCachedStateForTests() }
 
-        // Three Macs in one group, each with its own cost.
-        var macs: [Mac] = []
-        for (index, (name, dollars)) in [("Studio", 10.0), ("Laptop", 5.0), ("Office", 2.0)].enumerated() {
-            let home = root.appendingPathComponent("mac-\(index)")
-            let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: home.path),
-                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 2)
-            if let first = macs.first?.engine {
-                let code = try await first.announcePairing()
-                let check = try await engine.join(code: code, name: name)
-                _ = try await first.approvePairing(code: code, matchingCheck: check)
-                try await engine.completeJoin()
-            } else {
-                let draft = try await engine.prepareBootstrap()
-                try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
-            }
-            macs.append(try Mac(name, home: home, engine: engine, dollars: dollars))
-        }
+        let macs = try await group(relay, root: root)
         let (studio, laptop, office) = (macs[0], macs[1], macs[2])
 
         // A Linux machine's history, imported by the Studio alone.
-        let workspace = UUID(), producer = UUID()
-        let remote = try RemoteUsageLedger(url: VibeBarLocalStore.baseDirectory(homeDirectory: studio.home.path)
-            .appendingPathComponent("remote_usage.sqlite3"))
-        _ = try await remote.importBatch(try linuxBatch(workspace: workspace, producer: producer), sequence: 1, receivedAt: Date())
+        let producer = UUID()
+        try await importLinux(producer, on: studio)
         for mac in macs { mac.model.startWhenConfigured() }
 
         // 1. Nobody counts yet; one press on one Mac.
@@ -254,6 +250,165 @@ final class SharedUsageEndToEndTests: XCTestCase {
         XCTAssertEqual(studio.surface?.isPublisher, true)
         XCTAssertGreaterThan(office.headline ?? 0, 0)
         for mac in macs { await mac.model.stop() }
+    }
+
+    func testAQuestionThatStaysWithoutAnAnswerReachesTheList() {
+        var question = SharedUsageState.Question(subject: "s-1", writer: "writer", from: 1_899_000_000, kind: .conflict)
+        question.canAnswerSame = false
+        question.canAnswerDifferent = false
+        var shared = SharedUsageState(available: true)
+        shared.enabled = true
+        shared.localDevice = "local"
+        shared.publisher = "local"
+        shared.isPublisher = true
+        shared.badge = .attention
+        shared.notice = .init(problem: .decision, action: .answer)
+        shared.questions = [question]
+        let local = SyncDeviceInfo(id: "local", name: "Laptop", platform: "macos", version: "1.0", at: 0, isLocal: true, state: .current)
+        let model = DeviceSyncModel(engine: nil, usage: nil,
+                                    presentation: .init(status: SyncDeviceSnapshot(local: .current, details: [local])))
+        var time = Duration.zero
+        model.questionTime = { time }
+        model.show(shared)
+        XCTAssertEqual(model.attentionCount, 0)
+        XCTAssertEqual(model.sharedSurface?.badge, .catchingUp)
+        time = .seconds(600)
+        model.show(shared)
+        XCTAssertEqual(model.attentionCount, 1)
+        XCTAssertEqual(model.attentionGroups.first?.rows.first?.choices, [])
+        XCTAssertEqual(model.sharedSurface?.badge, .attention)
+        shared.questions = []
+        shared.notice = nil
+        model.show(shared)
+        XCTAssertEqual(model.attentionCount, 0)
+    }
+
+    /// The counting Mac drops off for 25 minutes while another one works.
+    func testAFollowerShowsItsOwnFiguresUntilTheCountingMacReturns() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer {
+            relay.kill()
+            print("E2E notes: \(notes)")
+        }
+        // Minutes pass at once; only the engines' own clock knows.
+        let skipped = Mutex(Duration.zero), studioIsOut = Mutex(false)
+        let live = SyncPollTiming.live(), network = SyncRelayClient.liveTransport()
+        let timing = SyncPollTiming(now: { live.now() + skipped.withLock { $0 } }, wallSeconds: live.wallSeconds,
+                                    sleep: live.sleep, jitter: live.jitter, slow: live.slow)
+        let macs = try await group(relay, root: root, timing: timing) { name in
+            guard name == "Studio" else { return network }
+            return { request in
+                if studioIsOut.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
+                return try await network(request)
+            }
+        }
+        let (studio, laptop, office) = (macs[0], macs[1], macs[2])
+        let producer = UUID()
+        try await importLinux(producer, on: studio)
+        for mac in macs { mac.model.startWhenConfigured() }
+        try await wait("before", macs) { macs.allSatisfy { $0.surface != nil && $0.headline != nil } }
+        await press(.enable, on: studio)
+        try await wait("all on the shared totals", macs) {
+            macs.allSatisfy { $0.surface?.showsGroupTotals == true && abs(($0.headline ?? 0) - 17) < 0.001 }
+        }
+        typealias Unified = L10n.Settings.DeviceSync.Unified
+        // Every engine here goes by this Mac's own name.
+        let counting = try XCTUnwrap(laptop.surface?.publisher)
+
+        // 1. The Studio is out, and the Office spends $4 more.
+        studioIsOut.withLock { $0 = true }
+        office.spend(6)
+        let others = [laptop, office]
+        for _ in 0..<4 { for mac in others { await mac.sync() } }
+        for mac in others {
+            XCTAssertEqual(mac.headline ?? 0, 17, accuracy: 0.001, "\(mac.name): a short lag changes nothing")
+            XCTAssertEqual(mac.surface?.hints, [])
+        }
+
+        // 2. 25 minutes later the followers show their own count, and say so.
+        skipped.withLock { $0 += .seconds(25 * 60) }
+        try await wait("followers on their own figures", others) {
+            others.allSatisfy { $0.surface?.showsGroupTotals == false && abs(($0.headline ?? 0) - 21) < 0.001 }
+        }
+        for mac in others {
+            XCTAssertEqual(mac.model.presentation.sharedUsage.fallbackReason, .newerUsage)
+            XCTAssertEqual(mac.surface?.isOn, true)
+            XCTAssertEqual(mac.surface?.hints, [Unified.ownFigures(device: counting)])
+            XCTAssertEqual(mac.surface?.countedBy(now: Date()), Unified.countedBy(device: counting))
+            XCTAssertEqual(mac.surface?.overviewNotes, [L10n.Popover.Overview.Devices.note])
+        }
+
+        // 3. It returns, counts the rest, and they go back by themselves.
+        studioIsOut.withLock { $0 = false }
+        try await studio.engine.sendHeartbeat(.object(["name": .string("Studio"), "platform": .string("macos"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)]))
+        try await wait("the Studio caught up", [studio]) { abs((studio.headline ?? 0) - 21) < 0.001 }
+        for mac in others { await mac.sync() }
+        skipped.withLock { $0 += .seconds(61) }
+        try await wait("back on the shared totals", macs) {
+            macs.allSatisfy { $0.surface?.showsGroupTotals == true && abs(($0.headline ?? 0) - 21) < 0.001 }
+        }
+        for mac in others {
+            XCTAssertNil(mac.model.presentation.sharedUsage.fallbackReason)
+            XCTAssertEqual(mac.surface?.badge, .current)
+            XCTAssertEqual(mac.surface?.hints, [])
+        }
+
+        // 4. A Mac that turned the totals off still sees, and can stop, what
+        // is shared.
+        let machine = try XCTUnwrap(studio.surface?.machines.first { $0.source.producer == producer })
+        await press(.share(machine.source), on: studio)
+        try await wait("history shared", macs) { macs.allSatisfy { ($0.headline ?? 0) > 21.001 } }
+        await press(.disable, on: office)
+        await office.sync()
+        XCTAssertEqual(office.surface?.isOn, false)
+        let listed = try XCTUnwrap(office.surface?.machines.first)
+        XCTAssertEqual(office.surface?.machines.count, 1)
+        XCTAssertEqual(listed.source.producer, producer)
+        XCTAssertNotNil(listed.sharedFrom, "another Mac holds the history")
+        await press(.stopSharing(listed.source), on: office)
+        XCTAssertNil(office.model.sharedActivity.failed)
+        XCTAssertEqual(office.surface?.machines, [])
+        XCTAssertEqual(office.surface?.isOn, false)
+        try await wait("stopped from a Mac that is off", [studio, laptop]) {
+            [studio, laptop].allSatisfy { abs(($0.headline ?? 0) - 21) < 0.001 && $0.surface?.machines.first?.isShared != true }
+        }
+        await office.sync()
+        XCTAssertEqual(office.surface?.machines, [])
+        for mac in macs { await mac.model.stop() }
+    }
+
+    /// Three Macs in one group, each with its own cost.
+    private func group(_ relay: LocalDeviceSyncRelay, root: URL, timing: SyncPollTiming = .live(),
+                       transport: (String) -> SyncRelayClient.Transport? = { _ in nil }) async throws -> [Mac] {
+        var macs: [Mac] = []
+        for (index, (name, dollars)) in [("Studio", 10.0), ("Laptop", 5.0), ("Office", 2.0)].enumerated() {
+            let home = root.appendingPathComponent("mac-\(index)")
+            let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: home.path),
+                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 2,
+                transport: transport(name), timing: timing)
+            if let first = macs.first?.engine {
+                let code = try await first.announcePairing()
+                let check = try await engine.join(code: code, name: name)
+                _ = try await first.approvePairing(code: code, matchingCheck: check)
+                try await engine.completeJoin()
+            } else {
+                let draft = try await engine.prepareBootstrap()
+                try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+            }
+            macs.append(try Mac(name, home: home, engine: engine, dollars: dollars))
+        }
+        return macs
+    }
+
+    private func importLinux(_ producer: UUID, on mac: Mac) async throws {
+        let remote = try RemoteUsageLedger(url: VibeBarLocalStore.baseDirectory(homeDirectory: mac.home.path)
+            .appendingPathComponent("remote_usage.sqlite3"))
+        _ = try await remote.importBatch(try linuxBatch(workspace: UUID(), producer: producer), sequence: 1, receivedAt: Date())
     }
 
     private func linuxBatch(workspace: UUID, producer: UUID) throws -> RemoteIngestPayload {

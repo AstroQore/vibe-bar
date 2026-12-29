@@ -83,7 +83,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertEqual(try surface(nobody).hints, [Unified.pick])
     }
 
-    func testAFollowerOnItsOwnCalculationSaysSoOnlyByTheFigures() throws {
+    func testAFollowerOnItsOwnCalculationSaysSo() throws {
         var behind = state(.catchingUp)
         behind.preference = .automatic
         behind.following = true
@@ -93,9 +93,17 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertFalse(shown.showsGroupTotals)
         XCTAssertEqual(shown.overviewNotes, [L10n.Popover.Overview.Devices.note])
         XCTAssertTrue(shown.isOn)
-        XCTAssertEqual(shown.countedBy(now: now), try surface(state()).countedBy(now: now), "the row still names who counts")
+        XCTAssertEqual(shown.countedBy(now: now), Unified.countedBy(device: "Studio"), "no time of totals that are not on show")
+        XCTAssertEqual(shown.hints, [Unified.ownFigures(device: "Studio")])
+        for reason in [SharedUsageState.FallbackReason.missingEvidence, .recoveryRequired] {
+            behind.fallbackReason = reason
+            XCTAssertEqual(try surface(behind).hints, [Unified.OwnFigures.unreadable])
+        }
         behind.basis = .shared
+        behind.fallbackReason = nil
         XCTAssertTrue(try surface(behind).showsGroupTotals)
+        XCTAssertTrue(try surface(behind).hints.isEmpty)
+        XCTAssertEqual(try surface(behind).countedBy(now: now), try surface(state()).countedBy(now: now))
     }
 
     func testFiguresKeepTheirOwnTime() throws {
@@ -133,6 +141,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
         XCTAssertEqual(shown.notice?.buttonTitle, Unified.countHere)
         XCTAssertEqual(shown.chip.tone, .attention)
         XCTAssertTrue(shown.hints.isEmpty)
+        XCTAssertEqual(try surface(left).notice?.text, Unified.Removed.unnamed)
     }
 
     func testEveryBadge() throws {
@@ -179,7 +188,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
             XCTAssertFalse(shown.canCountHere, "one thing to do at a time")
         }
         let retry = SharedUsageSurface.Notice(.init(.takeOver, .busy))
-        XCTAssertEqual(retry.text, L10n.Settings.DeviceSync.Issue.Incomplete.title)
+        XCTAssertEqual(retry.text, Unified.busy)
         XCTAssertEqual(retry.buttonTitle, L10n.Common.retryNow)
         XCTAssertEqual(retry.action, .run(.takeOver))
         let blocked = SharedUsageSurface.Notice(.init(.enable, .needsUsage))
@@ -236,10 +245,81 @@ final class SharedUsageSurfaceTests: XCTestCase {
         conflict.canAnswerSame = false
         XCTAssertEqual(rows(conflict).first?.choices.map(\.title), [Unified.Link.different])
         conflict.canAnswerDifferent = false
-        XCTAssertTrue(rows(conflict).isEmpty, "nothing to press is nothing pending")
+        XCTAssertTrue(rows(conflict).isEmpty, "it may still settle by itself")
         let waits = try surface(state(.attention, .init(problem: .decision, action: .answer), here: true, questions: [conflict]))
         XCTAssertNil(waits.notice)
         XCTAssertEqual(waits.badge, .catchingUp)
+    }
+
+    func testAQuestionWithoutAnAnswerIsPendingOnceItLasts() throws {
+        var question = SharedUsageState.Question(subject: "s-1", writer: "writer", from: 1_899_000_000, kind: .conflict)
+        question.canAnswerSame = false
+        question.canAnswerDifferent = false
+        let machines = [machine(importer: "local", .sharing)]
+        let here = state(.attention, .init(problem: .decision, action: .answer), here: true, machines: machines, questions: [question])
+        var clock = SharedUsageQuestionClock()
+        var found = clock.stuck(in: here, now: .seconds(5))
+        XCTAssertEqual(found.stuck, [])
+        XCTAssertEqual(found.next, .seconds(605), "as long as the badge puts up with a lag")
+        XCTAssertEqual(clock.stuck(in: here, now: .seconds(604)).stuck, [])
+        found = clock.stuck(in: here, now: .seconds(605))
+        XCTAssertEqual(found.stuck, [question.id])
+        XCTAssertNil(found.next)
+
+        let text = Unified.Link.stuck(machine: "build-01", writer: "Build New")
+        var presentation = member(here)
+        presentation.stuckUsageQuestions = found.stuck
+        let row = try XCTUnwrap(DeviceSyncAttentionGroup.groups(presentation.attentionItems, names: names).first?.rows.first)
+        XCTAssertEqual(row.problem, text)
+        XCTAssertTrue(row.choices.isEmpty)
+        let shown = try XCTUnwrap(SharedUsageSurface(presentation, names: names))
+        XCTAssertEqual(shown.badge, .attention)
+        XCTAssertEqual(shown.notice?.kind, .questions(1))
+        XCTAssertEqual(shown.notice?.action, .review)
+
+        // The other Macs say it too, but it is on the counting one's list.
+        presentation = member(state(.attention, .init(problem: .decision, action: .waitForOwner("peer")), machines: machines, questions: [question]))
+        var elsewhere = try XCTUnwrap(SharedUsageSurface(presentation, names: names))
+        XCTAssertEqual(elsewhere.badge, .catchingUp)
+        XCTAssertNil(elsewhere.answerOn, "nobody can answer it")
+        XCTAssertTrue(elsewhere.hints.isEmpty)
+        presentation.stuckUsageQuestions = found.stuck
+        elsewhere = try XCTUnwrap(SharedUsageSurface(presentation, names: names))
+        XCTAssertEqual(elsewhere.hints, [text])
+        XCTAssertNil(elsewhere.notice)
+        XCTAssertEqual(elsewhere.chip.tone, .quiet)
+        XCTAssertEqual(presentation.attentionCount, 0)
+
+        // An answer that became possible, or a gap, starts it over.
+        question.canAnswerSame = true
+        XCTAssertEqual(clock.stuck(in: state(here: true, questions: [question]), now: .seconds(700)).stuck, [])
+        XCTAssertEqual(clock.stuck(in: here, now: .seconds(800)).next, .seconds(1400))
+    }
+
+    func testOffListsOnlyWhatCanStillBeStopped() throws {
+        let off = state(enabled: false, machines: [
+            machine("a", .localOnly), machine("b", importer: "local", .sharing), machine("c", importer: "local", .withdrawn),
+            machine("d", importer: "peer", .sharing), machine("f", importer: "local", .paused),
+        ], history: ["b": .importing])
+        let shown = try surface(off)
+        XCTAssertEqual(shown.machines.map(\.id), ["b", "d", "f"])
+        XCTAssertEqual(shown.machines(adding: []).map(\.id), ["b", "d", "f"])
+        XCTAssertTrue(shown.machines.allSatisfy { $0.gap == nil })
+        XCTAssertEqual(shown.overviewNotes, [L10n.Popover.Overview.Devices.note])
+        XCTAssertTrue(try surface(state(enabled: false, machines: [machine("a", .localOnly)])).machines.isEmpty)
+        let paused = machine("f", importer: "local", .paused)
+        let failure = SharedUsageActivity.Failure(.stopSharing(paused), .failed)
+        XCTAssertFalse(failure.isMoot(in: off, hasUsage: true), "a paused share is not withdrawn yet")
+    }
+
+    func testConsentNamesTheTimeZoneOfAFirstShare() throws {
+        let before = AppLocalization.languageOverride
+        defer { AppLocalization.languageOverride = before }
+        AppLocalization.languageOverride = .english
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+        let rows = try surface(state(machines: [machine("a", .localOnly), machine("b", importer: "local", .paused)])).machines
+        XCTAssertEqual(rows[0].timeZoneNote(zone), Unified.Share.timeZone(timeZone: "Japan Standard Time"))
+        XCTAssertNil(rows[1].timeZoneNote(zone), "an earlier share settled it")
     }
 
     func testMachines() throws {
@@ -288,7 +368,7 @@ final class SharedUsageSurfaceTests: XCTestCase {
         let same = SharedUsagePrompt.price(UUID(), .init(from: nil, previousMicros: 1_284_200_000, proposedMicros: 1_284_200_000,
             priceEffect: 0, otherEffect: 0, dailyAmountsChanged: true))
         XCTAssertEqual(same.lines(waitingFor: nil), [Unified.Price.sameTotal(total: "$1,284.20")])
-        XCTAssertNotEqual(same.title, Unified.Price.title)
+        XCTAssertEqual(same.title, Unified.Price.sameTitle)
     }
 
     func testARetryStaysUntilItIsMoot() {
