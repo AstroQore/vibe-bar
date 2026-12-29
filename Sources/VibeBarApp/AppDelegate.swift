@@ -144,14 +144,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
+    @objc private func showTrialAbout(_ sender: Any?) {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationVersion: version + UsageSummaryAvailability.production.versionSuffix])
+    }
+
     private func appMenuItem() -> NSMenuItem {
         let appName = "Vibe Bar"
         let menu = NSMenu(title: appName)
-        menu.addItem(NSMenuItem(
-            title: "About \(appName)",
-            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-            keyEquivalent: ""
-        ))
+        let about = NSMenuItem(title: "About \(appName)",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        if UsageSummaryAvailability.production.isTrial {
+            about.target = self
+            about.action = #selector(showTrialAbout(_:))
+        }
+        menu.addItem(about)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(
             title: "Quit \(appName)",

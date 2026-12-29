@@ -152,6 +152,31 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         return out
     }
 
+    func testRemovedImporterAgreement() throws {
+        let facts = [UPF.fact("retained", t: UPF.now - 7200, input: 42)]
+        for mode in ["complete", "backfilling", "catching_up", "incomplete"] {
+            let partial = mode == "incomplete"
+            let coverage = UPF.coverage(facts, state: partial ? "complete" : mode)
+            let trusted = In.TrustedLegacySet(importer: UPF.macA, subject: UPF.subject, head: 1,
+                headHash: UPF.claimA, coverage: coverage, facts: facts)
+            let input = UPF.input(devices: [UPF.full(UPF.macA, revoked: true, unavailable: partial), UPF.full(UPF.macB)],
+                feeds: partial ? [] : [UPF.feed(facts, coverage: coverage)], trusted: partial ? [trusted] : [],
+                subjects: [UPF.revision()])
+            let result = try UsageProjection.run(input).get()
+            XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(input)), [], mode)
+            XCTAssertEqual(result.days.first { $0.subject == nil }?.tokens, 42, mode)
+            let state = try XCTUnwrap(result.states.first { $0.subject == UPF.subject })
+            XCTAssertEqual(state.history, mode == "complete" ? "complete" : "gap", mode)
+            if mode != "complete" { XCTAssertEqual(state.historyReason, "importer_revoked", mode) }
+            var frozen = input
+            frozen.reference = .init(days: result.days, states: result.states)
+            frozen.now += 405 * 86400
+            let later = try UsageProjection.run(frozen).get()
+            XCTAssertEqual(later.days.first { $0.subject == nil }?.tokens, 42)
+            XCTAssertEqual(UPF.disagreements(later, UsageReconciler.reconcile(frozen)), [], mode)
+        }
+    }
+
     func testGeneratedInputsAgree() {
         for seed in UInt64(1)...UInt64(400) {
             let input = generated(seed)

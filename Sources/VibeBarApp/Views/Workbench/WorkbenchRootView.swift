@@ -412,7 +412,7 @@ private struct WorkbenchSidebar: View {
 
     private var versionLabel: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return "Vibe Bar · " + (version ?? "Workbench")
+        return "Vibe Bar · " + (version ?? "Workbench") + UsageSummaryAvailability.production.versionSuffix
     }
 }
 

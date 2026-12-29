@@ -96,14 +96,19 @@ extension UsageProjectionContext {
                 subject.history = "withdrawn"
                 continue
             }
-            if devices[importer]?.unavailable == true {
-                subject.history = "unknown"
-                subject.historyReason = "importer_unavailable"
-                continue
-            }
             var coverage: Input.Coverage
             var checkFailed = false
-            if feeds[key] != nil {
+            let terminal = devices[importer]?.unavailable == true
+            if terminal {
+                guard devices[importer]?.revoked == true, let prior = trusted[key],
+                      prior.coverage.via == revision.legacyProducer, prior.coverage.factCount > 0,
+                      !prior.coverage.hasRejectedPart, prior.coverage.state != "withdrawn" else {
+                    subject.history = "unknown"
+                    subject.historyReason = "importer_unavailable"
+                    continue
+                }
+                coverage = prior.coverage
+            } else if feeds[key] != nil {
                 if verified.contains(key), let set = trusted[key] {
                     coverage = set.coverage
                 } else if let set = trusted[key] {
@@ -141,6 +146,15 @@ extension UsageProjectionContext {
                 subject.unknown.append((from, gap.to))
             }
             let revoked = devices[importer]?.revoked == true
+            if terminal {
+                subject.history = "gap"
+                subject.historyReason = "importer_revoked"
+                if coverage.state == "catching_up" {
+                    for range in coverage.pending { subject.unknown.append((range.from, range.to)) }
+                }
+                if let openFrom { subject.unknown.append((openFrom, nil)) }
+                continue
+            }
             if checkFailed {
                 subject.history = "check_failed"
                 for range in coverage.pending { subject.unknown.append((range.from, range.to)) }

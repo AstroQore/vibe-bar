@@ -30,6 +30,14 @@ extension AdoptedUsage.SelectionInput {
             input.now >= old.input.now && input.now < old.cache.clock.withLock { $0.nextChange }
     }
 
+    func sameReplayAuthority(as old: Self) -> Bool {
+        guard sameAuthority(as: old), excludingEarly == old.excludingEarly,
+              claim == old.claim, publisher == old.publisher else { return false }
+        if mark.matchesUsageAuthority(old.mark) { return true }
+        guard claim != nil, let publisher else { return false }
+        return mark.matchesExceptPublisher(old.mark, publisher: publisher)
+    }
+
     func sameAuthority(as old: Self) -> Bool {
         guard mark.roster == old.mark.roster, local.devices == old.local.devices,
               input.closedGrants == old.input.closedGrants,
