@@ -685,10 +685,7 @@ extension DeviceSyncEngine {
         for state in states where state.subject.hasPrefix("s-") {
             let grant = read?.subjects?.grants[state.subject]
             let withdrawn = state.history == "withdrawn"
-            let importer = read?.subjects?.selected[state.subject]?.importer
-            let removed = importer.flatMap { context?.pin?.latest?.devices[$0]?.active } == false
-            if removed && withdrawn { continue }
-            let blocked = removed || state.grant.map(closed.contains) == true ||
+            let blocked = state.grant.map(closed.contains) == true ||
                 read?.subjects?.paused.contains(state.subject) == true ||
                 read?.subjects?.selected[state.subject]?.sharing == false ||
                 grant.map { $0.status != .open || $0.generation != state.grant } == true

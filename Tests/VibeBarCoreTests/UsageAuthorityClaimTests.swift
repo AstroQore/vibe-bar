@@ -2752,7 +2752,10 @@ extension UsageAuthorityClaimTests {
                 check(restored, tokens: tokens)
                 XCTAssertFalse(restored?.localProjection ?? true)
             }
-            if end == "withdraw" || end == "revoke" {
+            if end == "revoke" {
+                check(try await tick(1205, demand: false), tokens: tokens)
+            }
+            if end == "withdraw" {
                 let after = try await tick(1205, demand: false)
                 XCTAssertTrue(after?.devices[subject]?.isEmpty ?? true, end)
                 XCTAssertTrue(after?.group.isEmpty ?? true, end)
@@ -2763,7 +2766,8 @@ extension UsageAuthorityClaimTests {
     }
 
     func testTrialRemovedImporterInSharedAndFallbackViews() async throws {
-        for fallback in [false, true] {
+        for mode in ["shared", "fallback", "incomplete", "takeover"] {
+            let fallback = mode == "fallback"
             let seconds = Mutex(0)
             let live = SyncPollTiming.live()
             let timing = SyncPollTiming(now: { .seconds(seconds.withLock { $0 }) }, wallSeconds: live.wallSeconds,
@@ -2819,15 +2823,61 @@ extension UsageAuthorityClaimTests {
                 await queue?.waitForCompletion()
                 _ = try await tick(1202)
             }
-            let removed = try await owner(nodes[1])
-            try await nodes[0].revoke(device: removed)
-            let pending = try await tick(1203)
-            XCTAssertTrue(pending?.devices[subjects[1]]?.isEmpty ?? true)
+            let removedIndex = mode == "takeover" ? 0 : 1
+            let survivor = nodes[1 - removedIndex]
+            let removed = try await owner(nodes[removedIndex])
+            let total = try XCTUnwrap(first?.group.first?.tokens)
+            if mode == "incomplete" {
+                try await nodes[removedIndex].submit(collection: "usage", changes: [], complete: false)
+            }
+            try await survivor.pull()
+            try await survivor.revoke(device: removed)
+            _ = try await tick(1203)
             await queue?.waitForCompletion()
             let after = try await tick(1204)
-            XCTAssertNil(after?.devices[subjects[1]])
-            XCTAssertEqual(after?.group.first?.tokens, kept)
-            XCTAssertEqual(after?.devices[subjects[0]]?.first?.tokens, kept)
+            if mode != "takeover" { XCTAssertEqual(after?.group.first?.tokens, total, mode) }
+            // The virtual 20-minute advance also expires the survivor's
+            // presence. Refresh it before issuing an online-only command.
+            let heartbeat: SyncJSON = .object(["name": .string("Survivor"), "platform": .string("macos"),
+                "app_version": .string("2"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)])
+            try await survivor.sendHeartbeat(heartbeat)
+            try await survivor.pull()
+            let active = try await service(survivor)
+            if fallback { _ = await active.enable() }
+            let outcome = mode == "takeover" ? await active.takeOver() : await active.recount()
+            var settled = outcome
+            for _ in 0..<4 where settled == .catchingUp {
+                try await survivor.pull()
+                settled = await active.recount()
+            }
+            XCTAssertEqual(settled, .completed, mode)
+            _ = try await tick(1205)
+            await queue?.waitForCompletion()
+            let adopted = try await tick(1270)
+            let latest = try await SyncViewer(engine: survivor).usageSummary()
+            XCTAssertEqual(adopted?.digest, latest?.accepted?.manifest.digest, mode)
+            XCTAssertEqual(adopted?.group.first?.tokens, total, mode)
+            let subject = subjects[removedIndex]
+            XCTAssertNotNil(adopted?.devices[subject]?.first, mode)
+            if mode == "incomplete" {
+                XCTAssertEqual(adopted?.states.first { $0.subject == subject }?.historyReason, "importer_revoked")
+            }
+            let withdrawal = try await survivor.prepareUsageDecision(.withdraw(subject: subject), now: now)
+            _ = try await survivor.commitUsageDecision(withdrawal)
+            let hidden = try await tick(1271)
+            XCTAssertTrue(hidden?.devices[subject]?.isEmpty ?? true, mode)
+            XCTAssertNotEqual(hidden?.group.first?.tokens, total, mode)
+            try await survivor.sendHeartbeat(heartbeat.setting("app_version", .string("3")))
+            try await survivor.pull()
+            var republish = await active.recount()
+            for _ in 0..<4 where republish == .catchingUp {
+                try await survivor.pull()
+                republish = await active.recount()
+            }
+            XCTAssertEqual(republish, .completed, mode)
+            let final = try await tick(1272)
+            XCTAssertEqual(final?.group.first?.tokens, first?.devices[subjects[1 - removedIndex]]?.first?.tokens, mode)
+            await active.suspend()
             await host.detach()
             await leader.suspend()
         }

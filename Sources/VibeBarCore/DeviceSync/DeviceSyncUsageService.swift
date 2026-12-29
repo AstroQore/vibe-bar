@@ -131,21 +131,8 @@ public actor DeviceSyncUsageService {
             let decision = try await summary.basisForRead(read, following: true)
             enabled = decision.basis == .shared
             fallback = decision.reason
-            let roster = await engine.context?.pin?.latest
             localProjection = decision.reason == .newerUsage &&
-                read?.subjects?.selected.values.contains {
-                    $0.sharing && $0.legacyProducer != nil && $0.importer.flatMap { roster?.devices[$0]?.active } == true
-                } == true
-        }
-        if enabled, let subjects = read?.subjects, let accepted = read?.accepted,
-           let roster = await engine.context?.pin?.latest {
-            // Until the publisher replaces its pre-removal manifest, rebuild
-            // only from currently authorized inputs on either reading path.
-            localProjection = accepted.states.contains { row in
-                guard let state = try? SyncUsageSummary.state(row), state.history != "withdrawn",
-                      let importer = subjects.selected[state.subject]?.importer else { return false }
-                return roster.devices[importer]?.active == false
-            }
+                read?.subjects?.selected.values.contains { $0.sharing && $0.legacyProducer != nil } == true
         }
         if !localProjection { await fallbackReplay?.reset() }
         guard state.details.contains(where: \.isLocal),

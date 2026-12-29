@@ -938,12 +938,12 @@ extension UsageBackgroundTests {
             local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
         source.stream = .arrays(input)
         let published = try UsageProjection.run(input).get()
-        XCTAssertEqual(published.days.filter { $0.subject == nil }.map(\.tokens), [17])
+        XCTAssertEqual(published.days.filter { $0.subject == nil }.map(\.tokens), [28])
         let replay = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA, UPF.macB],
-            digest: "old", states: [], days: [], hidden: [UPF.subject], status: .current, loss: nil,
+            digest: "old", states: [], days: [], hidden: [], status: .current, loss: nil,
             preferences: .default, replay: true)
-        XCTAssertEqual(replay.group.map(\.tokens), [17])
-        XCTAssertNil(replay.devices[UPF.subject])
+        XCTAssertEqual(replay.group.map(\.tokens), [28])
+        XCTAssertEqual(replay.devices[UPF.subject]?.first?.tokens, 11)
         XCTAssertEqual(replay.devices[UPF.subject2]?.first?.tokens, 17)
     }
 }

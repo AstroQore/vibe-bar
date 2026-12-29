@@ -8,18 +8,51 @@ prompt. Never run the two builds concurrently.
 
 ## Build and verify
 
-From a clean checkout of the chosen commit, run either pair of commands.
-Both write the same output path. Preserve a verified standard build for
-rollback before building the trial. Neither command launches the app.
+**Do not roll back to public dev.133 after sharing Linux history.**
+`v26.1228.2-dev.133` predates #630. It lacks safe retirement of outstanding
+history work. A Mac that never ran the trial may stay on that build.
+
+Use one clean checkout. First build, verify and save the standard app
+outside the build directory. Record its commit. Stop if any command fails.
 
 ```sh
+commit=$(git rev-parse HEAD)
+kit="$HOME/Desktop/VibeBar-$commit"
+mkdir -m 700 "$kit"
 ./Scripts/build_app.sh release --no-launch
 python3 Scripts/check_shared_totals_build.py standard ".build/Vibe Bar.app"
+codesign --verify --deep --strict ".build/Vibe Bar.app"
+ditto ".build/Vibe Bar.app" "$kit/Vibe Bar.app"
+codesign --verify --deep --strict "$kit/Vibe Bar.app"
+printf '%s\n' "$commit" > "$kit/commit.txt"
 ```
 
+Then build the trial from that same unmodified commit. The two outputs
+have different paths but the same identity. Neither command above or
+below launches an app.
+
 ```sh
+test "$(git rev-parse HEAD)" = "$commit" || exit 1
 ./Scripts/build_app.sh release --shared-totals-trial
-python3 Scripts/check_shared_totals_build.py trial ".build/Vibe Bar.app"
+python3 Scripts/check_shared_totals_build.py trial ".build/Vibe Bar Trial.app"
+codesign --verify --deep --strict ".build/Vibe Bar Trial.app"
+ditto -c -k --sequesterRsrc --keepParent ".build/Vibe Bar Trial.app" "$kit/Trial.zip"
+ditto -c -k --sequesterRsrc --keepParent "$kit/Vibe Bar.app" "$kit/Standard.zip"
+(cd "$kit" && shasum -a 256 Trial.zip Standard.zip > SHA256SUMS)
+```
+
+Copy both archives, `commit.txt` and `SHA256SUMS` to the second Mac
+through a trusted channel such as AirDrop. Use the same architecture.
+Compare both SHA-256 values with the original Mac over a separate trusted
+channel. Run these checks in a new, private receiving directory. Only
+proceed if both archives report OK and both signatures verify.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+ditto -x -k Trial.zip .
+ditto -x -k Standard.zip .
+codesign --verify --deep --strict "Vibe Bar Trial.app"
+codesign --verify --deep --strict "Vibe Bar.app"
 ```
 
 The checker reads the compiled policy and bundle identifier. Trial builds
@@ -34,7 +67,9 @@ the release pipeline.
    selected devices and local time zone on every Mac. Record the current
    group and per-device cost and token totals for today, seven days and
    thirty days. Keep these records private.
-2. Quit Vibe Bar on each Mac. Make a private backup of the entire
+2. Before either swap, check for a downloaded or pending Sparkle update.
+   Resolve it first. Quit Vibe Bar fully and confirm in Activity Monitor
+   that the old process and its updater have exited. Make a private backup of the entire
    `~/.vibebar/sync` directory, including SQLite sidecars. Keep each
    backup with its original Mac. Never copy a live writer identity onto
    another machine or roll back a live sync cursor.
@@ -63,6 +98,39 @@ refreshes, mismatched MCP and UI figures, CPU time, memory, disk pressure
 and battery drain. Compare the same selection and time range. Note
 withdrawals, pricing changes and frozen days separately. Stop expansion
 if the results diverge or a withdrawn contribution reappears.
+
+## Mixed-version groups
+
+Ordinary sync can continue across the tested versions. Expect different
+totals on clients that do not adopt shared results. Keep one trial Mac
+available to publish and handle consent. A successful sync indicator on
+an older device does not confirm a Linux withdrawal.
+
+| Participant | Expected behavior and evidence |
+| --- | --- |
+| Mac on `v1.12.1-dev.124` | Its actual SyncKit recognizes the roster, verifies the unknown `usage-summary` head and skips its payload. The unknown legacy hour is also skipped. Ordinary usage remains readable at the next signed head. |
+| Mac on `v26.1228.2-dev.133` | Its codec recognizes both kinds. Its production reader does not adopt the shared result. It can coexist but cannot safely replace a trial build. |
+| Standard build from this commit | Same ordinary calculation with the gate closed. It includes the rollback handling required by #630. |
+| iPhone kernel `a9feea36` | This pin skips both new payloads and advances ordinary usage. The inspected mobile app calls `viewer.usageDays()` rather than adopting the manifest. A phone approved by an older Mac may lack a summary grant entirely. |
+| Linux probe | V1 keeps uploading to its importer. V2 writer code at `9707870` accepted a signed roster extension in a synthetic probe test. Its own write grants remained exactly `device` and `usage`. It does not need summary keys or publish a summary. |
+
+To reproduce the Mac and phone codec checks from a repository with the
+historical tags and phone commit, run `python3 Scripts/check_usage_coexistence.py`.
+The harness builds each historical kernel with its pinned localization
+package, applies encrypted synthetic records to a temporary SQLite store,
+and checks both visible checkpoints and decoded ordinary rows. This is a
+codec and store test, not a physical-device installation test.
+
+## Importer removal and consent
+
+Removing the importing Mac keeps verified shared history. An interrupted
+backfill leaves a gap after the last verified frontier. An incomplete
+terminal head cannot supply new facts. A reader with a trusted prior set
+can retain those facts and report a gap. A reader without that proof
+reports unknown coverage until a verified result is available. If the
+importer also published totals, have another full Mac take over.
+Another full Mac can explicitly stop sharing the retained history. V1
+does not transfer the importer role to another Mac.
 
 ## Safe exit
 

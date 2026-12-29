@@ -22,6 +22,11 @@
 #   APPLE_APP_PASSWORD=<app-specific-password>
 set -euo pipefail
 
+if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == 1 ]]; then
+    echo "Refusing to release a Chat Review build." >&2
+    exit 2
+fi
+
 # Reject explicit trial requests before any build, signing or publishing.
 case "$* ${SWIFT_ACTIVE_COMPILATION_CONDITIONS:-} ${OTHER_SWIFT_FLAGS:-} ${SWIFTFLAGS:-} ${SWIFT_FLAGS:-} ${VIBEBAR_SHARED_TOTALS_TRIAL:+VIBEBAR_SHARED_TOTALS_TRIAL}" in
     *--shared-totals-trial*|*VIBEBAR_SHARED_TOTALS_TRIAL*)

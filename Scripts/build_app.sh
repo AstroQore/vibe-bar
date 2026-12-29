@@ -26,6 +26,10 @@ for option in "$@"; do
     case "$option" in
         --shared-totals-trial)
             [[ "$CONFIG" == release && "$EDITION" == standard ]] || exit 2
+            if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == 1 ]]; then
+                echo "Chat Review and Shared Totals Trial builds are mutually exclusive." >&2
+                exit 2
+            fi
             EDITION=trial
             NO_LAUNCH=1
             BUILD+=(-Xswiftc -DVIBEBAR_SHARED_TOTALS_TRIAL)
@@ -87,8 +91,11 @@ if [[ -z "$SPARKLE_FRAMEWORK_SOURCE" || ! -x "$SPARKLE_FRAMEWORK_SOURCE/Versions
 fi
 
 APP_DIR="$ROOT/.build/Vibe Bar.app"
-if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == "1" ]]; then
+if [[ "$EDITION" == trial ]]; then
+    APP_DIR="$ROOT/.build/Vibe Bar Trial.app"
+elif [[ "${VIBEBAR_REVIEW_BUILD:-0}" == "1" ]]; then
     APP_DIR="$ROOT/.build/Vibe Bar Chat Review.app"
+    EDITION=review
 fi
 ENTITLEMENTS="$ROOT/Resources/VibeBar.entitlements"
 SPARKLE_FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
