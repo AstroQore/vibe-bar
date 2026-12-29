@@ -56,7 +56,7 @@ import Foundation
                 try await seed(store)
                 return
             }
-            if (scenario == "legacy" || scenario == "publishLegacy") {
+            if (scenario == "legacy" || scenario == "publishLegacy" || scenario == "fallback") {
                 var coverage = UPF.coverage([], count: Int64(count),
                     digest: try String(contentsOf: root.appendingPathComponent("digest"), encoding: .utf8))
                 coverage.firstT = start
@@ -71,6 +71,7 @@ import Foundation
         var deadline = Duration.zero
         var runs = 0
         var cpu = 0.0
+        var initialCPU = 0.0
         func processSeconds() -> Double {
             var u = rusage()
             precondition(getrusage(RUSAGE_SELF, &u) == 0)
@@ -96,6 +97,23 @@ import Foundation
             var selection = AdoptedUsage.SelectionInput(input: input, mark: mark,
                 local: .init(usageGeneration: String(iteration), legacyGeneration: nil, retentionStart: nil, devices: [:]))
             if scenario != "array" { try await load(store, selection: &selection) }
+            if scenario == "fallback" {
+                let view = try await UsageSelectionWorker.shared.adopt(selection,
+                    members: Set(owners).union([UPF.subject]), digest: "fallback", states: [], days: [],
+                    hidden: [], status: .current, loss: nil, preferences: .default, replay: true)
+                let elapsed = begin.duration(to: .now)
+                let used = processSeconds() - cpuStart
+                precondition(view.localProjection && !(view.devices[UPF.subject] ?? []).isEmpty)
+                let tokens = view.group.reduce(Int64(0)) { $0 + $1.tokens }
+                precondition(tokens == Int64(days * 2000 + iteration))
+                print("FALLBACK days=\(days) minute=\(iteration) seconds=\(elapsed) cpu=\(used) delta=\(peak() - baseline) tokens=\(tokens)")
+                if iteration == 0 { initialCPU = used }
+                else { runs += 1; cpu += used }
+                deadline = simulated + elapsed + UsageRefreshPolicy.rest(after: elapsed)
+                await store.closeUsageReadConnections()
+                if !hour { return }
+                continue
+            }
             if (scenario == "publish" || scenario == "publishLegacy") || scenario == "takeover" {
                 let stream = selection.stream!
                 let results: [UsageProjectionResult]
@@ -145,7 +163,7 @@ import Foundation
                 return
             }
             var subjects = Set(owners)
-            if (scenario == "legacy" || scenario == "publishLegacy") { subjects.insert(UPF.subject) }
+            if (scenario == "legacy" || scenario == "publishLegacy" || scenario == "fallback") { subjects.insert(UPF.subject) }
             let results = try selection.projections(group: subjects, cards: scenario == "early" ? [UPF.macA] : [])
             let result = results[subjects]!
             if scenario == "early" {
@@ -165,10 +183,10 @@ import Foundation
             print(scenario, days, iteration, elapsed, "delta", peak() - baseline, "tokens", total, "rows", result.days.count)
             let retained = Set(result.days.map(\.day)).count
             precondition(retained + result.expiredDays.count == days)
-            precondition(total == Int64(retained * ((scenario == "legacy" || scenario == "publishLegacy") ? 2000 : 1000) + iteration))
+            precondition(total == Int64(retained * ((scenario == "legacy" || scenario == "publishLegacy" || scenario == "fallback") ? 2000 : 1000) + iteration))
             await store.closeUsageReadConnections()
         }
-        if hour { print("HOUR", scenario, days, "runs", runs, "cpu", cpu) }
+        if hour { print("HOUR", scenario, days, "runs", runs, "cpu", cpu, "includingInitial", cpu + initialCPU) }
     }
 }
 
@@ -202,7 +220,7 @@ extension SelectionBenchmark {
                         1,0,0,0,0,1,0,date(t,'unixepoch'),1 FROM data
                     """, [.int(Int64(count)), .int(start), .text(owner), .int(writer ? 1 : 0)])
             }
-            if (scenario == "legacy" || scenario == "publishLegacy") {
+            if (scenario == "legacy" || scenario == "publishLegacy" || scenario == "fallback") {
                 var fields = Data()
                 for i in 0..<count {
                     let t = start + Int64(i / 1000 * 86400 + i % 1000 * 60)
@@ -234,7 +252,7 @@ extension SelectionBenchmark {
             }
             selection.input.full[owner] = data
         }
-        if (scenario == "legacy" || scenario == "publishLegacy") {
+        if (scenario == "legacy" || scenario == "publishLegacy" || scenario == "fallback") {
             selection.input = try await reader.materialize(selection.input, heads: [], streaming: true)
             precondition(selection.input.legacyFeeds.first?.facts.isEmpty == true)
         }

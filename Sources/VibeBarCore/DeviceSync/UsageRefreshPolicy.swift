@@ -55,6 +55,7 @@ struct UsageFollowPolicy {
         let basis: SharedUsageState.Basis
         let reason: SharedUsageState.FallbackReason?
         let behind: Bool
+        var withinGrace = false
     }
 
     static let grace = UsageRefreshPolicy.maximumRest * 2
@@ -64,6 +65,7 @@ struct UsageFollowPolicy {
         let since: Duration
     }
     private var member: String?
+    private var wasFollowing = false
     private var gaps: [String: Gap] = [:]
     private var waitingForProgress = Set<String>()
     private var firstCovered: Duration?
@@ -73,13 +75,10 @@ struct UsageFollowPolicy {
     // owner cannot hide an unrelated stalled one.
     mutating func evaluate(device: String, following: Bool, now: Duration?, lag: [String: Int64],
                            status: SyncUsageSummary.ReadResult.Status?, accepted: Bool) -> Decision {
-        if member != device || !following {
+        if member != device || wasFollowing != following {
             self = Self()
             member = device
-        }
-        guard following else {
-            let shared = accepted || status == .recoveryRequired
-            return .init(basis: shared ? .shared : .local, reason: nil, behind: !lag.isEmpty)
+            wasFollowing = following
         }
         if !accepted || status == .waitingForEvidence || status == .recoveryRequired ||
             status == .authorityConflict || status == .unsupportedVersion || status == .stopped {
@@ -104,12 +103,15 @@ struct UsageFollowPolicy {
                 return gap.covered <= prior.covered
             }
             let stalled = gaps.compactMap { key, gap in now - gap.since >= Self.grace ? key : nil }
-            if !stalled.isEmpty {
+            if !following {
+                fallback = nil
+                waitingForProgress.removeAll()
+                firstCovered = nil
+            } else if !stalled.isEmpty {
                 fallback = .newerUsage
                 waitingForProgress.formUnion(stalled)
                 firstCovered = nil
             } else if fallback != nil {
-                waitingForProgress.formUnion(lag.keys.filter { old[$0] == nil })
                 if !waitingForProgress.isEmpty {
                     firstCovered = nil
                 } else {
@@ -121,6 +123,14 @@ struct UsageFollowPolicy {
                 }
             }
         }
-        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: !lag.isEmpty)
+        let overdue = now.map { clock in
+            gaps.values.contains { clock - $0.since >= UsageRefreshPolicy.maximumRest }
+        } ?? false
+        let withinGrace = now != nil && accepted && !lag.isEmpty && !overdue
+        if !following {
+            return .init(basis: accepted || status == .recoveryRequired ? .shared : .local,
+                         reason: nil, behind: overdue, withinGrace: withinGrace)
+        }
+        return .init(basis: fallback == nil ? .shared : .local, reason: fallback, behind: overdue, withinGrace: withinGrace)
     }
 }

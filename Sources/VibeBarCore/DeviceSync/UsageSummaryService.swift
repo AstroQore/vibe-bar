@@ -20,6 +20,7 @@ public actor UsageSummaryService {
     private var disabling = false
     private var explicitlyOff = false
     private var followPolicy = UsageFollowPolicy()
+    private var explicitBadgePolicy = UsageFollowPolicy()
     private var localWatermark: (heads: [String: Data], revision: UInt64, at: Date)?
     private var next = Date.distantPast
     private var failures = 0
@@ -370,6 +371,7 @@ public actor UsageSummaryService {
         let (workspace, local) = try await engine.summaryIdentity()
         var current = state
         current.preference = .on
+        followPolicy = .init()
         current.following = false
         current.enabled = true
         current.localDevice = local
@@ -723,7 +725,13 @@ public actor UsageSummaryService {
         if localWatermark?.heads != mark.visibleUsage || localWatermark?.revision != revision {
             localWatermark = (mark.visibleUsage, revision, now())
         }
-        return followPolicy.evaluate(device: device, following: following, now: clock, lag: lag,
+        // A command-side inspection must not reset a follower's debt.
+        // Explicit badge observations have a separate lifetime.
+        if !following {
+            return explicitBadgePolicy.evaluate(device: device, following: false, now: clock, lag: lag,
+                status: read?.status, accepted: read?.accepted != nil)
+        }
+        return followPolicy.evaluate(device: device, following: true, now: clock, lag: lag,
                                      status: read?.status, accepted: read?.accepted != nil)
     }
 
@@ -747,7 +755,10 @@ public actor UsageSummaryService {
         value.basis = decision.basis
         value.fallbackReason = decision.reason
         value.asOf = decision.basis == .shared ? value.generatedAt : localWatermark?.at
-        value.badge = read.status == .current && !decision.behind && decision.reason == nil ? .current : .catchingUp
+        let freshGap = read.status == .behind && read.verifiedInputGap && decision.withinGrace &&
+            read.accepted?.manifest.claim == read.authority?.digest
+        value.badge = (read.status == .current || freshGap) && !decision.behind && decision.reason == nil
+            ? .current : .catchingUp
         if owner != local, let owner {
             value.applyPresence(snapshot.devices[owner] ?? detail?.state ?? .unknown)
         }
