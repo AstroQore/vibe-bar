@@ -160,6 +160,8 @@ struct AdoptedUsage: Equatable, Sendable {
 
     struct SelectionInput: Equatable, Sendable {
         let cache = ProjectionCache()
+        var publisher: String? = nil
+        var claim: String? = nil
         var input: UsageSummaryInput
         let mark: SyncStore.UsageSummaryReadMark
         let local: UsageAuthorityLocalEvidence
@@ -353,8 +355,9 @@ struct AdoptedUsage: Equatable, Sendable {
     var selection: SelectionInput?
     var refreshing = false
     var deferredCards = Set<String>()
+    var replayRunning = false
     var pendingFallbackGroup = false
-    var awaitingFirstProjection: Bool { refreshing && (refreshAt == nil || pendingFallbackGroup) }
+    var awaitingFirstProjection: Bool { refreshing && ((refreshAt == nil && !replayRunning) || pendingFallbackGroup) }
     var refreshAt: ContinuousClock.Instant?
     func updating(_ devices: UsageDeviceSelection, local: String) -> Bool {
         if case .devices(let ids) = devices {
@@ -616,7 +619,7 @@ private extension SyncStore {
 
 extension DeviceSyncEngine {
     func stillAuthorizes(_ view: AdoptedUsage, preferences: DeviceSyncPreferences,
-                         currentInput: AdoptedUsage.SelectionInput? = nil) async throws -> Bool {
+                         currentInput: AdoptedUsage.SelectionInput? = nil, currentDigest: String? = nil) async throws -> Bool {
         guard readsSharedUsage, let current = context, let roster = current.pin?.latest,
               !isDisabled(), !usageAuthorityReadsPaused, current.pin?.forked == false,
               view.excludedCostDevices == preferences.excludedCostDevices,
@@ -627,7 +630,8 @@ extension DeviceSyncEngine {
         guard let proof else { return false }
         let safe = try await store.withUsageEvidence { locked in
             let mark = try locked.usageSummaryReadMark(includeDevice: true)
-            guard try locked.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest == view.digest else { return false }
+            guard let accepted = try locked.acceptedUsageSummary(workspace: current.workspace),
+                  accepted.manifest.digest == (currentDigest ?? view.digest) else { return false }
             let evidence = try locked.usageAuthorityLocalEvidence(roster: roster, mark: mark)
             let live = try AdoptedUsage.ReadAuthority(mark: mark, devices: evidence.devices,
                 closed: locked.closedUsageGrants(workspace: current.workspace))
@@ -636,10 +640,15 @@ extension DeviceSyncEngine {
                 // heads. The legacy index generation advances even for a
                 // numeric-only change on a full Mac.
                 let checked = currentInput ?? prior
-                guard checked.mark.matchesUsageAuthority(prior.mark), checked.sameAuthority(as: prior),
+                guard checked.sameReplayAuthority(as: prior), checked.mark.matchesUsageAuthority(live.mark),
                       checked.local.legacyGeneration == evidence.legacyGeneration,
                       checked.mark.usageStates == mark.usageStates,
                       checked.mark.pendingUsageOwners == mark.pendingUsageOwners else { return false }
+                if accepted.manifest.digest != view.digest {
+                    // The old descriptor, not the new manifest, owns the numbers.
+                    return view.localProjection && prior.claim == accepted.manifest.claim &&
+                        prior.publisher == accepted.owner && proof.devices == live.devices && proof.closed == live.closed
+                }
             }
             return proof == live
         }
@@ -677,7 +686,8 @@ extension DeviceSyncEngine {
             let grant = read?.subjects?.grants[state.subject]
             let withdrawn = state.history == "withdrawn"
             let importer = read?.subjects?.selected[state.subject]?.importer
-            let removed = localProjection && importer.flatMap { context?.pin?.latest?.devices[$0]?.active } == false
+            let removed = importer.flatMap { context?.pin?.latest?.devices[$0]?.active } == false
+            if removed && withdrawn { continue }
             let blocked = removed || state.grant.map(closed.contains) == true ||
                 read?.subjects?.paused.contains(state.subject) == true ||
                 read?.subjects?.selected[state.subject]?.sharing == false ||
@@ -771,7 +781,7 @@ extension DeviceSyncEngine {
             let valid: Bool
             if let old = priorView.selection {
                 valid = priorView.authorizationHidden == authorizationHidden && priorView.excludedCostDevices == preferences.excludedCostDevices &&
-                    selection?.sameAuthority(as: old) == true && old.excludingEarly == preferences.excludedLegacyDevices
+                    selection?.sameReplayAuthority(as: old) == true && priorView.unrecoverableThrough == loss
             } else {
                 valid = (try? await stillAuthorizes(priorView, preferences: preferences)) == true
             }
@@ -785,11 +795,9 @@ extension DeviceSyncEngine {
             guard let selection, let roster = context?.pin?.latest else { throw UsageAuthoritySnapshotError.changing }
             let digest = accepted.manifest.digest
             let members = Set(states.map(\.subject)).union(roster.devices.keys)
-            // Never certify old numbers with the newer descriptor. A
-            // different publication supplies its own authorized baseline.
-            if retained?.digest != digest || retained?.selection.map({
-                !$0.mark.matchesUsageAuthority(selection.mark)
-            }) == true { retained = nil }
+            // A stale publisher may resume an old plan before catching up.
+            // Keep a verified local view until the follower actually recovers.
+            if retained?.digest != digest && retained?.localProjection != true { retained = nil }
             if retained == nil, preferences.excludedCostDevices.isEmpty, preferences.excludedLegacyDevices.isEmpty,
                hidden.isEmpty {
                 var published = AdoptedUsage(digest: digest, days: days, states: states, status: status, unrecoverableThrough: loss)
@@ -816,7 +824,7 @@ extension DeviceSyncEngine {
             // A newer numeric head is fine. Authorization, attribution and
             // device exclusions must still match the snapshot being served.
             if let view {
-                guard try await stillAuthorizes(view, preferences: preferences, currentInput: selection) else {
+                guard try await stillAuthorizes(view, preferences: preferences, currentInput: selection, currentDigest: digest) else {
                     try await invalidate()
                     throw UsageAuthoritySnapshotError.changing
                 }
@@ -900,6 +908,8 @@ extension DeviceSyncEngine {
         let mark = snapshot.mark
         let local = snapshot.localEvidence
         var value = AdoptedUsage.SelectionInput(input: input, mark: mark, local: local, excludingEarly: excludingEarly)
+        value.publisher = snapshot.controls.authority.current?.publisher
+        value.claim = snapshot.controls.authority.current?.digest
         if sameManifest, let previous {
             value.timeKey = previous.timeKey
             if previous == value {

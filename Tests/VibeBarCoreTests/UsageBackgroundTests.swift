@@ -879,3 +879,71 @@ extension UsageBackgroundTests {
         XCTAssertEqual(forced, 2)
     }
 }
+
+extension UsageBackgroundTests {
+    func testStandardBuildDoesNotOptIntoTrial() {
+        XCTAssertFalse(UsageSummaryAvailability.production.available)
+        XCTAssertFalse(UsageSummaryAvailability.production.isTrial)
+        XCTAssertEqual(UsageSummaryAvailability.production.versionSuffix, "")
+        XCTAssertTrue(UsageSummaryAvailability.testing.available)
+        XCTAssertFalse(UsageSummaryAvailability.testing.isTrial)
+    }
+
+    func testTrialReplayRestAndFollowUp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let source = AdoptedUsage.SelectionInput(input: UPF.input(devices: []), mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        let queue = UsageFallbackReplay()
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        let prior = AdoptedUsage(digest: "A", days: [], states: [])
+        func ask(_ digest: String, force: Bool = false) async -> AdoptedUsage? {
+            await queue.request(source: source, digest: digest, hidden: [], excluded: [], previous: prior,
+                                demand: true, force: force, notify: {}) {
+                for await _ in gate {}
+                return prior
+            }
+        }
+        let running = await ask("A")
+        XCTAssertNil(running?.refreshAt)
+        var contribution = DeviceSyncCostContribution.empty
+        contribution.adopted = running
+        XCTAssertNil(contribution.nextSelectionRefresh)
+        XCTAssertFalse(running?.awaitingFirstProjection ?? true)
+        _ = await ask("A", force: true)
+        _ = await ask("A", force: true)
+        signal.finish()
+        await queue.waitForCompletion()
+        let forced = await queue.starts
+        XCTAssertEqual(forced, 2)
+        let deadline = await queue.retryAt
+        _ = await ask("B")
+        let after = await queue.retryAt
+        XCTAssertNotNil(deadline)
+        XCTAssertEqual(after, deadline)
+        await queue.reset()
+    }
+
+    func testTrialRemovedImporterKeepsOtherHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(directory: root, extras: SyncStore.macExtras)
+        let x = UPF.fact("x", t: UPF.now - 7200, input: 11)
+        let y = UPF.fact("y", t: UPF.now - 7200, input: 17)
+        let input = UPF.input(devices: [UPF.full(UPF.macA, revoked: true), UPF.full(UPF.macB)],
+            feeds: [UPF.feed([x]), UPF.feed([y], importer: UPF.macB, subject: UPF.subject2, via: UPF.producer2)],
+            subjects: [UPF.revision(), UPF.revision(owner: UPF.macB, producer: UPF.producer2)])
+        var source = AdoptedUsage.SelectionInput(input: input, mark: try await store.usageSummaryReadMark(),
+            local: .init(usageGeneration: nil, legacyGeneration: nil, retentionStart: nil, devices: [:]))
+        source.stream = .arrays(input)
+        let published = try UsageProjection.run(input).get()
+        XCTAssertEqual(published.days.filter { $0.subject == nil }.map(\.tokens), [17])
+        let replay = try await UsageSelectionWorker.shared.adopt(source, members: [UPF.macA, UPF.macB],
+            digest: "old", states: [], days: [], hidden: [UPF.subject], status: .current, loss: nil,
+            preferences: .default, replay: true)
+        XCTAssertEqual(replay.group.map(\.tokens), [17])
+        XCTAssertNil(replay.devices[UPF.subject])
+        XCTAssertEqual(replay.devices[UPF.subject2]?.first?.tokens, 17)
+    }
+}

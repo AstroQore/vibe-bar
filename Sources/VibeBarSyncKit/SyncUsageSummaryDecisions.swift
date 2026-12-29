@@ -247,6 +247,12 @@ private final class UsageSummaryDecisions {
                 selected.sharing = false
                 if grant.status == .waiting || grant.status == .conflict || grant.verifiedWithdrawals.isEmpty { paused.insert(subject) }
             }
+            // A verified final Mac snapshot remains readable, but its
+            // authority to contribute imported history ends at removal.
+            if let importer = selected.importer, let device = devices[importer],
+               device.revoked && !device.unavailable {
+                selected.sharing = false
+            }
             selectedBySubject[subject] = selected
             chains[subject] = chain
         }

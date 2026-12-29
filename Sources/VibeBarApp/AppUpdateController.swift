@@ -28,7 +28,7 @@ final class AppUpdateController: NSObject, ObservableObject, SPUUpdaterDelegate 
         self.updateChannel = updateChannel
         let hasExpectedBundleIdentifier = bundle.bundleIdentifier == "com.astroqore.VibeBar"
         let hasFeedURL = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String != nil
-        self.isConfigured = isEnabled && hasExpectedBundleIdentifier && hasFeedURL
+        self.isConfigured = isEnabled && !UsageSummaryAvailability.production.isTrial && hasExpectedBundleIdentifier && hasFeedURL
         super.init()
 
         guard isConfigured else { return }
@@ -46,12 +46,13 @@ final class AppUpdateController: NSObject, ObservableObject, SPUUpdaterDelegate 
         let version = bundle.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
         ) as? String ?? "Development"
+        let suffix = UsageSummaryAvailability.production.versionSuffix
         guard let build = bundle.object(
             forInfoDictionaryKey: "CFBundleVersion"
         ) as? String else {
-            return version
+            return version + suffix
         }
-        return "\(version) (\(build))"
+        return "\(version) (\(build))" + suffix
     }
 
     func checkForUpdates() {

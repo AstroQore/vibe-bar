@@ -18,7 +18,7 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
         adopted?.localProjection == false ? .shared : .local
     }
     package var nextSelectionRefresh: ContinuousClock.Instant? {
-        guard let adopted, adopted.refreshing else { return nil }
+        guard let adopted, adopted.refreshing, !adopted.replayRunning else { return nil }
         return adopted.refreshAt ?? .now
     }
     public static let empty = Self(snapshots: [:], replacements: [:])
@@ -136,6 +136,16 @@ public actor DeviceSyncUsageService {
                 read?.subjects?.selected.values.contains {
                     $0.sharing && $0.legacyProducer != nil && $0.importer.flatMap { roster?.devices[$0]?.active } == true
                 } == true
+        }
+        if enabled, let subjects = read?.subjects, let accepted = read?.accepted,
+           let roster = await engine.context?.pin?.latest {
+            // Until the publisher replaces its pre-removal manifest, rebuild
+            // only from currently authorized inputs on either reading path.
+            localProjection = accepted.states.contains { row in
+                guard let state = try? SyncUsageSummary.state(row), state.history != "withdrawn",
+                      let importer = subjects.selected[state.subject]?.importer else { return false }
+                return roster.devices[importer]?.active == false
+            }
         }
         if !localProjection { await fallbackReplay?.reset() }
         guard state.details.contains(where: \.isLocal),

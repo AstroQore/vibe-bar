@@ -22,6 +22,14 @@
 #   APPLE_APP_PASSWORD=<app-specific-password>
 set -euo pipefail
 
+# Reject explicit trial requests before any build, signing or publishing.
+case "$* ${SWIFT_ACTIVE_COMPILATION_CONDITIONS:-} ${OTHER_SWIFT_FLAGS:-} ${SWIFTFLAGS:-} ${SWIFT_FLAGS:-} ${VIBEBAR_SHARED_TOTALS_TRIAL:+VIBEBAR_SHARED_TOTALS_TRIAL}" in
+    *--shared-totals-trial*|*VIBEBAR_SHARED_TOTALS_TRIAL*)
+        echo "Refusing to release a shared totals trial." >&2
+        exit 2
+        ;;
+esac
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLIST="$ROOT/Resources/Info.plist"
 APP_DIR="$ROOT/.build/Vibe Bar.app"
@@ -137,6 +145,7 @@ fi
 
 echo "==> building Vibe Bar $VERSION ($BUILD_NUMBER)"
 (cd "$ROOT" && ./Scripts/build_app.sh release)
+python3 "$ROOT/Scripts/check_shared_totals_build.py" standard "$APP_DIR"
 
 echo "==> verifying bundled pricing resources"
 # Flat from the native build system, `Contents/Resources` from Swift Build.
