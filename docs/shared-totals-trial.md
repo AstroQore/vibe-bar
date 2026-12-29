@@ -1,5 +1,12 @@
 # Shared totals trial on two or three Macs
 
+Standard builds after `v26.1228.2-dev.133` offer shared totals too, so an
+ordinary Dev update is enough to try them. A trial build differs only in its
+**Trial** label and in not updating itself. The stages, the mixed-version
+notes and the safe exit below apply to both. To leave, stop sharing and turn
+shared totals off; replacing the app with a standard build no longer turns
+them off.
+
 Use a trusted build made from the same reviewed commit on every trial Mac.
 The trial shares the normal bundle identifier, data directory and signing
 procedure. It uses the existing sync group and credentials. A change in
@@ -137,7 +144,7 @@ an older device does not confirm a Linux withdrawal.
 | --- | --- |
 | Mac on `v1.12.1-dev.124` | Its actual SyncKit recognizes the roster, verifies the unknown `usage-summary` head and skips its payload. The unknown legacy hour is also skipped. Ordinary usage remains readable at the next signed head. |
 | Mac on `v26.1228.2-dev.133` | Its codec recognizes both kinds. Its production reader does not adopt the shared result. It can coexist but cannot safely replace a trial build. |
-| Standard build from this commit | Same ordinary calculation with the gate closed. It includes the rollback handling required by #630. |
+| Later standard build | Offers shared totals like a trial build. It includes the rollback handling required by #630. |
 | iPhone kernel `a9feea36` | This pin skips both new payloads and advances ordinary usage. The inspected mobile app calls `viewer.usageDays()` rather than adopting the manifest. A phone approved by an older Mac may lack a summary grant entirely. |
 | Linux probe | V1 keeps uploading to its importer. V2 writer code at `9707870` accepted a signed roster extension in a synthetic probe test. Its own write grants remained exactly `device` and `usage`. It does not need summary keys or publish a summary. |
 
@@ -169,7 +176,7 @@ does not transfer the importer role to another Mac.
    Mac is calculating locally and review the recorded totals again.
 3. Quit the app and replace it with the verified standard build of the
    same commit, or a compatible build **containing #630 or later**.
-   Standard builds do not adopt or publish shared totals. They can settle
+   With shared totals off, a build does not adopt or publish them. It can settle
    retired history batches and deliver outstanding withdrawals. Saved
    choices persist, so future trial builds respect explicit opt-out.
 4. Verify ordinary usage sync and the standard update channel on every Mac.

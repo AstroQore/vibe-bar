@@ -2,10 +2,13 @@
 
 Use `DeviceSyncModel.usageSummary` for commands and
 `DeviceSyncPresentation.sharedUsage` for display. The production policy
-is `UsageSummaryAvailability.production`. Hide the entry when
-`sharedUsage.available` is false. The default policy constructs no service,
-starts no observation task and does not read or write the opt-in metadata.
-Only tests inject the alternative policy.
+is `UsageSummaryAvailability.production`, and every build offers shared
+totals from the first release after `v26.1228.2-dev.133`. Nothing is
+published or adopted until a person turns them on for one full Mac of the
+group; the other Macs then follow it. Hide the entry when
+`sharedUsage.available` is false: a closed policy, which only tests inject,
+constructs no service, starts no observation task and does not read or
+write the opt-in metadata.
 
 The actor exposes `state` and `updates()` (newest value, initial value
 included). The app bridge assigns the presentation only on change.
@@ -28,7 +31,7 @@ Only `busy` means the service did not accept the command. Wait for the
 current operation to finish before offering another attempt. For
 `catchingUp`, observe updates instead of submitting the command again.
 
-## Trial and rollback
+## Rollback
 
 Once **any Mac** has tried shared totals, every rollback build must contain
 **#630**. Earlier builds cannot safely retire in-flight history batches.
