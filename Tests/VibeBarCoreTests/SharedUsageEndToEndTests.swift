@@ -14,6 +14,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
         let cost: CostUsageService
         private(set) var model: DeviceSyncModel!
         private(set) var unreadable = 0
+        private var generation = 0
 
         init(_ name: String, home: URL, engine: DeviceSyncEngine, dollars: Double) throws {
             self.name = name
@@ -39,9 +40,13 @@ final class SharedUsageEndToEndTests: XCTestCase {
         }
 
         private func aggregate() {
+            // The newest request wins, as in `AppEnvironment`.
+            generation &+= 1
+            let current = generation
             Task { [weak self] in
                 guard let self else { return }
                 let contribution = (try? await model.costContribution(excludingMirrorsOf: [])) ?? .empty
+                guard current == generation else { return }
                 cost.setRemoteSnapshots([:], contribution: contribution, excluding: [])
                 model.didApplyUsageCost(contribution)
             }
