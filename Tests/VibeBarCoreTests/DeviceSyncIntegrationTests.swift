@@ -72,6 +72,7 @@ final class LocalDeviceSyncRelay {
                                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"]
         process.arguments = ["-u", "-c", """
             import pathlib
+            import sqlite3
             import sys
             from vibebar_relay.app import RelayHTTPServer
             from vibebar_relay.config import RelayIdentity
@@ -80,6 +81,13 @@ final class LocalDeviceSyncRelay {
             path = pathlib.Path("workspace")
             if not path.exists():
                 path.write_text(store.create_workspace("Synthetic Device Sync"))
+            # SQLite 3.51.0 and 3.51.1 can deadlock when the last connection of
+            # a process closes while another one opens (fixed in 3.51.2). The
+            # Relay opens one per request, so on those versions a request
+            # hangs now and then. One connection held open keeps every close
+            # from being the last.
+            held = sqlite3.connect("relay.sqlite3")
+            held.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
             identity = RelayIdentity("00000000-0000-4000-8000-000000000002", bytes(32), b"")
             with RelayHTTPServer(("127.0.0.1", int(sys.argv[1])), store, identity,
                                  pathlib.Path("admin").read_text()) as server:

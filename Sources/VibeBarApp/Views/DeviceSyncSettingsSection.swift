@@ -37,6 +37,8 @@ struct DeviceSyncSettingsSection: View {
                         proxy.scrollTo(anchor, anchor: .top)
                     }
                 }
+                .onAppear { if model.showsSharedRow { revealShared(proxy) } }
+                .onChange(of: model.showsSharedRow) { _, shows in if shows { revealShared(proxy) } }
                 .sheet(isPresented: $model.showsAttention) {
                     DeviceSyncAttentionSheet(
                         model: model,
@@ -70,7 +72,7 @@ struct DeviceSyncSettingsSection: View {
                 try? await Task.sleep(for: .seconds(2))
                 if highlightedSetting == key { highlightedSetting = nil }
             }
-        case .range:
+        case .range, .sharedUsage:
             reveal("scopes", proxy: proxy)
         }
     }
@@ -83,6 +85,11 @@ struct DeviceSyncSettingsSection: View {
         }
     }
 
+    private func revealShared(_ proxy: ScrollViewProxy) {
+        model.showsSharedRow = false
+        reveal("scopes", proxy: proxy)
+    }
+
     private func choose(_ row: DeviceSyncAttentionRow, _ choice: DeviceSyncAttentionRow.Choice) {
         switch choice.action {
         case let .library(action):
@@ -93,6 +100,8 @@ struct DeviceSyncSettingsSection: View {
             environment.showWorkbench(page: .libraryInstructions)
         case .retrySync:
             model.perform(.syncNow)
+        case let .answerSharedUsage(question, same):
+            model.runShared(.answer(question, sameMachine: same))
         }
     }
 
@@ -130,7 +139,7 @@ struct DeviceSyncSettingsSection: View {
                 if let account = presentation.official.account { officialAccountCard(account) }
                 leaveCard
             }
-            PreviousRemoteSection(density: density, service: environment.remoteProbeService)
+            PreviousRemoteSection(density: density, service: environment.remoteProbeService, shared: sharedMachines)
         }
         .onAppear {
             model.syncPageOpened()
@@ -142,6 +151,13 @@ struct DeviceSyncSettingsSection: View {
                 .vibeBarSystemControlFocus()
         }
         .onAppear { sheet = sheet ?? DeviceSyncDemo.takeSheet() }
+    }
+
+    /// Which Linux machines share their history; `nil` leaves the older
+    /// feature's own switches in place.
+    private var sharedMachines: SharedMachinesInput? {
+        guard let surface = model.sharedSurface, surface.isOn else { return nil }
+        return SharedMachinesInput(surface: surface, activity: model.sharedActivity) { [model] in model.runShared($0) }
     }
 
     // MARK: - Hosted relay account
@@ -510,6 +526,7 @@ struct DeviceSyncSettingsSection: View {
 private struct PreviousRemoteSection: View {
     let density: Theme.Density
     @ObservedObject var service: RemoteProbeService
+    var shared: SharedMachinesInput?
 
     @State private var isExpanded: Bool?
 
@@ -534,7 +551,7 @@ private struct PreviousRemoteSection: View {
             }
             .buttonStyle(.vibeBar)
             .accessibilityValue(expanded ? L10n.Common.on : L10n.Common.off)
-            if expanded { RemoteSettingsSection(density: density, service: service) }
+            if expanded { RemoteSettingsSection(density: density, service: service, shared: shared) }
         }
     }
 }

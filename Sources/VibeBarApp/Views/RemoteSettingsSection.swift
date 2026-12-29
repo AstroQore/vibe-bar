@@ -13,6 +13,8 @@ import VibeBarCore
 struct RemoteSettingsSection: View {
     let density: Theme.Density
     @ObservedObject var service: RemoteProbeService
+    /// Replaces this Mac's own switches while the shared totals are on.
+    var shared: SharedMachinesInput?
     @EnvironmentObject private var settingsStore: SettingsStore
 
     @State private var exportStatus: String?
@@ -40,7 +42,9 @@ struct RemoteSettingsSection: View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             statusSection
             provisioningSection
-            if service.isConfigured || !service.machines.isEmpty {
+            if let shared = sharedMachines {
+                SharedMachinesSection(density: density, input: shared, details: machineDetails)
+            } else if service.isConfigured || !service.machines.isEmpty {
                 aggregationSection
             }
             if service.hasConfiguration {
@@ -50,6 +54,20 @@ struct RemoteSettingsSection: View {
         // Only here, and only as an offer: a join is never completed behind
         // the user's back.
         .onAppear { restorePendingEnrollment() }
+    }
+
+    /// With this Mac's own machines, which a Mac that only follows is not
+    /// told about. `nil` while there is none.
+    private var sharedMachines: SharedMachinesInput? {
+        guard var shared else { return nil }
+        shared.machines = shared.surface.machines(adding: service.machines)
+        return shared.machines.isEmpty ? nil : shared
+    }
+
+    /// Platform and probe version by the shared totals' machine.
+    private func machineDetails(_ machine: SharedUsageState.Machine) -> String? {
+        service.machines.first { $0.workspaceID == machine.workspace && $0.producerID == machine.producer }
+            .map { L10n.Settings.Remote.machineDetail(platform: $0.platform, version: $0.probeVersion) }
     }
 
     private var aggregationSection: some View {

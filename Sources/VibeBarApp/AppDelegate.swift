@@ -34,6 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let env = AppEnvironment(deviceSyncDemo: DeviceSyncDemo.presentation)
         self.environment = env
+        #if DEBUG
+        if SharedUsageDemo.render(env) { return }
+        #endif
         if let demo = DemoMode.configuration {
             // A demo launch registers nothing with the system and refreshes
             // nothing; it builds the status item like any launch and then

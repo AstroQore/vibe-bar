@@ -174,6 +174,16 @@ struct DeviceSyncScopesCard: View {
                         review: review
                     )
                     .equatable()
+                    if row.range == .usage, let shared = model.sharedSurface {
+                        Divider().opacity(0.45).padding(.vertical, 2)
+                        SharedUsageRow(
+                            surface: shared, activity: model.sharedActivity,
+                            canPresent: !isBusy && !model.showsAttention && !asksForAmounts,
+                            run: { [model] in model.runShared($0) },
+                            cancelPrompt: { [model] in model.cancelSharedPrompt() },
+                            review: review
+                        )
+                    }
                     if row.id != model.rangeRows.last?.id {
                         Divider().opacity(0.45).padding(.vertical, 2)
                     }
@@ -532,6 +542,8 @@ struct DeviceSyncActivityLine: View {
 struct OverviewDeviceBreakdownView: View {
     let breakdown: OverviewDeviceBreakdown
     @Binding var scope: OverviewDeviceScope
+    var shared: SharedUsageSurface?
+    var openShared: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -590,10 +602,13 @@ struct OverviewDeviceBreakdownView: View {
                 }
                 .font(.system(size: 11.5))
             }
-            Text(L10n.Popover.Overview.Devices.note)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let shared, scope != .thisMac { SharedUsageSource(surface: shared, open: openShared) }
+            ForEach(shared?.overviewNotes ?? [L10n.Popover.Overview.Devices.note], id: \.self) { note in
+                Text(note)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .frame(width: 400)

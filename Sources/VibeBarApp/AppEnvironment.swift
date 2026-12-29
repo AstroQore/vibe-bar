@@ -37,7 +37,8 @@ final class AppEnvironment: ObservableObject {
                 overview: DeviceSyncDemo.overviewPreview ?? { _ in .init(total: .empty, byDevice: [:]) },
                 libraryPreview: DeviceSyncDemo.libraryPreview,
                 previewTranscript: DeviceSyncDemo.transcriptPreview,
-                previewSessions: DeviceSyncDemo.sessionPreview)
+                previewSessions: DeviceSyncDemo.sessionPreview,
+                sharedActivity: DeviceSyncDemo.sharedActivity)
         }
         let usageAllowed = Mutex(preferences.syncUsage)
         let quotaAmountsAllowed = Mutex(preferences.includeQuotaAmounts)
