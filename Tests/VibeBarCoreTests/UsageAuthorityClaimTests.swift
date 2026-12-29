@@ -2469,7 +2469,7 @@ extension UsageAuthorityClaimTests {
         let home = await engine.store.databaseURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let ledger = try UsageEventLedger(url: home.appendingPathComponent("synthetic.sqlite3"))
         let instant = Date(timeIntervalSince1970: Double(now))
-        let disabled = DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path)
+        let disabled = DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path, availability: .closed)
         XCTAssertNil(disabled.summary)
         let enabled = DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path,
             availability: .testing, clock: { instant })
@@ -3181,7 +3181,8 @@ extension UsageAuthorityClaimTests {
         defer { relay.kill() }
         let (ledger, root) = try UsageLedgerFixtures.makeLedger("Detach")
         defer { try? FileManager.default.removeItem(at: root) }
-        let host = DeviceSyncUsageService(ledger: ledger, engine: nodes[0], homeDirectory: root.path)
+        let host = DeviceSyncUsageService(ledger: ledger, engine: nodes[0], homeDirectory: root.path,
+                                          availability: .closed)
         try await ledger.attachSyncedUsage(.init(url: root.appendingPathComponent("peer.sqlite3"),
             localDevice: UPF.macA, devices: [UPF.macB], adopted: .init(digest: "prior", days: [], states: []), published: true))
         await ledger.failNextSummaryDetach()

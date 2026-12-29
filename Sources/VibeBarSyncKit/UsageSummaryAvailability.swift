@@ -6,7 +6,9 @@ public struct UsageSummaryAvailability: Sendable, Equatable {
     private let marker: String
     private init(_ marker: String) { self.marker = marker }
 
-    public var available: Bool { isTrial || marker == "test" }
+    /// Every edition offers shared totals. Nothing is published or adopted
+    /// until a person turns them on for one Mac of the group.
+    public var available: Bool { marker != "closed" }
     public var isTrial: Bool { marker.hasSuffix(".trial") }
     public var versionSuffix: String { isTrial ? " Trial" : "" }
 
@@ -18,5 +20,7 @@ public struct UsageSummaryAvailability: Sendable, Equatable {
 
     #if DEBUG
     package static let testing = Self("test")
+    /// A build from before shared totals were offered.
+    package static let closed = Self("closed")
     #endif
 }

@@ -881,8 +881,9 @@ extension UsageBackgroundTests {
 }
 
 extension UsageBackgroundTests {
-    func testStandardBuildDoesNotOptIntoTrial() {
-        XCTAssertFalse(UsageSummaryAvailability.production.available)
+    func testStandardBuildOffersSharedTotalsWithoutTheTrialLabel() {
+        XCTAssertTrue(UsageSummaryAvailability.production.available)
+        XCTAssertFalse(UsageSummaryAvailability.closed.available)
         XCTAssertFalse(UsageSummaryAvailability.production.isTrial)
         XCTAssertEqual(UsageSummaryAvailability.production.versionSuffix, "")
         XCTAssertTrue(UsageSummaryAvailability.testing.available)

@@ -578,7 +578,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         do { try await f.publisher.publish() } catch is CancellationError {}
         await f.engine.stop()
         let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home),
-            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1)
+            vault: SyncIdentityStore(backend: f.vault.backend), allowLoopback: true, attempts: 1, usageAvailability: .closed)
         _ = try await engine.restoreFromDisk()
         try await engine.pull()
         let rolled = try await engine.store.writerHeads()
@@ -708,7 +708,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
 
         let store = SyncStore(homeDirectory: f.home)
         let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: f.vault.backend),
-                                      allowLoopback: true, attempts: 1)
+                                      allowLoopback: true, attempts: 1, usageAvailability: .closed)
         _ = try await engine.restoreFromDisk()
         let publisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
         await f.local.debugSetSyncPricingInProgress(false)
