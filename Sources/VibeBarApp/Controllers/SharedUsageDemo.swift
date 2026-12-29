@@ -14,6 +14,7 @@ enum SharedUsageDemo {
         case off, preparing, current, here, away, removed, lost, conflict, storage, update, failed, question, elsewhere
         case busy, price, loss, incomplete, unreadable, lostPeriods
         case following, optedOut, asleep, left, noUsage, refused, waiting, samePrice, partialPrice, importing, reconfirm, fallback
+        case fallbackUnread, stuck, stuckElsewhere, offSharing, leftUnnamed
     }
 
     static let look: Look? = {
@@ -23,6 +24,10 @@ enum SharedUsageDemo {
 
     private static func id(_ number: Int) -> String { "a\(number)c4e8d0-0000-4000-8000-00000000000\(number)" }
     private static let build = "s-demo-build", gpu = "s-demo-gpu"
+
+    private static let stuckQuestion = SharedUsageState.Question.demo(
+        subject: build, writer: id(4), from: Int64(Date().timeIntervalSince1970) - 8 * 86_400, kind: .conflict, answerable: false)
+    static let stuck: Set<SharedUsageState.Question.ID> = [stuckQuestion.id]
 
     static var state: SharedUsageState? {
         guard let look else { return nil }
@@ -45,9 +50,18 @@ enum SharedUsageDemo {
         return switch look {
         case .off, .noUsage: .demo(enabled: false, local: id(1))
         case .optedOut: .demo(enabled: false, publisher: id(3), name: "Office Mac mini", local: id(1))
+        case .offSharing: .demo(enabled: false, publisher: id(3), name: "Office Mac mini", local: id(1), machines: [
+            .demo(id: build, name: "build-01", importer: id(1), sharing: .sharing),
+            .demo(id: gpu, name: "gpu-box", importer: id(3), sharing: .paused)])
         case .left: .demo(enabled: false, local: id(1), badge: .attention, notice: .demo(.removed, .enable))
         case .following: remote(.current, at: recent, following: true)
         case .fallback: remote(.catchingUp, at: old, following: true, fallback: .newerUsage)
+        case .fallbackUnread: remote(.catchingUp, at: old, following: true, fallback: .missingEvidence)
+        case .stuck: here(.attention, at: recent, notice: .demo(.decision, .answer), questions: [stuckQuestion])
+        case .stuckElsewhere:
+            .demo(publisher: id(3), name: "Office Mac mini", local: id(1), generatedAt: recent, badge: .attention,
+                  notice: .demo(.decision, .waitForOwner(id(3))), machines: machines, questions: [stuckQuestion])
+        case .leftUnnamed: .demo(publisher: "b", local: id(1), generatedAt: old, badge: .attention, notice: .demo(.removed, .takeOver))
         case .asleep: remote(.asleep, at: old)
         case .waiting: remote(.catchingUp, at: recent, waitingFor: id(2))
         case .partialPrice: remote(.attention, at: recent, notice: .demo(.price, .reviewPrice), waitingFor: id(2))
@@ -111,7 +125,7 @@ enum SharedUsageDemo {
             try? await Task.sleep(for: .milliseconds(600))
             save("settings", 640, environment, directory) { DeviceSyncScopesCard(density: density, model: model) }
             let input = model.sharedSurface.flatMap { surface in
-                surface.isOn ? SharedMachinesInput(surface: surface, machines: surface.machines, activity: model.sharedActivity) { _ in } : nil
+                surface.isOn || !surface.machines.isEmpty ? SharedMachinesInput(surface: surface, machines: surface.machines, activity: model.sharedActivity) { _ in } : nil
             }
             save("linux", 640, environment, directory) {
                 if let input {
@@ -132,9 +146,9 @@ enum SharedUsageDemo {
                 }
             }
             if look == .current {
-                save("consent", 488, environment, directory) { SharedMachineConsentSheet(name: "build-01") {} }
+                save("consent", 488, environment, directory) { SharedMachineConsentSheet(name: "build-01", timeZoneNote: model.sharedSurface?.machines.first?.timeZoneNote()) {} }
             }
-            if look == .question || look == .reconfirm {
+            if look == .question || look == .reconfirm || look == .stuck {
                 save("pending", 608, environment, directory) { DeviceSyncAttentionSheet(model: model, open: { _ in }, choose: { _, _ in }) }
             }
             exit(0)

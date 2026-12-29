@@ -939,12 +939,14 @@ private struct UpdateSettingsRow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    updateController.checkForUpdates()
-                } label: {
-                    Label(L10n.Settings.checkForUpdates, systemImage: "arrow.triangle.2.circlepath")
+                if updateController.isConfigured {
+                    Button {
+                        updateController.checkForUpdates()
+                    } label: {
+                        Label(L10n.Settings.checkForUpdates, systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(!updateController.canCheckForUpdates)
                 }
-                .disabled(!updateController.canCheckForUpdates)
             }
 
             Picker(L10n.Settings.updateChannel, selection: $settingsStore.settings.updateChannel) {

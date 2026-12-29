@@ -78,7 +78,10 @@ enum DeviceSyncDemo {
             state.recoveryDevices = [id(2): .full, id(3): .full, id(4): .source]
         }
         #if DEBUG
-        if let shared = SharedUsageDemo.state { state.sharedUsage = shared }
+        if let shared = SharedUsageDemo.state {
+            state.sharedUsage = shared
+            state.stuckUsageQuestions = SharedUsageDemo.stuck
+        }
         if SharedUsageDemo.look == .noUsage { state.preferences.syncUsage = false }
         #endif
         return state

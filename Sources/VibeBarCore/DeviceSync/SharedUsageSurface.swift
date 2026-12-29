@@ -43,8 +43,7 @@ public enum SharedUsagePrompt: Sendable, Equatable {
 
     public var title: String {
         switch self {
-        // "Totals will change" is untrue here; the body says what does.
-        case .price: isSameTotal ? L10n.Onboarding.Step.Pricing.title : L10n.Settings.DeviceSync.Unified.Price.title
+        case .price: isSameTotal ? L10n.Settings.DeviceSync.Unified.Price.sameTitle : L10n.Settings.DeviceSync.Unified.Price.title
         case .loss: L10n.Settings.DeviceSync.Unified.Lost.title
         }
     }
@@ -176,7 +175,7 @@ public struct SharedUsageActivity: Sendable, Equatable {
 
         public var text: String {
             switch reason {
-            case .busy: L10n.Settings.DeviceSync.Issue.Incomplete.title
+            case .busy: L10n.Settings.DeviceSync.Unified.busy
             case .needsUsage: SharedUsageSurface.needsUsage
             case .paused, .failed: L10n.Settings.DeviceSync.Error.unexpected
             }
@@ -193,7 +192,7 @@ public struct SharedUsageActivity: Sendable, Equatable {
                 !state.enabled || (state.isPublisher && (!wasPublisher || state.notice == nil && state.badge == .current))
             case .retry: state.notice == nil
             case let .share(machine): state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
-            case let .stopSharing(machine): !state.machines.contains { $0.id == machine.id && $0.sharing == .sharing }
+            case let .stopSharing(machine): !state.machines.contains { $0.id == machine.id && $0.isShareOpen }
             case let .answer(question, _): !state.questions.contains(question)
             }
         }
@@ -276,7 +275,9 @@ public struct SharedUsageSurface: Sendable, Equatable {
             case .price: L10n.Settings.DeviceSync.Unified.Price.title
             case .failed: L10n.Settings.DeviceSync.Error.unexpected
             case let .refused(reason): SharedUsageActivity.Failure(.retry, reason).text
-            case let .removed(device): L10n.Settings.DeviceSync.Unified.removed(device: device.text)
+            case let .removed(device):
+                device.name.map { L10n.Settings.DeviceSync.Unified.removed(device: $0) }
+                    ?? L10n.Settings.DeviceSync.Unified.Removed.unnamed
             case let .questions(count): L10n.Settings.DeviceSync.Attention.title(count: count)
             }
         }
@@ -313,6 +314,13 @@ public struct SharedUsageSurface: Sendable, Equatable {
         /// Only the Mac that holds the history can start sharing it; any
         /// full Mac can stop.
         public let canChange: Bool
+        /// The time zone a first share splits its days by. `nil` when an
+        /// earlier share settled it, which only the group's records tell.
+        public func timeZoneNote(_ zone: TimeZone = .current) -> String? {
+            guard source.sharing == .localOnly else { return nil }
+            return L10n.Settings.DeviceSync.Unified.Share.timeZone(
+                timeZone: zone.localizedName(for: .generic, locale: AppLocale.current) ?? zone.identifier)
+        }
 
         public var id: String { source.id }
         public var name: String { source.name }
@@ -352,22 +360,31 @@ public struct SharedUsageSurface: Sendable, Equatable {
     /// The device whose usage taking over waits for.
     public var waitingFor: String? { waitingLabel?.text }
     private let waitingLabel: Label?
+    /// With the switch off, only what can still be stopped.
     public let machines: [Machine]
     /// What the histories lack, one line each.
     public var gaps: [String] { gapList.map { Self.gap($0.history, of: $0.device.text) } }
     private let gapList: [Gap]
     /// Nobody counts yet and nobody chose not to.
     private let suggestsMac: Bool
+    /// Why this Mac shows its own figures although it follows the group's.
+    private let ownFigures: SharedUsageState.FallbackReason?
+    /// Machine and writer of the questions nobody can answer, for a Mac that
+    /// has no list with them.
+    private let stuckPairs: [Pair]
+
+    private struct Pair: Sendable, Equatable { let machine: Label, writer: Label }
 
     /// `nil` hides everything about shared totals. `lastPublisher` names the
     /// Mac that counted before it left the group.
     public init?(_ presentation: DeviceSyncPresentation, names: [String: String], lastPublisher: Label? = nil) {
         guard presentation.isMember else { return nil }
         self.init(presentation.sharedUsage, hasUsage: presentation.preferences.syncUsage, names: names,
-                  lastPublisher: lastPublisher)
+                  lastPublisher: lastPublisher, stuck: presentation.stuckUsageQuestions)
     }
 
-    public init?(_ state: SharedUsageState, hasUsage: Bool = true, names: [String: String], lastPublisher: Label? = nil) {
+    public init?(_ state: SharedUsageState, hasUsage: Bool = true, names: [String: String], lastPublisher: Label? = nil,
+                 stuck: Set<SharedUsageState.Question.ID> = []) {
         guard state.available else { return nil }
         func label(_ id: String) -> Label { Label(name: names[id], id: id) }
         // A Mac that follows by itself looks like one that was turned on.
@@ -382,15 +399,28 @@ public struct SharedUsageSurface: Sendable, Equatable {
         shownAsOf = state.basis == .shared ? state.asOf ?? state.generatedAt : nil
         waitingLabel = isOn ? state.waitingForPriceInput.map(label) : nil
 
+        ownFigures = isOn && state.following && state.basis == .local ? state.fallbackReason : nil
+
+        let machineNames = Dictionary(state.machines.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let answerable = state.questions.count(where: \.isAnswerable)
+        let stuckQuestions = state.questions.filter { !$0.isAnswerable && stuck.contains($0.id) }
         var answerOn: Label?
+        var isElsewhere = false
         if case let .waitForOwner(id)? = state.notice?.action {
-            answerOn = names[id] == nil && id == state.publisher ? publisher : label(id)
+            isElsewhere = true
+            if answerable > 0 || state.questions.isEmpty {
+                answerOn = names[id] == nil && id == state.publisher ? publisher : label(id)
+            }
         }
-        // A question nobody can answer yet settles once more data arrives.
-        let settles = state.notice?.action == .answer && answerable == 0
+        // A question nobody can answer yet settles once more data arrives,
+        // or turns out to be one that never will.
+        let waits = isElsewhere || state.notice?.action == .answer
+        let settles = waits && answerOn == nil && answerable + stuckQuestions.count == 0
+        stuckPairs = isOn && isElsewhere && answerOn == nil ? stuckQuestions.map {
+            Pair(machine: Label(name: machineNames[$0.subject], id: $0.subject), writer: label($0.writer))
+        } : []
         badge = settles ? .catchingUp : state.badge
-        notice = !hasUsage || answerOn != nil || settles ? nil : state.notice.map { notice in
+        notice = !hasUsage || isElsewhere || settles ? nil : state.notice.map { notice in
             let action: Notice.Action = switch notice.action {
             case .retry: .run(.retry)
             case .enable: .run(.enable)
@@ -408,7 +438,7 @@ public struct SharedUsageSurface: Sendable, Equatable {
             case .missingEvidence, .loss: .lost
             case .unsupported: .update
             case .price: .price
-            case .decision: .questions(answerable)
+            case .decision: .questions(answerable + stuckQuestions.count)
             case .removed: .removed(publisher ?? lastPublisher ?? Label(name: nil))
             case .failure: .failed
             }
@@ -418,13 +448,12 @@ public struct SharedUsageSurface: Sendable, Equatable {
         canCountHere = isOn && !state.isPublisher && state.publisher != nil && notice == nil
         suggestsMac = !isOn && state.publisher == nil
 
-        machines = isOn ? state.machines.map { machine in
+        machines = state.machines.filter { isOn || $0.isShareOpen }.map { machine in
             let isElsewhere = machine.importer != nil && machine.importer != state.localDevice
             return Machine(source: machine, sharer: isElsewhere ? machine.importer.map(label) : nil,
-                           history: machine.sharing == .sharing ? state.history(of: machine.id) : nil,
+                           history: isOn && machine.sharing == .sharing ? state.history(of: machine.id) : nil,
                            canChange: machine.sharing == .sharing || !isElsewhere)
-        } : []
-        let machineNames = Dictionary(state.machines.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        }
         gapList = isOn ? state.incomplete.compactMap { id in
             state.history(of: id).map { Gap(device: Label(name: machineNames[id] ?? names[id], id: id), history: $0) }
         }.sorted { $0.device.text.localizedStandardCompare($1.device.text) == .orderedAscending } : []
@@ -443,8 +472,8 @@ public struct SharedUsageSurface: Sendable, Equatable {
 
     public var chip: (label: String, tone: DeviceSyncTone) {
         guard isOn || notice != nil else { return (L10n.Common.off, .quiet) }
-        // Someone else has to act: worth saying, not worth alarming.
-        if answerOn != nil { return (L10n.Status.Overview.needsAttention, .quiet) }
+        // Not for this Mac to settle: worth saying, not worth alarming.
+        if answerOn != nil || !stuckPairs.isEmpty { return (L10n.Status.Overview.needsAttention, .quiet) }
         return switch badge {
         case .current: (L10n.Settings.DeviceSync.State.current, .good)
         case .catchingUp: (L10n.Settings.DeviceSync.State.incomplete, .active)
@@ -459,18 +488,25 @@ public struct SharedUsageSurface: Sendable, Equatable {
     public var hints: [String] {
         if !hasUsage { return [Self.needsUsage] }
         var hints: [String] = []
+        switch ownFigures {
+        case .newerUsage?: publisher.map { hints.append(L10n.Settings.DeviceSync.Unified.ownFigures(device: $0)) }
+        case .missingEvidence?, .recoveryRequired?: hints.append(L10n.Settings.DeviceSync.Unified.OwnFigures.unreadable)
+        case nil: break
+        }
         if suggestsMac, notice == nil { hints.append(L10n.Settings.DeviceSync.Unified.pick) }
         if let answerOn { hints.append(L10n.Settings.DeviceSync.Unified.elsewhere(device: answerOn)) }
+        hints += stuckPairs.map { DeviceSyncAttentionRow.stuck(machine: $0.machine.text, writer: $0.writer.text) }
         if let waitingFor { hints.append(L10n.Settings.DeviceSync.Unified.Price.waiting(device: waitingFor)) }
         return hints
     }
 
     /// "Counted by Studio · Updated 3 minutes ago"; `nil` until somebody counts.
-    /// Beside the figures it gives the time of the figures.
+    /// Beside the figures it gives the time of the figures. The group's
+    /// totals have no time worth telling while this Mac shows its own.
     public func countedBy(now: Date, besideFigures: Bool = false) -> String? {
         guard isOn, let publisher else { return nil }
         var parts = [L10n.Settings.DeviceSync.Unified.countedBy(device: publisher)]
-        if let generatedAt = besideFigures ? shownAsOf : generatedAt { parts.append(ResetCountdownFormatter.updatedAgo(from: generatedAt, now: now)) }
+        if ownFigures == nil, let generatedAt = besideFigures ? shownAsOf : generatedAt { parts.append(ResetCountdownFormatter.updatedAgo(from: generatedAt, now: now)) }
         return parts.joined(separator: " · ")
     }
 
@@ -487,6 +523,7 @@ public struct SharedUsageSurface: Sendable, Equatable {
     /// The switches to show, with this Mac's own machines that the service
     /// lists only once the person turned the totals on here.
     public func machines(adding local: [RemoteMachineSummary]) -> [Machine] {
+        guard isOn else { return machines }
         let known = Set(machines.map(\.id))
         return machines + local.filter { $0.platform.lowercased().contains("linux") }.map(SharedUsageState.Machine.init(local:))
             .filter { !known.contains($0.id) }
@@ -500,11 +537,33 @@ extension SharedUsageState {
     }
 }
 
-extension SharedUsageState.Question {
+extension SharedUsageState.Question: Identifiable {
+    public struct ID: Hashable, Sendable { let subject: String, writer: String }
+    public var id: ID { .init(subject: subject, writer: writer) }
+
     var isAnswerable: Bool { canAnswerSame || canAnswerDifferent }
 }
 
+/// Tells a question that waits for data from one that never gets an answer:
+/// no legal answer for as long as the badge puts up with a lag.
+public struct SharedUsageQuestionClock: Sendable {
+    private var since: [SharedUsageState.Question.ID: Duration] = [:]
+
+    public init() {}
+
+    /// The questions that are stuck at `now`, and when the next one will be.
+    public mutating func stuck(in state: SharedUsageState, now: Duration) -> (stuck: Set<SharedUsageState.Question.ID>, next: Duration?) {
+        let open = state.questions.filter { !$0.isAnswerable }.map(\.id)
+        since = Dictionary(open.map { ($0, since[$0] ?? now) }, uniquingKeysWith: min)
+        let due = since.mapValues { $0 + UsageRefreshPolicy.maximumRest }
+        return (Set(due.filter { $0.value <= now }.keys), due.values.filter { $0 > now }.min())
+    }
+}
+
 extension SharedUsageState.Machine {
+    /// Counted for the group, or held back until its withdrawal is on record.
+    var isShareOpen: Bool { sharing == .sharing || sharing == .paused }
+
     init(local machine: RemoteMachineSummary) {
         self.init(id: UsageSummaryInput.subjectID(workspace: machine.workspaceID.uuidString.lowercased(),
                                                   producer: machine.producerID.uuidString.lowercased()),
@@ -525,11 +584,12 @@ extension DeviceSyncPresentation {
     /// Questions only the counting Mac can answer.
     var sharedUsageAttention: [DeviceSyncAttentionItem] {
         guard sharedUsage.enabled, sharedUsage.isPublisher, preferences.syncUsage else { return [] }
-        return sharedUsage.questions.filter(\.isAnswerable).map { question in
+        return sharedUsage.questions.filter { $0.isAnswerable || stuckUsageQuestions.contains($0.id) }.map { question in
             let machine = SharedUsageSurface.Label(
                 name: sharedUsage.machines.first { $0.id == question.subject }?.name, id: question.subject)
             return DeviceSyncAttentionItem(id: "shared-usage/\(question.subject)/\(question.writer)",
-                destination: .sharedUsage(machine: machine), problem: .sameMachine(question),
+                destination: .sharedUsage(machine: machine),
+                problem: question.isAnswerable ? .sameMachine(question) : .unmatchedMachine(question),
                 deviceIDs: [question.writer],
                 actions: [(true, question.canAnswerSame), (false, question.canAnswerDifferent)].filter(\.1)
                     .map { .answerSharedUsage(question, sameMachine: $0.0) })
@@ -588,8 +648,9 @@ public extension SharedUsageState.Machine {
 }
 
 public extension SharedUsageState.Question {
-    static func demo(subject: String, writer: String, from: Int64, kind: Kind = .waiting) -> Self {
-        .init(subject: subject, writer: writer, from: from, kind: kind, canAnswerDifferent: kind != .confirmAgain)
+    static func demo(subject: String, writer: String, from: Int64, kind: Kind = .waiting, answerable: Bool = true) -> Self {
+        .init(subject: subject, writer: writer, from: from, kind: kind, canAnswerSame: answerable,
+              canAnswerDifferent: answerable && kind != .confirmAgain)
     }
 }
 

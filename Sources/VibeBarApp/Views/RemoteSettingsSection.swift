@@ -13,7 +13,8 @@ import VibeBarCore
 struct RemoteSettingsSection: View {
     let density: Theme.Density
     @ObservedObject var service: RemoteProbeService
-    /// Replaces this Mac's own switches while the shared totals are on.
+    /// Replaces this Mac's own switches while the shared totals are on;
+    /// while they are off, stands beside them with what is still shared.
     var shared: SharedMachinesInput?
     @EnvironmentObject private var settingsStore: SettingsStore
 
@@ -44,7 +45,8 @@ struct RemoteSettingsSection: View {
             provisioningSection
             if let shared = sharedMachines {
                 SharedMachinesSection(density: density, input: shared, details: machineDetails)
-            } else if service.isConfigured || !service.machines.isEmpty {
+            }
+            if sharedMachines?.onlyStops != false, service.isConfigured || !service.machines.isEmpty {
                 aggregationSection
             }
             if service.hasConfiguration {

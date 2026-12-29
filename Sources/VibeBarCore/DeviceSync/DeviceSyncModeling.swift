@@ -187,6 +187,8 @@ public enum DeviceSyncCreatedOutcome: Sendable, Equatable {
 
 public struct DeviceSyncPresentation: Sendable, Equatable {
     public var sharedUsage: SharedUsageState = .unavailable
+    /// Its questions that have had no answer to give for too long.
+    public var stuckUsageQuestions: Set<SharedUsageState.Question.ID> = []
     public var status: SyncDeviceSnapshot
     /// A creation this Mac stored and is still finishing.
     public var finishing: DeviceSyncFinishingGroup?

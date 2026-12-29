@@ -590,12 +590,14 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         menu.addItem(actionMenuItem("Open Workbench", action: #selector(openWorkbenchFromContextMenu(_:))))
         menu.addItem(densityMenuItem())
         menu.addItem(actionMenuItem("Open Settings", action: #selector(openSettingsFromContextMenu(_:)), keyEquivalent: ","))
-        let updateItem = actionMenuItem(
-            "Check for Updates…",
-            action: #selector(checkForUpdatesFromContextMenu(_:))
-        )
-        updateItem.isEnabled = environment.updateController.canCheckForUpdates
-        menu.addItem(updateItem)
+        if environment.updateController.isConfigured {
+            let updateItem = actionMenuItem(
+                "Check for Updates…",
+                action: #selector(checkForUpdatesFromContextMenu(_:))
+            )
+            updateItem.isEnabled = environment.updateController.canCheckForUpdates
+            menu.addItem(updateItem)
+        }
         menu.addItem(.separator())
         menu.addItem(actionMenuItem("Quit", action: #selector(quitFromContextMenu(_:)), keyEquivalent: "q"))
         return menu
