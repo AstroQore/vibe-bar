@@ -16,10 +16,11 @@ Use one clean checkout. First build, verify and save the standard app
 outside the build directory. Record its commit. Stop if any command fails.
 
 ```sh
+test -z "$(git status --porcelain)" || exit 1
 commit=$(git rev-parse HEAD)
 kit="$HOME/Desktop/VibeBar-$commit"
 mkdir -m 700 "$kit"
-./Scripts/build_app.sh release --no-launch
+./Scripts/build_app.sh release
 python3 Scripts/check_shared_totals_build.py standard ".build/Vibe Bar.app"
 codesign --verify --deep --strict ".build/Vibe Bar.app"
 ditto ".build/Vibe Bar.app" "$kit/Vibe Bar.app"
@@ -28,11 +29,14 @@ printf '%s\n' "$commit" > "$kit/commit.txt"
 ```
 
 Then build the trial from that same unmodified commit. The two outputs
-have different paths but the same identity. Neither command above or
-below launches an app.
+have different paths but the same identity. The standard build ends with a
+smoke test: it starts a copy for ten seconds in a temporary demo home, away
+from the installed app's data. The trial build is not started, so test it on
+the second Mac as described below.
 
 ```sh
 test "$(git rev-parse HEAD)" = "$commit" || exit 1
+test -z "$(git status --porcelain)" || exit 1
 ./Scripts/build_app.sh release --shared-totals-trial
 python3 Scripts/check_shared_totals_build.py trial ".build/Vibe Bar Trial.app"
 codesign --verify --deep --strict ".build/Vibe Bar Trial.app"
@@ -61,6 +65,21 @@ replacement for the duration of the trial. A standard rebuild of the same
 commit restores the standard update policy. Do not publish a trial through
 the release pipeline.
 
+### Try the trial build in a demo home
+
+The second Mac has no build directory, so this also shows that the bundle
+carries every resource it needs. Quit the installed app first, then run the
+trial from the receiving directory. Synthetic data must appear and the
+app must stay up for ten seconds. Quit it afterwards.
+
+```sh
+home=$(mktemp -d)
+mkdir -p "$home/.vibebar"
+: > "$home/VIBEBAR_DEMO_HOME.txt"
+VIBEBAR_DEMO_HOME="$home" VIBEBAR_DEMO_SURFACE=popover \
+  "./Vibe Bar Trial.app/Contents/MacOS/VibeBar"
+```
+
 ## Before installation
 
 1. Record the commit, versions, group membership, usage-sync preference,
@@ -73,9 +92,15 @@ the release pipeline.
    `~/.vibebar/sync` directory, including SQLite sidecars. Keep each
    backup with its original Mac. Never copy a live writer identity onto
    another machine or roll back a live sync cursor.
-3. Verify the backup and the standard rollback app. Replace only the
-   application bundle while the app is closed. Keep the data directory.
-   Confirm the Trial label before enabling shared totals.
+3. Verify the backup and the standard rollback app. With the app closed,
+   move the installed `Vibe Bar.app` out of `/Applications`, then place the
+   trial there **as `/Applications/Vibe Bar.app`**. Login items and MCP
+   clients use that path, and two copies with one identifier could both
+   start on the same data. Do the same when you go back. Keep the data
+   directory.
+4. Delete the unpacked copies and keep the archives. Check that
+   `/Applications` holds one Vibe Bar and that it shows **Trial** before
+   enabling shared totals.
 
 ## Trial stages
 
@@ -101,7 +126,9 @@ if the results diverge or a withdrawn contribution reappears.
 
 ## Mixed-version groups
 
-Ordinary sync can continue across the tested versions. Expect different
+Ordinary sync can continue across the tested versions. During the trial, do
+not approve or remove devices from a Mac on an older version; that has not
+been tested. Expect different
 totals on clients that do not adopt shared results. Keep one trial Mac
 available to publish and handle consent. A successful sync indicator on
 an older device does not confirm a Linux withdrawal.
