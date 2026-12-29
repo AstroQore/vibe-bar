@@ -345,6 +345,12 @@ private final class Pass {
         { s, _ in s.paused ? ("withdrawn", "sharing_paused") : nil },
         { s, _ in s.revision == nil ? ("unknown", "revision_missing") : nil },
         { s, _ in s.revision?.sharing == false ? ("withdrawn", nil) : nil },
+        { [unowned self] subject, e in
+            guard let owner = e.importer, !self.usable(owner), self.roster[owner]?.revoked == true,
+                  let last = e.coverage, last.factCount > 0, last.state != "withdrawn",
+                  !last.hasRejectedPart, last.via == subject.revision?.legacyProducer else { return nil }
+            return ("gap", "importer_revoked")
+        },
         { [unowned self] _, e in
             e.importer.map { !self.usable($0) } == true ? ("unknown", "importer_unavailable") : nil
         },

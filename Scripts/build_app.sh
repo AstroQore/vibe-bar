@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build Vibe Bar executable, wrap it into a proper .app bundle, and sign it.
-# Usage: ./Scripts/build_app.sh [debug|release]
+# Usage: ./Scripts/build_app.sh [debug|release] [--shared-totals-trial] [--no-launch]
 # Output: .build/Vibe Bar.app
 #
 # Signing defaults to ad-hoc for local builds. Public release automation can
@@ -17,14 +17,35 @@
 set -euo pipefail
 
 CONFIG="${1:-release}"
+if (( $# )); then shift; fi
+case "$CONFIG" in debug|release) ;; *) echo "Expected debug or release" >&2; exit 2 ;; esac
+BUILD=(swift build -c "$CONFIG")
+EDITION=standard
+NO_LAUNCH=0
+for option in "$@"; do
+    case "$option" in
+        --shared-totals-trial)
+            [[ "$CONFIG" == release && "$EDITION" == standard ]] || exit 2
+            if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == 1 ]]; then
+                echo "Chat Review and Shared Totals Trial builds are mutually exclusive." >&2
+                exit 2
+            fi
+            EDITION=trial
+            NO_LAUNCH=1
+            BUILD+=(-Xswiftc -DVIBEBAR_SHARED_TOTALS_TRIAL)
+            ;;
+        --no-launch) NO_LAUNCH=1 ;;
+        *) echo "Unknown build option: $option" >&2; exit 2 ;;
+    esac
+done
 SIGN_IDENTITY="${VIBEBAR_CODESIGN_IDENTITY:--}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "==> swift build -c $CONFIG"
-swift build -c "$CONFIG"
+"${BUILD[@]}"
 
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+BIN_DIR="$("${BUILD[@]}" --show-bin-path)"
 
 # Where a SwiftPM resource bundle keeps its files. The native build system
 # writes the bundle flat (`X.bundle/pricing.json`); Swift Build — `swift
@@ -70,8 +91,11 @@ if [[ -z "$SPARKLE_FRAMEWORK_SOURCE" || ! -x "$SPARKLE_FRAMEWORK_SOURCE/Versions
 fi
 
 APP_DIR="$ROOT/.build/Vibe Bar.app"
-if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == "1" ]]; then
+if [[ "$EDITION" == trial ]]; then
+    APP_DIR="$ROOT/.build/Vibe Bar Trial.app"
+elif [[ "${VIBEBAR_REVIEW_BUILD:-0}" == "1" ]]; then
     APP_DIR="$ROOT/.build/Vibe Bar Chat Review.app"
+    EDITION=review
 fi
 ENTITLEMENTS="$ROOT/Resources/VibeBar.entitlements"
 SPARKLE_FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
@@ -340,6 +364,12 @@ else
 fi
 
 codesign --verify --deep --strict "$APP_DIR"
+python3 Scripts/check_shared_totals_build.py "$EDITION" "$APP_DIR"
+if [[ "$NO_LAUNCH" == 1 ]]; then
+    packaging_complete=1
+    echo "==> packaged without launching: $APP_DIR"
+    exit 0
+fi
 
 # Does the packaged app find its own resources?
 #

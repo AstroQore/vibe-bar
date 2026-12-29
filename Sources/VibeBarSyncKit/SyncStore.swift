@@ -1203,6 +1203,18 @@ public actor SyncStore {
                 summaryStates == other.summaryStates
         }
 
+        // A new manifest advances the publisher's signed summary head.
+        // The caller must also prove the same term and resolved controls.
+        package func matchesExceptPublisher(_ other: Self, publisher: String) -> Bool {
+            guard roster == other.roster, payloadReader == other.payloadReader,
+                  summaryStates == other.summaryStates,
+                  summary[publisher] != nil, other.summary[publisher] != nil,
+                  summary[publisher] == visibleSummary[publisher],
+                  other.summary[publisher] == other.visibleSummary[publisher] else { return false }
+            return summary.filter { $0.key != publisher } == other.summary.filter { $0.key != publisher }
+                && visibleSummary.filter { $0.key != publisher } == other.visibleSummary.filter { $0.key != publisher }
+        }
+
         package func matchesUsageControls(_ other: Self) -> Bool {
             matchesUsageAuthority(other) && usage == other.usage && visibleUsage == other.visibleUsage &&
                 usageStates == other.usageStates && pendingUsageOwners == other.pendingUsageOwners

@@ -108,7 +108,7 @@ actor UsageSelectionWorker {
                 let full = try Self.localGroupLoaded(loaded)
                 days = full.days
                 states = full.states
-                hidden.formIntersection(Set(days.compactMap(\.subject)))
+                hidden.formIntersection(Set(days.filter { $0.final != "unavailable" }.compactMap(\.subject)))
             }
             let custom = hidden.isEmpty && filtered
             var projection: UsageProjectionResult?

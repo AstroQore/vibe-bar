@@ -85,7 +85,12 @@ package actor UsageAuthorityFactReader {
     fileprivate let connection: SyncUsageReadConnection
     private static let pageSize: Int64 = 512
 
-    init(connection: SyncUsageReadConnection, owners: Set<String>) {
+    // A terminal incomplete head never authorizes event or day reads.
+    // Only older verified history is eligible, under a still-open grant.
+    private let retiredBefore: [String: Int64]
+
+    init(connection: SyncUsageReadConnection, owners: Set<String>, retiredBefore: [String: Int64] = [:]) {
+        self.retiredBefore = retiredBefore
         self.connection = connection
         self.owners = owners
     }
@@ -258,7 +263,7 @@ package actor UsageAuthorityFactReader {
 
     package func trustedCoverage(owner: String, before head: Int64) throws -> [UsageSummaryInput.TrustedLegacySet] {
         try read {
-            guard owners.contains(owner) else { return [] }
+            guard owners.contains(owner) || retiredBefore[owner] == head else { return [] }
             return try SyncStore.trustedLegacyCoverage($0, owner: owner, before: head)
         }
     }
@@ -287,7 +292,7 @@ package actor UsageAuthorityFactReader {
         try read { db in
             let error = UsageAuthoritySnapshotError.invalidTrustedHistory(owner: owner, subject: subject)
             let bindings: [SyncDatabase.Value] = [.text(owner), .text(subject), .int(head)]
-            guard owners.contains(owner),
+            guard owners.contains(owner) || head < (retiredBefore[owner] ?? 0),
                   let data = try db.all("""
                     SELECT coverage FROM usage_legacy_trusted WHERE importer=? AND subject=? AND head=?
                     """, bindings).first?.first?.bytes,
@@ -354,29 +359,33 @@ package actor UsageAuthorityFactReader {
             }
             if input.full[head.owner] != nil {
                 input.full[head.owner]?.events = events
-                for var trusted in try trustedCoverage(owner: head.owner, before: head.number) {
-                    do {
-                        var cursor: TrustedCursor?
-                        repeat {
-                            let page = try trustedPage(owner: head.owner, subject: trusted.subject, head: trusted.head,
-                                                       after: cursor, retainPayload: false)
-                            if !streaming { trusted.facts.append(contentsOf: page.facts) }
-                            cursor = page.next
-                        } while cursor != nil
-                        // A successful terminal page verified the entire set.
-                        input.trusted.append(trusted)
-                    } catch UsageAuthoritySnapshotError.invalidTrustedHistory {
-                        if !input.legacyFeeds.contains(where: { $0.importer == trusted.importer && $0.subject == trusted.subject }) {
-                            var rejected = trusted.coverage
-                            rejected.hasRejectedPart = true
-                            input.legacyFeeds.append(UsageSummaryInput.LegacyFeed(importer: trusted.importer,
-                                subject: trusted.subject, via: rejected.via, head: trusted.head,
-                                headHash: trusted.headHash, coverage: rejected, facts: []))
-                        }
-                    }
-                }
             } else {
                 input.writerEvents[head.owner] = events
+            }
+        }
+        var limits = retiredBefore
+        for head in heads where input.full[head.owner] != nil { limits[head.owner] = head.number }
+        for (owner, limit) in limits.sorted(by: { $0.key < $1.key }) {
+            for var trusted in try trustedCoverage(owner: owner, before: limit) {
+                do {
+                    var cursor: TrustedCursor?
+                    repeat {
+                        let page = try trustedPage(owner: owner, subject: trusted.subject, head: trusted.head,
+                                                   after: cursor, retainPayload: false)
+                        if !streaming { trusted.facts.append(contentsOf: page.facts) }
+                        cursor = page.next
+                    } while cursor != nil
+                    // A successful terminal page verified the entire set.
+                    input.trusted.append(trusted)
+                } catch UsageAuthoritySnapshotError.invalidTrustedHistory {
+                    if !input.legacyFeeds.contains(where: { $0.importer == trusted.importer && $0.subject == trusted.subject }) {
+                        var rejected = trusted.coverage
+                        rejected.hasRejectedPart = true
+                        input.legacyFeeds.append(UsageSummaryInput.LegacyFeed(importer: trusted.importer,
+                            subject: trusted.subject, via: rejected.via, head: trusted.head,
+                            headHash: trusted.headHash, coverage: rejected, facts: []))
+                    }
+                }
             }
         }
         if streaming { return input }
@@ -487,7 +496,12 @@ extension DeviceSyncEngine {
                     }
                     try captured.connection.read { _ in () }
                     let heads = captured.heads.filter { !controls.omittable.contains($0.owner) }
-                    let facts = UsageAuthorityFactReader(connection: captured.connection, owners: Set(heads.map(\.owner)))
+                    var retiredBefore: [String: Int64] = [:]
+                    for entry in captured.metadata.devices where entry.kind == .full && entry.revoked && entry.unavailable {
+                        retiredBefore[entry.id] = roster.devices[entry.id]?.last?[SyncCollection.usage]?.number
+                    }
+                    let facts = UsageAuthorityFactReader(connection: captured.connection, owners: Set(heads.map(\.owner)),
+                                                         retiredBefore: retiredBefore)
                     return UsageAuthoritySnapshot(roster: pin, inputs: heads, metadata: captured.metadata,
                                                   controls: controls, facts: facts, mark: mark,
                                                   lastAccepted: captured.previous, previouslyAdopted: captured.adopted,

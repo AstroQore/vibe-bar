@@ -2658,7 +2658,7 @@ extension UsageAuthorityClaimTests {
     }
 
     func testFallbackLinuxReplayLifecycle() async throws {
-        for end in ["recover", "withdraw", "revoke"] {
+        for end in ["recover", "filtered", "withdraw", "revoke"] {
             let seconds = Mutex(0)
             let live = SyncPollTiming.live()
             let timing = SyncPollTiming(now: { .seconds(seconds.withLock { $0 }) }, wallSeconds: live.wallSeconds,
@@ -2694,11 +2694,13 @@ extension UsageAuthorityClaimTests {
             let replay = try XCTUnwrap(pendingReplay)
             let subject = UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
                                                        producer: producer.uuidString.lowercased())
+            let excludedOwner = try await owner(nodes[0])
+            let preferences = DeviceSyncPreferences(excludedCostDevices: end == "filtered" ? [excludedOwner] : [])
             func tick(_ t: Int, demand: Bool = true) async throws -> AdoptedUsage? {
                 seconds.withLock { $0 = t }
                 try await follower.pull()
                 _ = await reader.refreshMembership()
-                _ = try await host.mergeVisibleUsage(demand: demand)
+                _ = try await host.mergeVisibleUsage(preferences: preferences, demand: demand)
                 return await ledger.publishedUsageScope()?.adopted
             }
             func check(_ view: AdoptedUsage?, tokens: Int64) {
@@ -2738,16 +2740,144 @@ extension UsageAuthorityClaimTests {
             default:
                 _ = await leader.enable()
                 _ = await leader.recount()
-                check(try await tick(1204), tokens: tokens)
+                if end == "filtered" {
+                    // The resumed plan has advanced but still misses this head.
+                    try await importer.submit(collection: "usage", changes: [])
+                }
+                let warming = try await tick(1204)
+                check(warming, tokens: tokens)
+                XCTAssertFalse(warming?.awaitingFirstProjection ?? true)
+                XCTAssertEqual(warming?.localProjection, true)
                 let restored = try await tick(1265)
                 check(restored, tokens: tokens)
                 XCTAssertFalse(restored?.localProjection ?? true)
             }
-            if end != "recover" {
+            if end == "revoke" {
+                check(try await tick(1205, demand: false), tokens: tokens)
+            }
+            if end == "withdraw" {
                 let after = try await tick(1205, demand: false)
                 XCTAssertTrue(after?.devices[subject]?.isEmpty ?? true, end)
                 XCTAssertTrue(after?.group.isEmpty ?? true, end)
             }
+            await host.detach()
+            await leader.suspend()
+        }
+    }
+
+    func testTrialRemovedImporterInSharedAndFallbackViews() async throws {
+        for mode in ["shared", "fallback", "incomplete", "takeover"] {
+            let fallback = mode == "fallback"
+            let seconds = Mutex(0)
+            let live = SyncPollTiming.live()
+            let timing = SyncPollTiming(now: { .seconds(seconds.withLock { $0 }) }, wallSeconds: live.wallSeconds,
+                                        sleep: live.sleep, jitter: live.jitter, slow: live.slow)
+            let (relay, nodes) = try await group(3, enabled: false, timing: timing)
+            defer { relay.kill() }
+            let leader = try await service(nodes[0])
+            _ = await leader.enable()
+            let instant = Date(timeIntervalSince1970: Double(now))
+            let (ledger, root) = try UsageLedgerFixtures.makeLedger("TwoImports")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var subjects: [String] = []
+            for i in 0...1 {
+                let node = nodes[i]
+                try await node.pull()
+                let local = try UsageEventLedger(url: root.appendingPathComponent("local-\(i).sqlite3"))
+                let remote = try RemoteUsageLedger(url: root.appendingPathComponent("remote-\(i).sqlite3"))
+                let workspace = UUID(), producer = UUID()
+                subjects.append(UsageSummaryInput.subjectID(workspace: workspace.uuidString.lowercased(),
+                                                            producer: producer.uuidString.lowercased()))
+                let batch = try LegacyUsageForwardingTests.body(workspace: workspace, producer: producer,
+                                                                sequence: 1, count: i + 1)
+                _ = try await remote.importBatch(batch, sequence: 1, receivedAt: instant)
+                let publisher = SyncUsagePublisher(ledger: local, engine: node, homeDirectory: root.path, clock: { instant })
+                try await node.submit(collection: "usage", changes: [])
+                await local.debugSetSyncPricingInProgress(true)
+                try await publisher.debugConfigureLegacyForwarding(ledger: remote)
+                try await publisher.shareLegacyHistory(workspace: workspace, producer: producer, name: "Linux",
+                                                       timeZone: "UTC", enabled: true)
+                try await publisher.publish()
+            }
+            _ = await leader.recount()
+            let host = DeviceSyncUsageService(ledger: ledger, engine: nodes[2], homeDirectory: root.path,
+                availability: .testing, clock: { instant.addingTimeInterval(Double(seconds.withLock { $0 })) })
+            let reader = try XCTUnwrap(host.summary)
+            let queue = await host.fallbackReplay
+            func tick(_ time: Int) async throws -> AdoptedUsage? {
+                seconds.withLock { $0 = time }
+                try await nodes[2].pull()
+                _ = await reader.refreshMembership()
+                _ = try await host.mergeVisibleUsage()
+                return await ledger.publishedUsageScope()?.adopted
+            }
+            let first = try await tick(0)
+            let kept = try XCTUnwrap(first?.devices[subjects[0]]?.first?.tokens)
+            XCTAssertGreaterThan(kept, 0)
+            XCTAssertGreaterThan(first?.group.first?.tokens ?? 0, kept)
+            if fallback {
+                _ = await leader.disable()
+                try await nodes[0].submit(collection: "usage", changes: [SyncCostAuthority.coverage])
+                _ = try await tick(1)
+                _ = try await tick(1201)
+                await queue?.waitForCompletion()
+                _ = try await tick(1202)
+            }
+            let removedIndex = mode == "takeover" ? 0 : 1
+            let survivor = nodes[1 - removedIndex]
+            let removed = try await owner(nodes[removedIndex])
+            let total = try XCTUnwrap(first?.group.first?.tokens)
+            if mode == "incomplete" {
+                try await nodes[removedIndex].submit(collection: "usage", changes: [], complete: false)
+            }
+            try await survivor.pull()
+            try await survivor.revoke(device: removed)
+            _ = try await tick(1203)
+            await queue?.waitForCompletion()
+            let after = try await tick(1204)
+            if mode != "takeover" { XCTAssertEqual(after?.group.first?.tokens, total, mode) }
+            // The virtual 20-minute advance also expires the survivor's
+            // presence. Refresh it before issuing an online-only command.
+            let heartbeat: SyncJSON = .object(["name": .string("Survivor"), "platform": .string("macos"),
+                "app_version": .string("2"), "time_zone": .string("UTC"), "sources": .object([:]), "sleep": .bool(false)])
+            try await survivor.sendHeartbeat(heartbeat)
+            try await survivor.pull()
+            let active = try await service(survivor)
+            if fallback { _ = await active.enable() }
+            let outcome = mode == "takeover" ? await active.takeOver() : await active.recount()
+            var settled = outcome
+            for _ in 0..<4 where settled == .catchingUp {
+                try await survivor.pull()
+                settled = await active.recount()
+            }
+            XCTAssertEqual(settled, .completed, mode)
+            _ = try await tick(1205)
+            await queue?.waitForCompletion()
+            let adopted = try await tick(1270)
+            let latest = try await SyncViewer(engine: survivor).usageSummary()
+            XCTAssertEqual(adopted?.digest, latest?.accepted?.manifest.digest, mode)
+            XCTAssertEqual(adopted?.group.first?.tokens, total, mode)
+            let subject = subjects[removedIndex]
+            XCTAssertNotNil(adopted?.devices[subject]?.first, mode)
+            if mode == "incomplete" {
+                XCTAssertEqual(adopted?.states.first { $0.subject == subject }?.historyReason, "importer_revoked")
+            }
+            let withdrawal = try await survivor.prepareUsageDecision(.withdraw(subject: subject), now: now)
+            _ = try await survivor.commitUsageDecision(withdrawal)
+            let hidden = try await tick(1271)
+            XCTAssertTrue(hidden?.devices[subject]?.isEmpty ?? true, mode)
+            XCTAssertNotEqual(hidden?.group.first?.tokens, total, mode)
+            try await survivor.sendHeartbeat(heartbeat.setting("app_version", .string("3")))
+            try await survivor.pull()
+            var republish = await active.recount()
+            for _ in 0..<4 where republish == .catchingUp {
+                try await survivor.pull()
+                republish = await active.recount()
+            }
+            XCTAssertEqual(republish, .completed, mode)
+            let final = try await tick(1272)
+            XCTAssertEqual(final?.group.first?.tokens, first?.devices[subjects[1 - removedIndex]]?.first?.tokens, mode)
+            await active.suspend()
             await host.detach()
             await leader.suspend()
         }
