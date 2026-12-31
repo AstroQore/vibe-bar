@@ -88,6 +88,7 @@ final class SharedUsageEndToEndTests: XCTestCase {
     }
 
     private var notes: [String] = []
+    private var vaults: [String: DeviceSyncTestVault] = [:]
 
     private func wait(_ what: String, _ macs: [Mac], timeout: TimeInterval = 120, file: StaticString = #filePath, line: UInt = #line,
                       until done: () -> Bool) async throws {
@@ -382,14 +383,56 @@ final class SharedUsageEndToEndTests: XCTestCase {
         for mac in macs { await mac.model.stop() }
     }
 
+    /// A launch shows the group's last totals before the relay answers, on
+    /// the Mac that counts and on one that follows.
+    func testALaunchShowsTheLastSharedTotalsWithoutTheRelay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let macs = try await group(relay, root: root)
+        for mac in macs { mac.model.startWhenConfigured() }
+        try await wait("before", macs) { macs.allSatisfy { $0.surface != nil && $0.headline != nil } }
+        await press(.enable, on: macs[0])
+        try await wait("all on the shared totals", macs) {
+            macs.allSatisfy { $0.surface?.showsGroupTotals == true && abs(($0.headline ?? 0) - 17) < 0.001 }
+        }
+        for mac in macs { await mac.model.stop() }
+
+        for (mac, dollars) in [(macs[0], 10.0), (macs[1], 5.0)] {
+            let asked = Mutex(false)
+            let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: mac.home.path),
+                vault: SyncIdentityStore(backend: try XCTUnwrap(vaults[mac.name]).backend), allowLoopback: true, attempts: 1,
+                transport: { _ in
+                    asked.withLock { $0 = true }
+                    try await Task.sleep(for: .seconds(3600))
+                    throw URLError(.timedOut)
+                })
+            let again = try Mac(mac.name, home: mac.home, engine: engine, dollars: dollars)
+            again.model.startWhenConfigured()
+            for _ in 0..<400 where again.surface?.showsGroupTotals != true || again.headline != 17 || !asked.withLock({ $0 }) {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertTrue(asked.withLock { $0 }, "\(mac.name) goes on to the relay")
+            XCTAssertEqual(again.surface?.showsGroupTotals, true, "\(mac.name): \(again.model.presentation.sharedUsage)")
+            XCTAssertEqual(again.headline ?? 0, 17, accuracy: 0.001, mac.name)
+            XCTAssertEqual(again.model.presentation.sharedUsage.isPublisher, mac.name == "Studio")
+            await again.model.stop()
+        }
+    }
+
     /// Three Macs in one group, each with its own cost.
     private func group(_ relay: LocalDeviceSyncRelay, root: URL, timing: SyncPollTiming = .live(),
                        transport: (String) -> SyncRelayClient.Transport? = { _ in nil }) async throws -> [Mac] {
         var macs: [Mac] = []
         for (index, (name, dollars)) in [("Studio", 10.0), ("Laptop", 5.0), ("Office", 2.0)].enumerated() {
             let home = root.appendingPathComponent("mac-\(index)")
+            let vault = DeviceSyncTestVault()
+            vaults[name] = vault
             let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: home.path),
-                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true, attempts: 2,
+                vault: SyncIdentityStore(backend: vault.backend), allowLoopback: true, attempts: 2,
                 transport: transport(name), timing: timing)
             if let first = macs.first?.engine {
                 let code = try await first.announcePairing()

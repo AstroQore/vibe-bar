@@ -525,6 +525,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
                 try Task.checkCancellation()
                 guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
+                await showStoredUsage(engine)
+                try Task.checkCancellation()
+                guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
                 _ = try await engine.start()
                 try Task.checkCancellation()
                 let state = await engine.snapshot
@@ -545,6 +548,24 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
             }
         }
+    }
+
+    /// The group's last totals, from this Mac's own database. Everything after
+    /// this waits for the relay, and until then the Overview would show this
+    /// Mac's share of the group as if it were all of it.
+    private func showStoredUsage(_ engine: DeviceSyncEngine) async {
+        guard let usage, let usageSummary, presentation.preferences.syncUsage, !costPaused() else { return }
+        // `start()` reports whatever keeps the membership from being read.
+        guard (try? await engine.restoreFromDisk()) != nil, await usageSummary.restoreReading() else { return }
+        let status = await engine.snapshot
+        let shared = await usageSummary.state
+        guard !Task.isCancelled, !privacyMode, !stopped, !isLeaving else { return }
+        if presentation.status != status { presentation.status = status }
+        applySummary(shared, refreshIfNeeded: false)
+        do {
+            try await usage.mergeVisibleUsage(preferences: presentation.preferences, demand: false)
+            try await reportUsage(usage)
+        } catch { /* The first refresh reads again and reports for itself. */ }
     }
 
     func apply(preferences: DeviceSyncPreferences, privacyMode: Bool) {
@@ -1454,6 +1475,21 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
     }
 
+    private func reportUsage(_ usage: DeviceSyncUsageService) async throws {
+        let totals = try await usage.deviceTotals()
+        let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
+        scheduleUsageRefresh(cost.nextSelectionRefresh)
+        try Task.checkCancellation()
+        if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
+            pendingUsageTotals = totals
+        } else if presentation.usage != totals { presentation.usage = totals }
+        if cost != lastReportedCost || (pendingUsageTotals != nil && !costAggregationPending) {
+            costAggregationPending = usageSummary != nil
+            lastReportedCost = cost
+            usageChanged()
+        }
+    }
+
     private func refresh() async throws {
         guard let engine, !privacyMode, !stopped else { return }
         // A deduplicated stream will not repeat an update filtered while
@@ -1533,18 +1569,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                         })
                 }
                 else { await usage.detach(usageSyncOff: !costPaused()) }
-                let totals = try await usage.deviceTotals()
-                let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
-                scheduleUsageRefresh(cost.nextSelectionRefresh)
-                try Task.checkCancellation()
-                if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
-                    pendingUsageTotals = totals
-                } else if presentation.usage != totals { presentation.usage = totals }
-                if cost != lastReportedCost || (pendingUsageTotals != nil && !costAggregationPending) {
-                    costAggregationPending = usageSummary != nil
-                    lastReportedCost = cost
-                    usageChanged()
-                }
+                try await reportUsage(usage)
                 if presentation.preferences.syncQuota && presentation.preferences.syncUsage {
                     do {
                         let activity = try await usage.quotaForecastActivity()

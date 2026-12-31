@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 import XCTest
 import zlib
 @testable import VibeBarCore
@@ -187,6 +188,52 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(oldRows, [])
         XCTAssertEqual(newRows, [claim])
         XCTAssertEqual(newUsage, [legacy])
+    }
+
+    /// A new read grant replays the feed from the start.
+    func testAReplayedFeedDecodesOnlyWhatChanged() async throws {
+        let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
+        let receiver = try XCTUnwrap(viewer)
+        let store = SyncStore(directory: try root())
+        let decoded = Mutex(0)
+        let decode: @Sendable (SyncRecord) throws -> SyncJSON? = { record in
+            decoded.withLock { $0 += 1 }
+            return try receiver.decrypt(record)
+        }
+        func hour(_ index: Int, events: Int = 0) -> SyncJSON {
+            usageHour.setting("id", .string("-/codex/2030-01-02T03/\(index)")).setting("parser", .int(Int64(events + 1)))
+        }
+        let first = try parts("usage", number: 1, payloads: (0..<200).map { hour($0) }, pin: pin, identity: identity)
+        try await apply(first, store: store, pin: pin, sequence: 1, decode: decode)
+        XCTAssertEqual(decoded.withLock { $0 }, 200)
+        let before = try await store.visible(owner: owner, collection: "usage")
+        XCTAssertEqual(before.count, 200)
+
+        try await apply(first, store: store, pin: pin, sequence: 1, decode: decode)
+        XCTAssertEqual(decoded.withLock { $0 }, 200, "nothing changed")
+        let again = try await store.visible(owner: owner, collection: "usage")
+        XCTAssertEqual(again, before)
+
+        // The replay goes on into a head this Mac has not seen.
+        let second = try parts("usage", number: 2, payloads: [hour(7, events: 1)], previous: first.0,
+                               retained: first.1, pin: pin, identity: identity)
+        let kept = first.1.filter { $0.key != second.1[0].key }
+        try await apply((second.0, kept + second.1), store: store, pin: pin, sequence: 2, decode: decode)
+        XCTAssertEqual(decoded.withLock { $0 }, 201)
+        let head = try await store.head(second.0.scope, phase: .visible)
+        XCTAssertEqual(head?.checkpoint, second.0.checkpoint)
+        let after = try await store.visible(owner: owner, collection: "usage")
+        XCTAssertEqual(after.count, 200)
+        XCTAssertTrue(after.contains(hour(7, events: 1)))
+        XCTAssertFalse(after.contains(hour(7)))
+
+        // A record whose bytes differ is read again, and still refused when
+        // the signed head does not cover it.
+        let other = try parts("usage", number: 2, payloads: [hour(8, events: 9)], previous: first.0, pin: pin, identity: identity)
+        try await apply((second.0, other.1), store: store, pin: pin, sequence: 3, decode: decode)
+        let refused = try await store.visible(owner: owner, collection: "usage")
+        XCTAssertEqual(refused, after)
+        XCTAssertEqual(decoded.withLock { $0 }, 201)
     }
 
     func testV112PayloadlessVisibleAndStagedRowsDecodeOnUpgrade() async throws {
