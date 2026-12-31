@@ -419,6 +419,22 @@ final class SharedUsageEndToEndTests: XCTestCase {
             XCTAssertEqual(again.surface?.showsGroupTotals, true, "\(mac.name): \(again.model.presentation.sharedUsage)")
             XCTAssertEqual(again.headline ?? 0, 17, accuracy: 0.001, mac.name)
             XCTAssertEqual(again.model.presentation.sharedUsage.isPublisher, mac.name == "Studio")
+            // Turned off while the relay still does not answer. With the
+            // switch off a Mac adds up the group itself; without usage sync
+            // it has only its own logs.
+            let own = mac.name == "Studio" ? 17 : dollars
+            if mac.name == "Studio" {
+                await press(.disable, on: again)
+            } else {
+                var preferences = again.model.presentation.preferences
+                preferences.syncUsage = false
+                again.model.apply(preferences: preferences, privacyMode: false)
+            }
+            for _ in 0..<200 where again.surface?.showsGroupTotals == true || again.headline != own {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertNotEqual(again.surface?.showsGroupTotals, true, mac.name)
+            XCTAssertEqual(again.headline ?? 0, own, accuracy: 0.001, mac.name)
             await again.model.stop()
         }
     }
