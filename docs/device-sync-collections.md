@@ -717,6 +717,11 @@ actor. Feed verification decodes staged records in bounded batches
 inside the existing atomic transaction. The publication hour journal is
 connection-local and a restart rebuilds it.
 
+The publication journal holds the plan being sent. Installing the next plan
+deletes the targets, headers, fingerprints and receipts of finished ones, up
+to eight per installation. A finished plan keeps its terminal row, and the
+plan behind the accepted summary keeps its header and fingerprints.
+
 ### Unified usage reader (internal loopback gate)
 
 Before first adoption, existing totals remain authoritative. After verified
