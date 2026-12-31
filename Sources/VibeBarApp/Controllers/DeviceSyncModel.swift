@@ -350,6 +350,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var refreshLoop: Task<Void, Never>?
     private var transcriptLoop: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var storedUsage: Task<Void, Never>?
+    /// Stored totals are on screen and no refresh has replaced them yet.
+    private var showsStoredUsage = false
     private var pendingRefresh = false
     private var manualRefreshActive = false
     private var stopped = false
@@ -525,6 +528,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 }
                 try Task.checkCancellation()
                 guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
+                await showStoredUsage(engine)
+                try Task.checkCancellation()
+                guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
                 _ = try await engine.start()
                 try Task.checkCancellation()
                 let state = await engine.snapshot
@@ -542,8 +548,50 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     let status = await engine.snapshot
                     guard !Task.isCancelled else { return }
                     presentation.recordStartupFailure(error, status: status, verification: verification)
+                    updateStoredUsage(ended: true)
                 }
             }
+        }
+    }
+
+    /// The group's last totals, from this Mac's own database. Everything after
+    /// this waits for the relay, and until then the Overview would show this
+    /// Mac's share of the group as if it were all of it.
+    private func showStoredUsage(_ engine: DeviceSyncEngine) async {
+        guard let usage, let usageSummary, presentation.preferences.syncUsage, !costPaused() else { return }
+        // `start()` reports whatever keeps the membership from being read.
+        guard (try? await engine.restoreFromDisk()) != nil, await usageSummary.restoreReading() else { return }
+        let status = await engine.snapshot
+        let shared = await usageSummary.state
+        guard !Task.isCancelled, !privacyMode, !stopped, !isLeaving else { return }
+        if presentation.status != status { presentation.status = status }
+        applySummary(shared, refreshIfNeeded: false)
+        showsStoredUsage = true
+        do {
+            try await usage.mergeVisibleUsage(preferences: presentation.preferences, demand: false)
+            try await reportUsage(usage)
+        } catch { /* The first refresh reads again and reports for itself. */ }
+    }
+
+    /// The refresh loop starts only once `start()` returns, which can take as
+    /// long as the relay does. What the person switches off, or a start that
+    /// ends for good, must reach the stored totals before that.
+    private func updateStoredUsage(ended: Bool = false) {
+        guard showsStoredUsage, refreshLoop == nil, let usage else { return }
+        if ended { showsStoredUsage = false }
+        let prior = storedUsage
+        storedUsage = Task { [weak self] in
+            await prior?.value
+            guard let self, !Task.isCancelled, !privacyMode, !stopped else { return }
+            do {
+                if ended || !presentation.preferences.syncUsage {
+                    await usage.detach(usageSyncOff: !ended && !costPaused())
+                } else {
+                    try await usage.mergeVisibleUsage(preferences: presentation.preferences, demand: false)
+                }
+                try Task.checkCancellation()
+                try await reportUsage(usage)
+            } catch { /* As above. */ }
         }
     }
 
@@ -789,9 +837,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         requestedSummary = .unavailable
         await usageSummary?.suspend()
         await engine?.closeUsageAuthorityReads()
-        let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
+        let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop, storedUsage]
         for task in tasks { task?.cancel() }
         for task in tasks { await task?.value }
+        storedUsage = nil
+        showsStoredUsage = false
         observations = nil
         refreshLoop = nil
         transcriptLoop = nil
@@ -1314,6 +1364,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if presentation.finishing != nil { await settleFinishing(engine) }
             }
         }
+        showsStoredUsage = false
         refreshLoop = Task { [weak self] in
             while !Task.isCancelled {
                 self?.requestRefresh()
@@ -1350,6 +1401,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     var canReadSyncedTranscripts: Bool { !privacyMode && !stopped && transcriptLoop != nil }
 
     func requestRefresh() {
+        updateStoredUsage()
         guard refreshLoop != nil, !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
         if refreshTask != nil || manualRefreshActive { pendingRefresh = true; return }
         refreshTask = Task { [weak self] in
@@ -1454,7 +1506,23 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
     }
 
+    private func reportUsage(_ usage: DeviceSyncUsageService) async throws {
+        let totals = try await usage.deviceTotals()
+        let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
+        scheduleUsageRefresh(cost.nextSelectionRefresh)
+        try Task.checkCancellation()
+        if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
+            pendingUsageTotals = totals
+        } else if presentation.usage != totals { presentation.usage = totals }
+        if cost != lastReportedCost || (pendingUsageTotals != nil && !costAggregationPending) {
+            costAggregationPending = usageSummary != nil
+            lastReportedCost = cost
+            usageChanged()
+        }
+    }
+
     private func refresh() async throws {
+        await storedUsage?.value
         guard let engine, !privacyMode, !stopped else { return }
         // A deduplicated stream will not repeat an update filtered while
         // paused. Replay the actor's value without scheduling another pass.
@@ -1533,18 +1601,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                         })
                 }
                 else { await usage.detach(usageSyncOff: !costPaused()) }
-                let totals = try await usage.deviceTotals()
-                let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())
-                scheduleUsageRefresh(cost.nextSelectionRefresh)
-                try Task.checkCancellation()
-                if usageSummary != nil && (cost != lastReportedCost || pendingUsageTotals != nil) {
-                    pendingUsageTotals = totals
-                } else if presentation.usage != totals { presentation.usage = totals }
-                if cost != lastReportedCost || (pendingUsageTotals != nil && !costAggregationPending) {
-                    costAggregationPending = usageSummary != nil
-                    lastReportedCost = cost
-                    usageChanged()
-                }
+                try await reportUsage(usage)
                 if presentation.preferences.syncQuota && presentation.preferences.syncUsage {
                     do {
                         let activity = try await usage.quotaForecastActivity()

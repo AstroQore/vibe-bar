@@ -572,7 +572,7 @@ public actor SyncStore {
                            receivedAt > 0 {
                             try Self.noteSupersededQuotaVersion(db, record: record, at: receivedAt)
                         }
-                        try Self.put(db, phase: .staged, record: record)
+                        if try !Self.holdsDecoded(db, record: record) { try Self.put(db, phase: .staged, record: record) }
                     }
                 }
                 if page.drained && canRead {
@@ -647,6 +647,17 @@ public actor SyncStore {
                    [.int(phase.rawValue)] + scope(record.scope) + [.int(Int64(record.bucket)), .bytes(record.key),
                     .int(record.number), .int(record.generation), .bytes(record.commitment), .bytes(record.bytes),
                     .int(phase == .staged ? 2 : 0)])
+    }
+
+    /// A new read grant replays the whole feed. A record already staged with
+    /// the same bytes and a decoded payload needs neither decryption nor a
+    /// rewrite; its bucket digest still answers to the signed head.
+    private static func holdsDecoded(_ db: SyncDatabase, record: SyncRecord) throws -> Bool {
+        try !db.all("""
+            SELECT 1 FROM records WHERE phase=? AND collection=? AND owner=? AND bucket=? AND key=?
+                AND head=? AND payload IS NOT NULL AND body=?
+            """, [.int(Phase.staged.rawValue)] + scope(record.scope)
+                + [.int(Int64(record.bucket)), .bytes(record.key), .int(record.number), .bytes(record.bytes)]).isEmpty
     }
 
     private static func digest(_ db: SyncDatabase, phase: Phase, scope: SyncScope, dirty: Set<Int>,

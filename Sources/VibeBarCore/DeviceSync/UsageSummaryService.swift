@@ -126,9 +126,16 @@ public actor UsageSummaryService {
     }
 
     private enum Request: Sendable {
-        case enable, automatic, takeOver, recount, retry, confirm(UUID)
+        case restore, enable, automatic, takeOver, recount, retry, confirm(UUID)
         case sharing(UUID, UUID, String, String, Bool)
         case answer(SharedUsageState.Question, Bool)
+    }
+
+    /// Reads what the last run ended with from this Mac's own database, before
+    /// the first request of a launch. False when this Mac shows its own totals.
+    public func restoreReading() async -> Bool {
+        guard case .completed = await submit(.restore) else { return false }
+        return await engine.readsSharedUsage
     }
 
     public func enable() async -> Outcome { await submit(.enable) }
@@ -313,6 +320,8 @@ public actor UsageSummaryService {
             do { return try await perform(request) }
             catch {
                 if Task.isCancelled || serial != generation { return Outcome.failed("cancelled") }
+                // The run that follows reads again and reports for itself.
+                if case .restore = request { return Outcome.failed("usage_not_restored") }
                 return fail(error)
             }
         }
@@ -354,6 +363,14 @@ public actor UsageSummaryService {
     private func perform(_ request: Request) async throws -> Outcome {
         try Task.checkCancellation()
         let allowed = await syncUsage()
+        if case .restore = request {
+            guard allowed, !explicitlyOff else { return .failed("usage_disabled") }
+            let publishing = try await engine.restoreSummary(availability, localOnly: true)
+            let following = publishing ? false : try await discover(syncUsage: true).following
+            guard publishing || following else { return .failed("usage_disabled") }
+            _ = try await inspect(Int64(now().timeIntervalSince1970), following: following)
+            return .completed
+        }
         if !allowed {
             guard case .automatic = request else { return .failed("usage_sync_disabled") }
             await engine.pauseSummaryAccess()
