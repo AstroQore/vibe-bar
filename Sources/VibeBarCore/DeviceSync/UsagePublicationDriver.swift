@@ -30,6 +30,7 @@ extension DeviceSyncEngine {
             switch action {
             case .createPlan, .reclaimAdopted, .reconcileRetired:
                 guard action == .createPlan || start else { return action }
+                try await store.reclaimFinishedUsagePublications(for: .init(run: key))
                 let mirror = try await rebuildUsagePublicationOwnerMirror(key)
                 if let writer = try await prepareProjection(key, now: now, mirror: mirror) {
                     let plan = try await prepareUsageDecision(.writerRoot(writer: writer), now: now)

@@ -392,6 +392,50 @@ extension SyncStore {
         }
     }
 
+    /// A finished plan has nothing left to send, so only its terminal row has
+    /// to stay: it stops a late reinstall. The plan behind the accepted summary
+    /// also keeps its header and fingerprints, which the next refresh reads.
+    /// Without this every publication would keep a full copy of the summary
+    /// and the journal would reach its limit for good.
+    ///
+    /// Runs in its own transaction before anything else is written, so a full
+    /// journal makes progress even if the publication then fails. A few plans at
+    /// a time: a journal from before this cleanup can hold over a hundred.
+    package func reclaimFinishedUsagePublications(for key: UsagePublicationKey) throws {
+        try checkPublicationIdentity(key)
+        let owner = "\(key.workspace)/\(key.device)"
+        let db = try db()
+        try db.transaction {
+            let finished = try db.all("""
+                SELECT id FROM usage_publication_journal AS terminal
+                WHERE category='terminal' AND id>=? AND id<? AND EXISTS (
+                    SELECT 1 FROM usage_publication_journal AS plan WHERE plan.category='plan' AND plan.id=terminal.id
+                )
+                """, [.text(owner + "/"), .text(owner + "0")]).compactMap { $0[0].text }
+            guard !finished.isEmpty else { return }
+            let accepted = try acceptedUsageSummary(workspace: key.workspace)?.manifest.digest
+            var removed = 0
+            for id in finished {
+                try db.run("DELETE FROM usage_publication_journal WHERE category='target' AND id=?", [.text(id)])
+                try db.run("DELETE FROM usage_publication_journal WHERE category='target-record' AND id>=? AND id<?",
+                           [.text(id + "/"), .text(id + "0")])
+                let header: UsagePublicationPlan.Header?
+                do {
+                    header = try Self.journalRead(db, category: "plan", id: id, as: UsagePublicationPlan.Header.self)
+                } catch is UsagePublicationRecovery {
+                    // It may be the accepted one, so what little is left stays.
+                    continue
+                }
+                if let accepted, header?.manifestDigest == accepted { continue }
+                try db.run("DELETE FROM usage_publication_journal WHERE category IN ('plan','fingerprints') AND id=?", [.text(id)])
+                try db.run("DELETE FROM usage_publication_journal WHERE category='receipt' AND id>=? AND id<?",
+                           [.text(id + "/"), .text(id + "0")])
+                removed += 1
+                if removed == 8 { break }
+            }
+        }
+    }
+
     private static func writePublicationTarget(_ plan: UsagePublicationPlan, in db: SyncDatabase) throws {
         try journalWrite(db, category: "target", id: plan.key.storageID,
                          value: PublicationTarget(journalVersion: plan.journalVersion, count: plan.target.count, records: nil))
@@ -645,7 +689,10 @@ extension SyncStore {
             guard let id = row[0].text,
                   let run = try Self.journalRead(db, category: "terminal", id: id, as: UsagePublicationRun.self),
                   run.plan.storageID == id else { throw UsagePublicationRecovery.damagedJournal }
-            guard run.phase == .adopted, try Self.journalHeader(db, key: run.plan).manifestDigest == manifest else { continue }
+            // An older plan keeps only this row.
+            guard run.phase == .adopted, let header = try Self.journalRead(db, category: "plan", id: id,
+                                                                           as: UsagePublicationPlan.Header.self),
+                  header.manifestDigest == manifest else { continue }
             guard let saved = try usagePublicationFingerprints(for: run.plan), saved.targetManifestDigest == manifest else {
                 throw UsagePublicationRecovery.damagedJournal
             }

@@ -696,3 +696,145 @@ extension UsagePublicationJournalTests {
         }
     }
 }
+
+extension UsagePublicationJournalTests {
+    /// Installs a plan and leaves it finished, as adopted when `accepted`.
+    private func publish(_ plan: UsagePublicationPlan, in store: SyncStore, accepted: Bool = true) async throws {
+        try await store.reclaimFinishedUsagePublications(for: plan.key)
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        var (run, _) = try await loaded(store)
+        func advance(_ phase: UsagePublicationPhase) async throws {
+            var next = run
+            next.phase = phase
+            try await store.saveUsagePublicationRun(next, replacing: run)
+            run = next
+        }
+        guard accepted else { return try await advance(.retired) }
+        let db = try await store.db()
+        for index in 0...plan.batches.count {
+            let receipt = UsagePublicationBatchReceipt(plan: plan.key, batchIndex: index,
+                operation: index == plan.batches.count ? .manifest : .records, targetManifestDigest: plan.manifestDigest,
+                confirmedHead: Int64(index + 1), confirmedHash: digest(10))
+            if index == plan.batches.count { try await advance(.manifestPending) }
+            try db.transaction { try SyncStore.recordUsagePublicationReceipt(receipt, in: db) }
+        }
+        try await advance(.verifying)
+        let payload = try SyncJSON.object(["owner": .string(device), "manifest": SyncJSON.parse(plan.manifest),
+            "days": .array(plan.target.filter { $0.id.hasPrefix("day/") }.map { try SyncJSON.parse($0.payload) }),
+            "states": .array(plan.target.filter { $0.id.hasPrefix("state/") }.map { try SyncJSON.parse($0.payload) })]).encoded()
+        try db.run("INSERT OR REPLACE INTO usage_summary_accepted VALUES (?,?)", [.text(workspace), .bytes(payload)])
+        try await advance(.adopted)
+    }
+
+    private func rows(_ category: String, in store: SyncStore) async throws -> Int64 {
+        try await store.db().all("SELECT COUNT(*) FROM usage_publication_journal WHERE category=?", [.text(category)])
+            .first?.first?.int ?? 0
+    }
+
+    func testFinishedPublicationsKeepOnlyWhatTheNextRefreshReads() async throws {
+        let store = try await fixtureStore()
+        var plans: [UsagePublicationPlan] = []
+        for step in 0..<6 {
+            let next = try plan(timestamp: Int64(100 + step))
+            // The fifth is given up, so the fourth stays the accepted one.
+            try await publish(next, in: store, accepted: step != 4)
+            plans.append(next)
+            let targets = try await rows("target", in: store)
+            let records = try await rows("target-record", in: store)
+            let headers = try await rows("plan", in: store)
+            let saved = try await rows("fingerprints", in: store)
+            let terminal = try await rows("terminal", in: store)
+            // The plan just replaced waits for the next round.
+            XCTAssertLessThanOrEqual(targets, 2)
+            XCTAssertLessThanOrEqual(records, Int64(2 * next.target.count))
+            XCTAssertLessThanOrEqual(headers, 3)
+            XCTAssertEqual(saved, headers)
+            XCTAssertEqual(terminal, Int64(step))
+            if step == 4 {
+                let reference = try await store.referenceFingerprints(for: next.key, manifest: plans[3].manifestDigest)
+                XCTAssertEqual(reference, fingerprints(plans[3]))
+            }
+        }
+        let forgotten = try await store.referenceFingerprints(for: plans[5].key, manifest: plans[0].manifestDigest)
+        XCTAssertNil(forgotten)
+        let owner = try await store.publicationOwner(plans[0].key, current: plans[5].key)
+        XCTAssertEqual(owner, .retiredPlan)
+        do {
+            try await store.installUsagePublicationPlan(plans[0], fingerprints: fingerprints(plans[0]))
+            XCTFail("A reclaimed plan must not install again")
+        } catch UsagePublicationJournalError.invalidTransition {}
+        let (run, current) = try await loaded(store)
+        XCTAssertEqual(run.phase, .adopted)
+        XCTAssertEqual(current, plans[5])
+    }
+
+    func testFullJournalRecoversOverRetriesAndMakesRoomForTheMirror() async throws {
+        let store = try await fixtureStore()
+        let current = try plan()
+        try await publish(current, in: store)
+        let db = try await store.db()
+        try db.exec("""
+            PRAGMA temp_store=MEMORY;
+            CREATE TEMP TABLE usage_publication_journal (
+                category TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(category, id)
+            ) WITHOUT ROWID;
+            INSERT INTO temp.usage_publication_journal SELECT * FROM main.usage_publication_journal;
+            """)
+        // Builds before the cleanup kept every finished plan in full. Twenty of
+        // them need three rounds. The accepted one is among the finished.
+        let next = try plan(timestamp: 101)
+        try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
+        let (pending, _) = try await loaded(store)
+        var retired = pending
+        retired.phase = .retired
+        try await store.saveUsagePublicationRun(retired, replacing: pending)
+        func bulk() throws -> Int64 {
+            try db.all("""
+                SELECT SUM(LENGTH(body)) FROM usage_publication_journal
+                WHERE category IN ('plan','target','target-record','fingerprints','mirror')
+                """).first?.first?.int ?? 0
+        }
+        let header = try JSONEncoder().encode(next.header)
+        let retiredRun = try JSONEncoder().encode(retired)
+        func hash(_ body: Data) -> String { SyncCrypto.b64(SyncCrypto.sha(body)) }
+        let share = try (256 * 1024 * 1024 - bulk()) / 20 - Int64(header.count)
+        for step in 0..<20 {
+            let old = try plan(timestamp: 102)
+            let id = planID(old.key)
+            let terminal = Data(String(decoding: retiredRun, as: UTF8.self)
+                .replacingOccurrences(of: next.key.planID.uuidString, with: old.key.planID.uuidString).utf8)
+            try db.run("INSERT INTO usage_publication_journal VALUES ('terminal',?,?,?)",
+                       [.text(id), .bytes(terminal), .text(hash(terminal))])
+            // One damaged header must not stop the cleanup, and is not deleted.
+            try db.run("INSERT INTO usage_publication_journal VALUES ('plan',?,?,?)",
+                       [.text(id), .bytes(header), .text(step == 0 ? "damaged" : hash(header))])
+            try db.run("INSERT INTO usage_publication_journal VALUES ('target-record',?,zeroblob(?),'old')",
+                       [.text(id + "/day/old"), .int(share)])
+        }
+        let mirror = UsagePublicationOwnerMirror(verifiedHead: 9, verifiedHash: digest(9),
+            records: [.init(id: next.target[0].id, digest: digest(8), head: 9)])
+        do {
+            try await store.replaceUsagePublicationOwnerMirror(mirror, for: next.key)
+            XCTFail("The journal is full")
+        } catch UsagePublicationJournalError.capacity {}
+        var left: [Int64] = []
+        for _ in 0..<3 {
+            try await store.reclaimFinishedUsagePublications(for: next.key)
+            left.append(try bulk())
+            try await store.replaceUsagePublicationOwnerMirror(mirror, for: next.key)
+        }
+        XCTAssertGreaterThan(left[0], left[1])
+        XCTAssertGreaterThan(left[1], left[2])
+        XCTAssertLessThan(left[2], 1024 * 1024)
+        let damaged = try db.all("SELECT id FROM usage_publication_journal WHERE category='plan' AND digest='damaged'")
+        XCTAssertEqual(damaged.count, 1)
+        try db.run("DELETE FROM usage_publication_journal WHERE digest='damaged'")
+        let kept = try await store.referenceFingerprints(for: next.key, manifest: current.manifestDigest)
+        XCTAssertEqual(kept, fingerprints(current))
+        let last = try plan(timestamp: 103)
+        try await store.installUsagePublicationPlan(last, fingerprints: fingerprints(last))
+        let (run, _) = try await loaded(store)
+        XCTAssertEqual(run.phase, .planned)
+    }
+}
