@@ -806,7 +806,7 @@ extension UsagePublicationJournalTests {
                 .replacingOccurrences(of: next.key.planID.uuidString, with: old.key.planID.uuidString).utf8)
             try db.run("INSERT INTO usage_publication_journal VALUES ('terminal',?,?,?)",
                        [.text(id), .bytes(terminal), .text(hash(terminal))])
-            // One damaged header must not stop the cleanup.
+            // One damaged header must not stop the cleanup, and is not deleted.
             try db.run("INSERT INTO usage_publication_journal VALUES ('plan',?,?,?)",
                        [.text(id), .bytes(header), .text(step == 0 ? "damaged" : hash(header))])
             try db.run("INSERT INTO usage_publication_journal VALUES ('target-record',?,zeroblob(?),'old')",
@@ -827,6 +827,9 @@ extension UsagePublicationJournalTests {
         XCTAssertGreaterThan(left[0], left[1])
         XCTAssertGreaterThan(left[1], left[2])
         XCTAssertLessThan(left[2], 1024 * 1024)
+        let damaged = try db.all("SELECT id FROM usage_publication_journal WHERE category='plan' AND digest='damaged'")
+        XCTAssertEqual(damaged.count, 1)
+        try db.run("DELETE FROM usage_publication_journal WHERE digest='damaged'")
         let kept = try await store.referenceFingerprints(for: next.key, manifest: current.manifestDigest)
         XCTAssertEqual(kept, fingerprints(current))
         let last = try plan(timestamp: 103)

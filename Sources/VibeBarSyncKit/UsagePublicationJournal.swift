@@ -419,8 +419,13 @@ extension SyncStore {
                 try db.run("DELETE FROM usage_publication_journal WHERE category='target' AND id=?", [.text(id)])
                 try db.run("DELETE FROM usage_publication_journal WHERE category='target-record' AND id>=? AND id<?",
                            [.text(id + "/"), .text(id + "0")])
-                // An unreadable header is no use to the next refresh either.
-                let header = try? Self.journalRead(db, category: "plan", id: id, as: UsagePublicationPlan.Header.self)
+                let header: UsagePublicationPlan.Header?
+                do {
+                    header = try Self.journalRead(db, category: "plan", id: id, as: UsagePublicationPlan.Header.self)
+                } catch is UsagePublicationRecovery {
+                    // It may be the accepted one, so what little is left stays.
+                    continue
+                }
                 if let accepted, header?.manifestDigest == accepted { continue }
                 try db.run("DELETE FROM usage_publication_journal WHERE category IN ('plan','fingerprints') AND id=?", [.text(id)])
                 try db.run("DELETE FROM usage_publication_journal WHERE category='receipt' AND id>=? AND id<?",
