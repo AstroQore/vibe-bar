@@ -381,7 +381,6 @@ extension SyncStore {
                 _ = try Self.journalPlan(db, key: current.plan)
                 try Self.journalWrite(db, category: "terminal", id: current.plan.storageID, value: current)
             }
-            try reclaimTerminalPublications(db, key: plan.key)
             guard try Self.journalRead(db, category: "plan", id: plan.key.storageID, as: UsagePublicationPlan.Header.self) == nil
             else { throw UsagePublicationJournalError.invalidTransition }
             try Self.journalWrite(db, category: "plan", id: plan.key.storageID, value: plan.header)
@@ -397,29 +396,38 @@ extension SyncStore {
     /// to stay: it stops a late reinstall. The plan behind the accepted summary
     /// also keeps its header and fingerprints, which the next refresh reads.
     /// Without this every publication would keep a full copy of the summary
-    /// and the journal would reach its limit for good. A few at a time, since
-    /// a journal from before this cleanup can hold over a hundred of them and
-    /// this runs inside the installation's transaction.
-    private func reclaimTerminalPublications(_ db: SyncDatabase, key: UsagePublicationKey) throws {
+    /// and the journal would reach its limit for good.
+    ///
+    /// Runs in its own transaction before anything else is written, so a full
+    /// journal makes progress even if the publication then fails. A few plans at
+    /// a time: a journal from before this cleanup can hold over a hundred.
+    package func reclaimFinishedUsagePublications(for key: UsagePublicationKey) throws {
+        try checkPublicationIdentity(key)
         let owner = "\(key.workspace)/\(key.device)"
-        let finished = try db.all("""
-            SELECT id FROM usage_publication_journal AS terminal
-            WHERE category='terminal' AND id>=? AND id<? AND EXISTS (
-                SELECT 1 FROM usage_publication_journal AS plan WHERE plan.category='plan' AND plan.id=terminal.id
-            )
-            LIMIT 8
-            """, [.text(owner + "/"), .text(owner + "0")]).compactMap { $0[0].text }
-        guard !finished.isEmpty else { return }
-        let accepted = try acceptedUsageSummary(workspace: key.workspace)?.manifest.digest
-        for id in finished {
-            try db.run("DELETE FROM usage_publication_journal WHERE category='target' AND id=?", [.text(id)])
-            try db.run("DELETE FROM usage_publication_journal WHERE category='target-record' AND id>=? AND id<?",
-                       [.text(id + "/"), .text(id + "0")])
-            if let accepted, try Self.journalRead(db, category: "plan", id: id,
-                                                  as: UsagePublicationPlan.Header.self)?.manifestDigest == accepted { continue }
-            try db.run("DELETE FROM usage_publication_journal WHERE category IN ('plan','fingerprints') AND id=?", [.text(id)])
-            try db.run("DELETE FROM usage_publication_journal WHERE category='receipt' AND id>=? AND id<?",
-                       [.text(id + "/"), .text(id + "0")])
+        let db = try db()
+        try db.transaction {
+            let finished = try db.all("""
+                SELECT id FROM usage_publication_journal AS terminal
+                WHERE category='terminal' AND id>=? AND id<? AND EXISTS (
+                    SELECT 1 FROM usage_publication_journal AS plan WHERE plan.category='plan' AND plan.id=terminal.id
+                )
+                """, [.text(owner + "/"), .text(owner + "0")]).compactMap { $0[0].text }
+            guard !finished.isEmpty else { return }
+            let accepted = try acceptedUsageSummary(workspace: key.workspace)?.manifest.digest
+            var removed = 0
+            for id in finished {
+                try db.run("DELETE FROM usage_publication_journal WHERE category='target' AND id=?", [.text(id)])
+                try db.run("DELETE FROM usage_publication_journal WHERE category='target-record' AND id>=? AND id<?",
+                           [.text(id + "/"), .text(id + "0")])
+                // An unreadable header is no use to the next refresh either.
+                let header = try? Self.journalRead(db, category: "plan", id: id, as: UsagePublicationPlan.Header.self)
+                if let accepted, header?.manifestDigest == accepted { continue }
+                try db.run("DELETE FROM usage_publication_journal WHERE category IN ('plan','fingerprints') AND id=?", [.text(id)])
+                try db.run("DELETE FROM usage_publication_journal WHERE category='receipt' AND id>=? AND id<?",
+                           [.text(id + "/"), .text(id + "0")])
+                removed += 1
+                if removed == 8 { break }
+            }
         }
     }
 

@@ -700,6 +700,7 @@ extension UsagePublicationJournalTests {
 extension UsagePublicationJournalTests {
     /// Installs a plan and leaves it finished, as adopted when `accepted`.
     private func publish(_ plan: UsagePublicationPlan, in store: SyncStore, accepted: Bool = true) async throws {
+        try await store.reclaimFinishedUsagePublications(for: plan.key)
         try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
         var (run, _) = try await loaded(store)
         func advance(_ phase: UsagePublicationPhase) async throws {
@@ -743,9 +744,10 @@ extension UsagePublicationJournalTests {
             let headers = try await rows("plan", in: store)
             let saved = try await rows("fingerprints", in: store)
             let terminal = try await rows("terminal", in: store)
-            XCTAssertEqual(targets, 1)
-            XCTAssertEqual(records, Int64(next.target.count))
-            XCTAssertLessThanOrEqual(headers, 2)
+            // The plan just replaced waits for the next round.
+            XCTAssertLessThanOrEqual(targets, 2)
+            XCTAssertLessThanOrEqual(records, Int64(2 * next.target.count))
+            XCTAssertLessThanOrEqual(headers, 3)
             XCTAssertEqual(saved, headers)
             XCTAssertEqual(terminal, Int64(step))
             if step == 4 {
@@ -766,11 +768,10 @@ extension UsagePublicationJournalTests {
         XCTAssertEqual(current, plans[5])
     }
 
-    func testJournalFilledByFinishedPublicationsAcceptsTheNextOne() async throws {
+    func testFullJournalRecoversOverRetriesAndMakesRoomForTheMirror() async throws {
         let store = try await fixtureStore()
-        let first = try plan()
-        try await publish(first, in: store)
-        try await publish(plan(timestamp: 101), in: store)
+        let current = try plan()
+        try await publish(current, in: store)
         let db = try await store.db()
         try db.exec("""
             PRAGMA temp_store=MEMORY;
@@ -780,19 +781,57 @@ extension UsagePublicationJournalTests {
             ) WITHOUT ROWID;
             INSERT INTO temp.usage_publication_journal SELECT * FROM main.usage_publication_journal;
             """)
-        // Builds before the cleanup kept the target of every finished plan.
-        let used = try XCTUnwrap(db.all("""
-            SELECT SUM(LENGTH(body)) FROM usage_publication_journal
-            WHERE category IN ('plan','target','target-record','fingerprints','mirror')
-            """).first?.first?.int)
-        try db.run("INSERT INTO usage_publication_journal VALUES ('target-record',?,zeroblob(?),'old')",
-                   [.text(planID(first.key) + "/day/old"), .int(256 * 1024 * 1024 - used - 1)])
-        let third = try plan(timestamp: 102)
-        try await store.installUsagePublicationPlan(third, fingerprints: fingerprints(third))
-        let (run, current) = try await loaded(store)
+        // Builds before the cleanup kept every finished plan in full. Twenty of
+        // them need three rounds. The accepted one is among the finished.
+        let next = try plan(timestamp: 101)
+        try await store.installUsagePublicationPlan(next, fingerprints: fingerprints(next))
+        let (pending, _) = try await loaded(store)
+        var retired = pending
+        retired.phase = .retired
+        try await store.saveUsagePublicationRun(retired, replacing: pending)
+        func bulk() throws -> Int64 {
+            try db.all("""
+                SELECT SUM(LENGTH(body)) FROM usage_publication_journal
+                WHERE category IN ('plan','target','target-record','fingerprints','mirror')
+                """).first?.first?.int ?? 0
+        }
+        let header = try JSONEncoder().encode(next.header)
+        let retiredRun = try JSONEncoder().encode(retired)
+        func hash(_ body: Data) -> String { SyncCrypto.b64(SyncCrypto.sha(body)) }
+        let share = try (256 * 1024 * 1024 - bulk()) / 20 - Int64(header.count)
+        for step in 0..<20 {
+            let old = try plan(timestamp: 102)
+            let id = planID(old.key)
+            let terminal = Data(String(decoding: retiredRun, as: UTF8.self)
+                .replacingOccurrences(of: next.key.planID.uuidString, with: old.key.planID.uuidString).utf8)
+            try db.run("INSERT INTO usage_publication_journal VALUES ('terminal',?,?,?)",
+                       [.text(id), .bytes(terminal), .text(hash(terminal))])
+            // One damaged header must not stop the cleanup.
+            try db.run("INSERT INTO usage_publication_journal VALUES ('plan',?,?,?)",
+                       [.text(id), .bytes(header), .text(step == 0 ? "damaged" : hash(header))])
+            try db.run("INSERT INTO usage_publication_journal VALUES ('target-record',?,zeroblob(?),'old')",
+                       [.text(id + "/day/old"), .int(share)])
+        }
+        let mirror = UsagePublicationOwnerMirror(verifiedHead: 9, verifiedHash: digest(9),
+            records: [.init(id: next.target[0].id, digest: digest(8), head: 9)])
+        do {
+            try await store.replaceUsagePublicationOwnerMirror(mirror, for: next.key)
+            XCTFail("The journal is full")
+        } catch UsagePublicationJournalError.capacity {}
+        var left: [Int64] = []
+        for _ in 0..<3 {
+            try await store.reclaimFinishedUsagePublications(for: next.key)
+            left.append(try bulk())
+            try await store.replaceUsagePublicationOwnerMirror(mirror, for: next.key)
+        }
+        XCTAssertGreaterThan(left[0], left[1])
+        XCTAssertGreaterThan(left[1], left[2])
+        XCTAssertLessThan(left[2], 1024 * 1024)
+        let kept = try await store.referenceFingerprints(for: next.key, manifest: current.manifestDigest)
+        XCTAssertEqual(kept, fingerprints(current))
+        let last = try plan(timestamp: 103)
+        try await store.installUsagePublicationPlan(last, fingerprints: fingerprints(last))
+        let (run, _) = try await loaded(store)
         XCTAssertEqual(run.phase, .planned)
-        XCTAssertEqual(current, third)
-        let records = try await rows("target-record", in: store)
-        XCTAssertEqual(records, Int64(third.target.count))
     }
 }
