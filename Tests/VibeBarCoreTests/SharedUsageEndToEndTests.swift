@@ -502,6 +502,38 @@ final class SharedUsageEndToEndTests: XCTestCase {
         XCTAssertTrue(service.overviewUsesLocalOnly(hasPicker: false, selectedLocal: false, tools: [.codex]))
     }
 
+    /// The Usage page's figures come from a read of their own. One made while
+    /// the group's totals were missing stays covered until the next is in.
+    func testTheUsagePageWaitsForAReadMadeAfterTheTotalsArrived() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("reading-totals")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func ingest(_ name: String) async throws {
+            try await ledger.ingest(UsageLedgerFixtures.batch(tool: .codex, path: "/Users/example/.synthetic/\(name).jsonl", events: [
+                PricedUsageEvent(event: UsageLedgerFixtures.event(date: Date().addingTimeInterval(-60), messageId: name, requestId: name), costUSD: 1)
+            ]))
+        }
+        try await ingest("own")
+        let page = UsageStatsViewModel(ledger: ledger,
+            aggregator: UsageDashboardAggregator(ledger: ledger, sessions: nil, structures: nil, activity: nil),
+            sessionIndex: { fatalError("the test opens no session index") })
+        page.setReadingGroupTotals(true)
+        page.setRange(.month)
+        for _ in 0..<400 where page.snapshot.hero.requests != 1 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(page.snapshot.hero.requests, 1)
+        XCTAssertTrue(page.isReadingGroupTotals)
+
+        // Stands for the group's totals: the ledger now answers with more.
+        try await ingest("group")
+        page.setReadingGroupTotals(false)
+        XCTAssertTrue(page.isReadingGroupTotals, "what is on show is still the old read")
+        // A filter changed meanwhile replaces that read and ends the wait too.
+        page.setRange(.week)
+        for _ in 0..<2000 where page.isReadingGroupTotals { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertFalse(page.isReadingGroupTotals)
+        XCTAssertEqual(page.snapshot.hero.requests, 2)
+        page.stop()
+    }
+
     /// Three Macs in one group, each with its own cost.
     private func group(_ relay: LocalDeviceSyncRelay, root: URL, timing: SyncPollTiming = .live(),
                        transport: (String) -> SyncRelayClient.Transport? = { _ in nil }) async throws -> [Mac] {

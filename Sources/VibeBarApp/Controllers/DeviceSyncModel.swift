@@ -357,6 +357,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// of showing this Mac's share of them (`beginReadingTotals`).
     private let readingTotals: @MainActor @Sendable (Bool) -> Void
     private var readingLimit: Task<Void, Never>?
+    /// Once per launch, and again after a pause: a page that starts syncing
+    /// later must not hide figures that are already on show.
+    private var hasReadTotals = false
     /// The stored totals are read and only their last step, the cost
     /// service's own, is still to come.
     private var storedCostPending = false
@@ -573,8 +576,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// they are on show, when there are none, when they cannot be read, and in
     /// any case after the limit: figures never stay hidden for good.
     private func beginReadingTotals() {
-        guard readingLimit == nil, usage != nil, usageSummary != nil,
+        guard !hasReadTotals, readingLimit == nil, usage != nil, usageSummary != nil,
               presentation.preferences.syncUsage, !costPaused() else { return }
+        hasReadTotals = true
         readingTotals(true)
         readingLimit = Task { [weak self] in
             try? await Task.sleep(for: .seconds(30))
@@ -861,6 +865,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         presentation.sharedUsage = .unavailable
         summaryUpdates?.cancel()
         stopped = true
+        endReadingTotals()
         quotaWithdrawal?.cancel()
         usageWithdrawal?.cancel()
         await usageWithdrawal?.value
@@ -871,6 +876,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func pause() async {
         endReadingTotals()
+        hasReadTotals = false
         presentation.sharedUsage = .unavailable
         pendingUsageTotals = nil
         costAggregationPending = false
@@ -991,6 +997,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             await quota?.detach()
             await sessions?.detach()
             await usage?.detach()
+            endReadingTotals()
             // The sign-in is not the group's: leaving keeps it on show.
             var next = DeviceSyncPresentation(preferences: presentation.preferences)
             next.official = DeviceSyncOfficialState(account: presentation.official.account)

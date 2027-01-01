@@ -120,11 +120,19 @@ final class UsageStatsViewModel {
     @ObservationIgnored private var observedIndexGeneration: UInt64?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
+    /// Just launched: what the ledger answers with for the whole group is
+    /// still this Mac's share. Stays set until a read made after the group's
+    /// totals arrived is on show, not merely until they arrive.
+    private(set) var isReadingGroupTotals = false
+    @ObservationIgnored private var groupTotalsArrived = false
     /// How long a sweep waits when nothing is left to fill.
     @ObservationIgnored private let idleInterval: Duration = .seconds(45)
 
-    init(ledger: UsageEventLedger?, sessionIndex: @escaping () -> SharedSessionIndex) {
+    /// `aggregator` is for tests, which must not open the real session index.
+    init(ledger: UsageEventLedger?, aggregator: UsageDashboardAggregator? = nil,
+         sessionIndex: @escaping () -> SharedSessionIndex) {
         self.ledger = ledger
+        self.aggregatorStorage = aggregator
         self.sessionIndex = sessionIndex
         self.isLedgerAvailable = ledger != nil
         let now = Date()
@@ -205,6 +213,16 @@ final class UsageStatsViewModel {
                 // Pick up new ledger entries and the rolling time window.
                 reload(silently: true)
             }
+        }
+    }
+
+    func setReadingGroupTotals(_ reading: Bool) {
+        if reading {
+            groupTotalsArrived = false
+            if !isReadingGroupTotals { isReadingGroupTotals = true }
+        } else if isReadingGroupTotals, !groupTotalsArrived {
+            groupTotalsArrived = true
+            reload()
         }
     }
 
@@ -693,6 +711,7 @@ final class UsageStatsViewModel {
         let project = selectedProject
         let custom = customRange
         let devices = selectedDevices
+        let endsReading = groupTotalsArrived
         let started = ContinuousClock.now
         reloadTask = Task { [weak self] in
             let now = Date()
@@ -704,6 +723,10 @@ final class UsageStatsViewModel {
             guard let self, !Task.isCancelled, generation == self.generation else { return }
             let applied = ContinuousClock.now
             self.apply(next)
+            if endsReading, self.groupTotalsArrived {
+                self.groupTotalsArrived = false
+                self.isReadingGroupTotals = false
+            }
             self.isLoading = false
             if UsageStallProbe.isEnabled {
                 // The assignment's main-thread cost: until the run loop is free

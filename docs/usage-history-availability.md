@@ -7,6 +7,7 @@ incomplete and its empty array cannot be interpreted as zero spend.
 
 | Value | Meaning |
 | --- | --- |
+| `reading` | Just after launch: the group's last totals are still being read. Only the app's own cards show it; an MCP read for the group is refused with a request to retry. |
 | `waiting_for_republication` | A withdrawal or missing evidence requires a new publication. |
 | `expired` | Retained contenders cannot reconstruct the selection. |
 | `unrecoverable` | The interval touches the loss boundary or recovery is required. |
