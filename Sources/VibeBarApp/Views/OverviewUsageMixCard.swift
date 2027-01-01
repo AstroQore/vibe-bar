@@ -340,7 +340,8 @@ struct OverviewUsageMixCard: View {
         }
         isLoading = true
         loadFailed = false
-        defer { isLoading = false }
+        // A read this one's replacement cancelled leaves the card alone.
+        defer { if !Task.isCancelled { isLoading = false } }
         let now = Date()
         let startOfToday = Calendar.current.startOfDay(for: now)
         let start = Calendar.current.date(byAdding: .day, value: -29, to: startOfToday)
@@ -354,6 +355,7 @@ struct OverviewUsageMixCard: View {
             let harnesses = try await ledger.harnessStats(filter)
             let models = try await ledger.modelStats(filter)
             let projects = try await ledger.projectStats(filter)
+            guard !Task.isCancelled else { return }
             snapshot = Snapshot(
                 summary: summary,
                 harnesses: harnesses,
@@ -361,7 +363,7 @@ struct OverviewUsageMixCard: View {
                 projects: projects
             )
         } catch {
-            loadFailed = true
+            if !Task.isCancelled { loadFailed = true }
         }
     }
 }
