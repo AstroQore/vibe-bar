@@ -219,7 +219,8 @@ enum PageModuleCatalog {
         )
         let visibility = environment.settingsStore.displayVisibility
         let issue = overviewCostIssue(environment: environment, settings: settings)
-        let hasCostData = issue == nil && self.hasCostData(environment: environment, settings: settings)
+        // The cards keep their places while the group's totals are read.
+        let hasCostData = (issue == nil || issue == .reading) && self.hasCostData(environment: environment, settings: settings)
         if hasCostData {
             // The composition explorer opens the cost band rather than the
             // quota one: it measures what was spent, which is the question the

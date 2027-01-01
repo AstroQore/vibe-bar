@@ -81,7 +81,7 @@ struct OverviewUsageMixCard: View {
     }
 
     private var loadTaskID: String {
-        "\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)|"
+        "\(costService.isReadingGroupTotals)|\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)|"
             + visibleCostProviders.map(\.rawValue).joined(separator: ",")
     }
 
@@ -133,7 +133,11 @@ struct OverviewUsageMixCard: View {
     @ViewBuilder
     private var content: some View {
         let rows = slices
-        if isLoading, rows.isEmpty {
+        if costService.isReadingGroupTotals {
+            Label(L10n.Cost.History.readingTotals, systemImage: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 164)
+        } else if isLoading, rows.isEmpty {
             ProgressView()
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 164)
@@ -322,13 +326,22 @@ struct OverviewUsageMixCard: View {
 
     @MainActor
     private func load() async {
+        // The ledger still answers with this Mac's share alone. The task runs
+        // again when the group's totals are in, and until then nothing is kept
+        // that could show in their place.
+        guard !costService.isReadingGroupTotals else {
+            snapshot = .empty
+            isLoading = true
+            return
+        }
         guard let ledger = environment.usageLedger else {
             loadFailed = true
             return
         }
         isLoading = true
         loadFailed = false
-        defer { isLoading = false }
+        // A read this one's replacement cancelled leaves the card alone.
+        defer { if !Task.isCancelled { isLoading = false } }
         let now = Date()
         let startOfToday = Calendar.current.startOfDay(for: now)
         let start = Calendar.current.date(byAdding: .day, value: -29, to: startOfToday)
@@ -342,6 +355,7 @@ struct OverviewUsageMixCard: View {
             let harnesses = try await ledger.harnessStats(filter)
             let models = try await ledger.modelStats(filter)
             let projects = try await ledger.projectStats(filter)
+            guard !Task.isCancelled else { return }
             snapshot = Snapshot(
                 summary: summary,
                 harnesses: harnesses,
@@ -349,7 +363,7 @@ struct OverviewUsageMixCard: View {
                 projects: projects
             )
         } catch {
-            loadFailed = true
+            if !Task.isCancelled { loadFailed = true }
         }
     }
 }

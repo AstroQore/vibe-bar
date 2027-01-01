@@ -360,6 +360,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         guard let environment, environment.deviceSync.usageSummary != nil,
               !environment.costService.isCostCollectionPaused else { return nil }
         if selection.usesLocalLedger { return "local" }
+        guard !environment.costService.isReadingGroupTotals else { throw UsageAuthoritySnapshotError.changing }
         let ledgerBasis = await environment.usageLedger?.appliedUsageBasis() ?? .local
         let basis = environment.deviceSync.presentation.sharedUsage.basis
         guard ledgerBasis == environment.costService.appliedUsageBasis, ledgerBasis == basis else {

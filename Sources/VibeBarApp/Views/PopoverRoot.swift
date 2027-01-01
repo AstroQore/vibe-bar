@@ -859,7 +859,9 @@ private struct OverviewWaterfall: View {
         case .overviewResetHistoryCompare:
             ResetHistoryCompareCard(density: density)
         case .overviewModelRanking:
-            if let context = context.rollup {
+            if context.issue == .reading {
+                UsageHistoryNotice(issue: .reading, title: L10n.Cost.ModelRanking.title)
+            } else if let context = context.rollup {
                 ModelRankingList(
                     breakdowns: context.modelBreakdowns,
                     density: density,
@@ -867,7 +869,9 @@ private struct OverviewWaterfall: View {
                 )
             }
         case .overviewYearHeatmap:
-            if let context = context.rollup {
+            if context.issue == .reading {
+                UsageHistoryNotice(issue: .reading, title: L10n.Cost.History.allProviders)
+            } else if let context = context.rollup {
                 YearlyContributionHeatmapView(
                     history: context.dailyHistory,
                     density: density,
@@ -875,7 +879,9 @@ private struct OverviewWaterfall: View {
                 )
             }
         case .overviewActivityHeatmap:
-            if let context = context.rollup {
+            if context.issue == .reading {
+                UsageHistoryNotice(issue: .reading, title: L10n.Usage.WhenYouUse.everything)
+            } else if let context = context.rollup {
                 UsageActivityView(
                     heatmap: context.heatmap,
                     density: density,
@@ -909,6 +915,8 @@ struct UsageHistoryNotice: View {
             Text(title).font(.headline)
             Group {
                 switch issue {
+                case .reading:
+                    Label(L10n.Cost.History.readingTotals, systemImage: "arrow.triangle.2.circlepath")
                 case .waitingForRepublication:
                     Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                 case .expired:

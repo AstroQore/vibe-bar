@@ -587,13 +587,13 @@ extension MemoryEngine {
             )
         }
         let live = visible.filter { $0.statusValue != .archived }
-        let recent = live.sorted {
-            (clock.parse($0.updated) ?? .distantPast, $0.path) > (clock.parse($1.updated) ?? .distantPast, $1.path)
-        }
+        // Each date is read once, not once per comparison.
+        let recent = live.map { (updated: clock.parse($0.updated) ?? .distantPast, record: $0) }
+            .sorted { ($0.updated, $0.record.path) > ($1.updated, $1.record.path) }
         let review = review(limit: 200)
         return MemoryOverview(
             noteCount: visible.count,
-            recent: recent.prefix(recentLimit).map(row),
+            recent: recent.prefix(recentLimit).map { row($0.record) },
             pinned: live.filter(\.pinned).map(row),
             review: review.entries,
             reviewCounts: review.counts,

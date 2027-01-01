@@ -821,6 +821,32 @@ extension UsagePublicationTransportTests {
         XCTAssertEqual(resumed, .reclaimAdopted)
         let accepted = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
         XCTAssertEqual(accepted?.manifest.digest, plan.manifestDigest)
+
+        // The decoded totals are kept between reads, yet what another
+        // connection writes to the row is what the next read answers with.
+        let again = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertEqual(try again?.payload.encoded(), try accepted?.payload.encoded())
+        let file = await engine.store.databaseURL.path
+        try write("UPDATE usage_summary_accepted SET body=CAST(replace(CAST(body AS TEXT),'\"days\"','\"lost\"') AS BLOB)", to: file)
+        do {
+            _ = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+            XCTFail("A changed row must be checked again")
+        } catch {}
+        try write("UPDATE usage_summary_accepted SET body=CAST(replace(CAST(body AS TEXT),'\"lost\"','\"days\"') AS BLOB)", to: file)
+        let restored = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertEqual(restored?.manifest.digest, plan.manifestDigest)
+        try write("DELETE FROM usage_summary_accepted", to: file)
+        let gone = try await engine.store.acceptedUsageSummary(workspace: key.workspace)
+        XCTAssertNil(gone)
+    }
+
+    private func write(_ sql: String, to path: String) throws {
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        XCTAssertEqual(sqlite3_open_v2(path, &database, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        sqlite3_busy_timeout(database, 5_000)
+        XCTAssertEqual(sqlite3_exec(database, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(database)))
+        XCTAssertGreaterThan(sqlite3_changes(database), 0, sql)
     }
 }
 

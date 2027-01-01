@@ -353,6 +353,16 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var storedUsage: Task<Void, Never>?
     /// Stored totals are on screen and no refresh has replaced them yet.
     private var showsStoredUsage = false
+    /// Tells the cost surfaces to wait for the group's stored totals instead
+    /// of showing this Mac's share of them (`beginReadingTotals`).
+    private let readingTotals: @MainActor @Sendable (Bool) -> Void
+    private var readingLimit: Task<Void, Never>?
+    /// Once per launch, and again after a pause: a page that starts syncing
+    /// later must not hide figures that are already on show.
+    private var hasReadTotals = false
+    /// The stored totals are read and only their last step, the cost
+    /// service's own, is still to come.
+    private var storedCostPending = false
     private var pendingRefresh = false
     private var manualRefreshActive = false
     private var stopped = false
@@ -386,6 +396,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          usageChanged: @escaping () -> Void = {},
          costPaused: @escaping () -> Bool = { false },
          groupComputing: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
+         readingTotals: @escaping @MainActor @Sendable (Bool) -> Void = { _ in },
          invalidateCost: @escaping @MainActor @Sendable () -> Void = {},
          forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
          controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
@@ -422,6 +433,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.usageChanged = usageChanged
         self.costPaused = costPaused
         self.groupComputing = groupComputing
+        self.readingTotals = readingTotals
         self.invalidateCost = invalidateCost
         self.forecastActivityChanged = forecastActivityChanged
         if let usageSummary {
@@ -479,6 +491,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func didApplyUsageCost(_ contribution: DeviceSyncCostContribution) {
         costAggregationPending = false
+        if storedCostPending { endReadingTotals() }
         guard usageSummary != nil, presentation.isMember, !privacyMode, !costPaused(), !stopped, !isLeaving else { return }
         var updated = presentation
         updated.sharedUsage = updated.sharedUsage.applying(contribution)
@@ -515,8 +528,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     func startWhenConfigured() {
         guard let engine, !privacyMode, !stopped, startup == nil, refreshLoop == nil else { return }
+        beginReadingTotals()
         startup = Task { [weak self] in
-            defer { self?.startup = nil }
+            defer {
+                self?.startup = nil
+                if self?.storedCostPending == false { self?.endReadingTotals() }
+            }
             guard await engine.hasStoredState(), await !engine.pollingTerminated, !Task.isCancelled, let self else { return }
             do {
                 // A creation stored before the last launch ended, or before
@@ -529,6 +546,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 try Task.checkCancellation()
                 guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
                 await showStoredUsage(engine)
+                if !storedCostPending { endReadingTotals() }
                 try Task.checkCancellation()
                 guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
                 _ = try await engine.start()
@@ -554,6 +572,29 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
     }
 
+    /// Reading the stored totals takes seconds on a large group. It ends when
+    /// they are on show, when there are none, when they cannot be read, and in
+    /// any case after the limit: figures never stay hidden for good.
+    private func beginReadingTotals() {
+        guard !hasReadTotals, readingLimit == nil, usage != nil, usageSummary != nil,
+              presentation.preferences.syncUsage, !costPaused() else { return }
+        hasReadTotals = true
+        readingTotals(true)
+        readingLimit = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            self?.endReadingTotals()
+        }
+    }
+
+    private func endReadingTotals() {
+        storedCostPending = false
+        guard let readingLimit else { return }
+        readingLimit.cancel()
+        self.readingLimit = nil
+        readingTotals(false)
+    }
+
     /// The group's last totals, from this Mac's own database. Everything after
     /// this waits for the relay, and until then the Overview would show this
     /// Mac's share of the group as if it were all of it.
@@ -570,6 +611,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         do {
             try await usage.mergeVisibleUsage(preferences: presentation.preferences, demand: false)
             try await reportUsage(usage)
+            storedCostPending = costAggregationPending
         } catch { /* The first refresh reads again and reports for itself. */ }
     }
 
@@ -598,6 +640,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func apply(preferences: DeviceSyncPreferences, privacyMode: Bool) {
         let previousPrivacy = self.privacyMode
         self.privacyMode = privacyMode
+        if privacyMode || !preferences.syncUsage { endReadingTotals() }
         privacyPauseChanged(privacyMode)
         if previousPrivacy != privacyMode { sessionRevision &+= 1 }
         defer { if previousPrivacy != privacyMode { deriveSurfaces(libraryChanged: false) } }
@@ -822,6 +865,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         presentation.sharedUsage = .unavailable
         summaryUpdates?.cancel()
         stopped = true
+        endReadingTotals()
         quotaWithdrawal?.cancel()
         usageWithdrawal?.cancel()
         await usageWithdrawal?.value
@@ -831,6 +875,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        endReadingTotals()
+        hasReadTotals = false
         presentation.sharedUsage = .unavailable
         pendingUsageTotals = nil
         costAggregationPending = false
@@ -951,6 +997,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             await quota?.detach()
             await sessions?.detach()
             await usage?.detach()
+            endReadingTotals()
             // The sign-in is not the group's: leaving keeps it on show.
             var next = DeviceSyncPresentation(preferences: presentation.preferences)
             next.official = DeviceSyncOfficialState(account: presentation.official.account)

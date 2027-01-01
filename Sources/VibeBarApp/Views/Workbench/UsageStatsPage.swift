@@ -34,7 +34,9 @@ struct UsageStatsPage: View {
                     } else if HarnessSelection.isNothing(model.selectedHarnesses) {
                         noHarnessCard
                     } else {
-                        if let issue = model.snapshot.readIssue {
+                        if model.isReadingGroupTotals, !model.snapshot.query.devices.usesLocalLedger {
+                            UsageHistoryNotice(issue: .reading, title: L10n.Cost.title)
+                        } else if let issue = model.snapshot.readIssue {
                             UsageHistoryNotice(issue: issue, title: L10n.Cost.title)
                         } else {
                             if model.snapshot.selectionUpdating {
@@ -52,6 +54,9 @@ struct UsageStatsPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { UsageStallProbe.shared.start() }
         .onReceive(environment.deviceSync.$devices) { model.setDevices($0) }
+        .onReceive(environment.costService.$readingGroupTotals) {
+            model.setReadingGroupTotals($0 && !environment.settingsStore.mockEnabled)
+        }
     }
 
     @ViewBuilder

@@ -1028,14 +1028,29 @@ public actor ServiceStatusClient {
     }
 
     private nonisolated static func parseDate(_ raw: String) -> Date? {
-        if let d = flexibleDate(from: raw) { return d }
-        // YYYY-MM-DD format
+        flexibleDate(from: raw) ?? dayFormatter.date(from: raw)
+    }
+
+    /// Made once: a status page has a date for every day of every component,
+    /// and making formatters for each kept a core busy for seconds. They are
+    /// only read after creation, which all three support from any thread.
+    nonisolated(unsafe) private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.date(from: raw)
-    }
+        return formatter
+    }()
+    nonisolated(unsafe) private static let fractionalDateTime: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    nonisolated(unsafe) private static let internetDateTime: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
 
     private nonisolated static func computeUptime(_ days: [DayUptime]) -> Double {
         guard !days.isEmpty else { return 0 }
@@ -1061,14 +1076,7 @@ public actor ServiceStatusClient {
     // MARK: - Date helpers
 
     nonisolated static func flexibleDate(from raw: String) -> Date? {
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = isoFractional.date(from: raw) { return date }
-
-        let isoStandard = ISO8601DateFormatter()
-        isoStandard.formatOptions = [.withInternetDateTime]
-        if let date = isoStandard.date(from: raw) { return date }
-        return nil
+        fractionalDateTime.date(from: raw) ?? internetDateTime.date(from: raw)
     }
 
     // MARK: - Classic Statuspage HTML scraping
