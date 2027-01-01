@@ -81,7 +81,7 @@ struct OverviewUsageMixCard: View {
     }
 
     private var loadTaskID: String {
-        "\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)|"
+        "\(costService.isReadingGroupTotals)|\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)|"
             + visibleCostProviders.map(\.rawValue).joined(separator: ",")
     }
 
@@ -326,6 +326,14 @@ struct OverviewUsageMixCard: View {
 
     @MainActor
     private func load() async {
+        // The ledger still answers with this Mac's share alone. The task runs
+        // again when the group's totals are in, and until then nothing is kept
+        // that could show in their place.
+        guard !costService.isReadingGroupTotals else {
+            snapshot = .empty
+            isLoading = true
+            return
+        }
         guard let ledger = environment.usageLedger else {
             loadFailed = true
             return
