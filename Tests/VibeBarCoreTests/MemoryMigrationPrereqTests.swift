@@ -44,6 +44,21 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         ))
     }
 
+    func testOverviewListsTheLatestNotesFirst() async throws {
+        let vault = try V()
+        let dates = ["2026-11-02", "2026-11-30T09:00:00+08:00", "2026-11-30T02:00:00Z", "not a date", "2026-11-02"]
+        for (index, date) in dates.enumerated() {
+            try vault.write("notes/n\(index).md", V.note(id: V.ulid(130 + index), title: "Note \(index)", body: "b\n")
+                .replacingOccurrences(of: #"(?m)^updated: .*$"#, with: "updated: \(date)", options: .regularExpression))
+        }
+        let engine = try await ready(vault)
+        let all = await engine.overview()
+        // 02:00Z is an hour after 09:00+08:00; equal days go by path; no date is last.
+        XCTAssertEqual(all.recent.map(\.title), ["Note 2", "Note 1", "Note 4", "Note 0", "Note 3"])
+        let two = await engine.overview(recentLimit: 2)
+        XCTAssertEqual(two.recent.map(\.title), ["Note 2", "Note 1"])
+    }
+
     func testReviewLeavesColdFoldersOutOfEveryBucket() async throws {
         let vault = try V()
         try writeEveryBucket(vault, folder: "archive")

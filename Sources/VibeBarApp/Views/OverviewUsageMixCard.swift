@@ -133,7 +133,11 @@ struct OverviewUsageMixCard: View {
     @ViewBuilder
     private var content: some View {
         let rows = slices
-        if isLoading, rows.isEmpty {
+        if costService.isReadingGroupTotals {
+            Label(L10n.Cost.History.readingTotals, systemImage: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 164)
+        } else if isLoading, rows.isEmpty {
             ProgressView()
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 164)

@@ -17,6 +17,8 @@ final class SharedUsageEndToEndTests: XCTestCase {
         private var local: DeviceSyncLocalCost
         private(set) var model: DeviceSyncModel!
         private(set) var unreadable = 0
+        /// Whether the cost surfaces were told to wait, in order.
+        private(set) var reading: [Bool] = []
         private var generation = 0
 
         init(_ name: String, home: URL, engine: DeviceSyncEngine, dollars: Double) throws {
@@ -31,7 +33,11 @@ final class SharedUsageEndToEndTests: XCTestCase {
             model = DeviceSyncModel(engine: engine, usage: usage,
                 overview: { [weak self] in self?.overview($0) ?? .init(total: .empty, byDevice: [:]) },
                 localCost: { [weak self] in self?.local },
-                usageChanged: { [weak self] in self?.aggregate() })
+                usageChanged: { [weak self] in self?.aggregate() },
+                readingTotals: { [weak self] active in
+                    self?.reading.append(active)
+                    self?.cost.setReadingGroupTotals(active)
+                })
             model.showUsage(true)
         }
 
@@ -411,7 +417,13 @@ final class SharedUsageEndToEndTests: XCTestCase {
                     throw URLError(.timedOut)
                 })
             let again = try Mac(mac.name, home: mac.home, engine: engine, dollars: dollars)
+            XCTAssertEqual(again.headline, dollars, "\(mac.name) knows only its own logs before it reads the group's totals")
             again.model.startWhenConfigured()
+            // Its own share never shows as the group's on the way.
+            XCTAssertEqual(again.cost.historyIssue(for: [.codex]), .reading, mac.name)
+            for _ in 0..<4000 where again.headline == nil { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(again.headline ?? 0, 17, accuracy: 0.001, "\(mac.name): the first figure after launch")
+            XCTAssertEqual(again.reading, [true, false], mac.name)
             for _ in 0..<400 where again.surface?.showsGroupTotals != true || again.headline != 17 || !asked.withLock({ $0 }) {
                 try await Task.sleep(for: .milliseconds(50))
             }
@@ -437,6 +449,57 @@ final class SharedUsageEndToEndTests: XCTestCase {
             XCTAssertEqual(again.headline ?? 0, own, accuracy: 0.001, mac.name)
             await again.model.stop()
         }
+    }
+
+    /// Nothing to read, usage sync off, or privacy: the figures come back at
+    /// once instead of waiting for totals that will not arrive.
+    func testALaunchWithoutSharedTotalsShowsThisMacsFigures() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func mac(_ name: String) throws -> Mac {
+            let home = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            return try Mac(name, home: home, engine: DeviceSyncEngine(store: SyncStore(homeDirectory: home.path),
+                vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend)), dollars: 5)
+        }
+        let alone = try mac("alone")
+        alone.model.startWhenConfigured()
+        for _ in 0..<400 where alone.headline == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(alone.headline, 5)
+        XCTAssertEqual(alone.reading, [true, false])
+
+        let off = try mac("off")
+        off.model.startWhenConfigured()
+        XCTAssertNil(off.headline)
+        var preferences = off.model.presentation.preferences
+        preferences.syncUsage = false
+        off.model.apply(preferences: preferences, privacyMode: false)
+        XCTAssertEqual(off.headline, 5)
+        await off.model.stop()
+        off.model.startWhenConfigured()
+        XCTAssertEqual(off.reading, [true, false])
+
+        let paused = try mac("paused")
+        paused.model.startWhenConfigured()
+        paused.model.apply(preferences: paused.model.presentation.preferences, privacyMode: true)
+        XCTAssertEqual(paused.reading, [true, false])
+        for mac in [alone, paused] { await mac.model.stop() }
+    }
+
+    func testThisMacOnlyIsNotHiddenWhileTheGroupIsRead() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let service = CostUsageService(homeDirectory: home.path, initialSnapshots: [:])
+        service.setReadingGroupTotals(true)
+        XCTAssertEqual(service.historyIssue(for: [.codex]), .reading)
+        XCTAssertFalse(service.overviewUsesLocalOnly(hasPicker: false, selectedLocal: false, tools: [.codex]))
+        XCTAssertTrue(service.overviewUsesLocalOnly(hasPicker: false, selectedLocal: true, tools: [.codex]))
+        let all = await service.snapshotIssue(tools: [.codex], devices: .all, local: nil)
+        let own = await service.snapshotIssue(tools: [.codex], devices: .local, local: nil)
+        XCTAssertEqual(all, .reading)
+        XCTAssertNil(own)
+        service.setReadingGroupTotals(false)
+        XCTAssertNil(service.historyIssue(for: [.codex]))
+        XCTAssertTrue(service.overviewUsesLocalOnly(hasPicker: false, selectedLocal: false, tools: [.codex]))
     }
 
     /// Three Macs in one group, each with its own cost.

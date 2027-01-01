@@ -87,9 +87,11 @@ extension SyncStore {
         let db = try db()
         let times = try db.all("SELECT collection,published,received FROM sync_range_times")
         let pending = Set(try db.all("SELECT collection FROM outbox").compactMap { $0.first?.text })
+        // An empty record is `{}`. Its length comes from the row's header;
+        // comparing the bytes would read every large payload from disk.
         let sizes = try db.all("""
             SELECT collection,COUNT(*),COALESCE(SUM(LENGTH(payload)),0)
-            FROM records WHERE phase=? AND owner<>? AND payload IS NOT NULL AND payload<>X'7B7D' GROUP BY collection
+            FROM records WHERE phase=? AND owner<>? AND payload IS NOT NULL AND LENGTH(payload)<>2 GROUP BY collection
             """, [.int(Phase.visible.rawValue), .text(local)])
         return Dictionary(uniqueKeysWithValues: ranges.map { range in
             let enabled = preferences.isEnabled(range)

@@ -909,6 +909,8 @@ struct UsageHistoryNotice: View {
             Text(title).font(.headline)
             Group {
                 switch issue {
+                case .reading:
+                    Label(L10n.Cost.History.readingTotals, systemImage: "arrow.triangle.2.circlepath")
                 case .waitingForRepublication:
                     Label(L10n.Settings.DeviceSync.State.syncing, systemImage: "arrow.triangle.2.circlepath")
                 case .expired:

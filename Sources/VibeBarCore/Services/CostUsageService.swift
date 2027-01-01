@@ -154,7 +154,7 @@ public final class CostUsageService: ObservableObject {
     /// A hidden device picker is not an explicit request to hide account-wide
     /// imports. Keep a user-selected local view local when the picker exists.
     public func overviewUsesLocalOnly(hasPicker: Bool, selectedLocal: Bool, tools: [ToolType]) -> Bool {
-        if hasPicker { return selectedLocal }
+        if hasPicker || isReadingGroupTotals { return selectedLocal }
         if adoptedUsage != nil, !mockProvider(), !isCostCollectionPaused { return false }
         return !dashboardDays.contains { tools.contains($0.tool) && $0.tokens > 0 }
     }
@@ -914,14 +914,17 @@ public final class CostUsageService: ObservableObject {
 
     /// Provider and composite cards require a complete lifetime value.
     public func historyIssue(for tools: [ToolType]) -> UsageHistoryIssue? {
-        guard !tools.isEmpty, !isCostCollectionPaused, !mockProvider(), let adoption = adoptedUsage else { return nil }
+        guard !tools.isEmpty, !isCostCollectionPaused, !mockProvider() else { return nil }
+        if readingGroupTotals { return .reading }
+        guard let adoption = adoptedUsage else { return nil }
         do { _ = try adoption.rows(.all, local: "", tools: tools); return nil }
         catch { return adoption.issue(for: error) }
     }
 
     package func snapshotIssue(tools: [ToolType], devices: UsageDeviceSelection, local: String?) async -> UsageHistoryIssue? {
-        guard !isCostCollectionPaused, !mockProvider(), !devices.usesLocalLedger, !tools.isEmpty,
-              let adoption = adoptedUsage else { return nil }
+        guard !isCostCollectionPaused, !mockProvider(), !devices.usesLocalLedger, !tools.isEmpty else { return nil }
+        if readingGroupTotals { return .reading }
+        guard let adoption = adoptedUsage else { return nil }
         let generation = adoptionGeneration
         do {
             let prepared = try await adoption.preparing(devices, local: local ?? "")
@@ -932,6 +935,14 @@ public final class CostUsageService: ObservableObject {
     }
 
     package var groupUpdatePending: Bool { adoptedUsage?.refreshing == true && !isCostCollectionPaused }
+    /// True from launch until the group's last totals have been read from this
+    /// Mac's database. Until then the snapshots hold this Mac's share alone,
+    /// which no surface may show as if it were the whole group's.
+    @Published package private(set) var readingGroupTotals = false
+    package func setReadingGroupTotals(_ active: Bool) {
+        if readingGroupTotals != active { readingGroupTotals = active }
+    }
+    package var isReadingGroupTotals: Bool { readingGroupTotals && !isCostCollectionPaused && !mockProvider() }
     @Published package private(set) var refreshingGroup = false
     package func setGroupComputing(_ active: Bool) {
         refreshingGroup = active && !isCostCollectionPaused

@@ -112,6 +112,8 @@ public struct HourlyCostPoint: Sendable, Equatable, Codable, Identifiable {
 /// A missing value means the requested interval is readable, even if
 /// there were no requests. Raw values are part of the MCP contract.
 public enum UsageHistoryIssue: String, Codable, Sendable {
+    /// Just launched: the group's last totals have not been read yet.
+    case reading
     case waitingForRepublication = "waiting_for_republication"
     case expired
     case unrecoverable

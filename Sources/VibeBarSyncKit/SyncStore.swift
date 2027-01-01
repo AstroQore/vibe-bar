@@ -22,6 +22,8 @@ public actor SyncStore {
     private let directory: URL
     package var databaseURL: URL { directory.appendingPathComponent("sync.sqlite3") }
     private var database: SyncDatabase?
+    /// The accepted totals as last decoded, with the bytes they came from.
+    private var acceptedUsage: (body: Data, result: SyncUsageSummary.PublishedResult)?
     private var lastUsageSummaryDrain: (roster: String, cursor: String)?
     private var lock: SyncIdentityLock?
     private static let version: Int32 = 1
@@ -169,6 +171,7 @@ public actor SyncStore {
     package func close() {
         closeUsageReadConnections()
         database = nil
+        acceptedUsage = nil
         lock = nil
         lastUsageSummaryDrain = nil
     }
@@ -1146,8 +1149,17 @@ public actor SyncStore {
     package func acceptedUsageSummary(workspace: String) throws -> SyncUsageSummary.PublishedResult? {
         let db = try db()
         guard let bytes = try db.all("SELECT body FROM usage_summary_accepted WHERE workspace=?", [.text(workspace)])
-            .first?.first?.bytes else { return nil }
-        return try SyncUsageSummary.PublishedResult(SyncJSON.parse(bytes))
+            .first?.first?.bytes else {
+            acceptedUsage = nil
+            return nil
+        }
+        // One read of the totals asks for this several times, and decoding
+        // checks a digest over every day. The row is still read each time, so
+        // a write from any connection is seen; only equal bytes are reused.
+        if let acceptedUsage, acceptedUsage.body == bytes { return acceptedUsage.result }
+        let result = try SyncUsageSummary.PublishedResult(SyncJSON.parse(bytes))
+        acceptedUsage = (bytes, result)
+        return result
     }
 
     package func usageAdoptionPins(workspace: String) throws -> [SyncUsageSummary.AdoptionPin] {

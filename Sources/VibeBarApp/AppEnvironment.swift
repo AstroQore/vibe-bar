@@ -101,6 +101,7 @@ final class AppEnvironment: ObservableObject {
             },
             costPaused: { [weak self] in self?.costService.isCostCollectionPaused ?? true },
             groupComputing: { [weak self] active in self?.costService.setGroupComputing(active) },
+            readingTotals: { [weak self] active in self?.costService.setReadingGroupTotals(active) },
             invalidateCost: { [weak self] in
                 self?.remoteCostAggregationGeneration &+= 1
                 self?.costService.invalidateSelection()
